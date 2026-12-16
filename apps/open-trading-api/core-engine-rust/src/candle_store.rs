@@ -93,6 +93,47 @@ const INGESTION_EXCLUDED_SYMBOLS: [&str; 1] = ["008500"];
 /// has data since 2025-03 so its pagination naturally stops early (empty responses).
 const FLOOR_DATE: &str = "19850101";
 
+/// Backfill walk floor. Production always walks to `FLOOR_DATE`; tests may shorten
+/// the walk per data root so a leg ends after a page or two (BT #143).
+#[cfg(not(test))]
+fn backfill_floor_date(_data_root: &str) -> std::borrow::Cow<'static, str> {
+    std::borrow::Cow::Borrowed(FLOOR_DATE)
+}
+#[cfg(test)]
+static TEST_BACKFILL_FLOOR_DATES: std::sync::OnceLock<Mutex<HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+#[cfg(test)]
+fn backfill_floor_date(data_root: &str) -> std::borrow::Cow<'static, str> {
+    let overridden = TEST_BACKFILL_FLOOR_DATES
+        .get()
+        .and_then(|m| m.lock().unwrap().get(data_root).cloned());
+    match overridden {
+        Some(date) => std::borrow::Cow::Owned(date),
+        None => std::borrow::Cow::Borrowed(FLOOR_DATE),
+    }
+}
+#[cfg(test)]
+struct TestBackfillFloorGuard(String);
+#[cfg(test)]
+impl TestBackfillFloorGuard {
+    fn set(data_root: &str, floor: String) -> Self {
+        TEST_BACKFILL_FLOOR_DATES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(data_root.to_owned(), floor);
+        Self(data_root.to_owned())
+    }
+}
+#[cfg(test)]
+impl Drop for TestBackfillFloorGuard {
+    fn drop(&mut self) {
+        if let Some(m) = TEST_BACKFILL_FLOOR_DATES.get() {
+            m.lock().unwrap().remove(&self.0);
+        }
+    }
+}
+
 /// BACKFILL-vs-BACKFILL mutual exclusion ONLY. The daily updater no longer
 /// consults or holds this lock (it used to share it, so a hung multi-week
 /// backfill starved the updater into a frozen store — the 2026-07-10 incident);
@@ -1403,10 +1444,11 @@ async fn backfill_symbol_period(
         target_date: target.clone(),
         ..Default::default()
     };
+    let floor = backfill_floor_date(&state.data_root);
     let coordinate = UpdateCoordinateState {
         kis_pages: Some(kis_pages::Journal::new(
             period,
-            FLOOR_DATE,
+            &floor,
             &target.replace('-', ""),
         )?),
         ..Default::default()
@@ -7128,8 +7170,20 @@ mod update_checkpoint_tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, serde_json::to_vec(&list).unwrap()).unwrap();
 
+        // Each leg walks one short page instead of ~168 (BT #143): the parked legs must
+        // stay far from the 30 s HTTP timeout of kis_pages.
+        let short_floor = (crate::util::today_kst_date() - Duration::days(3)).format("%Y%m%d").to_string();
+        let _floor = TestBackfillFloorGuard::set(&root, short_floor);
+
+        struct Parked(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Parked {
+            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+        }
         let (first_gate, first_wait) = tokio::sync::watch::channel(false);
         let (rest_gate, rest_wait) = tokio::sync::watch::channel(false);
+        let (seen_tx, mut seen_rx) = tokio::sync::watch::channel(0usize);
+        let parked_rest = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let parked_by_handler = parked_rest.clone();
         let seen = Arc::new(Mutex::new(HashSet::<String>::new()));
         let seen_by_handler = seen.clone();
         let app = axum::Router::new().route(
@@ -7138,8 +7192,22 @@ mod update_checkpoint_tests {
                 move |axum::extract::Path(code): axum::extract::Path<String>,
                       axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
                     let (seen, mut first, mut rest) = (seen_by_handler.clone(), first_wait.clone(), rest_wait.clone());
+                    let (seen_tx, parked) = (seen_tx.clone(), parked_by_handler.clone());
                     async move {
-                        seen.lock().unwrap().insert(code.clone());
+                        // Count a parked leg before announcing it, and keep the guard alive
+                        // until the leg is released.
+                        let _parked = if matches!(code.as_str(), "000002" | "000003" | "000004") {
+                            parked.fetch_add(1, Ordering::SeqCst);
+                            Some(Parked(parked.clone()))
+                        } else {
+                            None
+                        };
+                        {
+                            // Announce inside the lock so a smaller count cannot overwrite a larger one.
+                            let mut seen = seen.lock().unwrap();
+                            seen.insert(code.clone());
+                            seen_tx.send_replace(seen.len());
+                        }
                         match code.as_str() {
                             "000001" => { let _ = first.wait_for(|open| *open).await; }
                             "000002" | "000003" | "000004" => { let _ = rest.wait_for(|open| *open).await; }
@@ -7163,34 +7231,47 @@ mod update_checkpoint_tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let state = fixture_engine_with_gateway(&root, None, &url);
         let status = |field: &str| collection_gate::control(&root, "status").unwrap()[field].as_u64().unwrap();
+        // Wait for a gate state change until `ready`; the waiter is registered before each check.
+        async fn wait_gate(root: &str, ready: impl Fn() -> bool) -> std::result::Result<(), tokio::time::error::Elapsed> {
+            let changed = collection_gate::changed(root);
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    let notified = changed.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if ready() { break; }
+                    notified.await;
+                }
+            })
+            .await
+        }
 
         let run = tokio::spawn(run_backfill(state.clone(), vec!["krx".into()], vec!["D".into()], 0, false));
         // cap legs (default 4) are in flight at the provider.
         let cap = collection_gate::cap();
         assert!(cap >= 2, "the drain order needs at least two legs in flight");
-        for _ in 0..500 {
-            if seen.lock().unwrap().len() >= cap { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(60), seen_rx.wait_for(|&n| n >= cap))
+            .await
+            .expect("cap legs must reach the provider")
+            .unwrap();
         assert_eq!(seen.lock().unwrap().len(), cap);
         // A regular update starts while leg 1 is still out; every other leg is parked.
         let mark = crate::backfill_util::RegularUpdateMark::new("kr", &root);
         first_gate.send(true).unwrap();
-        for _ in 0..6000 {
-            if status("inflight") < cap as u64 { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_gate(&root, || status("inflight") < cap as u64 && collection_gate::coordinate_lock(&root, "krx", "D", "000001").try_lock().is_ok())
+            .await
+            .expect("leg 1 must finish and release its slot");
         assert_eq!(status("inflight"), cap as u64 - 1, "legs are still in flight; the yield must wait for them");
+        assert_eq!(parked_rest.load(Ordering::SeqCst), cap - 1, "parked legs must still be waiting at the provider, not timed out");
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(status("inflight"), cap as u64 - 1, "legs are still in flight; the yield must wait for them");
+        assert_eq!(parked_rest.load(Ordering::SeqCst), cap - 1);
         rest_gate.send(true).unwrap();
         // The parked legs keep being polled and finish: nothing is left holding a
         // slot, a writer or a coordinate lock while the backfill yields.
-        let mut drained = false;
-        for _ in 0..6000 {
-            if status("inflight") == 0 { drained = true; break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(drained, "inflight legs must be polled to completion before yielding: {:?} {:?}", seen.lock().unwrap(), collection_gate::control(&root, "status").unwrap());
+        let drained = wait_gate(&root, || status("inflight") == 0 && status("writers") == 2).await;
+        assert!(drained.is_ok(), "inflight legs must be polled to completion before yielding: {:?} {:?}", seen.lock().unwrap(), collection_gate::control(&root, "status").unwrap());
         // run_backfill itself holds two writers (maintenance + collector); legs hold none.
         assert_eq!(status("writers"), 2, "no leg writer may remain while yielding");
         for code in ["000001", "000002", "000003", "000004"] {
@@ -7201,13 +7282,31 @@ mod update_checkpoint_tests {
         assert!(seen.lock().unwrap().len() <= cap, "no new leg starts while a regular update runs");
         // Drain ends the yield and run_backfill leaves a resumable checkpoint.
         collection_gate::control(&root, "drain").unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), run).await.expect("drain must end the yield").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), run).await.expect("drain must end the yield").unwrap();
         assert_eq!((status("writers"), status("inflight")), (0, 0));
         let progress = load_progress(&root);
         assert!(progress.paused_resume_pending);
         assert!(!progress.running);
         drop(mark);
         server.abort();
+
+        // Drain ends a yield that a live regular update would otherwise hold. The yield
+        // is run directly so run_backfill's own pause check cannot bypass it.
+        let drain_dir = temp_data_root("bt137-kr-drain");
+        let drain_root = drain_dir.as_str().to_owned();
+        let _drain_mark = crate::backfill_util::RegularUpdateMark::new("kr", &drain_root);
+        let drain_waiting = tokio::spawn({
+            let drain_root = drain_root.clone();
+            async move { crate::backfill_util::yield_to_regular_update("kr", &drain_root, "bt137").await }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!drain_waiting.is_finished());
+        collection_gate::control(&drain_root, "drain").unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(1000), drain_waiting)
+            .await
+            .expect("drain must end the yield")
+            .unwrap();
 
         // Shutdown ends a yield that a live regular update would otherwise hold.
         let other_dir = temp_data_root("bt137-kr-shutdown");
@@ -7217,7 +7316,8 @@ mod update_checkpoint_tests {
             let other = other.clone();
             async move { crate::backfill_util::yield_to_regular_update("kr", &other, "bt137").await }
         });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(!waiting.is_finished());
         collection_gate::begin_shutdown(&other);
         tokio::time::timeout(std::time::Duration::from_millis(1000), waiting)
