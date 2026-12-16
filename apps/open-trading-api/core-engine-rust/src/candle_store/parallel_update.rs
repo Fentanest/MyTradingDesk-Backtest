@@ -814,7 +814,11 @@ pub(super) async fn run<E: UpdateExecutor>(
                         retry_wait.push((due, task));
                     }
                     Ok((id, _, TaskDisposition::Settled)) => {
-                        let transient = progress.coordinates.get(&id).is_some_and(|s| s.source == "kis" && s.last_error_class == "provider_transient");
+                        let transient = progress.coordinates.get(&id).is_some_and(|s| {
+                            s.source == "kis"
+                                && !s.coverage_state.is_complete()
+                                && s.last_error_class == "provider_transient"
+                        });
                         exhausted = if transient { exhausted + 1 } else { 0 };
                         if exhausted == 3 && settled_total < tasks.len() {
                             let state = &progress.coordinates[&id];

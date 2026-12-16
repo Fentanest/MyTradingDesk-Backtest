@@ -51,6 +51,72 @@ impl UpdateExecutor for NoopFork {
 }
 
 #[derive(Clone)]
+struct FirstTransientFork {
+    forkable: bool,
+    seen: Arc<Mutex<std::collections::HashSet<String>>>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl FirstTransientFork {
+    fn new(forkable: bool) -> Self {
+        Self {
+            forkable,
+            seen: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl UpdateExecutor for FirstTransientFork {
+    fn fork(&self) -> Option<Self> {
+        self.forkable.then(|| self.clone())
+    }
+    fn fixture_keys(&self) -> usize {
+        4
+    }
+    fn target_row_stored(&self, _: &str, _: &UpdateTask, _: &str) -> bool {
+        true
+    }
+    fn execute<'a>(
+        &'a mut self,
+        task: &'a UpdateTask,
+        provider: UpdateProvider,
+        _target_date: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = std::result::Result<
+                        UpdateProviderSuccess,
+                        UpdateAttemptError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}", task.key, provider.as_str()));
+            if provider == UpdateProvider::Kis
+                && self.seen.lock().unwrap().insert(task.key.clone())
+            {
+                Err(fixture_error(
+                    UpdateErrorKind::Transient,
+                    "provider_transient",
+                    "KIS page gateway transport: operation timed out",
+                ))
+            } else {
+                Ok(UpdateProviderSuccess::Complete {
+                    rows: 1,
+                    proof_ids: Vec::new(),
+                })
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
 struct KisFork {
     state: Arc<EngineState>,
     now: DateTime<Utc>,
@@ -325,7 +391,240 @@ async fn settlement_resume_revisits_provisional_daily_coordinate_and_replaces_it
     );
     let after = read_candles(&root, "krx", "D", "000001");
     assert_eq!(after.last().unwrap().close, 105.0);
+    assert_eq!(progress.requeued_provisional_count, 1);
+    let status = status_json(&fixture_engine(&root, None)).await;
+    assert_eq!(status["requeued_provisional_count"], 1);
+    let summary =
+        crate::ingestion_observability::campaign_summary_for_test(&root, "kr_incremental");
+    assert_eq!(summary["requeued_provisional_count"], 1);
     gateway.server.abort();
+}
+
+#[tokio::test]
+async fn post_settlement_observed_row_is_not_revisited() {
+    let root_dir = temp_data_root("bt158-post-settlement");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    seed_kis_daily_row(
+        &root,
+        "000001",
+        "20261215",
+        100.0,
+        "2026-12-15T11:12:00Z", // 20:12 KST, after KRX 20:10 settlement
+    )
+    .await;
+    prepare_campaign_checkpoint(&root, "000001").await;
+    let gateway = dynamic_gateway(105.0, vec!["20261215".into()]).await;
+    let (progress, called) = resume_at_settlement(&root, &gateway.url, "000001").await;
+    assert!(
+        called.is_empty(),
+        "post-settlement row was revisited: {called:?}"
+    );
+    assert_eq!(progress.requeued_provisional_count, 0);
+    assert_eq!(
+        read_candles(&root, "krx", "D", "000001")
+            .last()
+            .unwrap()
+            .close,
+        100.0
+    );
+    gateway.server.abort();
+}
+
+#[tokio::test]
+async fn nxt_merge_does_not_refetch_post_settlement_krx_daily() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt158-nxt-merge");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001", "000002"]);
+    write_nxt_roster(&root, "20261215", &["000001"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    for code in ["000001", "000002"] {
+        seed_kis_daily_row(
+            &root,
+            code,
+            "20261215",
+            100.0,
+            "2026-12-15T11:12:00Z", // 20:12 KST, after KRX 20:10 settlement
+        )
+        .await;
+    }
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut executor = NoopFork {
+        calls: calls.clone(),
+    };
+    let mut admitted = false;
+    let fire = Some(NaiveDate::from_ymd_opt(2026, 12, 15).unwrap());
+    let first = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        utc("2026-12-15T11:15:00Z"), // 20:15 KST
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        fire,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.venues, vec!["krx"]);
+    assert_eq!(first.target_date, "2026-12-15");
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    calls.lock().unwrap().clear();
+    let merged = run_update_admitted(
+        &root,
+        vec!["nxt".into()],
+        vec!["D".into()],
+        0,
+        utc("2026-12-15T11:35:00Z"), // 20:35 KST, NXT joins the same fire
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        fire,
+    )
+    .await
+    .unwrap();
+    assert_eq!(merged.campaign_id, first.campaign_id);
+    assert_eq!(merged.venues, vec!["krx", "nxt"]);
+    assert_eq!(merged.requeued_provisional_count, 0);
+    let merged_calls = calls.lock().unwrap().clone();
+    assert!(
+        merged_calls.iter().all(|call| !call.starts_with("krx:")),
+        "post-settlement KRX rows were refetched: {merged_calls:?}"
+    );
+    assert!(
+        merged_calls.iter().any(|call| call == "nxt:000001:D"),
+        "{merged_calls:?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn recovered_first_transient_does_not_open_breaker() {
+    for forkable in [false, true] {
+        let root_dir = temp_data_root("bt158-recovered-transient");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        write_master(
+            &root,
+            &["000001", "000002", "000003", "000004", "000005"],
+        );
+        let mut executor = FirstTransientFork::new(forkable);
+        let progress = run_update_with_executor(
+            &root,
+            vec!["krx".into()],
+            vec!["D".into()],
+            0,
+            fixture_now(),
+            fixture_timing(),
+            &mut executor,
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            progress.stopped_because, "provider_breaker",
+            "forkable={forkable}"
+        );
+        assert_eq!(progress.breaker_retry_count, 0);
+        assert_eq!(progress.done, 5);
+        assert!(
+            progress
+                .coordinates
+                .values()
+                .all(|state| state.coverage_state == UpdateCoverageState::CompleteKis),
+            "forkable={forkable}: {:?}",
+            progress.coordinates
+        );
+        assert!(!progress
+            .alerts
+            .values()
+            .any(|alert| alert.error_class == "provider_global"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[tokio::test]
+async fn manual_breaker_resume_requires_today_target() {
+    let root_dir = temp_data_root("bt158-manual-target");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    let mut executor = FixtureExecutor::default();
+    executor.push(
+        "krx:000001:D",
+        UpdateProvider::Kis,
+        Err(fixture_error(
+            UpdateErrorKind::Global,
+            "provider_global",
+            "fixture global",
+        )),
+    );
+    let breaker = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        fixture_now(),
+        fixture_timing(),
+        &mut executor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(breaker.stopped_because, "provider_breaker");
+    assert_eq!(breaker.target_date, "2026-09-04");
+
+    // A manual run on a later day starts a fresh campaign instead of resuming
+    // the old breaker campaign.
+    let mut executor = FixtureExecutor::default();
+    let manual = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        utc("2026-09-07T12:10:00Z"), // 2026-09-07 21:10 KST
+        fixture_timing(),
+        &mut executor,
+    )
+    .await
+    .unwrap();
+    assert_ne!(manual.campaign_id, breaker.campaign_id);
+    assert_eq!(manual.target_date, "2026-09-07");
+    assert_eq!(manual.breaker_retry_count, 0);
+    assert_eq!(manual.requeued_provisional_count, 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn scheduled_breaker_result_is_not_a_finished_fire() {
+    let periods = vec!["D".to_string()];
+    let breaker = UpdateProgress {
+        stopped_because: "provider_breaker".into(),
+        venues: vec!["krx".into()],
+        periods: periods.clone(),
+        ..UpdateProgress::default()
+    };
+    assert!(!scheduled_run_finished(
+        true,
+        Some(&breaker),
+        "krx",
+        &periods
+    ));
+    let finished = UpdateProgress {
+        stopped_because: String::new(),
+        ..breaker
+    };
+    assert!(scheduled_run_finished(
+        true,
+        Some(&finished),
+        "krx",
+        &periods
+    ));
 }
 
 #[tokio::test]
@@ -543,6 +842,7 @@ async fn consecutive_provider_outage_breaker_auto_resumes_and_exposes_fields() {
         loop {
             let progress = parallel_update::load(&root).unwrap();
             if !update_is_running()
+                && breaker_timer_count_for(&root) == 0
                 && progress.stopped_because != "provider_breaker"
                 && progress.breaker_next_retry_at.is_none()
             {
@@ -566,6 +866,90 @@ async fn consecutive_provider_outage_breaker_auto_resumes_and_exposes_fields() {
     let status = status_json(&state).await;
     assert_eq!(status["breaker_retry_count"], 1);
     assert!(status["breaker_next_retry_at"].is_null());
+    gateway.server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn breaker_timer_survives_maintenance_until_admission() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt158-timer-maintenance");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    seed_kis_daily_row(
+        &root,
+        "000001",
+        "20260904",
+        10.0,
+        "2026-09-04T12:10:00Z",
+    )
+    .await;
+    let gateway = dynamic_gateway(10.0, vec!["20260904".into()]).await;
+    let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+    let mut executor = FixtureExecutor::default();
+    executor.push(
+        "krx:000001:D",
+        UpdateProvider::Kis,
+        Err(fixture_error(
+            UpdateErrorKind::Global,
+            "provider_global",
+            "fixture global outage",
+        )),
+    );
+    let breaker = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        fixture_now(),
+        fixture_timing(),
+        &mut executor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(breaker.stopped_because, "provider_breaker");
+    assert_eq!(breaker.done, 0);
+    assert_eq!(breaker.next_key, "krx:000001:D");
+
+    let mut persisted = parallel_update::load(&root).unwrap();
+    persisted.breaker_next_retry_at =
+        Some((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
+    save_update_progress(&root, &persisted).unwrap();
+
+    let maintenance = collection_gate::maintenance(&root).unwrap();
+    schedule_breaker_retry_if_needed(&state, &persisted);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(breaker_timer_count_for(&root), 1);
+    assert!(!update_is_running());
+    let waiting = parallel_update::load(&root).unwrap();
+    assert_eq!(waiting.stopped_because, "provider_breaker");
+    assert_eq!(waiting.breaker_next_retry_at, persisted.breaker_next_retry_at);
+
+    drop(maintenance);
+    let after = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if !update_is_running() && breaker_timer_count_for(&root) == 0 {
+                let progress = parallel_update::load(&root).unwrap();
+                if progress.stopped_because != "provider_breaker"
+                    && progress.breaker_next_retry_at.is_none()
+                {
+                    return progress;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("maintenance release must let the breaker timer resume the campaign");
+    assert_eq!(after.campaign_id, breaker.campaign_id);
+    assert_eq!(after.target_date, "2026-09-04");
+    assert_eq!(after.done, 1);
+    assert_ne!(after.stopped_because, "provider_breaker");
+    assert_eq!(after.breaker_retry_count, 1);
+    assert!(after.breaker_next_retry_at.is_none());
     gateway.server.abort();
     let _ = std::fs::remove_dir_all(root);
 }

@@ -71,6 +71,7 @@ impl View {
                     | "retry_pending"
                     | "breaker_retry_count"
                     | "breaker_next_retry_at"
+                    | "requeued_provisional_count"
                     | "execution_settled"
                     | "coverage_complete"
                     | "done"

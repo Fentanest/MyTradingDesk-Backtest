@@ -496,6 +496,7 @@ pub(crate) async fn candle_update_status(State(state): State<Arc<EngineState>>) 
         "retry_pending": p.retry_pending,
         "breaker_retry_count": p.breaker_retry_count,
         "breaker_next_retry_at": p.breaker_next_retry_at,
+        "requeued_provisional_count": p.requeued_provisional_count,
         "stopped_because": p.stopped_because,
         "failures": p.failures,
         "campaign_id": p.campaign_id,
