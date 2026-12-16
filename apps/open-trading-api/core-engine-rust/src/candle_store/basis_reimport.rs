@@ -1020,6 +1020,95 @@ mod tests {
         assert_eq!(active[0].auto_reimport, None);
     }
 
+    fn write_legacy_basis_checkpoint(
+        root: &str,
+        entries: &[(&str, &str, &str, bool)],
+    ) {
+        let mut coordinates = serde_json::Map::new();
+        for (symbol, timeframe, last_error, with_basis_change) in entries {
+            let mut state = serde_json::json!({
+                "campaign_id": "campaign-legacy",
+                "market": "kr",
+                "venue": "krx",
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "bucket_id": "D:2026-12-15",
+                "coverage_state": "missing_retryable",
+                "execution_state": "settled",
+                "resolved_at": null,
+                "was_isolated": true,
+                "last_error_class": "basis_mismatch",
+                "last_error": last_error,
+                "last_seen_at": "2026-12-15T01:00:00Z"
+            });
+            if *with_basis_change {
+                state["basis_change"] = serde_json::json!({
+                    "detected_at": "2026-12-15T01:00:00Z",
+                    "issue_kind": "basis_other"
+                });
+            }
+            coordinates.insert(
+                format!("campaign:equity:kr:krx:{symbol}:{timeframe}:D:2026-12-15"),
+                state,
+            );
+        }
+        let path = Path::new(root).join("candle-store/_update.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"coordinates": coordinates})).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn bt154_legacy_scale_mismatch_daily_is_auto_enqueued_but_other_reasons_and_periods_stay_manual() {
+        let scale = "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요";
+        // ① Old-format daily holds with a persisted scale-mismatch reason qualify:
+        // with the legacy basis_change marker, or with only last_error_class/last_error.
+        let dir = crate::test_temp::TestTempDir::new("bt154-legacy-scale-d");
+        let root = dir.to_str().unwrap();
+        write_legacy_basis_checkpoint(
+            root,
+            &[("0007F0", "D", scale, true), ("0008S0", "D", scale, false)],
+        );
+        assert_eq!(safety_net_once(root).unwrap(), 2);
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active.len(), 2);
+        assert!(active
+            .iter()
+            .all(|item| item.auto_reimport.as_deref() == Some("reimporting")));
+
+        // ② Old-format daily holds with another reason stay on the manual list.
+        let other_dir = crate::test_temp::TestTempDir::new("bt154-legacy-other-d");
+        let other_root = other_dir.to_str().unwrap();
+        write_legacy_basis_checkpoint(
+            other_root,
+            &[(
+                "0016X0",
+                "D",
+                "basis_mismatch: existing basis unproved/incompatible",
+                true,
+            )],
+        );
+        assert_eq!(safety_net_once(other_root).unwrap(), 0);
+        let other = crate::basis_change::load_active_changes(other_root);
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].auto_reimport, None);
+
+        // ③ W/M scale-mismatch holds remain manual per D549.
+        let period_dir = crate::test_temp::TestTempDir::new("bt154-legacy-scale-wm");
+        let period_root = period_dir.to_str().unwrap();
+        write_legacy_basis_checkpoint(
+            period_root,
+            &[("0018C0", "W", scale, true), ("0026S0", "M", scale, false)],
+        );
+        assert_eq!(safety_net_once(period_root).unwrap(), 0);
+        let periods = crate::basis_change::load_active_changes(period_root);
+        assert_eq!(periods.len(), 2);
+        assert!(periods.iter().all(|item| item.auto_reimport.is_none()));
+    }
+
     #[test]
     fn bt154_reconcile_skips_unresolved_coordinate_without_stopping_other_items() {
         let dir = crate::test_temp::TestTempDir::new("bt154-skip-bad");
