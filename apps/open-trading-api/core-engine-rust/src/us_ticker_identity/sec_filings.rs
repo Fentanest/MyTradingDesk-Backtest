@@ -169,6 +169,8 @@ pub(crate) fn map_filing_exchange(raw: &str) -> Option<&'static str> {
     }
     if lower.contains("nyse american")
         || lower.contains("nyse mkt")
+        || lower.contains("nyse amex")
+        || lower.contains("nyse alternext")
         || lower.contains("nyse arca")
         || contains_ascii_word(&lower, "arca")
         || lower.contains("american stock exchange")
@@ -1456,6 +1458,8 @@ fn mapped_exchanges_in_text(text: &str) -> BTreeSet<&'static str> {
     }
     if lower.contains("nyse american")
         || lower.contains("nyse mkt")
+        || lower.contains("nyse amex")
+        || lower.contains("nyse alternext")
         || lower.contains("nyse arca")
         || contains_ascii_word(&lower, "arca")
         || lower.contains("american stock exchange")
@@ -1464,11 +1468,14 @@ fn mapped_exchanges_in_text(text: &str) -> BTreeSet<&'static str> {
         found.insert("AMS");
     }
     // Strip compound "nyse <other>" venue names before checking standalone
-    // "nyse" so "NYSE Arca" / "NYSE American" / "NYSE Texas" never also match NYS.
+    // "nyse" so "NYSE Arca" / "NYSE American" / "NYSE Amex" / "NYSE Texas"
+    // never also match NYS.
     let mut nyse_scrubbed = lower;
     for compound in [
         "nyse american",
         "nyse mkt",
+        "nyse amex",
+        "nyse alternext",
         "nyse arca",
         "nyse chicago",
         "nyse texas",
@@ -1488,16 +1495,54 @@ fn mapped_exchanges_in_text(text: &str) -> BTreeSet<&'static str> {
 
 fn mentions_unmapped_exchange(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    contains_ascii_word(&lower, "cboe")
+    if contains_ascii_word(&lower, "cboe")
         || contains_ascii_word(&lower, "bats")
         || contains_ascii_word(&lower, "iex")
         || contains_ascii_word(&lower, "txse")
         || contains_ascii_word(&lower, "memx")
+        || contains_ascii_word(&lower, "miax")
+        || contains_ascii_word(&lower, "ltse")
         || lower.contains("nyse chicago")
         || lower.contains("nyse texas")
         || lower.contains("nyse national")
         || contains_ascii_word(&lower, "otc")
         || lower.contains("over-the-counter")
+    {
+        return true;
+    }
+    // General fail-closed guard: after scrubbing all known mapped exchanges
+    // and standard SEC statute phrases, any remaining "exchange" or
+    // "stock market" reference indicates an unmapped venue (e.g., Texas Stock
+    // Exchange, Investors Exchange, Long-Term Stock Exchange, Chicago Stock
+    // Exchange) and must fail closed instead of inheriting `expected_exchange`.
+    let mut scrubbed = lower;
+    for allowed in [
+        "securities and exchange commission",
+        "securities exchange act",
+        "exchange act",
+        "nasdaq global select market",
+        "nasdaq global market",
+        "nasdaq capital market",
+        "nasdaq stock market",
+        "new york stock exchange",
+        "american stock exchange",
+        "nyse american exchange",
+        "nyse mkt exchange",
+        "nyse amex exchange",
+        "nyse alternext exchange",
+        "nyse arca equities exchange",
+        "nyse arca exchange",
+        "nyse american",
+        "nyse mkt",
+        "nyse amex",
+        "nyse alternext",
+        "nyse arca",
+    ] {
+        if scrubbed.contains(allowed) {
+            scrubbed = scrubbed.replace(allowed, " ");
+        }
+    }
+    contains_ascii_word(&scrubbed, "exchange") || scrubbed.contains("stock market")
 }
 
 /// Case-sensitive explicit ticker match requiring symbol/ticker context or
@@ -2837,6 +2882,8 @@ mod tests {
         assert_eq!(map_filing_exchange("NYSE ARCA"), Some("AMS"));
         assert_eq!(map_filing_exchange("Arca"), Some("AMS"));
         assert_eq!(map_filing_exchange("NYSE American LLC"), Some("AMS"));
+        assert_eq!(map_filing_exchange("NYSE Amex LLC"), Some("AMS"));
+        assert_eq!(map_filing_exchange("NYSE Alternext US LLC"), Some("AMS"));
         assert_eq!(map_filing_exchange("New York Stock Exchange LLC"), Some("NYS"));
         assert_eq!(map_filing_exchange("Nasdaq Stock Market LLC"), Some("NAS"));
         assert_eq!(map_filing_exchange("Cboe BZX Exchange, Inc."), None);
@@ -3020,5 +3067,47 @@ mod tests {
             ),
             Err(FirstTradingDateSkip::ExchangeMismatch)
         );
+        // Audit M-R2-1: full-name unmapped exchanges (Texas Stock Exchange, Investors
+        // Exchange, MIAX, Long-Term Stock Exchange, Chicago Stock Exchange) fail closed
+        // via the general scrubbed-text guard instead of inheriting expected_exchange.
+        for (venue, expected_exch) in [
+            ("the Texas Stock Exchange", "NYS"),
+            ("Investors Exchange LLC", "NAS"),
+            ("MIAX Pearl Equities", "NAS"),
+            ("the Long-Term Stock Exchange", "NYS"),
+            ("the Chicago Stock Exchange", "NYS"),
+        ] {
+            let html = format!(
+                "<html><body>Common Stock (UNMP) will commence trading on {venue} on June 12, 2026.</body></html>"
+            );
+            assert_eq!(
+                extract_explicit_first_trading_date(
+                    "unmapped-8a12b.htm",
+                    html.as_bytes(),
+                    filing,
+                    Some("UNMP"),
+                    Some(expected_exch),
+                    true,
+                ),
+                Err(FirstTradingDateSkip::ExchangeMismatch),
+                "unmapped venue {venue} must fail closed"
+            );
+        }
+        // Audit m-R2-1: historical NYSE Amex / NYSE Alternext map cleanly to AMS.
+        for venue in ["NYSE Amex", "NYSE Alternext US"] {
+            let html = format!(
+                "<html><body>Common Stock (AMEXX) will commence trading on {venue} on June 12, 2026.</body></html>"
+            );
+            let ok = extract_explicit_first_trading_date(
+                "amex-8a12b.htm",
+                html.as_bytes(),
+                filing,
+                Some("AMEXX"),
+                Some("AMS"),
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{venue} must map to AMS: {e:?}"));
+            assert_eq!(ok.exchange, Some("AMS"));
+        }
     }
 }
