@@ -1899,17 +1899,10 @@ async fn run_backfill_mode(
     let _maintenance_writer = match collection_gate::collector(&state.data_root) {
         Ok(writer) => writer,
         Err(error) => {
-            // Maintenance/pause/shutdown arrived before this attempt could hold
-            // a writer. Close the slot without spending the retry budget and
-            // leave the reason visible; a pause->resume transition can retry.
-            let reason = format!("collector_admission: {error:#}");
+            // No collector admission means maintenance/pause/shutdown owns the
+            // checkpoint contract right now. Do not touch _progress.json; leave
+            // any armed resumer slot exactly as it was. Log only.
             tracing::warn!("candle backfill: collector admission deferred: {error:#}");
-            record_backfill_startup_error(
-                &state.data_root,
-                &reason,
-                false,
-                auto_retry_startup,
-            );
             return;
         }
     };
@@ -6330,6 +6323,89 @@ fn spawn_backfill_startup_retry(
     started
 }
 
+/// BT #144 B2/B3: every resumer edit/fire of the retry slot happens under the
+/// shared collection writer admission. If maintenance/retirement/shutdown holds
+/// the root, the slot is left untouched; `Maintenance::drop` and `Writer::drop`
+/// notify `changed`, waking the resumer to service the same slot afterwards.
+fn service_backfill_startup_retry(
+    state: &Arc<EngineState>,
+    now: chrono::NaiveDateTime,
+) -> Option<std::time::Duration> {
+    let Ok(_writer) = collection_gate::writer(&state.data_root) else {
+        return None;
+    };
+    let progress = current_progress(&state.data_root);
+    if !progress.startup_retry_pending {
+        return None;
+    }
+    let next_at = progress
+        .startup_retry_next_at
+        .as_deref()
+        .and_then(startup_retry_next_at_naive);
+    match next_at {
+        None => {
+            if progress.startup_retry_attempts
+                >= BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
+            {
+                let mut exhausted = load_progress(&state.data_root);
+                exhausted.startup_retry_pending = false;
+                exhausted.startup_retry_next_at = None;
+                exhausted.updated_at = Utc::now().to_rfc3339();
+                save_progress(&state.data_root, &exhausted);
+                tracing::warn!(
+                    attempts = progress.startup_retry_attempts,
+                    "candle backfill: startup retry cap reached; stopping"
+                );
+                None
+            } else {
+                let attempt = progress.startup_retry_attempts + 1;
+                let delay_secs =
+                    BACKFILL_STARTUP_RETRY_BACKOFF_SECS[(attempt - 1) as usize];
+                let mut scheduled = load_progress(&state.data_root);
+                scheduled.startup_retry_pending = true;
+                scheduled.startup_retry_attempts = attempt;
+                scheduled.startup_retry_next_at =
+                    Some(startup_retry_next_at_string(now, delay_secs));
+                scheduled.updated_at = Utc::now().to_rfc3339();
+                save_progress(&state.data_root, &scheduled);
+                tracing::warn!(
+                    attempt,
+                    delay_secs,
+                    "candle backfill: transient startup failure; retry scheduled"
+                );
+                Some(std::time::Duration::from_secs(
+                    delay_secs.min(PAUSED_BACKFILL_POLL_SECS),
+                ))
+            }
+        }
+        Some(at) if at <= now => {
+            let mut firing = load_progress(&state.data_root);
+            firing.startup_retry_next_at = None;
+            firing.updated_at = Utc::now().to_rfc3339();
+            save_progress(&state.data_root, &firing);
+            if spawn_backfill_startup_retry(state, &firing) {
+                tracing::info!(
+                    attempt = firing.startup_retry_attempts,
+                    "candle backfill: retrying transient startup failure"
+                );
+            } else if !collection_gate::paused(&state.data_root)
+                && !collection_gate::is_shutting_down(&state.data_root)
+            {
+                // Lost the spawn race (another worker owns RUNNING): keep the
+                // same retry slot armed, still under writer admission.
+                let mut restore = load_progress(&state.data_root);
+                restore.startup_retry_next_at = Some(startup_retry_next_at_string(now, 0));
+                restore.updated_at = Utc::now().to_rfc3339();
+                save_progress(&state.data_root, &restore);
+            }
+            None
+        }
+        Some(at) => (at - now).to_std().ok().map(|wait| {
+            wait.min(std::time::Duration::from_secs(PAUSED_BACKFILL_POLL_SECS))
+        }),
+    }
+}
+
 /// `include_running`: also continue a checkpoint that merely says `running` (a run a
 /// restart that booted paused never continued). That is attempted only at start and
 /// on a pause -> resume transition; a run that fails at once leaves `running` set and
@@ -6442,70 +6518,18 @@ where
                             .as_deref()
                             .and_then(startup_retry_next_at_naive);
                         match next_at {
-                            None => {
-                                if progress.startup_retry_attempts
-                                    >= BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
-                                {
-                                    let mut exhausted = load_progress(&state.data_root);
-                                    exhausted.startup_retry_pending = false;
-                                    exhausted.startup_retry_next_at = None;
-                                    exhausted.updated_at = Utc::now().to_rfc3339();
-                                    save_progress(&state.data_root, &exhausted);
-                                    tracing::warn!(
-                                        attempts = progress.startup_retry_attempts,
-                                        "candle backfill: startup retry cap reached; stopping"
-                                    );
-                                } else {
-                                    let attempt = progress.startup_retry_attempts + 1;
-                                    let delay_secs = BACKFILL_STARTUP_RETRY_BACKOFF_SECS
-                                        [(attempt - 1) as usize];
-                                    let mut scheduled = load_progress(&state.data_root);
-                                    scheduled.startup_retry_pending = true;
-                                    scheduled.startup_retry_attempts = attempt;
-                                    scheduled.startup_retry_next_at = Some(
-                                        startup_retry_next_at_string(now, delay_secs),
-                                    );
-                                    scheduled.updated_at = Utc::now().to_rfc3339();
-                                    save_progress(&state.data_root, &scheduled);
-                                    tracing::warn!(
-                                        attempt,
-                                        delay_secs,
-                                        "candle backfill: transient startup failure; retry scheduled"
-                                    );
-                                    retry_wait = Some(std::time::Duration::from_secs(
-                                        delay_secs.min(PAUSED_BACKFILL_POLL_SECS),
-                                    ));
-                                }
-                            }
-                            Some(at) if at <= now => {
-                                let mut firing = load_progress(&state.data_root);
-                                firing.startup_retry_next_at = None;
-                                firing.updated_at = Utc::now().to_rfc3339();
-                                save_progress(&state.data_root, &firing);
-                                if spawn_backfill_startup_retry(&state, &firing) {
-                                    tracing::info!(
-                                        attempt = firing.startup_retry_attempts,
-                                        "candle backfill: retrying transient startup failure"
-                                    );
-                                } else if !collection_gate::paused(&state.data_root)
-                                    && !collection_gate::is_shutting_down(&state.data_root)
-                                {
-                                    // Lost the spawn race (another worker owns
-                                    // RUNNING): keep the same retry slot armed.
-                                    let mut restore = load_progress(&state.data_root);
-                                    restore.startup_retry_next_at = Some(
-                                        startup_retry_next_at_string(now, 0),
-                                    );
-                                    restore.updated_at = Utc::now().to_rfc3339();
-                                    save_progress(&state.data_root, &restore);
-                                }
-                            }
-                            Some(at) => {
+                            // A future deadline is read-only; do not take the
+                            // writer admission (its drop notifies changed and
+                            // would self-wake the wait loop).
+                            Some(at) if at > now => {
                                 retry_wait = (at - now).to_std().ok().map(|wait| {
                                     wait.min(std::time::Duration::from_secs(
                                         PAUSED_BACKFILL_POLL_SECS,
                                     ))
                                 });
+                            }
+                            _ => {
+                                retry_wait = service_backfill_startup_retry(&state, now);
                             }
                         }
                     }

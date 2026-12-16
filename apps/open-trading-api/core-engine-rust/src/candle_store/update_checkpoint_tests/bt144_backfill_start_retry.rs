@@ -722,7 +722,7 @@ async fn bt144_retry_waits_while_paused_fires_on_resume_and_stops_on_shutdown() 
 }
 
 #[tokio::test]
-async fn bt144_maintenance_admission_records_reason_without_spending_retry_budget() {
+async fn bt144_maintenance_holds_armed_retry_slot_then_fires_after_release() {
     let _serial = crate::test_update_gate::kr().await;
     wait_backfill_idle().await;
     let root_dir = temp_data_root("bt144-maintenance");
@@ -737,24 +737,104 @@ async fn bt144_maintenance_admission_records_reason_without_spending_retry_budge
         periods: vec!["D".into()],
         startup_retry_pending: true,
         startup_retry_attempts: 1,
-        startup_retry_next_at: Some(due),
+        startup_retry_next_at: Some(due.clone()),
+        last_error: Some("prior-error".into()),
         ..Default::default()
     });
+    let before = std::fs::read(progress_path(&root)).unwrap();
     let clock = Arc::new(Mutex::new(kst(21, 0) + Duration::seconds(5)));
     let resumer_clock = clock.clone();
     let retry_before = BT144_BACKFILL_STARTUP_RETRY_SPAWNS.load(Ordering::SeqCst);
-    let _maintenance = collection_gate::maintenance(&root).unwrap();
+    let maintenance = collection_gate::maintenance(&root).unwrap();
     spawn_paused_backfill_resumer_with_clock(state, move || *resumer_clock.lock().unwrap());
-    wait_retry_spawns(retry_before + 1).await;
-    let deferred = wait_progress(&root, "maintenance admission reason", |p| {
-        p.last_error
-            .as_deref()
-            .is_some_and(|reason| reason.contains("collector_admission:"))
+    for _ in 0..5 {
+        collection_gate::changed(&root).notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    assert_eq!(
+        BT144_BACKFILL_STARTUP_RETRY_SPAWNS.load(Ordering::SeqCst),
+        retry_before,
+        "maintenance: armed slot must not fire"
+    );
+    assert_eq!(
+        std::fs::read(progress_path(&root)).unwrap(),
+        before,
+        "maintenance: armed retry slot must not rewrite _progress.json"
+    );
+    let held = load_progress(&root);
+    assert!(held.startup_retry_pending);
+    assert_eq!(held.startup_retry_attempts, 1);
+    assert_eq!(held.startup_retry_next_at.as_deref(), Some(due.as_str()));
+    assert_eq!(held.last_error.as_deref(), Some("prior-error"));
+
+    // Maintenance::drop notifies changed; the same overdue slot must fire well
+    // before the 30s poll fallback.
+    drop(maintenance);
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        while BT144_BACKFILL_STARTUP_RETRY_SPAWNS.load(Ordering::SeqCst) < retry_before + 1 {
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
     })
-    .await;
-    assert!(!deferred.startup_retry_pending);
-    assert_eq!(deferred.startup_retry_attempts, 0, "deferred admission must not spend budget");
-    assert_eq!(deferred.startup_retry_next_at, None);
+    .await
+    .expect("maintenance release wakes and fires the same retry slot");
+    wait_backfill_idle().await;
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt144_external_start_under_maintenance_or_drain_does_not_write_checkpoint() {
+    let _serial = crate::test_update_gate::kr().await;
+    wait_backfill_idle().await;
+    let root_dir = temp_data_root("bt144-external-no-write");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: false,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        startup_retry_pending: false,
+        startup_retry_attempts: BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32,
+        last_error: Some("existing-error".into()),
+        ..Default::default()
+    });
+    let before = std::fs::read(progress_path(&root)).unwrap();
+    {
+        let _maintenance = collection_gate::maintenance(&root).unwrap();
+        assert!(spawn_backfill_external(
+            state.clone(),
+            vec!["krx".into()],
+            vec!["D".into()],
+            0,
+            true,
+        ));
+        wait_backfill_idle().await;
+        assert_eq!(
+            std::fs::read(progress_path(&root)).unwrap(),
+            before,
+            "maintenance: manual start must not rewrite _progress.json"
+        );
+        let p = load_progress(&root);
+        assert_eq!(p.last_error.as_deref(), Some("existing-error"));
+        assert_eq!(
+            p.startup_retry_attempts,
+            BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
+        );
+    }
+    collection_gate::control(&root, "drain").unwrap();
+    assert!(start_reseed_backfill(state.clone()));
+    wait_backfill_idle().await;
+    assert_eq!(
+        std::fs::read(progress_path(&root)).unwrap(),
+        before,
+        "drained reseed tick must not rewrite _progress.json"
+    );
+    let p = load_progress(&root);
+    assert_eq!(p.last_error.as_deref(), Some("existing-error"));
+    assert!(!p.paused_resume_pending);
     collection_gate::begin_shutdown(&root);
     std::fs::remove_dir_all(root).unwrap();
 }
