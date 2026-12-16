@@ -490,6 +490,15 @@ pub(crate) fn resumed_backfill_throttle_ms(saved: u64) -> u64 {
 /// coordinate may settle with incomplete coverage, so `done`/`next_key` are never
 /// interpreted as data completeness. A crash can repeat one idempotent merge; it
 /// cannot skip an unwritten task.
+/// BT #158 r4: origin of a campaign started by a scheduled fire. Manual and
+/// legacy campaigns leave this absent so a breaker auto-resume never completes
+/// a scheduled fire on their behalf.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScheduledFireOrigin {
+    pub venue: String,
+    pub fire_date: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateProgress {
@@ -518,6 +527,9 @@ pub struct UpdateProgress {
     /// BT #158: settled provisional coordinates requeued in this campaign.
     #[serde(default)]
     pub requeued_provisional_count: usize,
+    /// BT #158 r4: scheduled venue/fire date that created this campaign.
+    #[serde(default)]
+    pub scheduled_fire: Option<ScheduledFireOrigin>,
     pub stopped_because: String,
     pub failures: BTreeMap<String, UpdateFailure>,
     /// Stable identity for one scheduled/manual campaign. A process restart keeps
@@ -4374,12 +4386,34 @@ fn breaker_retry_due_at(progress: &UpdateProgress) -> Option<chrono::DateTime<Ut
         .map(|at| at.with_timezone(&Utc))
 }
 
+fn breaker_next_fire_passed(progress: &UpdateProgress, now: chrono::DateTime<Utc>) -> bool {
+    let Some(target) = parse_target_date(&progress.target_date) else {
+        return false;
+    };
+    let venues = if progress.venues.is_empty() {
+        default_update_venues()
+    } else {
+        progress.venues.clone()
+    };
+    let now_kst = now.with_timezone(&crate::util::kst_offset()).naive_local();
+    venues
+        .iter()
+        .map(|venue| {
+            next_fire_after(target, parse_hhmm(&venue_update_time(venue)))
+        })
+        .min()
+        .is_some_and(|next| now_kst >= next)
+}
+
 fn load_breaker_retry_update(
     data_root: &str,
     now: chrono::DateTime<Utc>,
-) -> Option<(Vec<String>, Vec<String>, u64, NaiveDate)> {
+) -> Option<(Vec<String>, Vec<String>, u64, NaiveDate, Option<ScheduledFireOrigin>)> {
     let progress = parallel_update::load(data_root).ok()?;
     if progress.stopped_because != "provider_breaker" || !progress.retry_pending {
+        return None;
+    }
+    if breaker_next_fire_passed(&progress, now) {
         return None;
     }
     if now < breaker_retry_due_at(&progress)? {
@@ -4401,7 +4435,7 @@ fn load_breaker_retry_update(
     } else {
         progress.throttle_ms
     };
-    Some((venues, periods, throttle_ms, fire_date))
+    Some((venues, periods, throttle_ms, fire_date, progress.scheduled_fire))
 }
 
 #[cfg(test)]
@@ -4413,13 +4447,16 @@ fn resume_breaker_update_if_due_at(
         return false;
     }
     match load_breaker_retry_update(&state.data_root, now) {
-        Some((venues, periods, throttle_ms, fire_date)) => spawn_breaker_retry_update(
-            state.clone(),
-            venues,
-            periods,
-            throttle_ms,
-            fire_date,
-        ),
+        Some((venues, periods, throttle_ms, fire_date, scheduled_fire)) => {
+            spawn_breaker_retry_update(
+                state.clone(),
+                venues,
+                periods,
+                throttle_ms,
+                fire_date,
+                scheduled_fire,
+            )
+        }
         None => false,
     }
 }
@@ -4440,6 +4477,9 @@ fn breaker_timer_count_for(root: &str) -> usize {
 
 fn schedule_breaker_retry_if_needed(state: &Arc<EngineState>, progress: &UpdateProgress) {
     if progress.stopped_because != "provider_breaker" || !progress.retry_pending {
+        return;
+    }
+    if breaker_next_fire_passed(progress, Utc::now()) {
         return;
     }
     let Some(due) = breaker_retry_due_at(progress) else {
@@ -4502,11 +4542,14 @@ fn schedule_breaker_retry_timer(state: Arc<EngineState>, due: chrono::DateTime<U
                 wait_for_breaker_signal(&root, (due - now).to_std().unwrap_or_default()).await;
                 continue;
             }
-            let Some((venues, periods, throttle_ms, fire_date)) =
+            let Some((venues, periods, throttle_ms, fire_date, scheduled_fire)) =
                 load_breaker_retry_update(&root, now)
             else {
                 match parallel_update::load(&root) {
                     Ok(progress) => {
+                        if breaker_next_fire_passed(&progress, Utc::now()) {
+                            break;
+                        }
                         let same = progress.stopped_because == "provider_breaker"
                             && progress.retry_pending
                             && breaker_retry_due_at(&progress) == Some(due);
@@ -4528,6 +4571,7 @@ fn schedule_breaker_retry_timer(state: Arc<EngineState>, due: chrono::DateTime<U
                 periods,
                 throttle_ms,
                 fire_date,
+                scheduled_fire,
             ) {
                 wait_for_breaker_signal(&root, std::time::Duration::from_secs(30)).await;
                 continue;
@@ -6040,6 +6084,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
         && !previous.venues.is_empty()
         && !added_venues.is_empty()
         && requested_periods.iter().all(|period| previous.periods.contains(period));
+    let requested_venue_primary = requested_venues.first().cloned().unwrap_or_default();
     let venues = if resuming && !previous.venues.is_empty() {
         previous.venues.clone()
     } else if same_day_merge {
@@ -6084,6 +6129,10 @@ async fn run_update_admitted<E: UpdateExecutor>(
         progress.breaker_retry_count = 0;
         progress.breaker_next_retry_at = None;
         progress.requeued_provisional_count = 0;
+        progress.scheduled_fire = scheduled_fire_date.map(|fire_date| ScheduledFireOrigin {
+            venue: normalize_venue(&requested_venue_primary).to_string(),
+            fire_date: fire_date.format("%Y-%m-%d").to_string(),
+        });
         progress.campaign_id = format!("kr-equity-{}-{}", target_date, now.timestamp_millis());
         progress.started_at = now.to_rfc3339();
         progress.errors = 0;
@@ -6743,6 +6792,7 @@ fn spawn_breaker_retry_update(
     periods: Vec<String>,
     throttle_ms: u64,
     fire_date: NaiveDate,
+    scheduled_fire: Option<ScheduledFireOrigin>,
 ) -> bool {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "kr_update");
@@ -6751,25 +6801,38 @@ fn spawn_breaker_retry_update(
         let result = run_update_tracked(
             &state,
             venues,
-            periods.clone(),
+            periods,
             throttle_ms,
             &mut admitted,
             Some(fire_date),
         )
         .await;
+        let Some(origin) = scheduled_fire else {
+            return;
+        };
+        let scheduled = scheduled_periods();
         let finished = admitted
             && result.as_ref().is_some_and(|progress| {
                 !progress.venues.is_empty()
                     && progress.venues.iter().all(|venue| {
-                        scheduled_run_finished(admitted, Some(progress), venue, &periods)
+                        scheduled_run_finished(admitted, Some(progress), venue, &scheduled)
                     })
             });
-        if finished {
-            if let Some(progress) = result.as_ref() {
-                for venue in &progress.venues {
-                    mark_scheduled_done(&state.data_root, venue, fire_date);
-                }
+        if !finished {
+            return;
+        }
+        let Some(origin_date) = parse_target_date(&origin.fire_date) else {
+            return;
+        };
+        let Some(progress) = result.as_ref() else {
+            return;
+        };
+        if origin.venue.is_empty() {
+            for venue in &progress.venues {
+                mark_scheduled_done(&state.data_root, venue, origin_date);
             }
+        } else {
+            mark_campaign_venues_done(&state.data_root, &origin.venue, progress, origin_date);
         }
     });
     if !started {
@@ -7425,12 +7488,14 @@ fn scheduled_fire_step(
         );
         return FireStep::Poll;
     }
-    // BT #158 r3: a breaker campaign belongs to the breaker retry timer. A
-    // scheduled poll waits for it and never resumes it or replaces it with a
-    // fresh campaign for the same target.
+    // BT #158 r3/r4: a breaker campaign belongs to the breaker retry timer. A
+    // scheduled poll waits only when the breaker campaign is for this fire date;
+    // an older target keeps yielding to the next scheduled fire (#131).
     if matches!(
         parallel_update::load(root),
-        Ok(progress) if progress.stopped_because == "provider_breaker" && progress.retry_pending
+        Ok(progress) if progress.stopped_because == "provider_breaker"
+            && progress.retry_pending
+            && parse_target_date(&progress.target_date) == Some(fire_date)
     ) {
         return FireStep::Poll;
     }

@@ -9,6 +9,20 @@ fn utc(raw: &str) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
+fn kst_date() -> NaiveDate {
+    Utc::now()
+        .with_timezone(&crate::util::kst_offset())
+        .date_naive()
+}
+
+fn compact(date: NaiveDate) -> String {
+    date.format("%Y%m%d").to_string()
+}
+
+fn iso(date: NaiveDate) -> String {
+    date.format("%Y-%m-%d").to_string()
+}
+
 #[derive(Clone, Default)]
 struct NoopFork {
     calls: Arc<Mutex<Vec<String>>>,
@@ -766,18 +780,21 @@ async fn consecutive_provider_outage_breaker_auto_resumes_and_exposes_fields() {
     let root_dir = temp_data_root("bt158-breaker-resume");
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
+    let target = kst_date();
+    let target_compact = compact(target);
+    let target_iso = iso(target);
     write_master(&root, &["000001", "000002", "000003", "000004"]);
     use_real_writer_ledger(&root);
     crate::provider_bad_rows::tests::initialize(&root);
     seed_kis_daily_row(
         &root,
         "000004",
-        "20260904",
+        &target_compact,
         10.0,
-        "2026-09-04T12:10:00Z",
+        &Utc::now().to_rfc3339(),
     )
     .await;
-    let gateway = dynamic_gateway(10.0, vec!["20260904".into()]).await;
+    let gateway = dynamic_gateway(10.0, vec![target_compact]).await;
     let state = fixture_engine_with_gateway(&root, None, &gateway.url);
 
     let mut executor = FixtureExecutor::default();
@@ -799,7 +816,7 @@ async fn consecutive_provider_outage_breaker_auto_resumes_and_exposes_fields() {
         vec!["krx".into()],
         vec!["D".into()],
         0,
-        fixture_now(),
+        Utc::now(),
         fixture_timing(),
         &mut executor,
     )
@@ -854,7 +871,7 @@ async fn consecutive_provider_outage_breaker_auto_resumes_and_exposes_fields() {
     .await
     .expect("provider breaker retried automatically");
     assert_eq!(after.campaign_id, breaker.campaign_id);
-    assert_eq!(after.target_date, "2026-09-04");
+    assert_eq!(after.target_date, target_iso);
     assert_ne!(after.stopped_because, "provider_breaker");
     assert_eq!(after.done, 4);
     assert_eq!(after.total, 4);
@@ -935,65 +952,77 @@ async fn scheduled_fire_poll_waits_while_provider_breaker_pending() {
 }
 
 #[tokio::test]
-async fn breaker_timer_resume_marks_fire_done_and_poll_does_not_rerun() {
+async fn breaker_timer_resume_marks_scheduled_fire_done_and_poll_does_not_rerun() {
     let _serial = crate::test_update_gate::kr().await;
     let root_dir = temp_data_root("bt158-timer-fire-done");
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
-    write_master(&root, &["000001", "000002", "000003", "000004"]);
+    let target = kst_date();
+    let target_compact = compact(target);
+    let target_iso = iso(target);
+    write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
     crate::provider_bad_rows::tests::initialize(&root);
     seed_kis_daily_row(
         &root,
-        "000004",
-        "20260904",
+        "000001",
+        &target_compact,
         10.0,
-        "2026-09-04T12:10:00Z",
+        &Utc::now().to_rfc3339(),
     )
     .await;
-    let gateway = dynamic_gateway(10.0, vec!["20260904".into()]).await;
+    let gateway = dynamic_gateway(10.0, vec![target_compact]).await;
     let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+
     let mut executor = FixtureExecutor::default();
-    for code in ["000001", "000002", "000003"] {
-        for _ in 0..3 {
-            executor.push(
-                &format!("krx:{code}:D"),
-                UpdateProvider::Kis,
-                Err(fixture_error(
-                    UpdateErrorKind::Transient,
-                    "provider_transient",
-                    "KIS page gateway transport: operation timed out",
-                )),
-            );
-        }
-    }
-    let breaker = run_update_with_executor(
+    executor.push(
+        "krx:000001:Y",
+        UpdateProvider::Kis,
+        Err(fixture_error(
+            UpdateErrorKind::Global,
+            "provider_global",
+            "fixture global outage",
+        )),
+    );
+    let mut admitted = false;
+    let breaker = run_update_admitted(
         &root,
         vec!["krx".into()],
-        vec!["D".into()],
+        scheduled_periods(),
         0,
-        fixture_now(),
+        Utc::now(),
         fixture_timing(),
         &mut executor,
+        &mut admitted,
+        Some(target),
     )
     .await
     .unwrap();
     assert_eq!(breaker.stopped_because, "provider_breaker");
-    assert_eq!(breaker.done, 3);
-    let fire_date = NaiveDate::from_ymd_opt(2026, 9, 4).unwrap();
-    assert!(!scheduled_done(&root, "krx", fire_date));
+    assert_eq!(breaker.target_date, target_iso);
+    assert_eq!(breaker.periods, scheduled_periods());
+    assert_eq!(
+        breaker.scheduled_fire,
+        Some(ScheduledFireOrigin {
+            venue: "krx".into(),
+            fire_date: target_iso.clone(),
+        })
+    );
+    assert_eq!(breaker.next_key, "krx:000001:Y");
+    assert!(!scheduled_done(&root, "krx", target));
 
     let mut persisted = parallel_update::load(&root).unwrap();
     persisted.breaker_next_retry_at =
         Some((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
     save_update_progress(&root, &persisted).unwrap();
     schedule_breaker_retry_if_needed(&state, &persisted);
-    let after = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    let after = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let progress = parallel_update::load(&root).unwrap();
             if !update_is_running()
                 && breaker_timer_count_for(&root) == 0
-                && progress.stopped_because == "settled_with_gaps"
+                && progress.execution_settled
+                && progress.stopped_because != "provider_breaker"
             {
                 return progress;
             }
@@ -1001,24 +1030,23 @@ async fn breaker_timer_resume_marks_fire_done_and_poll_does_not_rerun() {
         }
     })
     .await
-    .expect("breaker timer resume completes with gaps");
+    .expect("breaker timer resume completes scheduled campaign");
     assert_eq!(after.campaign_id, breaker.campaign_id);
-    assert_eq!(after.done, 4);
-    assert!(!after.coverage_complete);
+    assert_eq!(after.target_date, target_iso);
+    assert!(after.breaker_next_retry_at.is_none());
     assert!(
-        scheduled_done(&root, "krx", fire_date),
-        "timer auto-resume that finishes the fire-date campaign marks the fire done"
+        scheduled_done(&root, "krx", target),
+        "scheduled-origin timer auto-resume that finishes scheduled periods marks the fire done"
     );
 
     let seen_before = gateway.seen.lock().unwrap().len();
-    let periods = vec!["D".to_string()];
-    let now_kst = fire_date.and_hms_opt(21, 20, 0).unwrap();
+    let now_kst = target.and_hms_opt(21, 20, 0).unwrap();
     let polling = scheduled_fire_tick(
         &state,
         "krx",
-        &periods,
+        &scheduled_periods(),
         0,
-        fire_date,
+        target,
         now_kst,
         (20, 10),
     );
@@ -1026,7 +1054,6 @@ async fn breaker_timer_resume_marks_fire_done_and_poll_does_not_rerun() {
     assert!(!update_is_running(), "finished fire must not restart work");
     let current = parallel_update::load(&root).unwrap();
     assert_eq!(current.campaign_id, breaker.campaign_id);
-    assert_eq!(current.done, 4);
     assert_eq!(
         gateway.seen.lock().unwrap().len(),
         seen_before,
@@ -1042,18 +1069,21 @@ async fn breaker_timer_survives_maintenance_until_admission() {
     let root_dir = temp_data_root("bt158-timer-maintenance");
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
+    let target = kst_date();
+    let target_compact = compact(target);
+    let target_iso = iso(target);
     write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
     crate::provider_bad_rows::tests::initialize(&root);
     seed_kis_daily_row(
         &root,
         "000001",
-        "20260904",
+        &target_compact,
         10.0,
-        "2026-09-04T12:10:00Z",
+        &Utc::now().to_rfc3339(),
     )
     .await;
-    let gateway = dynamic_gateway(10.0, vec!["20260904".into()]).await;
+    let gateway = dynamic_gateway(10.0, vec![target_compact]).await;
     let state = fixture_engine_with_gateway(&root, None, &gateway.url);
     let mut executor = FixtureExecutor::default();
     executor.push(
@@ -1070,7 +1100,7 @@ async fn breaker_timer_survives_maintenance_until_admission() {
         vec!["krx".into()],
         vec!["D".into()],
         0,
-        fixture_now(),
+        Utc::now(),
         fixture_timing(),
         &mut executor,
     )
@@ -1111,11 +1141,272 @@ async fn breaker_timer_survives_maintenance_until_admission() {
     .await
     .expect("maintenance release must let the breaker timer resume the campaign");
     assert_eq!(after.campaign_id, breaker.campaign_id);
-    assert_eq!(after.target_date, "2026-09-04");
+    assert_eq!(after.target_date, target_iso);
     assert_eq!(after.done, 1);
     assert_ne!(after.stopped_because, "provider_breaker");
     assert_eq!(after.breaker_retry_count, 1);
     assert!(after.breaker_next_retry_at.is_none());
+    gateway.server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn stale_breaker_campaign_yields_to_next_fire() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt158-stale-breaker-fire");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    seed_kis_daily_row(
+        &root,
+        "000001",
+        "20260904",
+        10.0,
+        "2026-09-04T12:10:00Z",
+    )
+    .await;
+    let mut executor = FixtureExecutor::default();
+    executor.push(
+        "krx:000001:D",
+        UpdateProvider::Kis,
+        Err(fixture_error(
+            UpdateErrorKind::Global,
+            "provider_global",
+            "fixture global outage",
+        )),
+    );
+    let breaker = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        fixture_now(), // target 2026-09-04
+        fixture_timing(),
+        &mut executor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(breaker.stopped_because, "provider_breaker");
+    assert_eq!(breaker.target_date, "2026-09-04");
+    let mut persisted = parallel_update::load(&root).unwrap();
+    persisted.breaker_next_retry_at =
+        Some((Utc::now() + chrono::Duration::minutes(5)).to_rfc3339());
+    save_update_progress(&root, &persisted).unwrap();
+
+    let gateway = dynamic_gateway(10.0, vec!["20260907".into()]).await;
+    let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+    let fire_date = NaiveDate::from_ymd_opt(2026, 9, 7).unwrap();
+    let periods = vec!["D".to_string()];
+    let polling = scheduled_fire_tick(
+        &state,
+        "krx",
+        &periods,
+        0,
+        fire_date,
+        fire_date.and_hms_opt(20, 10, 0).unwrap(),
+        (20, 10),
+    );
+    assert!(polling, "09-07 fire starts instead of waiting on stale breaker");
+    let after = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let progress = parallel_update::load(&root).unwrap();
+            if !update_is_running()
+                && progress.target_date == "2026-09-07"
+                && progress.campaign_id != breaker.campaign_id
+            {
+                return progress;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("09-07 scheduled fire takes over the stale breaker checkpoint");
+    assert_eq!(after.target_date, "2026-09-07");
+    assert_ne!(after.campaign_id, breaker.campaign_id);
+    assert_eq!(after.done, 1);
+    assert_ne!(after.stopped_because, "provider_breaker");
+    assert!(scheduled_done(&root, "krx", fire_date));
+    assert!(
+        !scheduled_fire_tick(
+            &state,
+            "krx",
+            &periods,
+            0,
+            fire_date,
+            fire_date.and_hms_opt(20, 40, 0).unwrap(),
+            (20, 10),
+        ),
+        "completed 09-07 fire stops polling"
+    );
+    gateway.server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn stale_breaker_timer_does_not_resume_after_next_fire() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt158-stale-breaker-timer");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    let mut executor = FixtureExecutor::default();
+    executor.push(
+        "krx:000001:D",
+        UpdateProvider::Kis,
+        Err(fixture_error(
+            UpdateErrorKind::Global,
+            "provider_global",
+            "fixture global outage",
+        )),
+    );
+    let breaker = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        fixture_now(), // target 2026-09-04; next fire 2026-09-05 20:10 already passed
+        fixture_timing(),
+        &mut executor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(breaker.stopped_because, "provider_breaker");
+    let due = (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+    let mut persisted = parallel_update::load(&root).unwrap();
+    persisted.breaker_next_retry_at = Some(due.clone());
+    save_update_progress(&root, &persisted).unwrap();
+
+    let state = fixture_engine(&root, None);
+    assert!(
+        !resume_breaker_update_if_due_at(&state, Utc::now()),
+        "expired breaker campaign must not resume"
+    );
+    schedule_breaker_retry_if_needed(&state, &persisted);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(breaker_timer_count_for(&root), 0);
+    assert!(!update_is_running());
+    let after = parallel_update::load(&root).unwrap();
+    assert_eq!(after.campaign_id, breaker.campaign_id);
+    assert_eq!(after.target_date, "2026-09-04");
+    assert_eq!(after.stopped_because, "provider_breaker");
+    assert_eq!(after.breaker_next_retry_at, Some(due));
+    assert_eq!(after.breaker_retry_count, 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn manual_breaker_timer_does_not_complete_scheduled_fire() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt158-manual-timer-no-fire-done");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let target = kst_date();
+    let target_compact = compact(target);
+    let target_iso = iso(target);
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    seed_kis_daily_row(
+        &root,
+        "000001",
+        &target_compact,
+        10.0,
+        &Utc::now().to_rfc3339(),
+    )
+    .await;
+    let gateway = dynamic_gateway(10.0, vec![target_compact]).await;
+    let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+
+    let mut executor = FixtureExecutor::default();
+    executor.push(
+        "krx:000001:D",
+        UpdateProvider::Kis,
+        Err(fixture_error(
+            UpdateErrorKind::Global,
+            "provider_global",
+            "fixture global outage",
+        )),
+    );
+    let breaker = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        Utc::now(),
+        fixture_timing(),
+        &mut executor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(breaker.stopped_because, "provider_breaker");
+    assert_eq!(breaker.target_date, target_iso);
+    assert_eq!(breaker.periods, vec!["D".to_string()]);
+    assert_eq!(breaker.scheduled_fire, None);
+
+    let mut persisted = parallel_update::load(&root).unwrap();
+    persisted.breaker_next_retry_at =
+        Some((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
+    save_update_progress(&root, &persisted).unwrap();
+    schedule_breaker_retry_if_needed(&state, &persisted);
+    let after = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let progress = parallel_update::load(&root).unwrap();
+            if !update_is_running()
+                && breaker_timer_count_for(&root) == 0
+                && progress.execution_settled
+                && progress.stopped_because != "provider_breaker"
+            {
+                return progress;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("manual breaker timer resume completes");
+    assert_eq!(after.campaign_id, breaker.campaign_id);
+    assert_eq!(after.target_date, target_iso);
+    assert_eq!(after.scheduled_fire, None);
+    assert_eq!(after.done, 1);
+    assert!(
+        !scheduled_done(&root, "krx", target),
+        "manual campaign completion must not mark the scheduled fire done"
+    );
+
+    let polling = scheduled_fire_tick(
+        &state,
+        "krx",
+        &["D".to_string()],
+        0,
+        target,
+        target.and_hms_opt(21, 20, 0).unwrap(),
+        (20, 10),
+    );
+    assert!(polling, "scheduled fire still runs after manual campaign");
+    let scheduled = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let progress = parallel_update::load(&root).unwrap();
+            if !update_is_running()
+                && progress.campaign_id != breaker.campaign_id
+                && progress.target_date == target_iso
+            {
+                return progress;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("scheduled campaign runs instead of being skipped");
+    assert_eq!(scheduled.target_date, target_iso);
+    assert_ne!(scheduled.campaign_id, breaker.campaign_id);
+    assert_eq!(
+        scheduled.scheduled_fire,
+        Some(ScheduledFireOrigin {
+            venue: "krx".into(),
+            fire_date: target_iso,
+        })
+    );
     gateway.server.abort();
     let _ = std::fs::remove_dir_all(root);
 }
