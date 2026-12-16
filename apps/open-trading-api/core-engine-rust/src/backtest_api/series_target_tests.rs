@@ -11,7 +11,7 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("krus4-target-{}", crate::candle_wal::tx_id()));
+        let root = crate::test_temp::unique_path("krus4-target");
         let owner = crate::series_ledger_store::test_owner(&root);
         let f = Self { root, _owner: owner };
         let calendar = crate::candle_expectations::tests::period_calendar("20260701", "20260703");

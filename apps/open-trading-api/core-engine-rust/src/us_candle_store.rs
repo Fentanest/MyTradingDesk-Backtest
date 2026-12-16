@@ -6280,6 +6280,14 @@ pub(crate) static DAILY_RETRY_FLUSHES: LazyLock<std::sync::Mutex<HashMap<String,
 pub(crate) static DAILY_RETRY_SAVE_THREADS: LazyLock<std::sync::Mutex<HashMap<String, Vec<std::thread::ThreadId>>>> =
     LazyLock::new(Default::default);
 
+#[cfg(test)]
+pub(crate) static DAILY_RETRY_SHUTDOWN_SELECT_EXITS: LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
+    LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) static DAILY_RETRY_CAPABILITIES_RESULT_EXITS: LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
+    LazyLock::new(Default::default);
+
 /// `daily_retries` positions keyed by (symbol, trading_date) so promotion and
 /// upsert are O(1). Removed entries are tombstoned and compacted at flush time;
 /// the stored `Vec<UsDailyRetry>` order and schema are unchanged.
@@ -6582,11 +6590,27 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             // when the shared g3204 pool cannot admit a retry.
             let healthy = tokio::select! {
                 _ = shutdown_gate::wait_for_shutdown(&state.data_root) => {
+                    #[cfg(test)]
+                    {
+                        *DAILY_RETRY_SHUTDOWN_SELECT_EXITS
+                            .lock()
+                            .unwrap()
+                            .entry(state.data_root.clone())
+                            .or_default() += 1;
+                    }
                     stop = true;
                     break;
                 }
                 healthy = ls.healthy_collection_keys(collection_tr("D")) => healthy,
             };
+            #[cfg(test)]
+            {
+                *DAILY_RETRY_CAPABILITIES_RESULT_EXITS
+                    .lock()
+                    .unwrap()
+                    .entry(state.data_root.clone())
+                    .or_default() += 1;
+            }
             if healthy == 0 {
                 tracing::warn!(path = "daily_retry", error_class = "coordinator_capacity_unavailable",
                     "us candle collection: provider_breaker");
@@ -12689,13 +12713,32 @@ mod bt137_tests {
             while caps.load(Ordering::SeqCst) == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            let began = std::time::Instant::now();
             crate::candle_store::collection_gate::begin_shutdown(&root);
-            tokio::time::timeout(std::time::Duration::from_millis(1000), run)
-                .await
-                .expect("shutdown must end the run before the capabilities timeout")
-                .unwrap();
-            assert!(began.elapsed() < std::time::Duration::from_millis(1000));
+            // End to end may include the durable checkpoint flush, so keep the
+            // overall bound generous and decide via the deterministic branch
+            // counters: shutdown must win the capabilities wait, and the
+            // capabilities-result (2s timeout) path must not be taken.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                run,
+            )
+            .await
+            .expect("shutdown must end the run promptly")
+            .unwrap();
+            let shutdown_exits = DAILY_RETRY_SHUTDOWN_SELECT_EXITS
+                .lock()
+                .unwrap()
+                .get(&root)
+                .copied()
+                .unwrap_or(0);
+            let capabilities_exits = DAILY_RETRY_CAPABILITIES_RESULT_EXITS
+                .lock()
+                .unwrap()
+                .get(&root)
+                .copied()
+                .unwrap_or(0);
+            assert_eq!(shutdown_exits, 1, "shutdown select branch must end the run");
+            assert_eq!(capabilities_exits, 0, "capabilities timeout path must not be taken");
             assert_eq!(crate::candle_store::collection_gate::control(&root, "status").unwrap()["us_campaigns"], 0);
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             server.abort();

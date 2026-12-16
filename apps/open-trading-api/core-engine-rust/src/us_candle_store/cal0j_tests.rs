@@ -7,12 +7,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir()
-            .join(format!(
-                "cal0j-{}-{}",
-                std::process::id(),
-                crate::candle_wal::tx_id()
-            ))
+        let root = crate::test_temp::unique_path("cal0j")
             .to_string_lossy()
             .into_owned();
         let owner = crate::series_ledger_store::test_owner(&root);

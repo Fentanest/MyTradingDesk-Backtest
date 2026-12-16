@@ -213,8 +213,7 @@ struct Store {
 }
 impl Store {
     fn new() -> Self {
-        let root = std::env::temp_dir()
-            .join(format!("cal0k-{}", crate::candle_wal::tx_id()))
+        let root = crate::test_temp::unique_path("cal0k")
             .to_string_lossy()
             .into_owned();
         let owner = crate::series_ledger_store::test_owner(&root);
