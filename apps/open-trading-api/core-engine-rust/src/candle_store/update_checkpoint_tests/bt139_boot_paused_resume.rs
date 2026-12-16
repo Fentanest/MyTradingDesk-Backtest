@@ -382,6 +382,12 @@ async fn bt141_paused_resume_pending_immediate_failure_does_not_spin_and_exposes
     // Case A: load_target_symbols fails at startup (no master/targets).
     let root_dir = temp_data_root("bt141-spin-load");
     let root = root_dir.as_str().to_owned();
+    // One short page instead of ~168 (BT #143): the resumed backfill must not depend on
+    // walking to FLOOR_DATE within the 30 s wait.
+    let _floor = TestBackfillFloorGuard::set(
+        &root,
+        (crate::util::today_kst_date() - Duration::days(60)).format("%Y%m%d").to_string(),
+    );
     let _owner = crate::series_ledger_store::test_owner(&root);
     crate::provider_bad_rows::tests::initialize(&root);
     let mut bar_day = crate::util::today_kst_date() - Duration::days(45);
