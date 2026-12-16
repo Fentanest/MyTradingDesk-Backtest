@@ -1751,20 +1751,6 @@ impl crate::backfill_util::StartupFailureProgress for UpdateProgress {
     }
 }
 
-fn record_update_startup_error(data_root: &str, reason: &str) -> bool {
-    crate::backfill_util::record_startup_failure(
-        data_root,
-        reason,
-        false,
-        false,
-        |root| parallel_update::load(root).ok(),
-        |root, progress| {
-            if let Err(error) = save_update_progress(root, progress) {
-                tracing::warn!("candle update startup failure record not saved: {error:#}");
-            }
-        },
-    )
-}
 
 fn record_backfill_startup_error(
     data_root: &str,
@@ -2009,7 +1995,10 @@ async fn run_backfill_mode(
 ) {
     let _maintenance_writer = match collection_gate::collector(&state.data_root) {
         Ok(writer) => {
-            crate::backfill_util::clear_memory_startup_error(&state.data_root);
+            crate::backfill_util::clear_memory_startup_error(
+                &state.data_root,
+                crate::backfill_util::StartupTask::KrBackfill,
+            );
             writer
         }
         Err(error) => {
@@ -2018,7 +2007,11 @@ async fn run_backfill_mode(
             // any armed resumer slot exactly as it was. Expose the refusal via
             // status-only last_error (#161/#164).
             let reason = format!("collector: {error:#}");
-            crate::backfill_util::record_memory_startup_error(&state.data_root, &reason);
+            crate::backfill_util::record_memory_startup_error(
+                &state.data_root,
+                crate::backfill_util::StartupTask::KrBackfill,
+                &reason,
+            );
             tracing::warn!("candle backfill: collector admission deferred: {error:#}");
             return;
         }
@@ -5761,6 +5754,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
         Err(error) => {
             crate::backfill_util::record_memory_startup_error(
                 data_root,
+                crate::backfill_util::StartupTask::KrUpdate,
                 &format!("collector: {error:#}"),
             );
             return Err(error.into());
@@ -5773,6 +5767,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
             // campaign's checkpoint as-is so the next trigger can resume it.
             crate::backfill_util::record_memory_startup_error(
                 data_root,
+                crate::backfill_util::StartupTask::KrUpdate,
                 &format!("runtime_write: {error:#}"),
             );
             tracing::warn!("candle daily update admission deferred: {error}");
@@ -5781,12 +5776,17 @@ async fn run_update_admitted<E: UpdateExecutor>(
         Err(error) => {
             crate::backfill_util::record_memory_startup_error(
                 data_root,
+                crate::backfill_util::StartupTask::KrUpdate,
                 &format!("runtime_write: {error:#}"),
             );
             return Err(error.into());
         }
     };
     *admitted = true;
+    crate::backfill_util::clear_memory_startup_error(
+        data_root,
+        crate::backfill_util::StartupTask::KrUpdate,
+    );
     let previous = parallel_update::load(data_root)?;
     let previous_daily_coverage = previous.daily_coverage.clone();
     let previous_period_exhausted = previous.period_exhausted.clone();
@@ -6189,7 +6189,10 @@ async fn run_update_admitted<E: UpdateExecutor>(
         halt::refresh_selection(data_root, &mut progress, executor).await?;
     }
     progress.last_error = None;
-    crate::backfill_util::clear_memory_startup_error(data_root);
+    crate::backfill_util::clear_memory_startup_error(
+        data_root,
+        crate::backfill_util::StartupTask::KrUpdate,
+    );
     save_update_progress(data_root, &progress)?;
 
     if resuming {
@@ -9073,6 +9076,11 @@ mod update_checkpoint_tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("collectors_paused_or_maintenance"), "{error:#}");
+        crate::backfill_util::record_memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsUpdate,
+            "collector: other-lane-error",
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(std::fs::read(&path).unwrap(), before, "gate refusal must not write _update.json");
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
@@ -9100,48 +9108,19 @@ mod update_checkpoint_tests {
         let axum::Json(status) =
             crate::store_routes::candle_update_status(axum::extract::State(state)).await;
         assert!(status["last_error"].is_null(), "actual start must clear last_error: {status}");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn bt164_repeated_start_error_skips_rewrite_and_changed_error_or_clear_writes() {
-        let root_dir = temp_data_root("bt164-update-no-rewrite");
-        let root = root_dir.as_str().to_owned();
-        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
-        let path = update_progress_path(&root);
-        assert!(record_update_startup_error(&root, "collector: collectors_paused_or_maintenance"));
-        let first = std::fs::read(&path).unwrap();
-        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        assert!(!record_update_startup_error(&root, "collector: collectors_paused_or_maintenance"));
-        assert_eq!(std::fs::read(&path).unwrap(), first);
-        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
-
-        assert!(record_update_startup_error(&root, "runtime_write: GenerationBusy"));
-        let second = std::fs::read(&path).unwrap();
-        assert_ne!(second, first);
         assert_eq!(
-            serde_json::from_slice::<UpdateProgress>(&second).unwrap().last_error.as_deref(),
-            Some("runtime_write: GenerationBusy")
+            crate::backfill_util::memory_startup_error(
+                &root,
+                crate::backfill_util::StartupTask::UsUpdate,
+            )
+            .as_deref(),
+            Some("collector: other-lane-error"),
+            "KR admission success must not clear another lane"
         );
-
-        // Resolution (actual start) is persisted too.
-        write_master(&root, &["000001"]);
-        let mut executor = FixtureExecutor::default();
-        run_update_with_executor(
+        crate::backfill_util::clear_memory_startup_error(
             &root,
-            vec!["krx".into()],
-            vec!["D".into()],
-            0,
-            fixture_now(),
-            fixture_timing(),
-            &mut executor,
-        )
-        .await
-        .unwrap();
-        let cleared = std::fs::read(&path).unwrap();
-        assert_ne!(cleared, second);
-        assert!(serde_json::from_slice::<UpdateProgress>(&cleared).unwrap().last_error.is_none());
+            crate::backfill_util::StartupTask::UsUpdate,
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

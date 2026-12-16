@@ -462,8 +462,11 @@ pub(crate) async fn candle_update_start(
 
 pub(crate) async fn candle_backfill_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
     let p = candle_store::current_progress(&state.data_root);
-    let last_error = crate::backfill_util::memory_startup_error(&state.data_root)
-        .or_else(|| p.last_error.clone());
+    let last_error = crate::backfill_util::memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::KrBackfill,
+    )
+    .or_else(|| p.last_error.clone());
     Json(json!({
         "running": candle_store::is_running(),
         "total": p.total,
@@ -488,8 +491,11 @@ pub(crate) async fn candle_backfill_status(State(state): State<Arc<EngineState>>
 /// two jobs intentionally run independently and persist different checkpoints.
 pub(crate) async fn candle_update_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
     let p = candle_store::current_update_progress(&state.data_root);
-    let last_error = crate::backfill_util::memory_startup_error(&state.data_root)
-        .or_else(|| p.last_error.clone());
+    let last_error = crate::backfill_util::memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::KrUpdate,
+    )
+    .or_else(|| p.last_error.clone());
     Json(json!({
         "running": candle_store::update_is_running(),
         "checkpoint_running": p.running,
@@ -637,8 +643,11 @@ pub(crate) async fn us_candle_backfill_status(
     State(state): State<Arc<EngineState>>,
 ) -> Json<Value> {
     let p = us_candle_store::current_progress(&state.data_root);
-    let last_error = crate::backfill_util::memory_startup_error(&state.data_root)
-        .or_else(|| p.last_error.clone());
+    let last_error = crate::backfill_util::memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::UsBackfill,
+    )
+    .or_else(|| p.last_error.clone());
     Json(json!({
         "ticker_identity": crate::us_ticker_identity::summary(),
         "running": us_candle_store::is_running(),
@@ -720,8 +729,11 @@ pub(crate) async fn us_candle_update_start(
 /// GET /api/us-candles/update/status — 백필 상태와 섞지 않는 미장 증분 체크포인트.
 pub(crate) async fn us_candle_update_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
     let p = us_candle_store::current_update_state(&state.data_root);
-    let last_error = crate::backfill_util::memory_startup_error(&state.data_root)
-        .or_else(|| p.last_error.clone());
+    let last_error = crate::backfill_util::memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::UsUpdate,
+    )
+    .or_else(|| p.last_error.clone());
     Json(json!({
         "ticker_identity": crate::us_ticker_identity::summary(),
         "running": us_candle_store::update_is_running(),
@@ -2231,6 +2243,92 @@ mod tests {
         assert_eq!(std::fs::read(us_path).unwrap(), us_before);
         assert_eq!(std::fs::read(kr_path).unwrap(), kr_before);
         assert_eq!(std::fs::read(update_path).unwrap(), update_before);
+    }
+
+    #[tokio::test]
+    async fn bt164_memory_error_lanes_are_isolated_across_status_apis() {
+        let _serial = crate::test_update_gate::kr().await;
+        let root_dir = crate::test_temp::TestTempDir::new("bt164-memory-lanes");
+        let root = root_dir.to_path_buf();
+        let root_s = root.to_str().unwrap();
+        std::fs::create_dir_all(root.join("candle-store")).unwrap();
+        let mut backfill = crate::candle_store::BackfillProgress::default();
+        backfill.last_error = Some("krx:005930:D: basis_mismatch: real backfill failure".into());
+        std::fs::write(
+            root.join("candle-store/_progress.json"),
+            serde_json::to_vec(&backfill).unwrap(),
+        )
+        .unwrap();
+        let state = n7s9_2f_engine(&root, None);
+        let maintenance = crate::candle_store::collection_gate::maintenance(root_s).unwrap();
+        let start = candle_update_start(
+            State(state.clone()),
+            Query(serde_json::from_value(json!({"periods": "D"})).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(start["status"], json!("started"), "{start}");
+        while crate::candle_store::update_is_running() {
+            tokio::task::yield_now().await;
+        }
+        drop(maintenance);
+
+        let kr_update = candle_update_status(State(state.clone())).await.0;
+        assert!(
+            kr_update["last_error"].as_str().is_some_and(|reason| reason.contains("collector:")),
+            "{kr_update}"
+        );
+        let kr_backfill = candle_backfill_status(State(state.clone())).await.0;
+        assert_eq!(
+            kr_backfill["last_error"],
+            json!("krx:005930:D: basis_mismatch: real backfill failure"),
+            "another lane's memory error must not mask the backfill file failure"
+        );
+        let us_backfill = us_candle_backfill_status(State(state.clone())).await.0;
+        assert!(us_backfill["last_error"].is_null(), "{us_backfill}");
+        let us_update = us_candle_update_status(State(state.clone())).await.0;
+        assert!(us_update["last_error"].is_null(), "{us_update}");
+
+        // KR backfill admission success clears only its own lane.
+        let _owner = crate::series_ledger_store::test_owner(root_s);
+        crate::backfill_util::record_memory_startup_error(
+            root_s,
+            crate::backfill_util::StartupTask::KrBackfill,
+            "collector: kr-backfill-denied",
+        );
+        crate::backfill_util::record_memory_startup_error(
+            root_s,
+            crate::backfill_util::StartupTask::UsUpdate,
+            "collector: us-update-denied",
+        );
+        assert!(crate::candle_store::spawn_backfill_external(
+            state.clone(),
+            vec!["krx".into()],
+            vec!["D".into()],
+            0,
+            false,
+        ));
+        while crate::candle_store::is_running() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            crate::backfill_util::memory_startup_error(
+                root_s,
+                crate::backfill_util::StartupTask::KrBackfill,
+            ),
+            None,
+            "KR backfill admitted clears its own memory reason"
+        );
+        assert!(crate::backfill_util::memory_startup_error(
+            root_s,
+            crate::backfill_util::StartupTask::KrUpdate,
+        )
+        .is_some(), "KR backfill admission must not clear KR update reason");
+        assert!(crate::backfill_util::memory_startup_error(
+            root_s,
+            crate::backfill_util::StartupTask::UsUpdate,
+        )
+        .is_some(), "KR backfill admission must not clear US update reason");
     }
 
     #[tokio::test]

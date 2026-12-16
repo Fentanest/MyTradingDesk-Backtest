@@ -69,8 +69,9 @@ test("BT #161 실패 사유·재시도 상태·다시 받기 링크를 표시하
   const link = card.getByRole("link", { name: "다시 받기" });
   expect(await link.getAttribute("href")).toBe("/backtest/markets/candle-reimport?venue=krx&period=D&code=005930");
   const updateCard = panel(page).locator(".ds-card").filter({ hasText: "증분 갱신" }).first();
-  await expect(updateCard).toContainText("실패 사유: collector: collectors_paused_or_maintenance");
-  await expect(updateCard).toContainText("자동 재시도하지 않습니다. 원인을 확인한 뒤 다시 시작해 주세요.");
+  await expect(updateCard).toContainText("실패 사유: 수집 일시 정지 또는 점검 중입니다. (원문: collector: collectors_paused_or_maintenance)");
+  await expect(updateCard).toContainText("다음 예약 실행에서 다시 시도합니다. 계속 실패하면 수집기 상태를 확인해 주세요.");
+  await expect(updateCard).not.toContainText("자동 재시도하지 않습니다");
 
   if (shotDir) {
     fs.mkdirSync(shotDir, { recursive: true });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
-import { MANUAL_BACKFILL_PERIODS, summarizeManualRun, triggerManualIngestion } from "./manual-ingestion";
+import { MANUAL_BACKFILL_PERIODS, MANUAL_NO_AUTO_RETRY_NOTICE, UPDATE_SCHEDULED_RETRY_NOTICE, summarizeManualRun, triggerManualIngestion } from "./manual-ingestion";
 
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
@@ -67,6 +67,7 @@ test("BT #161 last_error 는 구조화된 분류만 번역하고 원문을 항�
 
   const s = summarizeManualRun({ running: false, last_error: "runtime_write: GenerationBusy: parser occupied" });
   assert.equal(s.retryManualRequired, true);
+  assert.equal(s.retryNotice, MANUAL_NO_AUTO_RETRY_NOTICE);
 
   const basis = summarizeManualRun({ running: false, last_error: "krx:005930:D: basis_mismatch: scale mismatch" }, "kr");
   assert.equal(basis.lastError, "기존 봉과 새 공급자 봉의 가격 기준이 달라 저장을 보류했습니다. (원문: krx:005930:D: basis_mismatch: scale mismatch)");
@@ -80,6 +81,15 @@ test("BT #161 last_error 는 구조화된 분류만 번역하고 원문을 항�
   const credential = summarizeManualRun({ last_error: "credential_unavailable: no_ls_credentials" }, "us");
   assert.equal(credential.lastError, "수집에 사용할 증권사 인증 정보를 확인하지 못했습니다. (원문: credential_unavailable: no_ls_credentials)");
   assert.equal(credential.retryManualRequired, true);
+
+  const collector = summarizeManualRun({ last_error: "collector: collectors_paused_or_maintenance" }, "kr", "update");
+  assert.equal(collector.lastError, "수집 일시 정지 또는 점검 중입니다. (원문: collector: collectors_paused_or_maintenance)");
+  assert.equal(collector.retryManualRequired, false);
+  assert.equal(collector.retryNotice, UPDATE_SCHEDULED_RETRY_NOTICE);
+  const collectorBackfill = summarizeManualRun({ last_error: "collector: core_engine_shutting_down" }, "us", "backfill");
+  assert.equal(collectorBackfill.lastError, "서버가 종료 중입니다. (원문: collector: core_engine_shutting_down)");
+  assert.equal(collectorBackfill.retryManualRequired, true);
+  assert.equal(collectorBackfill.retryNotice, MANUAL_NO_AUTO_RETRY_NOTICE);
 });
 
 test("BT #161 자동 재시도 대기·횟수·다음 절대 시각을 요약하고 실패 없음은 비운다", () => {
@@ -90,11 +100,11 @@ test("BT #161 자동 재시도 대기·횟수·다음 절대 시각을 요약하
     startup_retry_attempts: 2,
     startup_retry_next_at: "2026-12-16T01:05:00Z",
   });
-  assert.deepEqual([retry.retryPending, retry.retryAttempts, retry.retryNextAt, retry.retryManualRequired], [true, 2, "2026-12-16 10:05:00 KST", false]);
+  assert.deepEqual([retry.retryPending, retry.retryAttempts, retry.retryNextAt, retry.retryManualRequired, retry.retryNotice], [true, 2, "2026-12-16 10:05:00 KST", false, ""]);
 
   const none = summarizeManualRun({ running: false, done: 1, total: 2, errors: 0 });
   assert.deepEqual(
-    [none.lastError, none.retryPending, none.retryAttempts, none.retryNextAt, none.needsReimport, none.retryManualRequired],
-    ["", false, 0, "", false, false],
+    [none.lastError, none.retryPending, none.retryAttempts, none.retryNextAt, none.needsReimport, none.retryManualRequired, none.retryNotice],
+    ["", false, 0, "", false, false, ""],
   );
 });

@@ -68,6 +68,8 @@ const nativeFailureReasons: Record<string, string> = {
     target_removed: "현재 수집 대상에서 빠져 수집을 중단했습니다.",
     boundary_wait_calendar: "공식 거래일·기간 닫힘을 확인할 수 없어 기다립니다.",
     period_missing: "조회한 범위에 필요한 기간봉이 없습니다.",
+    collectors_paused_or_maintenance: "수집 일시 정지 또는 점검 중입니다.",
+    core_engine_shutting_down: "서버가 종료 중입니다.",
 };
 
 export function nativeFailureReason(value: unknown): string {

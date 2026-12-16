@@ -563,28 +563,43 @@ pub(crate) trait StartupFailureProgress {
     fn stamp_updated_at(&mut self);
 }
 
-static MEMORY_STARTUP_ERRORS: LazyLock<Mutex<HashMap<String, String>>> =
+/// BT #164 r5: memory-only startup refusals are keyed by market/work lane so
+/// one card's refusal never masks another card's real checkpoint failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum StartupTask {
+    KrBackfill,
+    KrUpdate,
+    UsBackfill,
+    UsUpdate,
+    UsDeepen,
+}
+
+type MemoryStartupKey = (String, StartupTask);
+static MEMORY_STARTUP_ERRORS: LazyLock<Mutex<HashMap<MemoryStartupKey, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// BT #164: a gate/writer-less refusal must not touch the progress file. The
 /// reason is exposed through the status API only, shared by KR and US.
-pub(crate) fn record_memory_startup_error(data_root: &str, reason: &str) {
+pub(crate) fn record_memory_startup_error(data_root: &str, lane: StartupTask, reason: &str) {
     MEMORY_STARTUP_ERRORS
         .lock()
         .unwrap()
-        .insert(data_root.to_string(), reason.to_string());
+        .insert((data_root.to_string(), lane), reason.to_string());
 }
 
-pub(crate) fn memory_startup_error(data_root: &str) -> Option<String> {
+pub(crate) fn memory_startup_error(data_root: &str, lane: StartupTask) -> Option<String> {
     MEMORY_STARTUP_ERRORS
         .lock()
         .unwrap()
-        .get(data_root)
+        .get(&(data_root.to_string(), lane))
         .cloned()
 }
 
-pub(crate) fn clear_memory_startup_error(data_root: &str) {
-    MEMORY_STARTUP_ERRORS.lock().unwrap().remove(data_root);
+pub(crate) fn clear_memory_startup_error(data_root: &str, lane: StartupTask) {
+    MEMORY_STARTUP_ERRORS
+        .lock()
+        .unwrap()
+        .remove(&(data_root.to_string(), lane));
 }
 
 /// Shared decision point for startup-failure writes (#161/#164). The save is

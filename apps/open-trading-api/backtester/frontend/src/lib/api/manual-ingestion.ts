@@ -8,6 +8,7 @@ import { issueOperatorChallenge } from "./system-status";
 
 export type ManualMarket = "kr" | "us";
 export type ManualAction = "backfill" | "update" | "deepen";
+export type ManualRunKind = "backfill" | "update";
 
 export type ManualRunsStatus = {
   market: ManualMarket;
@@ -75,12 +76,14 @@ export type ManualRunSummary = {
   needsReimport: boolean;
   reimportHref: string;
   retryManualRequired: boolean;
+  retryNotice: string;
 };
 
 const NATIVE_FAILURE_FALLBACK = "수집을 마치지 못했습니다. 상세 원인은 기록되지 않았습니다.";
 const ISSUE_LABEL_FALLBACK = "원인 미확인";
 const REIMPORT_ERRORS = ["basis_mismatch", "kis_scale_mismatch", "basis_other", "requires_rebase"];
 export const MANUAL_NO_AUTO_RETRY_NOTICE = "자동 재시도하지 않습니다. 원인을 확인한 뒤 다시 시작해 주세요.";
+export const UPDATE_SCHEDULED_RETRY_NOTICE = "다음 예약 실행에서 다시 시도합니다. 계속 실패하면 수집기 상태를 확인해 주세요.";
 
 function dictionaryLabel(token: string): string {
   const normalized = token.toLowerCase();
@@ -154,7 +157,7 @@ function deepenSummary(r: Record<string, unknown>): string {
 }
 
 /** Rust 상태 응답(국장·미장 필드 차이 포함)을 화면용 요약으로 줄인다. */
-export function summarizeManualRun(raw: unknown, market: ManualMarket = "kr"): ManualRunSummary {
+export function summarizeManualRun(raw: unknown, market: ManualMarket = "kr", kind: ManualRunKind = "backfill"): ManualRunSummary {
   const r = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const done = num(r.done);
   const total = num(r.total) || num(r.legs_total);
@@ -165,6 +168,10 @@ export function summarizeManualRun(raw: unknown, market: ManualMarket = "kr"): M
   const nextRaw = str(r.startup_retry_next_at);
   const running = r.running === true;
   const retryPending = r.startup_retry_pending === true;
+  const retryRequired = rawError !== "" && !retryPending && !running;
+  const retryNotice = retryRequired
+    ? (kind === "update" ? UPDATE_SCHEDULED_RETRY_NOTICE : MANUAL_NO_AUTO_RETRY_NOTICE)
+    : "";
   return {
     running,
     done,
@@ -181,6 +188,7 @@ export function summarizeManualRun(raw: unknown, market: ManualMarket = "kr"): M
     retryNextAt: nextRaw ? statusTimestamp(nextRaw, "") : "",
     needsReimport,
     reimportHref: needsReimport ? reimportHrefFor(rawError, market) : "",
-    retryManualRequired: rawError !== "" && !retryPending && !running,
+    retryManualRequired: retryRequired && kind !== "update",
+    retryNotice,
   };
 }

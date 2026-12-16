@@ -4332,10 +4332,21 @@ pub(crate) fn spawn_backfill_outcome(
     opts: BackfillOptions,
 ) -> crate::backfill_util::StartOutcome {
     let campaign = match crate::candle_store::collection_gate::us_campaign(&state.data_root, None) {
-        Ok(campaign) => campaign,
-        Err(_) => {
+        Ok(campaign) => {
+            crate::backfill_util::clear_memory_startup_error(
+                &state.data_root,
+                crate::backfill_util::StartupTask::UsBackfill,
+            );
+            campaign
+        }
+        Err(error) => {
             let status = crate::candle_store::collection_gate::gate_refusal(&state.data_root)
                 .unwrap_or("collectors_paused");
+            crate::backfill_util::record_memory_startup_error(
+                &state.data_root,
+                crate::backfill_util::StartupTask::UsBackfill,
+                &format!("collector: {error:#}"),
+            );
             return crate::backfill_util::StartOutcome::GateRefused(status);
         }
     };
@@ -5728,6 +5739,7 @@ async fn run_update_at(state: Arc<EngineState>, max_calls: u32, now: chrono::Dat
                 }
                 crate::backfill_util::record_memory_startup_error(
                     &state.data_root,
+                    crate::backfill_util::StartupTask::UsUpdate,
                     &format!("runtime_write: {error:#}"),
                 );
                 tracing::warn!("candle writer admission pending: {error}");
@@ -5737,6 +5749,10 @@ async fn run_update_at(state: Arc<EngineState>, max_calls: u32, now: chrono::Dat
         };
     let started = now + chrono::Duration::from_std(admission_started.elapsed()).unwrap_or_default();
     drop(permit);
+    crate::backfill_util::clear_memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::UsUpdate,
+    );
     run_daily_update(state.clone(), max_calls, started).await;
     if matches!(current_update_state(&state.data_root).stopped_because.as_str(),
         "boundary_not_due" | "target_already_complete")
@@ -5930,11 +5946,16 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         Err(error) => {
             crate::backfill_util::record_memory_startup_error(
                 &state.data_root,
+                crate::backfill_util::StartupTask::UsUpdate,
                 &format!("collector: {error:#}"),
             );
             return; // Scheduled request remains pending until campaign admission.
         }
     };
+    crate::backfill_util::clear_memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::UsUpdate,
+    );
     DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
     let now = started.timestamp();
     let Ok(mut st) = checked_update_state(&state.data_root, false) else {
@@ -6299,7 +6320,10 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     st.legs_total = legs.len();
     st.stopped_because = String::new();
     st.last_error = None;
-    crate::backfill_util::clear_memory_startup_error(&state.data_root);
+    crate::backfill_util::clear_memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::UsUpdate,
+    );
     save_update_state(&state.data_root, &st);
 
     // 요구 4 — **시작 로그**. 종전에는 완료 로그만 있어서 "언제 시작했나 / 시작은
@@ -7748,10 +7772,21 @@ pub(crate) fn spawn_deepen_outcome(
     probe_symbols: Option<usize>,
 ) -> crate::backfill_util::StartOutcome {
     let campaign = match crate::candle_store::collection_gate::us_campaign(&state.data_root, None) {
-        Ok(campaign) => campaign,
-        Err(_) => {
+        Ok(campaign) => {
+            crate::backfill_util::clear_memory_startup_error(
+                &state.data_root,
+                crate::backfill_util::StartupTask::UsDeepen,
+            );
+            campaign
+        }
+        Err(error) => {
             let status = crate::candle_store::collection_gate::gate_refusal(&state.data_root)
                 .unwrap_or("collectors_paused");
+            crate::backfill_util::record_memory_startup_error(
+                &state.data_root,
+                crate::backfill_util::StartupTask::UsDeepen,
+                &format!("collector: {error:#}"),
+            );
             return crate::backfill_util::StartOutcome::GateRefused(status);
         }
     };
@@ -9327,6 +9362,121 @@ mod tests {
         let axum::Json(status) =
             crate::store_routes::us_candle_update_status(axum::extract::State(state)).await;
         assert!(status["last_error"].is_null(), "actual start must clear last_error: {status}");
+        *PROGRESS.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn bt164_us_update_repeated_start_error_skips_rewrite_and_changed_or_clear_writes() {
+        let _progress_serial = progress_test_guard();
+        let root_dir = tmp_root("bt164-us-update-no-rewrite");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        *PROGRESS.lock().unwrap() = None;
+        let mut state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let empty_plan = UpdatePlan {
+            hot: Vec::new(), retry: Vec::new(), cold: Vec::new(),
+            boundary_cold: Vec::new(), cold_total: 0, rotation_days: 0,
+        };
+        let frozen_ref = crate::candle_due::freeze_work(&root, &(empty_plan, Vec::<UpdateLeg>::new())).unwrap();
+        let denominator = Some(crate::candle_due::Denominator {
+            frozen_at: "fixture".into(), universe_hash: "fixture".into(), roster_hashes: BTreeMap::new(),
+            listing_validity_hash: "fixture".into(), coordinates_hash: "fixture".into(), coordinates_count: 0,
+        });
+        save_update_state(&root, &UsUpdateState {
+            running: true, resume_pending: false, target_date: "bad-date".into(),
+            denominator: denominator.clone(), frozen_work_ref: frozen_ref.clone(),
+            ..UsUpdateState::default()
+        });
+        let path = update_state_path(&root);
+        run_daily_update(state.clone(), 0, Utc::now()).await;
+        let first = std::fs::read(&path).unwrap();
+        let first_value: UsUpdateState = serde_json::from_slice(&first).unwrap();
+        assert!(first_value.last_error.as_deref().is_some_and(|e| e.contains("campaign_replacement:")), "{first_value:?}");
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        run_daily_update(state.clone(), 0, Utc::now()).await;
+        assert_eq!(std::fs::read(&path).unwrap(), first, "same start error must not rewrite US update state");
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+
+        // Different error through a production start-failure branch.
+        save_update_state(&root, &UsUpdateState {
+            running: false, resume_pending: false, target_date: String::new(),
+            last_error: first_value.last_error.clone(),
+            ..UsUpdateState::default()
+        });
+        run_daily_update(state.clone(), 0, Utc::now()).await;
+        let second = std::fs::read(&path).unwrap();
+        assert_ne!(second, first);
+        let second_value: UsUpdateState = serde_json::from_slice(&second).unwrap();
+        assert_eq!(second_value.last_error.as_deref(), Some("credential_unavailable: no_ls_credentials"));
+
+        // Resolution on actual start is persisted.
+        save_update_state(&root, &UsUpdateState {
+            running: true, resume_pending: false, target_date: "2099-01-01".into(),
+            last_error: second_value.last_error.clone(),
+            denominator, frozen_work_ref: frozen_ref,
+            ..UsUpdateState::default()
+        });
+        Arc::get_mut(&mut state).unwrap().ls_auth =
+            Some(crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"));
+        run_daily_update(state.clone(), 0, Utc::now()).await;
+        let cleared = std::fs::read(&path).unwrap();
+        assert_ne!(cleared, second);
+        assert!(serde_json::from_slice::<UsUpdateState>(&cleared).unwrap().last_error.is_none());
+        *PROGRESS.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn bt164_us_update_admission_success_clears_memory_without_work() {
+        let _progress_serial = progress_test_guard();
+        let root_dir = tmp_root("bt164-us-update-no-work-clear");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        *PROGRESS.lock().unwrap() = None;
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let maintenance = crate::candle_store::collection_gate::maintenance(&root).unwrap();
+        run_daily_update(state.clone(), 0, Utc::now()).await;
+        assert!(crate::backfill_util::memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsUpdate,
+        ).is_some());
+        drop(maintenance);
+        let now = Utc::now();
+        let latest = full_session_settled_date(now.timestamp());
+        save_update_state(&root, &UsUpdateState {
+            target_date: latest,
+            stopped_because: "finished".into(),
+            errors: 0,
+            ..UsUpdateState::default()
+        });
+        run_daily_update(state.clone(), 0, now).await;
+        assert_eq!(crate::backfill_util::memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsUpdate,
+        ), None, "admission success clears own lane even when there is no work");
+        let axum::Json(status) =
+            crate::store_routes::us_candle_update_status(axum::extract::State(state)).await;
+        assert!(status["last_error"].is_null(), "{status}");
         *PROGRESS.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&root);
     }
