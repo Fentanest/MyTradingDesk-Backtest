@@ -32,6 +32,7 @@ impl UpdateExecutor for KisAt<'_> {
                 message: "fixture uses execute_kis".into(),
                 retry_after_secs: None,
                 proof_ids: vec![],
+                basis_change: None,
             })
         })
     }
