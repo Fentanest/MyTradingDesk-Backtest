@@ -100,6 +100,10 @@ const FLOOR_DATE: &str = "19850101";
 /// per-file locks in `merge_write` (see `FILE_LOCKS`).
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static PROGRESS: Mutex<Option<BackfillProgress>> = Mutex::new(None);
+#[cfg(test)]
+pub(crate) fn reset_progress_cache_for_tests() {
+    *PROGRESS.lock().unwrap() = None;
+}
 /// Incremental-update-vs-incremental-update mutual exclusion. This stays separate
 /// from [`RUNNING`]: a deep backfill must never starve the daily updater again,
 /// while two daily/manual update runs must not race one resume cursor.

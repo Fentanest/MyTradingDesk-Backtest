@@ -2248,6 +2248,9 @@ mod tests {
     #[tokio::test]
     async fn bt164_memory_error_lanes_are_isolated_across_status_apis() {
         let _serial = crate::test_update_gate::kr().await;
+        let _us_progress_serial = crate::us_candle_store::progress_test_guard();
+        crate::candle_store::reset_progress_cache_for_tests();
+        crate::us_candle_store::reset_progress_cache_for_tests();
         let root_dir = crate::test_temp::TestTempDir::new("bt164-memory-lanes");
         let root = root_dir.to_path_buf();
         let root_s = root.to_str().unwrap();
@@ -2329,6 +2332,8 @@ mod tests {
             crate::backfill_util::StartupTask::UsUpdate,
         )
         .is_some(), "KR backfill admission must not clear US update reason");
+        crate::candle_store::reset_progress_cache_for_tests();
+        crate::us_candle_store::reset_progress_cache_for_tests();
     }
 
     #[tokio::test]

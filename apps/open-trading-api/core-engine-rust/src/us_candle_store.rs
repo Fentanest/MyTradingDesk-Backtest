@@ -283,6 +283,16 @@ const DEEPEN_EDATE_IGNORED_MIN_SYMBOLS: usize = 2;
 /// `merge_write` 안의 per-file 락이 담당한다.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static PROGRESS: Mutex<Option<UsProgress>> = Mutex::new(None);
+#[cfg(test)]
+static PROGRESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+pub(crate) fn progress_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+#[cfg(test)]
+pub(crate) fn reset_progress_cache_for_tests() {
+    *PROGRESS.lock().unwrap() = None;
+}
 static COMPLETION_LEDGER_IO: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 // ---------------------------------------------------------------------------
@@ -3817,6 +3827,10 @@ fn apply_update_startup_error(st: &mut UsUpdateState, reason: &str) -> bool {
 }
 
 async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, campaign: crate::candle_store::collection_gate::UsCampaign) {
+    crate::backfill_util::clear_memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::UsBackfill,
+    );
     if !observe_ls_credentials(&state.data_root, "backfill", state.ls_auth.is_some()) {
         record_backfill_startup_error(
             &state.data_root,
@@ -4018,6 +4032,10 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
     progress.finished_at = None;
     progress.stopped_because = String::new();
     progress.last_error = None;
+    crate::backfill_util::clear_memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::UsBackfill,
+    );
     if opts.force {
         let before = progress.completed.len();
         let scope: HashSet<_> = legs.iter().map(|(sym, period)| {
@@ -4376,7 +4394,13 @@ pub fn start_target_campaign(state: Arc<EngineState>, trigger: &str) -> bool {
         }
     }
     let campaign = match crate::candle_store::collection_gate::us_campaign(&state.data_root, None) {
-        Ok(campaign) => campaign,
+        Ok(campaign) => {
+            crate::backfill_util::clear_memory_startup_error(
+                &state.data_root,
+                crate::backfill_util::StartupTask::UsBackfill,
+            );
+            campaign
+        }
         Err(_) => {
             if !TARGET_CAMPAIGN_ACTIVE.load(Ordering::SeqCst) { TARGET_CAMPAIGN_PENDING.store(true, Ordering::SeqCst); }
             return false;
@@ -7772,21 +7796,10 @@ pub(crate) fn spawn_deepen_outcome(
     probe_symbols: Option<usize>,
 ) -> crate::backfill_util::StartOutcome {
     let campaign = match crate::candle_store::collection_gate::us_campaign(&state.data_root, None) {
-        Ok(campaign) => {
-            crate::backfill_util::clear_memory_startup_error(
-                &state.data_root,
-                crate::backfill_util::StartupTask::UsDeepen,
-            );
-            campaign
-        }
-        Err(error) => {
+        Ok(campaign) => campaign,
+        Err(_) => {
             let status = crate::candle_store::collection_gate::gate_refusal(&state.data_root)
                 .unwrap_or("collectors_paused");
-            crate::backfill_util::record_memory_startup_error(
-                &state.data_root,
-                crate::backfill_util::StartupTask::UsDeepen,
-                &format!("collector: {error:#}"),
-            );
             return crate::backfill_util::StartOutcome::GateRefused(status);
         }
     };
@@ -8289,12 +8302,6 @@ mod tests {
             volume: 10.0,
             amount: 0.0,
         }
-    }
-
-    /// 전역 `PROGRESS` 를 읽고/비우고/채우는 시험끼리 병렬 실행 중 서로 끼어들지 않게 직렬화한다.
-    static PROGRESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    pub(super) fn progress_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Restores a process-wide flag to its pre-test value even when the test
@@ -9482,6 +9489,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bt164_us_backfill_auto_admission_clears_only_own_lane() {
+        let _progress_serial = progress_test_guard();
+        let root_dir = tmp_root("bt164-us-backfill-auto-clear");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        *PROGRESS.lock().unwrap() = None;
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
+        let mut state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let maintenance = crate::candle_store::collection_gate::maintenance(&root).unwrap();
+        let outcome = spawn_backfill_outcome(
+            state.clone(),
+            BackfillOptions { periods: vec!["D".into()], ..Default::default() },
+        );
+        assert!(matches!(
+            outcome,
+            crate::backfill_util::StartOutcome::GateRefused("collectors_paused")
+        ));
+        assert!(crate::backfill_util::memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsBackfill,
+        ).is_some());
+        crate::backfill_util::record_memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsUpdate,
+            "collector: other-lane",
+        );
+        drop(maintenance);
+
+        // Hold RUNNING so start_target_campaign's admission clear is observable
+        // before run_backfill_admitted itself can run.
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        assert!(crate::backfill_util::spawn_exclusive(&RUNNING, async move {
+            let _ = held.await;
+        }));
+        assert!(!start_target_campaign(state.clone(), "bt164_auto"));
+        assert_eq!(
+            crate::backfill_util::memory_startup_error(
+                &root,
+                crate::backfill_util::StartupTask::UsBackfill,
+            ),
+            None,
+            "start_target_campaign admission clears UsBackfill lane"
+        );
+        assert_eq!(
+            crate::backfill_util::memory_startup_error(
+                &root,
+                crate::backfill_util::StartupTask::UsUpdate,
+            )
+            .as_deref(),
+            Some("collector: other-lane"),
+            "other lane must be preserved"
+        );
+        release.send(()).unwrap();
+        while RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        TARGET_CAMPAIGN_PENDING.store(false, Ordering::SeqCst);
+
+        // run_backfill_admitted actual start also clears its own lane.
+        crate::backfill_util::record_memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsBackfill,
+            "collector: manual-denied",
+        );
+        Arc::get_mut(&mut state).unwrap().ls_auth =
+            Some(crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"));
+        run_backfill(
+            state.clone(),
+            BackfillOptions { periods: vec!["D".into()], ..Default::default() },
+        ).await;
+        assert_eq!(
+            crate::backfill_util::memory_startup_error(
+                &root,
+                crate::backfill_util::StartupTask::UsBackfill,
+            ),
+            None,
+            "run_backfill_admitted start clears UsBackfill lane"
+        );
+        assert_eq!(
+            crate::backfill_util::memory_startup_error(
+                &root,
+                crate::backfill_util::StartupTask::UsUpdate,
+            )
+            .as_deref(),
+            Some("collector: other-lane"),
+            "other lane must still be preserved"
+        );
+        crate::backfill_util::clear_memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsUpdate,
+        );
+        *PROGRESS.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn bt161_us_backfill_start_failure_is_visible_and_cleared_on_start() {
         let _progress_serial = progress_test_guard();
         let root_dir = tmp_root("bt161-us-start-failure");
@@ -9994,10 +10105,21 @@ mod tests {
         let checkpoint = serde_json::to_value(load_progress(&root)).unwrap();
         std::fs::write(&path, b"[broken").unwrap();
         run_backfill(state.clone(), opts.clone()).await;
-        assert_eq!(
-            serde_json::to_value(load_progress(&root)).unwrap(),
-            checkpoint
+        let after = load_progress(&root);
+        assert!(
+            after.last_error.as_deref().is_some_and(|reason| reason.starts_with("collection_targets:")),
+            "manifest read failure must be recorded: {:?}",
+            after.last_error
         );
+        let mut before_json = checkpoint;
+        let mut after_json = serde_json::to_value(&after).unwrap();
+        for value in [&mut before_json, &mut after_json] {
+            if let Some(map) = value.as_object_mut() {
+                map.remove("last_error");
+                map.remove("updated_at");
+            }
+        }
+        assert_eq!(after_json, before_json, "resume eligibility must be preserved");
         assert_eq!(std::fs::read(&path).unwrap(), b"[broken");
         std::fs::write(&path, &original).unwrap();
 

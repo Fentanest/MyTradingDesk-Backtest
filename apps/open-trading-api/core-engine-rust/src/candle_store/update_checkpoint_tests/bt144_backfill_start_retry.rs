@@ -786,6 +786,7 @@ async fn bt144_maintenance_holds_armed_retry_slot_then_fires_after_release() {
 #[tokio::test]
 async fn bt161_kr_collector_admission_failure_is_visible_in_status_without_checkpoint_write() {
     let _serial = crate::test_update_gate::kr().await;
+    crate::candle_store::reset_progress_cache_for_tests();
     wait_backfill_idle().await;
     let root_dir = temp_data_root("bt161-kr-gate-error");
     let root = root_dir.as_str().to_owned();
@@ -817,6 +818,7 @@ async fn bt161_kr_collector_admission_failure_is_visible_in_status_without_check
     );
     drop(maintenance);
     collection_gate::begin_shutdown(&root);
+    crate::candle_store::reset_progress_cache_for_tests();
     std::fs::remove_dir_all(root).unwrap();
 }
 

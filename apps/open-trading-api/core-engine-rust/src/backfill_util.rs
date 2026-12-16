@@ -571,7 +571,6 @@ pub(crate) enum StartupTask {
     KrUpdate,
     UsBackfill,
     UsUpdate,
-    UsDeepen,
 }
 
 type MemoryStartupKey = (String, StartupTask);
