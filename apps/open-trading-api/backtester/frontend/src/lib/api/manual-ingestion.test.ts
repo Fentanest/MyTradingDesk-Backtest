@@ -50,3 +50,37 @@ test("triggerManualIngestion 은 챌린지(operation_class·scope)를 먼저 받
   assert.ok(calls[3].url.endsWith("/markets/kr/backfill/start"));
   assert.deepEqual(calls[3].body.periods, ["D"]);
 });
+
+test("BT #161 last_error 를 한국어 사유로 표시하고 가격 기준 오류는 다시 받기 링크를 만든다", () => {
+  const s = summarizeManualRun({ running: false, last_error: "runtime_write: GenerationBusy: parser occupied" });
+  assert.equal(s.lastError, "다른 저장 처리가 진행 중이어서 다음 시도를 기다립니다.");
+  assert.equal(s.needsReimport, false);
+  assert.equal(s.reimportHref, "");
+
+  const basis = summarizeManualRun({ running: false, last_error: "krx:005930:D: basis_mismatch: scale mismatch" }, "kr");
+  assert.equal(basis.lastError, "기존 봉과 새 공급자 봉의 가격 기준이 달라 저장을 보류했습니다.");
+  assert.equal(basis.needsReimport, true);
+  assert.equal(basis.reimportHref, "/markets/candle-reimport?venue=krx&period=D&code=005930");
+
+  const usBasis = summarizeManualRun({ last_error: "us:AAPL:W: kis_scale_mismatch: close differs" }, "us");
+  assert.equal(usBasis.lastError, "한국투자 가격 기준 불일치");
+  assert.equal(usBasis.reimportHref, "/markets/candle-reimport?venue=us&period=W&code=AAPL");
+
+  const unknown = summarizeManualRun({ last_error: "load_target_symbols: manifest unreadable" });
+  assert.equal(unknown.lastError, "load_target_symbols: manifest unreadable");
+  assert.equal(unknown.needsReimport, false);
+});
+
+test("BT #161 자동 재시도 대기·횟수·다음 절대 시각을 요약하고 실패 없음은 비운다", () => {
+  const retry = summarizeManualRun({
+    running: false,
+    last_error: "runtime_write: GenerationBusy: parser occupied",
+    startup_retry_pending: true,
+    startup_retry_attempts: 2,
+    startup_retry_next_at: "2026-12-16T01:05:00Z",
+  });
+  assert.deepEqual([retry.retryPending, retry.retryAttempts, retry.retryNextAt], [true, 2, "2026-12-16 10:05:00 KST"]);
+
+  const none = summarizeManualRun({ running: false, done: 1, total: 2, errors: 0 });
+  assert.deepEqual([none.lastError, none.retryPending, none.retryAttempts, none.retryNextAt, none.needsReimport], ["", false, 0, "", false]);
+});

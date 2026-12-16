@@ -1,3 +1,7 @@
+## 미출고 — BT #161 다시 받기 실패 사유·재시도 상태 화면 표시 (2026-12-16)
+
+- DeepSeek: 수동 백필·증분 갱신 상태 카드가 `last_error`를 기존 오류 문구 사전(`ingestion-display.ts`·`ingestion-observability.ts`)으로 한국어로 표시하고, #144 r3 상태 필드(`startup_retry_pending`·`startup_retry_attempts`·`startup_retry_next_at`)의 자동 재시도 대기·횟수·다음 절대 시각(KST)을 보여 준다. 가격 기준 불일치(`basis_mismatch` 등) 실패에는 #150 `basisReimportHref`를 재사용해 「다시 받기 필요」 링크를 붙이며, 국장·미장 공용 카드에서 5초 폴링 중에도 문구가 깜빡이지 않음을 Playwright 0.5초 기록으로 확인한다. 정식 검수·통합·출고 대기.
+
 ## 미출고 — BT #154 미장 일봉 소급 변경 감지 (2026-12-15)
 
 - DeepSeek: R3 검수 수리. 수집 스위치가 꺼진 시장의 자동 큐 항목은 #150 목록·summary에서 `auto_reimport: null`(관리자 다시 받기 링크)로 표시하고, 정비 잠금 불가·일시 정지로 연기되면 큐 항목에 `defer_reason`·`defer_since`를 기록하며 연속 연기가 24시간을 넘으면 `failed`(사유: 수집 작업이 계속 바빠 적용 구간 없음 / 일시 정지)로 승격하고 시도 횟수는 소진하지 않는다. 적용 성공·실제 시도 실패 시 연기 기록을 지우고, 빈 큐·예산 대기 tick은 maintenance probe를 잡지 않아 휴지통 은퇴 예약 구간을 보존한다. 선택 뒤 적용 직전 캠페인 진입(탐침 A2)의 연기·시도 미소진·manifest 재사용 무추가호출 교체를 정식 시험으로 고정하고, US 스위치 의존 시험은 자식 프로세스로 격리했으며, `basis_changes.error`(큐 손상)를 `BasisChangePanel`에 깜빡임 없이 한 줄 표시하고 Playwright 깜빡임 기록에 포함했다. `auto_reimport` null/스위치 꺼짐 표시·24시간 승격·연기 시도 소진·빈 큐 probe 생략 변이 4종을 시험으로 잡는다.

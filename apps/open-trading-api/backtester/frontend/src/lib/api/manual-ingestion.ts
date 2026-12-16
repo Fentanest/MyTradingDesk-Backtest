@@ -1,6 +1,9 @@
 /** BT #70 B2 — 수동 백필·증분 갱신·미장 딥닝 운영자 클라이언트(토큰은 인자로만 받는다). */
 
+import { statusTimestamp } from "../display";
 import { apiGet, apiPost, type ApiRequestOptions } from "./client";
+import { basisReimportHref, nativeFailureReason } from "./ingestion-display";
+import { coordinateStateLabel, issueKindLabel, stoppedReasonLabel } from "./ingestion-observability";
 import { issueOperatorChallenge } from "./system-status";
 
 export type ManualMarket = "kr" | "us";
@@ -65,7 +68,41 @@ export type ManualRunSummary = {
   updatedAt: string;
   stoppedBecause: string;
   deepen: string;
+  lastError: string;
+  retryPending: boolean;
+  retryAttempts: number;
+  retryNextAt: string;
+  needsReimport: boolean;
+  reimportHref: string;
 };
+
+const NATIVE_FAILURE_FALLBACK = "수집을 마치지 못했습니다. 상세 원인은 기록되지 않았습니다.";
+const STATE_LABEL_FALLBACK = "상태 미확인";
+const ISSUE_LABEL_FALLBACK = "원인 미확인";
+const REIMPORT_ERRORS = ["basis_mismatch", "kis_scale_mismatch", "basis_other", "requires_rebase"];
+
+/** #161: raw last_error 를 기존 오류 문구 사전으로 번역하고, 사전에 없으면 원문을 그대로 남긴다. */
+function manualErrorText(raw: string): string {
+  const normalized = raw.toLowerCase().replace(/generationbusy/g, "generation_busy");
+  const tokens = normalized.match(/[a-z][a-z0-9_]+/g) ?? [];
+  for (const token of tokens) {
+    const native = nativeFailureReason(token);
+    if (native !== NATIVE_FAILURE_FALLBACK) return native;
+    const issue = issueKindLabel(token);
+    if (issue !== ISSUE_LABEL_FALLBACK) return issue;
+    const state = coordinateStateLabel(token);
+    if (state !== STATE_LABEL_FALLBACK) return state;
+    const stopped = stoppedReasonLabel(token);
+    if (stopped !== STATE_LABEL_FALLBACK) return stopped;
+  }
+  return raw;
+}
+
+function reimportHrefFor(raw: string, market: ManualMarket): string {
+  const key = /^([a-z][a-z0-9/]*):([^:\s]+):([A-Za-z0-9]+):\s/.exec(raw);
+  if (key) return basisReimportHref({ venue: key[1], period: key[3], symbol: key[2] });
+  return `/markets/candle-reimport?${new URLSearchParams({ venue: market === "us" ? "us" : "krx" }).toString()}`;
+}
 
 function num(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
@@ -95,10 +132,14 @@ function deepenSummary(r: Record<string, unknown>): string {
 }
 
 /** Rust 상태 응답(국장·미장 필드 차이 포함)을 화면용 요약으로 줄인다. */
-export function summarizeManualRun(raw: unknown): ManualRunSummary {
+export function summarizeManualRun(raw: unknown, market: ManualMarket = "kr"): ManualRunSummary {
   const r = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const done = num(r.done);
   const total = num(r.total) || num(r.legs_total);
+  const rawError = str(r.last_error).trim();
+  const normalizedError = rawError.toLowerCase().replace(/generationbusy/g, "generation_busy");
+  const needsReimport = rawError !== "" && REIMPORT_ERRORS.some(code => normalizedError.includes(code));
+  const nextRaw = str(r.startup_retry_next_at);
   return {
     running: r.running === true,
     done,
@@ -109,5 +150,11 @@ export function summarizeManualRun(raw: unknown): ManualRunSummary {
     updatedAt: str(r.updated_at) || str(r.last_update_at),
     stoppedBecause: str(r.stopped_because),
     deepen: deepenSummary(r),
+    lastError: rawError ? manualErrorText(rawError) : "",
+    retryPending: r.startup_retry_pending === true,
+    retryAttempts: num(r.startup_retry_attempts),
+    retryNextAt: nextRaw ? statusTimestamp(nextRaw, "") : "",
+    needsReimport,
+    reimportHref: needsReimport ? reimportHrefFor(rawError, market) : "",
   };
 }
