@@ -65,6 +65,7 @@ async fn mk2_fix1_campaign_write_measurement() {
             tasks: tasks.clone(),
             shared: shared.clone(),
             fallback: RefCell::new(Default::default()),
+            scheduler_wait: std::time::Duration::ZERO,
         };
         WORKER
             .scope(worker, async {
@@ -133,6 +134,7 @@ async fn kh1_worker_reservations_share_execution_cap() {
         tasks: tasks.clone(),
         shared: shared.clone(),
         fallback: RefCell::new(Default::default()),
+        scheduler_wait: std::time::Duration::ZERO,
     };
     WORKER
         .scope(worker, async {

@@ -247,6 +247,7 @@ fn bt147_b_multipage_regular_leg_merges_once_and_emits_timing() {
     let captured = take_captured();
     assert_eq!(captured.len(), 1, "one timing event per leg: {captured:#?}");
     let event = &captured[0];
+    assert_eq!(event["mode"], "update");
     assert_eq!(event["coordinate"], "krx:000002:W");
     assert_eq!(event["period"], "W");
     assert_eq!(event["calls"].as_u64(), Some(queries as u64));
@@ -255,6 +256,50 @@ fn bt147_b_multipage_regular_leg_merges_once_and_emits_timing() {
     ] {
         assert!(event.contains_key(field), "missing {field}: {event:?}");
     }
+    mock.server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bt147_b_leg_timing_marks_backfill_mode() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let root_dir = temp_data_root("bt147-b-backfill-mode");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let (mock, state, task, mut progress) = runtime.block_on(async {
+        prepare_w_root(&root).await;
+        let mock = gateway(vec!["20260904".into()], None).await;
+        let state = fixture_engine_with_gateway(&root, None, &mock.url);
+        let task = task("krx:000002:W");
+        let mut progress = UpdateProgress {
+            target_date: "2026-09-04".into(),
+            ..Default::default()
+        };
+        let id = coordinate_id(&progress, &task);
+        progress
+            .coordinates
+            .insert(id, UpdateCoordinateState::default());
+        (mock, state, task, progress)
+    });
+    install_capture();
+    let _ = take_captured();
+    runtime
+        .block_on(kis_pages::collect(
+            &state,
+            &task,
+            "2026-09-04",
+            fixture_now(),
+            &mut progress,
+            false,
+        ))
+        .unwrap();
+    let captured = take_captured();
+    assert_eq!(captured.len(), 1, "backfill emits one timing event: {captured:#?}");
+    assert_eq!(captured[0]["mode"], "backfill");
+    assert_eq!(captured[0]["coordinate"], "krx:000002:W");
     mock.server.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -413,18 +458,20 @@ async fn bt147_b_lock_contention_requeues_d_before_other_periods() {
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     crate::collection_targets::test_admit(&root, &["000001"], &[]);
-    for period in ["D", "1m", "W"] {
-        std::fs::create_dir_all(Path::new(&root).join(format!("candle-store/krx/{period}"))).unwrap();
+    for period in ["D", "1m", "W", "M"] {
+        std::fs::create_dir_all(Path::new(&root).join(format!("candle-store/krx/{period}")))
+            .unwrap();
     }
     let tasks = vec![
         task("krx:000001:D"),
         task("krx:000001:1m"),
         task("krx:000001:W"),
+        task("krx:000001:M"),
     ];
     let mut progress = UpdateProgress {
         campaign_id: "bt147-b-lock".into(),
         target_date: "2026-09-04".into(),
-        periods: vec!["D".into(), "1m".into(), "W".into()],
+        periods: vec!["D".into(), "1m".into(), "W".into(), "M".into()],
         ..Default::default()
     };
     parallel_update::migrate(&mut progress, &tasks, 0);
@@ -437,39 +484,93 @@ async fn bt147_b_lock_contention_requeues_d_before_other_periods() {
             Some(self.clone())
         }
         fn fixture_keys(&self) -> usize {
-            4
+            1
         }
         fn target_row_stored(&self, _: &str, _: &UpdateTask, _: &str) -> bool {
             true
         }
-        fn execute<'a>(&'a mut self, task: &'a UpdateTask, _: UpdateProvider, _: &'a str)
-            -> Pin<Box<dyn Future<Output = std::result::Result<UpdateProviderSuccess, UpdateAttemptError>> + Send + 'a>> {
+        fn execute<'a>(
+            &'a mut self,
+            task: &'a UpdateTask,
+            _: UpdateProvider,
+            _: &'a str,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = std::result::Result<
+                            UpdateProviderSuccess,
+                            UpdateAttemptError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
             Box::pin(async move {
                 self.calls.lock().unwrap().push(task.key.clone());
-                Ok(UpdateProviderSuccess::Complete { rows: 1, proof_ids: vec![] })
+                Ok(UpdateProviderSuccess::Complete {
+                    rows: 1,
+                    proof_ids: vec![],
+                })
             })
         }
     }
-    let recorder = Recorder { calls: Arc::new(Mutex::new(Vec::new())) };
+    let recorder = Recorder {
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
     let calls = recorder.calls.clone();
     let d = tasks.iter().find(|t| t.period == "D").unwrap();
+    let m = tasks.iter().find(|t| t.period == "M").unwrap();
     let d_lock = collection_gate::coordinate_lock(&root, &d.venue, &d.period, &d.code);
-    let guard = d_lock.lock().await;
+    let d_guard = d_lock.lock().await;
+    let m_lock = collection_gate::coordinate_lock(&root, &m.venue, &m.period, &m.code);
+    let m_guard = m_lock.lock().await;
+    let hold_started = tokio::time::Instant::now();
     let timing = fixture_timing();
     let started = std::time::Instant::now();
     let run = parallel_update::run(&root, &mut progress, &tasks, &recorder, &timing, started);
     tokio::pin!(run);
     tokio::select! {
-        result = &mut run => panic!("run must wait for contended D coordinate: {result:?}"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        result = &mut run => panic!("run must wait while D/M coordinate locks are held: {result:?}"),
+        _ = async {
+            let deadline = hold_started + std::time::Duration::from_secs(4);
+            loop {
+                let calls = calls.lock().unwrap().clone();
+                if calls.iter().any(|key| key == "krx:000001:1m")
+                    && calls.iter().any(|key| key == "krx:000001:W")
+                    && hold_started.elapsed() >= std::time::Duration::from_secs(2)
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "peers must progress while D lock is held: {calls:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        } => {}
     }
-    assert!(calls.lock().unwrap().is_empty(), "contended D must not let 1m/W overtake: {:?}", calls.lock().unwrap());
-    drop(guard);
+    {
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().any(|key| key == "krx:000001:1m"), "{calls:?}");
+        assert!(calls.iter().any(|key| key == "krx:000001:W"), "{calls:?}");
+        assert!(!calls.iter().any(|key| key == "krx:000001:D"), "{calls:?}");
+        assert!(!calls.iter().any(|key| key == "krx:000001:M"), "{calls:?}");
+    }
+    drop(d_guard);
+    drop(m_guard);
     collection_gate::changed(&root).notify_waiters();
     run.as_mut().await.unwrap();
     let calls = calls.lock().unwrap().clone();
-    assert_eq!(calls[0], "krx:000001:D", "{calls:?}");
-    assert_eq!(calls.iter().cloned().collect::<BTreeSet<_>>().len(), 3, "{calls:?}");
+    let d_pos = calls
+        .iter()
+        .position(|key| key == "krx:000001:D")
+        .unwrap_or_else(|| panic!("D missing after release: {calls:?}"));
+    let m_pos = calls
+        .iter()
+        .position(|key| key == "krx:000001:M")
+        .unwrap_or_else(|| panic!("M missing after release: {calls:?}"));
+    assert!(d_pos < m_pos, "D must run before pending M immediately after release: {calls:?}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
     drop(run);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -529,38 +630,32 @@ async fn bt147_b_batched_merge_latest_label_wins_inside_same_bucket() {
 }
 
 #[tokio::test]
-async fn bt147_b_lock_contention_wait_cap_allows_peer_ranks_while_d_held() {
-    let root_dir = temp_data_root("bt147-b-lock-cap");
+async fn bt147_b_parallel_worker_lock_slot_wait_includes_scheduler_wait() {
+    let root_dir = temp_data_root("bt147-b-scheduler-wait");
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
-    write_master(&root, &["000001"]);
-    crate::collection_targets::test_admit(&root, &["000001"], &[]);
-    for period in ["D", "1m", "W"] {
-        std::fs::create_dir_all(Path::new(&root).join(format!("candle-store/krx/{period}")))
-            .unwrap();
-    }
-    let tasks = vec![
-        task("krx:000001:D"),
-        task("krx:000001:1m"),
-        task("krx:000001:W"),
-    ];
+    write_master(&root, &["000001", "000002"]);
+    crate::collection_targets::test_admit(&root, &["000001", "000002"], &[]);
+    std::fs::create_dir_all(Path::new(&root).join("candle-store/krx/D")).unwrap();
+    let tasks = vec![task("krx:000001:D"), task("krx:000002:D")];
     let mut progress = UpdateProgress {
-        campaign_id: "bt147-b-lock-cap".into(),
+        campaign_id: "bt147-b-scheduler-wait".into(),
         target_date: "2026-09-04".into(),
-        periods: vec!["D".into(), "1m".into(), "W".into()],
+        periods: vec!["D".into()],
         ..Default::default()
     };
     parallel_update::migrate(&mut progress, &tasks, 0);
     #[derive(Clone)]
     struct Recorder {
         calls: Arc<Mutex<Vec<String>>>,
+        waits: Arc<Mutex<BTreeMap<String, u64>>>,
     }
     impl UpdateExecutor for Recorder {
         fn fork(&self) -> Option<Self> {
             Some(self.clone())
         }
         fn fixture_keys(&self) -> usize {
-            4
+            1
         }
         fn target_row_stored(&self, _: &str, _: &UpdateTask, _: &str) -> bool {
             true
@@ -582,7 +677,18 @@ async fn bt147_b_lock_contention_wait_cap_allows_peer_ranks_while_d_held() {
             >,
         > {
             Box::pin(async move {
+                let mut wait_ms = 0;
+                crate::candle_store::leg_timing(|timing| {
+                    wait_ms = timing.lock_slot_wait_ms();
+                });
+                self.waits
+                    .lock()
+                    .unwrap()
+                    .insert(task.key.clone(), wait_ms);
                 self.calls.lock().unwrap().push(task.key.clone());
+                if task.code == "000001" {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
                 Ok(UpdateProviderSuccess::Complete {
                     rows: 1,
                     proof_ids: vec![],
@@ -592,55 +698,31 @@ async fn bt147_b_lock_contention_wait_cap_allows_peer_ranks_while_d_held() {
     }
     let recorder = Recorder {
         calls: Arc::new(Mutex::new(Vec::new())),
+        waits: Arc::new(Mutex::new(BTreeMap::new())),
     };
     let calls = recorder.calls.clone();
-    let d = tasks.iter().find(|t| t.period == "D").unwrap();
-    let d_lock = collection_gate::coordinate_lock(&root, &d.venue, &d.period, &d.code);
-    let guard = d_lock.lock().await;
+    let waits = recorder.waits.clone();
     let timing = fixture_timing();
-    let started = std::time::Instant::now();
-    let run = parallel_update::run(&root, &mut progress, &tasks, &recorder, &timing, started);
-    tokio::pin!(run);
-    tokio::select! {
-        result = &mut run => panic!("run must wait while the D coordinate lock is held: {result:?}"),
-        _ = async {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                let calls = calls.lock().unwrap().clone();
-                if calls.iter().any(|key| key.ends_with(":1m"))
-                    && calls.iter().any(|key| key.ends_with(":W"))
-                {
-                    break;
-                }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "lock-contention wait cap must allow peer ranks: {calls:?}"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        } => {}
-    }
-    {
-        let calls = calls.lock().unwrap();
-        assert!(
-            !calls.iter().any(|key| key == "krx:000001:D"),
-            "D must not run while its coordinate lock is held: {calls:?}"
-        );
-    }
-    drop(guard);
-    collection_gate::changed(&root).notify_waiters();
-    run.as_mut().await.unwrap();
+    parallel_update::run(
+        &root,
+        &mut progress,
+        &tasks,
+        &recorder,
+        &timing,
+        std::time::Instant::now(),
+    )
+    .await
+    .unwrap();
     let calls = calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let waits = waits.lock().unwrap();
+    let second_wait = *waits
+        .get("krx:000002:D")
+        .expect("second parallel worker timing captured");
     assert!(
-        calls.iter().any(|key| key == "krx:000001:D"),
-        "D must still run after the lock is released: {calls:?}"
+        second_wait >= 100,
+        "parallel worker lock_slot_wait_ms must include scheduler wait: {waits:?}"
     );
-    assert_eq!(
-        calls.iter().cloned().collect::<BTreeSet<_>>().len(),
-        3,
-        "{calls:?}"
-    );
-    drop(run);
     let _ = std::fs::remove_dir_all(&root);
 }
 
