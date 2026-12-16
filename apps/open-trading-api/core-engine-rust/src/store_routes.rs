@@ -767,10 +767,17 @@ pub(crate) async fn us_candle_deepen_start(
         .unwrap_or(us_candle_store::NO_CALL_GUARD);
     let reset_probe = query.reset_probe.unwrap_or(false);
     let probe_symbols = query.probe_symbols.map(|n| n.clamp(1, 25));
-    let started =
-        us_candle_store::spawn_deepen(state.clone(), max_calls, reset_probe, probe_symbols);
+    let outcome = us_candle_store::spawn_deepen_outcome(
+        state.clone(), max_calls, reset_probe, probe_symbols,
+    );
+    let status = match outcome {
+        crate::backfill_util::StartOutcome::Started => "started",
+        crate::backfill_util::StartOutcome::AlreadyRunning => "already_running",
+        crate::backfill_util::StartOutcome::GateRefused(reason) => reason,
+    };
+    let started = matches!(outcome, crate::backfill_util::StartOutcome::Started);
     Json(json!({
-        "status": if started { "started" } else { "already_running" },
+        "status": status,
         "mode": "deepen",
         "venue": us_candle_store::VENUE_DIR,
         "max_calls": call_guard_value(max_calls),
@@ -2234,12 +2241,41 @@ mod tests {
         assert_eq!(us["status"], json!("collectors_paused"), "{us}");
         let kr = candle_backfill_start(
             State(state.clone()),
-            Query(serde_json::from_value(query).unwrap()),
+            Query(serde_json::from_value(query.clone()).unwrap()),
         )
         .await
         .0;
         assert_eq!(kr["status"], json!("collectors_paused"), "{kr}");
+        let deepen = us_candle_deepen_start(
+            State(state.clone()),
+            Query(serde_json::from_value(json!({})).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(deepen["status"], json!("collectors_paused"), "{deepen}");
         drop(maintenance);
+        crate::candle_store::collection_gate::begin_shutdown(root.to_str().unwrap());
+        let us = us_candle_backfill_start(
+            State(state.clone()),
+            Query(serde_json::from_value(query.clone()).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(us["status"], json!("shutting_down"), "{us}");
+        let kr = candle_backfill_start(
+            State(state.clone()),
+            Query(serde_json::from_value(query).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(kr["status"], json!("shutting_down"), "{kr}");
+        let deepen = us_candle_deepen_start(
+            State(state.clone()),
+            Query(serde_json::from_value(json!({})).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(deepen["status"], json!("shutting_down"), "{deepen}");
     }
 
     #[tokio::test]

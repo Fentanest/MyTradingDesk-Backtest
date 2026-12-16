@@ -56,7 +56,7 @@ const readCardText = (page: Page) => page.evaluate(() => {
 
 test("BT #161 실패 사유·재시도 상태·다시 받기 링크를 표시하고 폴링에도 문구가 고정된다", async ({ page }, info) => {
   const polls = await mock(page, market => market === "us"
-    ? "us:AAPL:D: basis_mismatch: scale mismatch"
+    ? "credential_unavailable: no_ls_credentials"
     : "krx:005930:D: basis_mismatch: scale mismatch");
   await page.goto(`${gateway}/backtest/markets/candle-store`);
   await page.getByLabel("운영자 토큰").fill("t".repeat(40));
@@ -90,15 +90,15 @@ test("BT #161 실패 사유·재시도 상태·다시 받기 링크를 표시하
 
   await panel(page).getByRole("tab", { name: "미국 주식" }).click();
   const usCard = panel(page).locator(".ds-card").filter({ hasText: "백필" }).first();
-  await expect(usCard).toContainText("실패 사유: 기존 봉과 새 공급자 봉의 가격 기준이 달라 저장을 보류했습니다. (원문: us:AAPL:D: basis_mismatch: scale mismatch)");
+  await expect(usCard).toContainText("실패 사유: 수집에 사용할 증권사 인증 정보를 확인하지 못했습니다. (원문: credential_unavailable: no_ls_credentials)");
   await expect(usCard).toContainText("자동 재시도하지 않습니다. 원인을 확인한 뒤 다시 시작해 주세요.");
   await expect(usCard).not.toContainText("자동 재시도 상태");
-  expect(await usCard.getByRole("link", { name: "다시 받기" }).getAttribute("href")).toBe("/backtest/markets/candle-reimport?venue=us&period=D&code=AAPL");
+  await expect(usCard.getByRole("link", { name: "다시 받기" })).toHaveCount(0);
   if (shotDir) await panel(page).screenshot({ path: `${shotDir}/bt161-us-${info.project.name}.png` });
 });
 
 test("BT #161 게이트 거절 status 를 이미 실행 중과 다르게 안내한다", async ({ page }) => {
-  await mock(page, market => market === "us" ? "us:AAPL:D: basis_mismatch: scale mismatch" : "runtime_write: GenerationBusy: parser occupied", "collectors_paused");
+  await mock(page, market => market === "us" ? "credential_unavailable: no_ls_credentials" : "runtime_write: GenerationBusy: parser occupied", "collectors_paused");
   await page.goto(`${gateway}/backtest/markets/candle-store`);
   await page.getByLabel("운영자 토큰").fill("t".repeat(40));
   await expect(panel(page)).toBeVisible();

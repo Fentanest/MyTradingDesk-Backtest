@@ -1,7 +1,7 @@
 ## 미출고 — BT #161 다시 받기 실패 사유·재시도 상태 화면 표시 (2026-12-16)
 
 - DeepSeek: 수동 백필·증분 갱신 상태 카드가 `last_error`를 구조화된 분류 토큰만 기존 오류 문구 사전(`ingestion-display.ts`·`ingestion-observability.ts`)으로 번역하고 원문을 항상 함께 표시하며, 실패 후 자동 재시도 대기가 없으면 「자동 재시도하지 않습니다. 원인을 확인한 뒤 다시 시작해 주세요.」를 안내한다. #144 r3 상태 필드(`startup_retry_pending`·`startup_retry_attempts`·`startup_retry_next_at`)의 자동 재시도 대기·횟수·다음 절대 시각(KST)과 #150 `basisReimportHref`를 재사용한 「다시 받기 필요」 링크를 표시하고, 게이트 거절(`collectors_paused`·`shutting_down`)을 `already_running`과 구분해 안내한다. 국장·미장 공용 카드에서 대기 없는 0.5초 표본으로 배경 폴링 2회 이상에도 문구가 고정됨을 Playwright로 확인한다. 정식 검수·통합·출고 대기.
-- DeepSeek: 미장·국장 수동 백필 시작 실패를 상태 응답 `last_error`에 남긴다. 미장 `UsProgress.last_error`와 상태 응답 `last_error`·`stopped_because`를 추가하고 시작 단계 조기 종료(LS 인증 없음·writer Busy·정책/수집 대상/식별자 배치 실패 등)마다 공용 기록 함수로 저장하며 실제 시작(`running=true`) 직후 지운다. 국장 수집기 입장 거절은 #144 r3 진행 파일 보존 계약을 지키기 위해 `_progress.json`을 건드리지 않고 상태 조회에만 노출하며, 국장·미장 시작 라우트 모두 게이트 거절을 별도 status로 응답한다. `startup_retry_next_at` 등 KR 필드와 US 실제 응답 모양을 반영한 단위·Rust·Playwright 시험을 갱신한다. 정식 검수·통합·출고 대기.
+- DeepSeek: 미장·국장 수동 백필 시작 실패를 상태 응답 `last_error`에 남긴다. 미장 `UsProgress.last_error`와 상태 응답 `last_error`·`stopped_because`를 추가하고 시작 단계 조기 종료(LS 인증 없음·writer Busy·정책/수집 대상/식별자 배치 실패 등)마다 공용 기록 함수로 저장하며 실제 시작(`running=true`) 직후 지운다. 국장 수집기 입장 거절은 #144 r3 진행 파일 보존 계약을 지키기 위해 `_progress.json`을 건드리지 않고 상태 조회에만 노출하며, 국장·미장 시작 라우트 모두 같은 공용 구조 검사(`collection_gate::gate_refusal`)로 게이트 거절을 별도 status(`collectors_paused`·`shutting_down`)로 응답하고, 같은 패널의 미장 1분봉 심도 딥닝 시작도 같은 `StartOutcome` 구분을 쓴다. `startup_retry_next_at` 등 KR 필드와 US 실제 응답 모양을 반영한 단위·Rust·Playwright 시험을 갱신한다. 정식 검수·통합·출고 대기.
 
 ## 미출고 — BT #154 미장 일봉 소급 변경 감지 (2026-12-15)
 

@@ -4297,12 +4297,9 @@ pub(crate) fn spawn_backfill_outcome(
 ) -> crate::backfill_util::StartOutcome {
     let campaign = match crate::candle_store::collection_gate::us_campaign(&state.data_root, None) {
         Ok(campaign) => campaign,
-        Err(error) => {
-            let status = if error.to_string().contains("ShuttingDown") {
-                "shutting_down"
-            } else {
-                "collectors_paused"
-            };
+        Err(_) => {
+            let status = crate::candle_store::collection_gate::gate_refusal(&state.data_root)
+                .unwrap_or("collectors_paused");
             return crate::backfill_util::StartOutcome::GateRefused(status);
         }
     };
@@ -7659,7 +7656,28 @@ pub fn spawn_deepen(
     reset_probe: bool,
     probe_symbols: Option<usize>,
 ) -> bool {
-    let Ok(campaign) = crate::candle_store::collection_gate::us_campaign(&state.data_root, None) else { return false; };
+    matches!(
+        spawn_deepen_outcome(state, max_calls, reset_probe, probe_symbols),
+        crate::backfill_util::StartOutcome::Started
+    )
+}
+
+/// BT #161 r3: deepen uses the same gate-refusal outcome as backfill so the
+/// manual panel does not misreport a paused/maintenance/shutdown gate as "already running".
+pub(crate) fn spawn_deepen_outcome(
+    state: Arc<EngineState>,
+    max_calls: u32,
+    reset_probe: bool,
+    probe_symbols: Option<usize>,
+) -> crate::backfill_util::StartOutcome {
+    let campaign = match crate::candle_store::collection_gate::us_campaign(&state.data_root, None) {
+        Ok(campaign) => campaign,
+        Err(_) => {
+            let status = crate::candle_store::collection_gate::gate_refusal(&state.data_root)
+                .unwrap_or("collectors_paused");
+            return crate::backfill_util::StartOutcome::GateRefused(status);
+        }
+    };
     let automatic = DEEPEN_PENDING.swap(false, Ordering::SeqCst);
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "us_deepen");
@@ -7675,7 +7693,11 @@ pub fn spawn_deepen(
             "us candle deepen: 백필 또는 직전 딥닝이 아직 도는 중 — 이번 트리거는 건너뛴다"
         );
     }
-    started
+    if started {
+        crate::backfill_util::StartOutcome::Started
+    } else {
+        crate::backfill_util::StartOutcome::AlreadyRunning
+    }
 }
 
 // The first scheduled trigger owns pending state before spawning, just like
