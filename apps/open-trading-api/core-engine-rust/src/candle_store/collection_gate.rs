@@ -42,9 +42,9 @@ struct AutoMaintenanceState {
 
 impl Active {
     fn auto_pending(&self) -> bool {
-        self.auto_maintenance
-            .as_ref()
-            .is_some_and(|state| !state.applying)
+        // BT #165 B1: both waiting and applying remain closed to automatic
+        // collectors until Maintenance::drop atomically clears the request.
+        self.auto_maintenance.is_some()
     }
 }
 #[derive(Debug, thiserror::Error)]
@@ -460,7 +460,11 @@ pub(crate) fn maintenance(root: &str) -> Result<Maintenance> {
     let active = all.entry(root.clone()).or_default();
     anyhow::ensure!(!active.shutting_down, ShuttingDown);
     // Manual/operator U10 has priority over an automatic drain request.
-    if active.auto_pending() {
+    if active
+        .auto_maintenance
+        .as_ref()
+        .is_some_and(|state| !state.applying)
+    {
         active.auto_maintenance = None;
         active.changed.notify_waiters();
     }
@@ -572,7 +576,9 @@ pub(crate) fn auto_maintenance_snapshot(root: &str) -> Option<AutoMaintenanceSna
 
 /// Non-durable "maintenance requested by automatic basis reimport" latch.
 pub(crate) fn maintenance_requested(root: &str) -> bool {
-    ACTIVE.lock().unwrap().get(&root_key(root)).is_some_and(Active::auto_pending)
+    ACTIVE.lock().unwrap().get(&root_key(root)).is_some_and(|active| {
+        active.auto_maintenance.is_some()
+    })
 }
 
 /// Operator pause and automatic maintenance request both stop automatic
@@ -762,6 +768,13 @@ mod u10_tests {
         let applied = request.try_acquire().unwrap().expect("drained -> maintenance");
         assert!(auto_maintenance_snapshot(root).unwrap().applying);
         assert!(writer(root).is_err(), "new writer refused while applying");
+        assert!(collector(root).is_err(), "new collector refused while applying");
+        assert!(us_campaign(root, None).is_err(), "new US campaign refused while applying");
+        assert!(try_enter(root, "D", 1, 1).is_none(), "new slot refused while applying");
+        assert!(maintenance_requested(root));
+        assert!(automatic_collection_paused(root));
+        assert!(maintenance(root).is_err(), "manual maintenance cannot preempt applying");
+        assert!(auto_maintenance_snapshot(root).is_some(), "applying snapshot preserved");
         applied.sync_scope(|| assert!(writer(root).is_ok(), "maintenance scope may write"));
         let status = control(root, "status").unwrap();
         assert_eq!(status["auto_basis_reimport_maintenance"]["phase"], "applying");

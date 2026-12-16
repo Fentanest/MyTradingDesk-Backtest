@@ -531,6 +531,16 @@ fn kr_window_blackout(now: DateTime<Utc>) -> bool {
     secs >= latest_open && secs < KR_SETTLEMENT_BLACKOUT_END_SECS
 }
 
+/// Already-open drain waits abort only near the actual settlement boundary
+/// (19:45~21:00 KST = 19:50 minus the apply allowance), not at the earlier
+/// 19:15 window-opening cutoff.
+fn kr_settlement_imminent(now: DateTime<Utc>) -> bool {
+    let cutoff = (i64::from(KR_SETTLEMENT_BLACKOUT_START_SECS) - AUTO_APPLY_EXPECTED_SECS)
+        .max(0) as u32;
+    let secs = kst_seconds_of_day(now);
+    secs >= cutoff && secs < KR_SETTLEMENT_BLACKOUT_END_SECS
+}
+
 fn last_maintenance_window_at(queue: &QueueFile) -> Option<DateTime<Utc>> {
     queue
         .last_maintenance_window_at
@@ -611,6 +621,40 @@ fn prepared_due_keys(root: &str, queue: &QueueFile, now: DateTime<Utc>) -> Vec<S
                 .is_some_and(|item| item_prepared(root, item))
         })
         .collect()
+}
+
+fn prepared_committed_calls(root: &str, queue: &QueueFile, market: &str) -> u32 {
+    queue
+        .items
+        .values()
+        .filter(|item| item.market == market && item_prepared(root, item))
+        .map(|item| manifest_calls(root, item, estimated_calls(root, item)))
+        .fold(0u32, |total, calls| total.saturating_add(calls))
+}
+
+/// True when the window is currently openable and another unprepared due item
+/// still fits the provider budget; collection must finish before opening.
+fn more_collection_before_window(root: &str, now: DateTime<Utc>) -> Result<bool> {
+    let _guard = QUEUE_LOCK.lock().unwrap();
+    let queue = load_queue(root)?;
+    if !window_open_allowed(now, &queue) {
+        return Ok(false);
+    }
+    for key in due_keys(&queue, now) {
+        let Some(item) = queue.items.get(&key) else {
+            continue;
+        };
+        if item_prepared(root, item) {
+            continue;
+        }
+        let estimate = estimated_calls(root, item);
+        let used = provider_used(&queue, &item.market)
+            .saturating_add(prepared_committed_calls(root, &queue, &item.market));
+        if used.saturating_add(estimate) <= DAILY_CALL_CAP {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Additive status for ingestion observability and collector control. Null when
@@ -1075,9 +1119,17 @@ async fn open_and_apply_window(
         }
         Err(error) => return Err(error),
     };
-    let deadline = Instant::now() + wait_duration;
+    let wait_started = Instant::now();
+    tracing::info!(
+        phase = "start",
+        targets = keys.len(),
+        since = %effective.to_rfc3339(),
+        "auto basis reimport maintenance drain wait started"
+    );
+    let deadline = wait_started + wait_duration;
     let mut maintenance = None;
     let mut abort_reason = None;
+    let mut timed_out = false;
     while maintenance.is_none() {
         let changed = crate::candle_store::collection_gate::changed(root);
         let notified = changed.notified();
@@ -1100,12 +1152,13 @@ async fn open_and_apply_window(
             abort_reason = Some("regular_collection_busy");
             break;
         }
-        if kr_window_blackout(current) {
+        if kr_settlement_imminent(current) {
             abort_reason = Some("regular_collection_busy");
             break;
         }
         if Instant::now() >= deadline {
             abort_reason = Some("regular_collection_busy");
+            timed_out = true;
             break;
         }
         match request.try_acquire() {
@@ -1125,15 +1178,45 @@ async fn open_and_apply_window(
     let Some(maintenance) = maintenance else {
         drop(request);
         let reason = abort_reason.unwrap_or("regular_collection_busy");
-        defer_keys(root, &keys, reason, base_now)?;
+        let elapsed_ms = wait_started.elapsed().as_millis() as u64;
+        if timed_out {
+            tracing::warn!(
+                phase = "timeout",
+                targets = keys.len(),
+                elapsed_ms,
+                "auto basis reimport maintenance drain wait timed out"
+            );
+        } else {
+            tracing::warn!(
+                phase = "released",
+                targets = keys.len(),
+                elapsed_ms,
+                reason,
+                "auto basis reimport maintenance drain wait released without window"
+            );
+        }
+        let release_now = effective_now(base_now, started);
+        defer_keys(root, &keys, reason, release_now)?;
         resume_ingestion_worker_after_release(state);
         return Ok(0);
     };
     drop(request);
+    tracing::info!(
+        phase = "complete",
+        targets = keys.len(),
+        elapsed_ms = wait_started.elapsed().as_millis() as u64,
+        "auto basis reimport maintenance drain complete"
+    );
     let result = maintenance
         .scope(apply_window_items(state, base_now, started))
         .await;
     drop(maintenance);
+    tracing::info!(
+        phase = "released",
+        targets = keys.len(),
+        elapsed_ms = wait_started.elapsed().as_millis() as u64,
+        "auto basis reimport maintenance window released"
+    );
     resume_ingestion_worker_after_release(state);
     result
 }
@@ -1144,6 +1227,11 @@ async fn apply_window_items(
     started: Instant,
 ) -> Result<usize> {
     let root = state.data_root.as_str();
+    if crate::candle_store::collection_gate::paused(root)
+        || crate::candle_store::collection_gate::is_shutting_down(root)
+    {
+        return Ok(0);
+    }
     let effective = effective_now(base_now, started);
     let candidates = {
         let _guard = QUEUE_LOCK.lock().unwrap();
@@ -1152,7 +1240,7 @@ async fn apply_window_items(
         if selected.is_empty() {
             return Ok(0);
         }
-        queue.last_maintenance_window_at = Some(base_now.to_rfc3339());
+        queue.last_maintenance_window_at = Some(effective.to_rfc3339());
         save_queue(root, &queue)?;
         selected
     };
@@ -1181,7 +1269,9 @@ async fn apply_window_items(
             item.attempts = item.attempts.saturating_add(1);
             item.state = QueueState::Running;
             item.updated_at = base_now.to_rfc3339();
-            item.run_id = Some(run_id_for(&item, item.attempts));
+            if item.run_id.is_none() {
+                item.run_id = Some(run_id_for(&item, item.attempts));
+            }
             item.reserved_calls = estimate;
             queue.items.insert(key.clone(), item.clone());
             save_queue(root, &queue)?;
@@ -1293,40 +1383,40 @@ pub(crate) async fn process_once_at_with_drain_wait(
         },
         Window,
     }
-    let action = {
-        let _guard = QUEUE_LOCK.lock().unwrap();
-        let mut queue = load_queue(root)?;
-        clear_disabled_deferrals(&mut queue);
-        reconcile_active(root, &mut queue)?;
-        if queue.budget_day != day {
-            queue.budget_day = day;
-            queue.ls_calls_used = 0;
-            queue.kis_calls_used = 0;
-        }
-        let due = due_keys(&queue, now);
-        if gate::maintenance_or_retirement_active(root) {
-            for key in &due {
-                let Some(item) = queue.items.get(key) else {
-                    continue;
-                };
-                let estimate = estimated_calls(root, item);
-                if provider_used(&queue, &item.market).saturating_add(estimate)
-                    > DAILY_CALL_CAP
-                {
-                    continue;
-                }
-                if let Some(item) = queue.items.get_mut(key) {
-                    defer_pending(item, "regular_collection_busy", now);
-                }
+    'tick: loop {
+        let loop_now = effective_now(now, started);
+        let action = {
+            let _guard = QUEUE_LOCK.lock().unwrap();
+            let mut queue = load_queue(root)?;
+            clear_disabled_deferrals(&mut queue);
+            reconcile_active(root, &mut queue)?;
+            if queue.budget_day != day {
+                queue.budget_day = day.clone();
+                queue.ls_calls_used = 0;
+                queue.kis_calls_used = 0;
             }
-            save_queue(root, &queue)?;
-            return Ok(0);
-        }
-        let prepared = prepared_due_keys(root, &queue, now);
-        let allowed = window_open_allowed(now, &queue);
-        let mut chosen: Option<(String, QueueItem, u32)> = None;
-        let should_collect = prepared.is_empty() || !allowed;
-        if should_collect {
+            let due = due_keys(&queue, loop_now);
+            if gate::maintenance_or_retirement_active(root) {
+                for key in &due {
+                    let Some(item) = queue.items.get(key) else {
+                        continue;
+                    };
+                    let estimate = estimated_calls(root, item);
+                    if provider_used(&queue, &item.market).saturating_add(estimate)
+                        > DAILY_CALL_CAP
+                    {
+                        continue;
+                    }
+                    if let Some(item) = queue.items.get_mut(key) {
+                        defer_pending(item, "regular_collection_busy", loop_now);
+                    }
+                }
+                save_queue(root, &queue)?;
+                return Ok(0);
+            }
+            let prepared = prepared_due_keys(root, &queue, loop_now);
+            let allowed = window_open_allowed(loop_now, &queue);
+            let mut chosen: Option<(String, QueueItem, u32)> = None;
             for key in &due {
                 let Some(item) = queue.items.get(key) else {
                     continue;
@@ -1336,119 +1426,126 @@ pub(crate) async fn process_once_at_with_drain_wait(
                 }
                 let estimate = estimated_calls(root, item);
                 let market = item.market.clone();
-                let used = provider_used(&queue, &market);
+                let baseline = provider_used(&queue, &market);
+                let committed = prepared_committed_calls(root, &queue, &market);
+                let used = baseline.saturating_add(committed);
                 if used.saturating_add(estimate) > DAILY_CALL_CAP {
                     continue;
                 }
-                set_provider_used(&mut queue, &market, used + estimate);
+                set_provider_used(&mut queue, &market, baseline.saturating_add(estimate));
                 if let Some(item) = queue.items.get_mut(key) {
                     item.reserved_calls = estimate;
                     item.attempts = item.attempts.saturating_add(1);
                     item.state = QueueState::Running;
-                    item.updated_at = now.to_rfc3339();
+                    item.updated_at = loop_now.to_rfc3339();
                     item.run_id = Some(run_id_for(item, item.attempts));
                     item.next_attempt_at = None;
                     chosen = Some((key.clone(), item.clone(), estimate));
                 }
                 break;
             }
-        }
-        let action = if let Some((key, item, estimate)) = chosen {
+            let action = if let Some((key, item, estimate)) = chosen {
+                TickAction::Collect {
+                    key,
+                    item,
+                    estimate,
+                }
+            } else if !prepared.is_empty() && allowed {
+                TickAction::Window
+            } else if !prepared.is_empty() && !allowed {
+                for key in &prepared {
+                    if let Some(item) = queue.items.get_mut(key) {
+                        defer_pending(item, "regular_collection_busy", loop_now);
+                    }
+                }
+                TickAction::Idle
+            } else {
+                TickAction::Idle
+            };
+            save_queue(root, &queue)?;
+            action
+        };
+        match action {
+            TickAction::Idle => return Ok(0),
+            TickAction::Window => {
+                return open_and_apply_window(state, now, started, wait_duration).await;
+            }
             TickAction::Collect {
                 key,
                 item,
                 estimate,
-            }
-        } else if !prepared.is_empty() && allowed {
-            TickAction::Window
-        } else if !prepared.is_empty() && !allowed {
-            for key in &prepared {
-                if let Some(item) = queue.items.get_mut(key) {
-                    defer_pending(item, "regular_collection_busy", now);
-                }
-            }
-            TickAction::Idle
-        } else {
-            TickAction::Idle
-        };
-        save_queue(root, &queue)?;
-        action
-    };
-    match action {
-        TickAction::Idle => Ok(0),
-        TickAction::Window => {
-            open_and_apply_window(state, now, started, wait_duration).await
-        }
-        TickAction::Collect {
-            key,
-            item,
-            estimate,
-        } => {
-            let outcome = prepare_item(state, &item).await;
-            match outcome {
-                PrepareOutcome::Ready => {
-                    {
+            } => {
+                let outcome = prepare_item(state, &item).await;
+                match outcome {
+                    PrepareOutcome::Ready => {
+                        {
+                            let _guard = QUEUE_LOCK.lock().unwrap();
+                            let mut queue = load_queue(root)?;
+                            rollback_reservation(
+                                &mut queue,
+                                &key,
+                                &item.market,
+                                estimate,
+                                loop_now,
+                            );
+                            save_queue(root, &queue)?;
+                        }
+                        let effective = effective_now(now, started);
+                        if gate::paused(root) {
+                            paused_tick(root, effective)?;
+                            return Ok(0);
+                        }
+                        if gate::is_shutting_down(root) {
+                            return Ok(0);
+                        }
+                        if gate::maintenance_or_retirement_active(root) {
+                            let keys = {
+                                let _guard = QUEUE_LOCK.lock().unwrap();
+                                load_queue(root)
+                                    .map(|queue| prepared_due_keys(root, &queue, effective))
+                                    .unwrap_or_default()
+                            };
+                            defer_keys(root, &keys, "regular_collection_busy", now)?;
+                            return Ok(0);
+                        }
+                        // Collect every budget-runnable unprepared due item in
+                        // this tick before opening the single apply window.
+                        if more_collection_before_window(root, effective)? {
+                            continue 'tick;
+                        }
+                        return open_and_apply_window(state, now, started, wait_duration).await;
+                    }
+                    PrepareOutcome::Deferred(reason) => {
                         let _guard = QUEUE_LOCK.lock().unwrap();
                         let mut queue = load_queue(root)?;
-                        rollback_reservation(
+                        rollback_reservation(&mut queue, &key, &item.market, estimate, loop_now);
+                        if let Some(current) = queue.items.get_mut(&key) {
+                            if reason == "collection_off" {
+                                current.defer_reason = Some("collection_off".into());
+                                current.defer_since = None;
+                            } else {
+                                defer_pending(current, reason, loop_now);
+                            }
+                        }
+                        save_queue(root, &queue)?;
+                        return Ok(0);
+                    }
+                    PrepareOutcome::Failed(error) => {
+                        let actual = manifest_calls(root, &item, estimate);
+                        let _guard = QUEUE_LOCK.lock().unwrap();
+                        let mut queue = load_queue(root)?;
+                        record_item_failure(
                             &mut queue,
                             &key,
                             &item.market,
                             estimate,
-                            now,
+                            actual,
+                            &error,
+                            loop_now,
                         );
                         save_queue(root, &queue)?;
+                        return Ok(1);
                     }
-                    let effective = effective_now(now, started);
-                    if gate::paused(root) {
-                        paused_tick(root, effective)?;
-                        return Ok(0);
-                    }
-                    if gate::is_shutting_down(root) {
-                        return Ok(0);
-                    }
-                    if gate::maintenance_or_retirement_active(root) {
-                        let keys = {
-                            let _guard = QUEUE_LOCK.lock().unwrap();
-                            load_queue(root)
-                                .map(|queue| prepared_due_keys(root, &queue, effective))
-                                .unwrap_or_default()
-                        };
-                        defer_keys(root, &keys, "regular_collection_busy", now)?;
-                        return Ok(0);
-                    }
-                    open_and_apply_window(state, now, started, wait_duration).await
-                }
-                PrepareOutcome::Deferred(reason) => {
-                    let _guard = QUEUE_LOCK.lock().unwrap();
-                    let mut queue = load_queue(root)?;
-                    rollback_reservation(&mut queue, &key, &item.market, estimate, now);
-                    if let Some(current) = queue.items.get_mut(&key) {
-                        if reason == "collection_off" {
-                            current.defer_reason = Some("collection_off".into());
-                            current.defer_since = None;
-                        } else {
-                            defer_pending(current, reason, now);
-                        }
-                    }
-                    save_queue(root, &queue)?;
-                    Ok(0)
-                }
-                PrepareOutcome::Failed(error) => {
-                    let actual = manifest_calls(root, &item, estimate);
-                    let _guard = QUEUE_LOCK.lock().unwrap();
-                    let mut queue = load_queue(root)?;
-                    record_item_failure(
-                        &mut queue,
-                        &key,
-                        &item.market,
-                        estimate,
-                        actual,
-                        &error,
-                        now,
-                    );
-                    save_queue(root, &queue)?;
-                    Ok(1)
                 }
             }
         }
@@ -2215,6 +2312,20 @@ mod tests {
             }
         }
         assert!(max_gap <= chrono::Duration::hours(8), "observed max gap {max_gap}");
+    }
+
+    #[test]
+    fn bt165_wait_abort_boundary_is_settlement_imminent_1945_not_open_cutoff_1915() {
+        // New windows may not open in [19:15,21:00), but a wait opened earlier
+        // aborts only at the 19:45 settlement-imminent boundary (19:50 - 300s).
+        assert!(!kr_window_blackout(kst(19, 14, 59)));
+        assert!(kr_window_blackout(kst(19, 15, 0)));
+        assert!(!kr_settlement_imminent(kst(19, 14, 59)));
+        assert!(!kr_settlement_imminent(kst(19, 15, 0)));
+        assert!(!kr_settlement_imminent(kst(19, 44, 59)));
+        assert!(kr_settlement_imminent(kst(19, 45, 0)));
+        assert!(kr_settlement_imminent(kst(20, 59, 59)));
+        assert!(!kr_settlement_imminent(kst(21, 0, 0)));
     }
 
     #[tokio::test]

@@ -170,7 +170,7 @@ async fn bt165_resumers_resume_after_auto_maintenance_request_release() {
     write_master(&root, &["000001"]);
     let state = fixture_engine(&root, None);
     let crashed = crashed_today(&root).await;
-    let request = collection_gate::request_auto_maintenance(
+    let mut request = collection_gate::request_auto_maintenance(
         &root,
         "2026-12-16T03:00:00Z".into(),
         "auto_basis_reimport",
@@ -182,7 +182,18 @@ async fn bt165_resumers_resume_after_auto_maintenance_request_release() {
     spawn_paused_backfill_resumer_with_clock(state.clone(), || kst(21, 0));
     tokio::time::sleep(StdDuration::from_millis(30)).await;
     assert!(!update_is_running());
-    drop(request);
+    // applying까지 automatic_collection_paused가 유지되어 내부 Writer::drop의
+    // changed 알림에도 resumer가 플래그를 소진하지 않아야 한다.
+    let maintenance = request
+        .try_acquire()
+        .unwrap()
+        .expect("drained auto request transitions to maintenance");
+    maintenance.sync_scope(|| {
+        let _writer = collection_gate::writer(&root).unwrap();
+    });
+    tokio::time::sleep(StdDuration::from_millis(30)).await;
+    assert!(!update_is_running(), "applying: resumer must remain paused");
+    drop(maintenance);
     tokio::time::timeout(StdDuration::from_secs(5), async {
         loop {
             let p = parallel_update::load(&root).unwrap();
@@ -193,7 +204,7 @@ async fn bt165_resumers_resume_after_auto_maintenance_request_release() {
         }
     })
     .await
-    .expect("pending release wakes the daily-update resumer immediately");
+    .expect("maintenance release wakes the daily-update resumer immediately");
     assert_eq!(parallel_update::load(&root).unwrap().campaign_id, crashed.campaign_id);
     collection_gate::begin_shutdown(&root);
     std::fs::remove_dir_all(root).unwrap();
@@ -215,7 +226,7 @@ async fn bt165_backfill_resumer_waits_during_auto_maintenance_request_and_resume
         started_at: "2026-09-04T00:00:00Z".into(),
         ..Default::default()
     });
-    let request = collection_gate::request_auto_maintenance(
+    let mut request = collection_gate::request_auto_maintenance(
         &root,
         "2026-12-16T03:00:00Z".into(),
         "auto_basis_reimport",
@@ -223,15 +234,29 @@ async fn bt165_backfill_resumer_waits_during_auto_maintenance_request_and_resume
     )
     .unwrap();
     assert!(!resume_paused_backfill_if_due(&state), "pending: the watcher waits");
-    drop(request);
-    assert!(resume_paused_backfill_if_due(&state), "release continues the running backfill");
-    for _ in 0..3000 {
-        if !is_running() {
-            break;
+    spawn_paused_backfill_resumer_with_clock(state.clone(), || kst(21, 0));
+    tokio::time::sleep(StdDuration::from_millis(30)).await;
+    assert!(!is_running(), "pending: no backfill worker starts");
+    let maintenance = request
+        .try_acquire()
+        .unwrap()
+        .expect("drained auto request transitions to maintenance");
+    maintenance.sync_scope(|| {
+        let _writer = collection_gate::writer(&root).unwrap();
+    });
+    tokio::time::sleep(StdDuration::from_millis(30)).await;
+    assert!(!is_running(), "applying: backfill resumer must remain paused");
+    drop(maintenance);
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        loop {
+            if !is_running() && !current_progress(&root).running {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
         }
-        tokio::time::sleep(StdDuration::from_millis(10)).await;
-    }
-    assert!(!is_running());
+    })
+    .await
+    .expect("maintenance release wakes the backfill resumer");
     assert!(!current_progress(&root).running);
     collection_gate::begin_shutdown(&root);
     std::fs::remove_dir_all(root).unwrap();

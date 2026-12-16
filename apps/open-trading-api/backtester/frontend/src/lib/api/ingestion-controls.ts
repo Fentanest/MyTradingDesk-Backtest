@@ -23,7 +23,11 @@ export function autoBasisReimportMaintenanceText(
   decoded: DecodedAutoBasisReimportMaintenance | null | undefined,
   nowMs: number,
 ): { headline: string; detail: string | null } | null {
-  if (!decoded || decoded.status !== "ok" || decoded.value === null) return null;
+  if (!decoded) return null;
+  if (decoded.status !== "ok") {
+    return { headline: "자동 다시 받기 적용 상태를 표시할 수 없습니다. 수집 현황을 새로고침해 주세요.", detail: null };
+  }
+  if (decoded.value === null) return null;
   const value = decoded.value;
   const since = Date.parse(value.since);
   const minutes = Number.isFinite(since) ? Math.max(0, Math.floor((nowMs - since) / 60_000)) : 0;
@@ -32,6 +36,12 @@ export function autoBasisReimportMaintenanceText(
     return {
       headline: `자동 다시 받기 적용 창 대기 중 — ${minutes}분째(${sinceText}), 대상 ${value.targets}건`,
       detail: value.next_window_at ? `다음 창 가능 시각: ${formatKstTimestamp(value.next_window_at)}` : null,
+    };
+  }
+  if (value.phase === "applying") {
+    return {
+      headline: `자동 다시 받기 적용 중 — ${minutes}분째(${sinceText}), 대상 ${value.targets}건`,
+      detail: null,
     };
   }
   return {
@@ -68,6 +78,8 @@ export function collectorStatusSummary(
 /** 마지막 수집 기록이 수집 일시 정지로 끝났는지(운영자 토큰 없이 읽는 요약 기준). */
 export function summaryShowsPaused(status: ObservationView | null): boolean {
   if (!status) return false;
+  const auto = status.autoBasisReimportMaintenance;
+  if (auto?.status === "ok" && auto.value !== null) return false;
   return (["kr_incremental", "us_incremental", "us_period_incremental"] as const).some(owner => {
     const block = status[owner];
     return block?.status === "ok" && block.value.availability === "available" && block.value.stopped_reason === "collectors_paused";

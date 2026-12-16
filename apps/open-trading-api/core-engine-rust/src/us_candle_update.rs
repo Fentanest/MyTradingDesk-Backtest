@@ -4781,9 +4781,14 @@ mod tests {
             bt154_row("20260903", 99.0),
             bt154_row("20260904", 99.0),
         ];
-        let processed = crate::candle_store::basis_reimport::process_once_at(&engine, Utc::now())
-            .await
-            .unwrap();
+        let processed = crate::candle_store::basis_reimport::process_once_at(
+            &engine,
+            DateTime::parse_from_rfc3339("2026-12-16T03:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        )
+        .await
+        .unwrap();
         assert_eq!(processed, 1);
         let after = crate::candle_csv::read(&path).unwrap();
         assert_eq!(
@@ -5519,6 +5524,124 @@ mod tests {
                 .with_timezone(&Utc),
             allowed
         );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bt165_flat_multi_item_queue_collects_all_before_one_window() {
+        if !bt154_spawn_us_child("bt165_flat_multi_item_queue_collects_all_before_one_window") {
+            return;
+        }
+        use crate::candle_store::collection_gate as gate;
+        let root_dir = root("bt165-us-d-flat-batch");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00", "C01"]);
+        crate::provider_bad_rows::tests::initialize(&root);
+        let catalog = Path::new(&root).join("shared/catalog/us/symbols.json");
+        std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        std::fs::write(
+            &catalog,
+            r#"[{"symbol":"C00","exchcd":"82","exchange":"NAS","source":["master"],"active":true},{"symbol":"C01","exchcd":"82","exchange":"NAS","source":["master"],"active":true}]"#,
+        )
+        .unwrap();
+        let rows = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            bt154_row("20260903", 100.0),
+            bt154_row("20260904", 100.0),
+        ]));
+        let (url, seen, server) = bt154_mock_ls(rows.clone()).await;
+        let engine = bt154_engine(&root, &url);
+        let l0 = leg(0);
+        let l1 = leg(1);
+        let mut st = state();
+        assert_eq!(bt154_run_production(&root, &engine, &mut st, &l0).await, Disposition::Settled(true));
+        assert_eq!(bt154_run_production(&root, &engine, &mut st, &l1).await, Disposition::Settled(true));
+        *rows.lock().unwrap() = vec![
+            bt154_row("20260903", 99.0),
+            bt154_row("20260904", 99.0),
+        ];
+        assert_eq!(bt154_run_production(&root, &engine, &mut st, &l0).await, Disposition::Settled(false));
+        assert_eq!(bt154_run_production(&root, &engine, &mut st, &l1).await, Disposition::Settled(false));
+        let seeded_calls = seen.lock().unwrap().len();
+        gate::reset_auto_maintenance_request_count(&root);
+        let now = DateTime::parse_from_rfc3339("2026-12-16T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(&engine, now)
+                .await
+                .unwrap(),
+            2,
+            "both flat-queued items are collected then applied together"
+        );
+        assert_eq!(gate::auto_maintenance_request_count(&root), 1, "one drain window");
+        assert_eq!(seen.lock().unwrap().len(), seeded_calls + 2, "two collections, no extra apply calls");
+        for symbol in ["C00", "C01"] {
+            let path = Path::new(&root).join(format!("candle-store/us/D/{symbol}.csv"));
+            assert_eq!(
+                crate::candle_csv::read(&path)
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.candle.close)
+                    .collect::<Vec<_>>(),
+                vec![99.0, 99.0]
+            );
+        }
+        assert!(crate::basis_change::load_active_changes(&root).is_empty());
+        let q = bt154_queue_json(&root);
+        assert!(q["items"].as_object().unwrap().is_empty());
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bt165_empty_episode_id_preserves_prepared_run_id_on_apply() {
+        if !bt154_spawn_us_child("bt165_empty_episode_id_preserves_prepared_run_id_on_apply") {
+            return;
+        }
+        let root_dir = root("bt165-us-d-empty-episode");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let (engine, rows, _seen, server) = bt154_seed_us_daily_mismatch(&root, "empty-episode").await;
+        *rows.lock().unwrap() = vec![
+            bt154_row("20260903", 99.0),
+            bt154_row("20260904", 99.0),
+        ];
+        let blackout = DateTime::parse_from_rfc3339("2026-12-16T10:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(&engine, blackout)
+                .await
+                .unwrap(),
+            0,
+            "blackout collects and prepares without opening a window"
+        );
+        let queue_path = Path::new(&root).join("candle-ingestion/basis-reimport/queue.json");
+        let mut q = bt154_queue_json(&root);
+        assert!(q["items"]["us:us:C00:D"]["run_id"].as_str().is_some());
+        q["items"]["us:us:C00:D"]["episode_id"] = serde_json::json!("");
+        std::fs::write(&queue_path, serde_json::to_string_pretty(&q).unwrap()).unwrap();
+        let allowed = DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(&engine, allowed)
+                .await
+                .unwrap(),
+            1
+        );
+        let path = Path::new(&root).join("candle-store/us/D/C00.csv");
+        assert_eq!(
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|r| r.candle.close)
+                .collect::<Vec<_>>(),
+            vec![99.0, 99.0]
+        );
+        assert!(crate::basis_change::load_active_changes(&root).is_empty());
         server.abort();
         let _ = server.await;
     }
