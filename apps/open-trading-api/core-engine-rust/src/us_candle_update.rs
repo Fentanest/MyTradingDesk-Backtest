@@ -524,7 +524,7 @@ pub(super) enum Disposition {
     Breaker,
 }
 
-fn isolate_generation_busy(
+pub(super) fn isolate_generation_busy(
     root: &str,
     st: &mut UsUpdateState,
     leg: &UpdateLeg,

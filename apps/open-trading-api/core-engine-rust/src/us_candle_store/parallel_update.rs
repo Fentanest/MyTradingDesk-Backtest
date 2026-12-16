@@ -485,7 +485,7 @@ pub(super) async fn run<E: Executor>(
     }
     // Like MK-2, a committed intent is reconciled before health admission.
     // No transport is required to settle it, including when every key is down.
-    let mut deferred_busy: HashSet<String> = HashSet::new();
+    let mut precheck_busy: HashMap<String, String> = HashMap::new();
     for leg in legs {
         let leg = incremental::normalized_legacy_leg(st, leg);
         let id = incremental::key(&leg);
@@ -519,7 +519,7 @@ pub(super) async fn run<E: Executor>(
                             coordinate = %id,
                             "US daily intent check deferred: GenerationBusy"
                         );
-                        deferred_busy.insert(id.clone());
+                        precheck_busy.insert(id.clone(), format!("{error:#}"));
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -679,12 +679,6 @@ pub(super) async fn run<E: Executor>(
                     (leg, id, true, None, false)
                 }
             };
-            if deferred_busy.contains(&id) {
-                if fresh_pick {
-                    next += 1;
-                }
-                continue;
-            }
             if shared.lock().unwrap().journal.settled.contains_key(&id) {
                 if let Some(position) = retry_pick {
                     retry_wait.remove(position);
@@ -742,6 +736,8 @@ pub(super) async fn run<E: Executor>(
             } else {
                 next
             };
+            let precheck_busy_error = precheck_busy.get(&id).cloned();
+            let worker_id = id.clone();
             let worker = Worker {
                 id,
                 counts: !is_carry,
@@ -763,17 +759,39 @@ pub(super) async fn run<E: Executor>(
             workers.push(async move {
                 let (_guard, _slot) = (guard, slot);
                 let mut local_budget = RunBudget::new(allowance);
+                let prechecked_busy = precheck_busy_error.is_some();
                 let result = collection_gate::scope(WORKER.scope(worker, async {
-                    let result = incremental::one(
-                        root,
-                        &mut local,
-                        &leg,
-                        &mut worker_executor,
-                        &mut local_budget,
-                        policy,
-                    )
-                    .await;
-                    if result.is_ok() && local_budget.used == 0 {
+                    let result = if let Some(message) = precheck_busy_error {
+                        let item = local
+                            .isolated
+                            .get(&worker_id)
+                            .cloned()
+                            .unwrap_or_else(|| incremental::fresh(&local, &leg));
+                        let error = crate::series_ledger_store::StoreError::new(
+                            crate::series_ledger_store::ErrorKind::GenerationBusy,
+                            message,
+                        )
+                        .into();
+                        incremental::isolate_generation_busy(
+                            root,
+                            &mut local,
+                            &leg,
+                            &mut local_budget,
+                            item,
+                            error,
+                        )
+                    } else {
+                        incremental::one(
+                            root,
+                            &mut local,
+                            &leg,
+                            &mut worker_executor,
+                            &mut local_budget,
+                            policy,
+                        )
+                        .await
+                    };
+                    if result.is_ok() && local_budget.used == 0 && !prechecked_busy {
                         incremental::persist(root, &mut local, &local_budget)?;
                     }
                     result

@@ -341,6 +341,114 @@ async fn bt159_daily_retry_real_provider_error_still_exhausts() {
     server.abort();
 }
 
+/// BT #159 blocker 1: a snapshot captured before the settlement boundary must
+/// not be treated as a promotion after replay, and must not remove the retry
+/// whose trading-date row was never stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bt159_pre_boundary_snapshot_replayed_after_boundary_keeps_retry() {
+    let _gate = crate::test_update_gate::us().await;
+    let root_dir = crate::test_temp::TestTempDir::new("bt159-pre-boundary");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+    let ctl = Ctl::new("20200102".into());
+    let busy = Arc::new(AtomicUsize::new(100));
+    let _hook = install_storage_busy_hook(&root, busy.clone());
+    let (url, server) = serve(ctl.clone(), 1).await;
+    let state = state_for(&root, &url);
+    save_update_state(&root, &UsUpdateState {
+        daily_retries: vec![retry_entry("AAPL", "2020-01-03")],
+        ..Default::default()
+    });
+    run_due_daily_retries(state.clone(), 0).await;
+    let mut st = checked_update_state(&root, false).unwrap();
+    assert_eq!(st.daily_retries[0].outcome, "storage_pending");
+    {
+        // Shape like the pre-boundary stage: storage target is the earlier
+        // settled date while the retry-date row was observed before filtering.
+        let pending = st.daily_retries[0].pending_storage.as_mut().expect("pending");
+        pending.target_trading_date = "2020-01-02".into();
+        pending.target_row_count = 1;
+        pending.observed_target_row = true;
+    }
+    st.daily_retries[0].retry_at = "2000-01-01T00:00:00Z".into();
+    save_update_state(&root, &st);
+    busy.store(0, Ordering::SeqCst);
+    run_due_daily_retries(state, 0).await;
+    assert_eq!(ctl.requests_of("AAPL"), 1);
+    let after = checked_update_state(&root, false).unwrap();
+    let stored = coverage(&root, "D", "AAPL");
+    assert!(
+        !after.daily_retries.is_empty()
+            || stored.as_ref().is_some_and(|(_, to)| to.as_str() >= "20200103"),
+        "retry 2020-01-03 removed as promoted but its row was never stored (coverage={stored:?})"
+    );
+    assert!(!after.daily_retries.is_empty());
+    assert!(!after.daily_retries[0].retry_at.is_empty());
+    server.abort();
+}
+
+/// BT #159 M6: a successful non-promoted replay must clear the stored response
+/// so a later retry fetches LS again instead of replaying an old snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bt159_replay_success_clears_pending_storage_and_next_retry_refetches() {
+    let _gate = crate::test_update_gate::us().await;
+    let root_dir = crate::test_temp::TestTempDir::new("bt159-pending-cleared");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+    let ctl = Ctl::new(settled_row_date());
+    let busy = Arc::new(AtomicUsize::new(100));
+    let _hook = install_storage_busy_hook(&root, busy.clone());
+    let (url, server) = serve(ctl.clone(), 1).await;
+    let state = state_for(&root, &url);
+    save_update_state(&root, &UsUpdateState {
+        // Future trading date: replay is a normal row_seen=false observation,
+        // not a promotion.
+        daily_retries: vec![retry_entry("AAPL", "2099-01-02")],
+        ..Default::default()
+    });
+    run_due_daily_retries(state.clone(), 0).await;
+    assert_eq!(ctl.requests_of("AAPL"), 1);
+    let staged = checked_update_state(&root, false).unwrap();
+    let entry = &staged.daily_retries[0];
+    assert_eq!(entry.outcome, "storage_pending");
+    let pending = entry.pending_storage.as_ref().expect("pending");
+    assert!(pending.raw_responses.is_empty(), "raw response stored by reference");
+    let raw_dir = Path::new(&root).join("candle-ingestion/provider-raw");
+    assert!(std::fs::read_dir(&raw_dir).unwrap().next().is_some());
+    let disk: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(update_state_path(&root)).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        disk["daily_retries"][0]["pending_storage"]
+            .get("raw_responses")
+            .is_none(),
+        "large raw response must not be duplicated in the checkpoint"
+    );
+
+    busy.store(0, Ordering::SeqCst);
+    let mut due = staged;
+    due.daily_retries[0].retry_at = "2000-01-01T00:00:00Z".into();
+    save_update_state(&root, &due);
+    run_due_daily_retries(state.clone(), 0).await;
+    assert_eq!(ctl.requests_of("AAPL"), 1, "replay did not call LS");
+    let replayed = checked_update_state(&root, false).unwrap();
+    assert_eq!(replayed.daily_retries.len(), 1);
+    let entry = &replayed.daily_retries[0];
+    assert_eq!(entry.attempts, 1);
+    assert_eq!(entry.outcome, "no_row");
+    assert!(entry.pending_storage.is_none(), "successful replay clears pending response");
+
+    let mut due = replayed;
+    due.daily_retries[0].retry_at = "2000-01-01T00:00:00Z".into();
+    save_update_state(&root, &due);
+    run_due_daily_retries(state, 0).await;
+    assert_eq!(ctl.requests_of("AAPL"), 2, "cleared response refetches from LS");
+    server.abort();
+}
+
 /// A storage-stage proof failure keeps the retry entry and writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bt67_r2_commit_failure_is_fail_closed_and_keeps_retry_entry() {

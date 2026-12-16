@@ -4578,10 +4578,24 @@ pub struct PendingDailyStorage {
     pub reached_floor: bool,
     #[serde(default)]
     pub storage_busy_retries: u32,
+    /// Promotion decision at capture time. Replay must not promote a snapshot
+    /// fetched before the settlement boundary.
+    #[serde(default)]
+    pub promote: bool,
+    /// Capture time; stale snapshots are re-fetched instead of overwriting.
+    #[serde(default)]
+    pub received_at: i64,
 }
 
+const DAILY_STORAGE_PENDING_MAX_AGE_SECS: i64 = 6 * 60 * 60;
+
 impl PendingDailyStorage {
-    fn from_stage(stage: &FetchedDailyStage, storage_busy_retries: u32) -> Self {
+    fn from_stage(
+        stage: &FetchedDailyStage,
+        storage_busy_retries: u32,
+        promote: bool,
+        received_at: i64,
+    ) -> Self {
         Self {
             sym: stage.sym.clone(),
             period: stage.period.clone(),
@@ -4606,7 +4620,30 @@ impl PendingDailyStorage {
             end_signal_present: stage.fetched.end_signal.is_some(),
             reached_floor: stage.fetched.reached_floor,
             storage_busy_retries,
+            promote,
+            received_at,
         }
+    }
+    fn usable_for_replay(&self, promote_now: bool, now: i64) -> bool {
+        self.promote == promote_now
+            && (self.received_at <= 0
+                || now.saturating_sub(self.received_at) <= DAILY_STORAGE_PENDING_MAX_AGE_SECS)
+    }
+    fn persisted_promotion(&self, retry_trading_date: &str) -> bool {
+        self.promote && self.target_trading_date == retry_trading_date
+    }
+    /// Raw provider bytes belong in content-addressed provider-raw storage;
+    /// only proof metadata/references remain in the checkpoint.
+    fn persist_provider_raws(&mut self, root: &str) -> Result<()> {
+        for proof in &self.proofs {
+            if !proof.raw_response.is_empty() {
+                crate::candle_ingestion::persist_provider_raw(root, proof, false)?;
+            }
+        }
+        if self.proofs.iter().all(|proof| !proof.raw_response.is_empty()) {
+            self.raw_responses.clear();
+        }
+        Ok(())
     }
 }
 
@@ -4735,7 +4772,12 @@ async fn commit_daily_period_stage(
     state: &EngineState,
     stage: FetchedDailyStage,
 ) -> Result<UpdatePeriodOutcome> {
-    let pending = PendingDailyStorage::from_stage(&stage, 0);
+    let pending = PendingDailyStorage::from_stage(
+        &stage,
+        0,
+        false,
+        Utc::now().timestamp(),
+    );
     let weekend_admission = stage.weekend_admission;
     commit_daily_storage(state, pending, weekend_admission).await
 }
@@ -4800,6 +4842,8 @@ async fn commit_daily_storage(
         end_signal_present,
         reached_floor,
         storage_busy_retries: _,
+        promote: _,
+        received_at: _,
     } = pending;
     let (sym, period, target_trading_date) = (&sym, period.as_str(), target_trading_date.as_str());
     crate::candle_provenance::scope(async {
@@ -4807,6 +4851,18 @@ async fn commit_daily_storage(
             if proof.raw_response.is_empty() {
                 if let Some(raw) = raw_responses.get(index) {
                     proof.raw_response = raw.clone();
+                } else {
+                    let relative = if proof.raw_response_ref.is_empty() {
+                        format!("candle-ingestion/provider-raw/{}.json", proof.response_hash)
+                    } else {
+                        proof.raw_response_ref.clone()
+                    };
+                    let raw = std::fs::read_to_string(
+                        Path::new(&state.data_root).join(&relative),
+                    )
+                    .with_context(|| format!("read preserved provider raw {relative}"))?;
+                    proof.raw_response = raw;
+                    proof.raw_response_ref = relative;
                 }
             }
             crate::candle_provenance::capture(proof);
@@ -6319,8 +6375,11 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         if let Err(error) = priority_result {
             tracing::warn!("us daily-family collection pending: {error:#}");
             if crate::candle_store::common_engine::is_generation_busy_error(&error) {
-                busy_auto_resume =
-                    record_daily_family_busy(&mut st, &error, Utc::now().timestamp());
+                busy_auto_resume = record_daily_family_busy(
+                    &mut st,
+                    &format!("{error:#}"),
+                    Utc::now().timestamp(),
+                );
             } else {
                 st.stopped_because = format!("daily_family_pending:{error}");
             }
@@ -6339,9 +6398,9 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             }
             return;
         }
-        if clear_daily_family_busy(&mut st) {
-            save_update_state(&state.data_root, &st);
-        }
+    }
+    if !current_generation_busy_leg(&st, &legs) && clear_daily_family_busy(&mut st) {
+        save_update_state(&state.data_root, &st);
     }
     if has_minute_work && env_bool("US_CANDLE_UPDATE_ENABLED", false) {
         // Yield the minute lane at the next existing D trigger. A high-volume
@@ -6372,6 +6431,24 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         && st.daily_retries.iter().any(|retry| retry_due_at(&retry.retry_at, Utc::now().timestamp()))
     {
         DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+    }
+    if current_generation_busy_leg(&st, &legs) {
+        let resumed = record_daily_family_busy(&mut st, "GenerationBusy", Utc::now().timestamp());
+        save_update_state(&state.data_root, &st);
+        if resumed && !shutdown_gate::is_shutting_down(&state.data_root) {
+            DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+        } else {
+            DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+        }
+    } else {
+        let normal_end = st.stopped_because.is_empty()
+            || matches!(
+                st.stopped_because.as_str(),
+                "finished" | "partial_failures" | "target_already_complete"
+            );
+        if normal_end && clear_daily_family_busy(&mut st) {
+            save_update_state(&state.data_root, &st);
+        }
     }
 }
 
@@ -6421,7 +6498,7 @@ fn daily_family_busy_backoff(attempt: u32) -> u64 {
 }
 
 /// Returns true when a retry is scheduled; false means the 24h visible failure.
-fn record_daily_family_busy(st: &mut UsUpdateState, error: &anyhow::Error, now: i64) -> bool {
+fn record_daily_family_busy(st: &mut UsUpdateState, error: &str, now: i64) -> bool {
     let since = if st.daily_family_busy_since.is_empty() {
         st.daily_family_busy_since = retry_rfc3339(now);
         now
@@ -6440,6 +6517,16 @@ fn record_daily_family_busy(st: &mut UsUpdateState, error: &anyhow::Error, now: 
     st.daily_family_busy_next_retry_at = Some(retry_rfc3339(now + delay as i64));
     st.stopped_because = format!("daily_family_pending:{error}");
     true
+}
+
+fn current_generation_busy_leg(st: &UsUpdateState, legs: &[UpdateLeg]) -> bool {
+    legs.iter().any(|leg| {
+        let leg = incremental::normalized_legacy_leg(st, leg);
+        st.isolated.get(&incremental::key(&leg)).is_some_and(|item| {
+            item.state.last_error_class == "generation_busy"
+                && !item.state.coverage_state.is_complete()
+        })
+    })
 }
 
 fn clear_daily_family_busy(st: &mut UsUpdateState) -> bool {
@@ -6655,7 +6742,7 @@ struct DailyRetryDone {
     retry: UsDailyRetry,
     sym: UsSymbol,
     attempt_now: i64,
-    promote: bool,
+    promoted: bool,
     result: Result<UpdatePeriodOutcome>,
     pending_storage: Option<PendingDailyStorage>,
 }
@@ -6880,7 +6967,11 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                     settled_target
                 };
                 let mut local_budget = RunBudget::new(allowance);
-                let result = if let Some(pending) = retry.pending_storage.clone() {
+                let replay_pending = retry
+                    .pending_storage
+                    .clone()
+                    .filter(|pending| pending.usable_for_replay(promote, attempt_now));
+                let result = if let Some(pending) = replay_pending {
                     // BT #159: the response already arrived. Replay only its
                     // storage stage; the provider is not called again.
                     Ok(DailyRetryFetchedResult::Pending(pending))
@@ -6948,7 +7039,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 else => break,
             }
         };
-        let DailyRetryDone { retry, sym, attempt_now, promote, result, pending_storage } = match event {
+        let DailyRetryDone { retry, sym, attempt_now, promoted, result, pending_storage } = match event {
             DailyRetryEvent::Fetched(fetched) => {
                 available += fetched.unused;
                 let DailyRetryFetched { retry, sym, attempt_now, promote, coordinate, result, .. } = *fetched;
@@ -6959,7 +7050,12 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                             let _coordinate = coordinate;
                             let (pending, weekend_admission) = match input {
                                 DailyRetryFetchedResult::Stage(stage) => {
-                                    let pending = PendingDailyStorage::from_stage(&stage, 0);
+                                    let pending = PendingDailyStorage::from_stage(
+                                        &stage,
+                                        0,
+                                        promote,
+                                        attempt_now,
+                                    );
                                     (pending, stage.weekend_admission)
                                 }
                                 DailyRetryFetchedResult::Pending(pending) => (pending, None),
@@ -6970,6 +7066,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                                 weekend_admission,
                             )
                             .await;
+                            let promoted = pending.persisted_promotion(&retry.trading_date);
                             let pending_storage = result
                                 .as_ref()
                                 .err()
@@ -6979,7 +7076,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                                 retry,
                                 sym,
                                 attempt_now,
-                                promote,
+                                promoted,
                                 result,
                                 pending_storage,
                             }
@@ -6992,7 +7089,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                             retry,
                             sym,
                             attempt_now,
-                            promote,
+                            promoted: false,
                             result: Err(error),
                             pending_storage: None,
                         }
@@ -7003,7 +7100,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
         };
         inflight_symbols.remove(&retry.symbol);
         match result {
-            Ok(outcome) if promote && outcome.observed_target_row => {
+            Ok(outcome) if promoted && outcome.observed_target_row => {
                 ledger.remove(&retry.symbol, &retry.trading_date);
                 tracing::info!(
                     "us candle D retry 승격: {}/{} 익일 ET 09:30 정산 경계 이후 canonical 저장",
@@ -7036,7 +7133,12 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 if crate::candle_store::common_engine::is_generation_busy_error(&error)
                     && pending_storage.is_some() =>
             {
-                let pending = pending_storage.expect("checked pending storage");
+                let mut pending = pending_storage.expect("checked pending storage");
+                if let Err(raw_error) = pending.persist_provider_raws(&state.data_root) {
+                    tracing::warn!(
+                        "US daily retry preserved raw response inline: {raw_error:#}"
+                    );
+                }
                 ledger.storage_pending(
                     &mut st,
                     &sym,
@@ -7883,6 +7985,7 @@ fn revive_exhausted_busy_daily_retries(data_root: &str, now: i64) -> Result<u32>
     if st.daily_busy_revival_done {
         return Ok(0);
     }
+    const REVIVED_DAILY_RETRY_SPACING_SECS: i64 = 1;
     let mut revived = 0u32;
     for entry in &mut st.daily_retries {
         if entry.outcome != "exhausted_error" {
@@ -7893,7 +7996,8 @@ fn revive_exhausted_busy_daily_retries(data_root: &str, now: i64) -> Result<u32>
             continue;
         }
         entry.outcome = "error".into();
-        entry.retry_at = retry_rfc3339(now);
+        entry.retry_at =
+            retry_rfc3339(now + i64::from(revived) * REVIVED_DAILY_RETRY_SPACING_SECS);
         revived = revived.saturating_add(1);
     }
     st.daily_busy_revival_done = true;

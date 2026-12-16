@@ -156,15 +156,18 @@ async fn bt159_busy_precheck_skips_one_leg_without_stopping_the_campaign() {
     assert_eq!(*calls.lock().unwrap(), vec!["BBB".to_string()]);
     assert_eq!(st.stopped_because, "");
     assert_eq!(st.journal.settled.get(&normal_id), Some(&true));
-    assert!(!st.journal.settled.contains_key(&busy_id));
+    assert_eq!(st.journal.settled.get(&busy_id), Some(&false));
+    assert_eq!(st.next_leg, legs.len(), "cursor advances past the Busy leg");
     let kept = &st.isolated[&busy_id];
     assert_eq!(kept.state.commit_intent.as_deref(), Some("busy-intent"));
+    assert_eq!(kept.state.last_error_class, "generation_busy");
     assert!(!kept.state.coverage_state.is_complete());
 
     // The next visit re-judges the preserved intent and finishes the leg.
+    st.isolated.get_mut(&busy_id).unwrap().state.next_retry_at = None;
     tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        parallel_update::run(&root, &mut st, &legs, &[], &mut executor, &mut budget, &policy),
+        incremental::run(&root, &mut st, &legs, &mut executor, &mut budget, &policy),
     )
     .await
     .expect("second run does not hang")
@@ -259,6 +262,232 @@ async fn wait_update_idle() {
     })
     .await
     .expect("update releases gate");
+}
+
+async fn serve_d_rows(
+    row_date: String,
+    requests: Arc<Mutex<Vec<String>>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let tr = collection_tr("D");
+    let out_block = format!("{tr}OutBlock");
+    let out_rows = format!("{tr}OutBlock1");
+    let in_block = format!("{tr}InBlock");
+    let app = axum::Router::new()
+        .route(
+            "/v2/capabilities",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "key_pool":"v1",
+                    "trs":{"g3204":{"healthy_keys":1,"unique_keys":1}}
+                }))
+            }),
+        )
+        .route(
+            "/v2/execute",
+            axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let (out_block, out_rows) = (out_block.clone(), out_rows.clone());
+                let symbol = request["body"][in_block.as_str()]["symbol"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                let requests = requests.clone();
+                async move {
+                    requests.lock().unwrap().push(symbol);
+                    axum::Json(serde_json::json!({
+                        "status":200,
+                        "headers":{"tr_cont":"N"},
+                        "payload":{
+                            "rsp_cd":"00000",
+                            out_block: {},
+                            out_rows: [{"date":row_date,"open":100,"high":110,"low":90,"close":105,"volume":1}]
+                        },
+                        "attempts":1,"result":"success","outcome_unknown":false
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (
+        url,
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+    )
+}
+
+/// ② blocker: one Busy pre-check leg is isolated by a worker (cursor moves on),
+/// normal D and the period lane run in the same invocation, and the run end
+/// re-arms the B backoff so the next 30s tick resumes.
+#[tokio::test]
+async fn bt159_busy_precheck_leg_isolated_period_lane_runs_and_rearms_resume() {
+    let _serial = crate::test_update_gate::us().await;
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let dir = crate::test_temp::TestTempDir::new("bt159-busy-period-lane");
+    let root = dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let anchor = Path::new(&root).join("candle-store/us/D/SEED.csv");
+    std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+    std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
+    crate::collection_targets::test_admit(&root, &[], &["AAA", "BBB", "CCC"]);
+
+    let now = Utc::now();
+    let target = full_session_settled_date(now.timestamp());
+    let date = NaiveDate::parse_from_str(&target, "%Y-%m-%d").unwrap();
+    let row_date = daily_storage_settled_date(now.timestamp()).replace('-', "");
+    let plan = target_plan(vec![
+        us_symbol("AAA"),
+        us_symbol("BBB"),
+        us_symbol("CCC"),
+    ]);
+    let mut legs = build_update_legs_for_periods(
+        &plan,
+        date,
+        &plan.hot,
+        &["1m".into()],
+        now.timestamp(),
+    );
+    legs.retain(|leg| {
+        (matches!(leg.symbol.symbol.as_str(), "AAA" | "BBB") && leg.period == "D")
+            || (leg.symbol.symbol == "CCC" && leg.period == "1m")
+    });
+    legs.sort_by_key(|leg| leg.period != "D");
+    assert_eq!(legs.len(), 3);
+    let minute_start = legs
+        .iter()
+        .position(|leg| leg.period == "1m")
+        .expect("minute leg");
+    let busy_leg = legs[0].clone();
+    let busy_id = incremental::key(&busy_leg);
+    let minute_id = incremental::key(&legs[minute_start]);
+    let mut st = UsUpdateState {
+        campaign_id: "bt159-lane".into(),
+        target_date: target.clone(),
+        running: false,
+        resume_pending: true,
+        execution_settled: false,
+        coverage_complete: false,
+        regular_zero_scope_checked: true,
+        frozen_work_ref: crate::candle_due::freeze_work(&root, &(&plan, &legs)).unwrap(),
+        denominator: Some(crate::candle_due::Denominator {
+            coordinates_count: legs.len(),
+            coordinates_hash: crate::calendar_contract::hash(
+                &serde_json::to_vec(&legs).unwrap(),
+            ),
+            ..Default::default()
+        }),
+        next_leg: 0,
+        legs_total: legs.len(),
+        ..Default::default()
+    };
+    st.journal.campaign = st.campaign_id.clone();
+    // Minute member already settled so this invocation focuses on D isolation
+    // and the period lane.
+    st.journal.settled.insert(minute_id, true);
+    let mut item = incremental::fresh(&st, &busy_leg);
+    item.state.execution_state = crate::candle_store::UpdateExecutionState::LsInflight;
+    item.state.coverage_state = crate::candle_store::UpdateCoverageState::MissingRetryable;
+    item.state.commit_intent = Some("busy-intent".into());
+    item.state.ls_attempts = 1;
+    item.state.next_retry_at =
+        Some((now + chrono::Duration::seconds(3600)).to_rfc3339());
+    item.busy_retry_count = 5;
+    st.isolated.insert(busy_id.clone(), item);
+    save_update_state(&root, &st);
+
+    // Frozen empty period campaign resumes cleanly and records completion.
+    let period_plan = target_plan(Vec::new());
+    let period_legs: Vec<UpdateLeg> = Vec::new();
+    save_update_state(
+        &root,
+        &UsUpdateState {
+            period_only: true,
+            campaign_id: "bt159-period".into(),
+            target_date: target,
+            resume_pending: true,
+            frozen_work_ref: crate::candle_due::freeze_work(
+                &root,
+                &(&period_plan, &period_legs),
+            )
+            .unwrap(),
+            denominator: Some(crate::candle_due::Denominator {
+                coordinates_count: 0,
+                coordinates_hash: crate::calendar_contract::hash(
+                    &serde_json::to_vec(&period_legs).unwrap(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (url, server) = serve_d_rows(row_date, requests.clone()).await;
+    let state = Arc::new(EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+        candle_ingestion: Arc::new(
+            crate::candle_ingestion::CandleIngestionService::open(&root).unwrap(),
+        ),
+        data_root: root.clone(),
+        gateway_internal_url: url,
+        backtest_jobs: crate::backtester::JobStore::new(),
+    });
+    let parser = hold_parser_for(&root, 400);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        run_daily_update(state.clone(), 17, now),
+    )
+    .await
+    .expect("run_daily_update finishes");
+    parser.join().unwrap();
+    let sent = requests.lock().unwrap().clone();
+    assert!(sent.iter().any(|symbol| symbol == "BBB"), "normal D ran: {sent:?}");
+    assert!(!sent.iter().any(|symbol| symbol == "AAA"), "Busy leg not fetched: {sent:?}");
+    let after = current_update_state(&root);
+    assert!(
+        after.stopped_because.starts_with("daily_family_pending:GenerationBusy"),
+        "{}",
+        after.stopped_because
+    );
+    assert_eq!(after.daily_family_busy_retry_count, 1);
+    let next_at = chrono::DateTime::parse_from_rfc3339(
+        after
+            .daily_family_busy_next_retry_at
+            .as_deref()
+            .expect("next retry"),
+    )
+    .unwrap()
+    .with_timezone(&Utc);
+    assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
+    assert_eq!(after.journal.settled.get(&busy_id), Some(&false));
+    assert!(after.next_leg >= minute_start, "cursor not pinned: {}", after.next_leg);
+    let kept = &after.isolated[&busy_id];
+    assert_eq!(kept.state.commit_intent.as_deref(), Some("busy-intent"));
+    assert_eq!(kept.state.last_error_class, "generation_busy");
+    let period = period_update_state(&root);
+    assert!(period.finished_at.is_some(), "period lane ran: {}", period.stopped_because);
+
+    // Next 30s tick resumes after the bounded delay.
+    std::fs::write(native_update_path(&root, true), b"{invalid").unwrap();
+    let starts = crate::backfill_util::test_watch_worker_starts(&root);
+    let _ = daily_retry_tick(
+        state.clone(),
+        17,
+        false,
+        next_at - chrono::Duration::seconds(1),
+    );
+    assert!(starts.snapshot().get("us_update").is_none());
+    assert!(daily_retry_tick(
+        state.clone(),
+        17,
+        false,
+        next_at + chrono::Duration::seconds(1)
+    ));
+    wait_update_idle().await;
+    assert_eq!(starts.snapshot().get("us_update"), Some(&1));
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    server.abort();
 }
 
 /// ② A Busy-family stop re-arms the 30s pending flag with a bounded next time,
@@ -387,10 +616,11 @@ fn bt159_boot_revival_filters_by_reason_and_runs_once() {
             .find(|entry| entry.symbol == symbol)
             .unwrap()
     };
+    assert_eq!(by_symbol("BUSY").retry_at, retry_rfc3339(now));
+    assert_eq!(by_symbol("WAL").retry_at, retry_rfc3339(now + 1));
     for symbol in ["BUSY", "WAL"] {
         let entry = by_symbol(symbol);
         assert_eq!(entry.outcome, "error", "{symbol}");
-        assert_eq!(entry.retry_at, retry_rfc3339(now), "{symbol}");
         assert_eq!(entry.attempts, 2, "{symbol}");
     }
     let provider = by_symbol("PROV");
