@@ -120,6 +120,76 @@ def test_basis_input_matches_us_venue_and_period_normalization(tmp_path: Path) -
     ]
 
 
+def _write_backfill_progress_marker(root: Path, state: dict) -> None:
+    path = root / "candle-store" / "_progress.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"basis_markers": {"krx:005930:D": state}}))
+
+
+def test_basis_input_reads_backfill_progress_marker_like_rust(tmp_path: Path) -> None:
+    fixture_path = Path(__file__).resolve().parents[1].parent / "contracts" / "backtest-basis-change-warning-v1.fixture.json"
+    fixture = json.loads(fixture_path.read_text())
+    detected_at = fixture["item"]["detected_at"]
+    state = {
+        "market": "kr",
+        "venue": "krx",
+        "symbol": fixture["item"]["symbol"],
+        "timeframe": fixture["item"]["period"],
+        "bucket_id": "D:2025-01-02",
+        "coverage_state": "missing_retryable",
+        "resolved_at": None,
+        "was_isolated": True,
+        "last_error_class": "basis_mismatch",
+        "last_error": "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요",
+        "last_seen_at": detected_at,
+        "basis_change": {
+            "detected_at": detected_at,
+            "reference_bucket": "2025-01-02",
+            "ratio": 0.5,
+            "issue_kind": "kis_scale_mismatch",
+        },
+    }
+    _write_backfill_progress_marker(tmp_path, state)
+    ctx = BasisChangeInput(tmp_path)
+    ctx.observe("kr", str(fixture["item"]["symbol"]), "1d")
+    assert ctx.warnings() == [fixture["warning"]]
+
+
+@pytest.mark.asyncio
+async def test_lean_daily_result_carries_warning_from_backfill_progress_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    service = build_backtest_service(tmp_path)
+    request = build_domestic_daily_request()
+    patch_successful_backtest(service, monkeypatch)
+    data_root = tmp_path / "data"
+    state = {
+        "market": "kr",
+        "venue": "krx",
+        "symbol": "005930",
+        "timeframe": "D",
+        "bucket_id": "D:2024-05-03",
+        "coverage_state": "missing_retryable",
+        "resolved_at": None,
+        "was_isolated": True,
+        "last_error_class": "basis_mismatch",
+        "last_error": "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요",
+        "last_seen_at": "2024-05-03T01:00:00Z",
+        "basis_change": {
+            "detected_at": "2024-05-03T01:00:00Z",
+            "reference_bucket": "2024-05-02",
+            "ratio": 0.5,
+            "issue_kind": "kis_scale_mismatch",
+        },
+    }
+    _write_backfill_progress_marker(data_root, state)
+    result = await service._perform_backtest("job-bt160-backfill-warning", request)
+    expected = warning_text(
+        {"symbol": "005930", "period": "D", "detected_at": "2024-05-03T01:00:00Z"}
+    )
+    assert result["data_warnings"].count(expected) == 1
+
+
 def test_basis_input_normalizes_empty_market_and_excludes_minute_like_rust(tmp_path: Path) -> None:
     (tmp_path / "candle-store").mkdir(parents=True)
     us_state = {

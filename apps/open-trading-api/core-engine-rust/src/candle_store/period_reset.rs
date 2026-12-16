@@ -546,6 +546,7 @@ fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
     } // index uses ingestion checkpoints.
     let (venue, period, symbol) = (parts[1], parts[2], parts[3].trim_end_matches(".csv"));
     let key = completed_key(venue, symbol, period);
+    super::remove_kis_backfill_checkpoint(root, &key);
     super::period_completion::invalidate_verified(root, c)?;
     let checkpoint = parallel_update::checkpoint_lock(root);
     let _guard = checkpoint.lock().unwrap();

@@ -220,7 +220,11 @@ fn issue_kind_of(class: &str, message: &str) -> &'static str {
         {
             "target_unproven"
         }
-        _ if message.contains("KIS page cap_reached: range incomplete") => "kis_page_cap",
+        _ if message == "KIS page cap_reached: range incomplete"
+            || message.starts_with("KIS page cap_reached: range incomplete (") =>
+        {
+            "kis_page_cap"
+        }
         "provider_empty" => "provider_empty",
         "nonpositive_price" => "nonpositive_price",
         "recovery_conflict" => "recovery_conflict",
@@ -3442,6 +3446,16 @@ mod n7s9 {
             (
                 "provider_transient",
                 "KIS page cap_reached: range incomplete",
+                "kis_page_cap",
+            ),
+            (
+                "provider_transient",
+                "KIS page cap_reached: range incomplete (calls)",
+                "kis_page_cap",
+            ),
+            (
+                "provider_transient",
+                "KIS page cap_reached: range incomplete (deadline)",
                 "kis_page_cap",
             ),
         ] {

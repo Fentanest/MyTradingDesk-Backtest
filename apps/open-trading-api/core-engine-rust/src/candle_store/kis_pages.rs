@@ -1146,7 +1146,7 @@ async fn collect_pages_inner(
                 journal.cursor.cap();
                 journal.cap_reason = Some(cap_reason.to_string());
                 save_update_progress(&state.data_root, progress)?;
-                anyhow::bail!("KIS page cap_reached({cap_reason}): range incomplete");
+                anyhow::bail!("KIS page cap_reached: range incomplete ({cap_reason})");
             }
             let coordinate = progress.coordinates.get_mut(&id).unwrap();
             coordinate.kis_physical_calls += 1;

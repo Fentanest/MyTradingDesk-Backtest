@@ -245,6 +245,20 @@ pub(super) fn reconcile(
     Ok(r.projection)
 }
 
+fn backfill_hold_covered_by_candidate(state: &store::UpdateCoordinateState, c: &Coordinate) -> bool {
+    let raw = state.bucket_id.trim();
+    let raw = raw.strip_prefix("D:").unwrap_or(raw);
+    let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(raw, "%Y%m%d"))
+    else {
+        return false;
+    };
+    let Ok(target) = NaiveDate::parse_from_str(&c.target, "%Y%m%d") else {
+        return false;
+    };
+    index_bucket_start(&c.period, date) <= index_bucket_start(&c.period, target)
+}
+
 pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> Result<()> {
     let mut s: Settlement = read(path)?;
     if s.result != "pending" {
@@ -315,21 +329,48 @@ pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> R
         }
         changed = true;
     }
-    // Settle backfill first. If snapshot publication fails, the captured basis
-    // still matches and restart repeats only these idempotent state writes.
-    if changed {
-        let progress_path = store::progress_path(root);
-        let mut backfill: store::BackfillProgress = if progress_path.exists() {
-            read(&progress_path)?
+    // Settle backfill first. Completion and backfill-only basis-hold release
+    // do not depend on an update-checkpoint basis capture. If snapshot
+    // publication fails, restart repeats only these idempotent state writes.
+    let progress_path = store::progress_path(root);
+    let mut backfill_changed = false;
+    if progress_path.exists() {
+        let parsed = std::fs::read(&progress_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<store::BackfillProgress>(&bytes).ok());
+        if let Some(mut backfill) = parsed {
+            let before_completed = backfill.completed.len();
+            let before_markers = backfill.basis_markers.len();
+            backfill
+                .completed
+                .insert(store::completed_key(&c.venue, &c.code, &c.period));
+            backfill.basis_markers.retain(|_, state| {
+                if state.venue != c.venue || state.symbol != c.code || state.timeframe != c.period {
+                    return true;
+                }
+                !backfill_hold_covered_by_candidate(state, c)
+            });
+            backfill_changed = backfill.completed.len() != before_completed
+                || backfill.basis_markers.len() != before_markers;
+            if changed || backfill_changed {
+                write(&progress_path, &backfill)?;
+                *store::PROGRESS.lock().unwrap() = Some(backfill);
+            }
         } else {
-            Default::default()
-        };
+            tracing::warn!(
+                path = %progress_path.display(),
+                "backfill progress unreadable during U10 settle; leaving backfill checkpoint untouched"
+            );
+        }
+    } else if changed {
+        let mut backfill = store::BackfillProgress::default();
         backfill
             .completed
             .insert(store::completed_key(&c.venue, &c.code, &c.period));
-        store::clear_basis_marker_map(&mut backfill.basis_markers, &c.venue, &c.code, &c.period);
         write(&progress_path, &backfill)?;
         *store::PROGRESS.lock().unwrap() = Some(backfill);
+    }
+    if changed {
         store::recompute_update_totals(&mut p);
         store::record_summary_alert(&mut p, &now);
         #[cfg(test)]
@@ -338,7 +379,7 @@ pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> R
         }
         store::save_update_progress(root, &p)?;
     }
-    s.result = if changed {
+    s.result = if changed || backfill_changed {
         "settled"
     } else {
         "unchanged_revision_or_already_settled"

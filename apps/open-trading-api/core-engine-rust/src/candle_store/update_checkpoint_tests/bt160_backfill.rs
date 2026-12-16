@@ -168,6 +168,7 @@ async fn bt160_w_backfill_basis_hold_skips_retries_lists_and_clears_on_period_re
         after_first.basis_markers.contains_key("krx:005930:W"),
         "failed W leg must persist a basis hold"
     );
+    assert_eq!(after_first.errors, 0, "first basis hold is not a failed leg count");
     let queries_after_first = gateway.queries.lock().unwrap().len();
     assert!(queries_after_first > 0);
     let recent_after_first = after_first.recent_errors.len();
@@ -183,6 +184,7 @@ async fn bt160_w_backfill_basis_hold_skips_retries_lists_and_clears_on_period_re
     let after = load_progress(&root);
     assert_eq!(after.errors, 0);
     assert_eq!(after.recent_errors.len(), recent_after_first);
+    assert_eq!(after.total, 0, "held coordinates leave the progress denominator");
     assert!(after.basis_markers.contains_key("krx:005930:W"));
 
     // #150 summary lists the backfill hold as a W manual item.
@@ -277,6 +279,43 @@ fn bt160_d_price_hold_enters_existing_auto_queue_and_non_price_stays_manual() {
     assert_eq!(active[0].auto_reimport, None);
 }
 
+#[test]
+fn bt160_period_reset_release_survives_stale_backfill_flush() {
+    let (_dir, root) = bt160_setup("bt160-flush-release");
+    let mut progress = BackfillProgress::default();
+    progress.basis_markers.insert(
+        "krx:005930:W".into(),
+        bt160_hold_state("W", "basis_other", false),
+    );
+    save_progress(&root, &progress);
+    let stale = load_progress(&root);
+    assert!(stale.basis_markers.contains_key("krx:005930:W"));
+
+    let coordinate = "candle-store/krx/W/005930.csv";
+    let receipt = serde_json::json!({
+        "execution_id": "bt160-flush-reset",
+        "coordinate": coordinate,
+        "old_sha": null,
+        "wal_sha": null,
+        "stage": "Settled",
+        "receiving": true,
+        "retirement": false
+    });
+    let receipt_path = Path::new(&root)
+        .join("candle-ingestion/period-reset/coordinates")
+        .join(format!("{}.json", crate::candle_csv::sha(coordinate.as_bytes())));
+    std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+    std::fs::write(&receipt_path, receipt.to_string()).unwrap();
+    crate::candle_store::period_reset::finish_receiving(&root, coordinate).unwrap();
+    assert!(!load_progress(&root).basis_markers.contains_key("krx:005930:W"));
+
+    // A running backfill still holds the pre-release snapshot; its next flush
+    // must not resurrect the released hold.
+    save_progress(&root, &stale);
+    assert!(!load_progress(&root).basis_markers.contains_key("krx:005930:W"));
+    assert!(crate::basis_change::load_backfill_changes(&root).is_empty());
+}
+
 #[tokio::test]
 async fn bt160_backfill_cap_preserves_cursor_for_d_and_w_and_records_reason() {
     let _serial = crate::test_update_gate::kr().await;
@@ -294,7 +333,7 @@ async fn bt160_backfill_cap_preserves_cursor_for_d_and_w_and_records_reason() {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("cap_reached(calls)"),
+            error.to_string().contains("cap_reached: range incomplete (calls)"),
             "{period}: {error:#}"
         );
         assert!(path.exists(), "{period}: cap must keep the cursor checkpoint");
@@ -358,7 +397,7 @@ async fn bt160_backfill_cap_preserves_cursor_for_d_and_w_and_records_reason() {
         )
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("cap_reached(deadline)"), "{error:#}");
+    assert!(error.to_string().contains("cap_reached: range incomplete (deadline)"), "{error:#}");
     let kept: UpdateProgress = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let journal = kept.coordinates.values().next().unwrap().kis_pages.as_ref().unwrap();
     assert_eq!(journal.cap_reason.as_deref(), Some("deadline"));
@@ -370,11 +409,11 @@ async fn bt160_backfill_cap_preserves_cursor_for_d_and_w_and_records_reason() {
     assert!(progress
         .last_error
         .as_deref()
-        .is_some_and(|error| error.contains("cap_reached(deadline)")));
+        .is_some_and(|error| error.contains("cap_reached: range incomplete (deadline)")));
     assert!(progress
         .recent_errors
         .iter()
-        .any(|error| error.contains("cap_reached(deadline)")));
+        .any(|error| error.contains("cap_reached: range incomplete (deadline)")));
     gateway.server.abort();
     let _ = gateway.server.await;
 }

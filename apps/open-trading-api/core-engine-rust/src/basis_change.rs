@@ -563,6 +563,50 @@ mod tests {
     }
 
     #[test]
+    fn backfill_progress_marker_matches_cross_engine_warning_fixture() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../contracts/backtest-basis-change-warning-v1.fixture.json"
+        ))
+        .unwrap();
+        let detected_at = fixture["item"]["detected_at"].as_str().unwrap();
+        let dir = crate::test_temp::TestTempDir::new("bt160-backfill-warning");
+        let root = dir.to_path_buf();
+        std::fs::create_dir_all(root.join("candle-store")).unwrap();
+        std::fs::write(
+            root.join("candle-store/_progress.json"),
+            serde_json::json!({"basis_markers": {
+                "krx:005930:D": {
+                    "market": "kr",
+                    "venue": "krx",
+                    "symbol": fixture["item"]["symbol"],
+                    "timeframe": fixture["item"]["period"],
+                    "bucket_id": "D:2025-01-02",
+                    "coverage_state": "missing_retryable",
+                    "resolved_at": null,
+                    "was_isolated": true,
+                    "last_error_class": "basis_mismatch",
+                    "last_error": "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요",
+                    "last_seen_at": detected_at,
+                    "basis_change": {
+                        "detected_at": detected_at,
+                        "reference_bucket": "2025-01-02",
+                        "ratio": 0.5,
+                        "issue_kind": "kis_scale_mismatch"
+                    }
+                }
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let active = load_active_changes(root.to_str().unwrap());
+        assert_eq!(active.len(), 1, "{active:?}");
+        assert_eq!(
+            warning_text(&active[0]),
+            fixture["warning"].as_str().unwrap()
+        );
+    }
+
+    #[test]
     fn mismatch_error_preserves_detail_for_classification() {
         let error = mismatch(
             "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요",

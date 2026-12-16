@@ -7,7 +7,9 @@
 
 `DATA_ROOT/candle-store/_update.json`의 `coordinates` 및
 `_us_update.json`·`_us_period_update.json`의 `isolated[*].state`(및 `inflight.state`)에
-대해 다음을 모두 만족하면 활성이다.
+대해 다음을 모두 만족하면 활성이다. 국장 백필 보류는 `_progress.json`의 `basis_markers`
+값(`UpdateCoordinateState`와 같은 모양)도 같은 규칙으로 포함하며, 같은 좌표가 갱신
+체크포인트에도 있으면 체크포인트 기록을 우선한다.
 
 - `basis_change`가 존재하거나 `last_error_class == "basis_mismatch"` (구 체크포인트 호환)
 - `was_isolated == true`
@@ -21,11 +23,12 @@
 
 해소 조건:
 - U10 재적재(D): `kis_reimport/operator.rs`의 `settle()`가 해당 좌표의
-  `basis_change`·오류·`basis_mismatch` 경보를 제거한다.
+  `basis_change`·오류·`basis_mismatch` 경보를 제거하고, `_progress.json`의 백필
+  `basis_markers` 보류도 제거한다.
 - period_reset(W/M/Y): `reset_checkpoints()`는 `basis_change`를 보존하고
   `last_error_class = "period_reset_receiving"`으로 둔다. 목록은 같은 행에 「다시 받는 중」을
   표시하며, `finish_receiving()`이 정상 수신 완료(`receiving=false`)를 기록할 때
-  `basis_change`를 지운다. 수신 실패·중단은 지우지 않는다.
+  `basis_change`와 `_progress.json`의 백필 보류를 지운다. 수신 실패·중단은 지우지 않는다.
 - 미장은 같은 상태를 `_us_update.json`/`_us_period_update.json`에서 판정하고,
   period_reset 수신 완료 시 해당 보존 항목을 지운다.
 

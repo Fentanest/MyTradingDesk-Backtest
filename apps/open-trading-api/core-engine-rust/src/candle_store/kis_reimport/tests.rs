@@ -1146,6 +1146,59 @@ fn p5f3_basis(f: &Fixture, spec: &RunSpec) -> (String, store_alias::UpdateProgre
 use crate::candle_store as store_alias;
 
 #[tokio::test]
+async fn bt160_u10_apply_releases_backfill_only_hold_and_no_requeue() {
+    use crate::candle_store as s;
+    let (f, _owner, spec, _) = p5f3_fixture().await;
+    let root = f.canonical.to_str().unwrap();
+    let c = &spec.coordinates[0];
+    let key = s::completed_key(&c.venue, &c.code, &c.period);
+    let mut progress = s::BackfillProgress::default();
+    progress.basis_markers.insert(
+        key.clone(),
+        s::UpdateCoordinateState {
+            market: "kr".into(),
+            venue: c.venue.clone(),
+            symbol: c.code.clone(),
+            timeframe: c.period.clone(),
+            bucket_id: s::update_bucket_id("2026-09-18", &c.period),
+            basis_change: Some(crate::basis_change::BasisChange {
+                detected_at: "2026-09-18T01:00:00Z".into(),
+                reference_bucket: Some("2026-09-18".into()),
+                ratio: Some(0.5),
+                issue_kind: Some("kis_scale_mismatch".into()),
+            }),
+            last_error_class: "basis_mismatch".into(),
+            last_error: "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요".into(),
+            coverage_state: s::UpdateCoverageState::MissingRetryable,
+            execution_state: s::UpdateExecutionState::Settled,
+            resolved_at: None,
+            was_isolated: true,
+            last_seen_at: "2026-09-18T01:00:00Z".into(),
+            ..Default::default()
+        },
+    );
+    std::fs::write(
+        f.canonical.join("candle-store/_progress.json"),
+        serde_json::to_vec(&progress).unwrap(),
+    )
+    .unwrap();
+    let hash = sha(&std::fs::read(f.staging.join("fixed-run/manifest.json")).unwrap());
+    let result = operator::apply(&f.staging, &f.canonical, &spec.run_id, &hash)
+        .await
+        .unwrap();
+    assert_eq!(result["results"][0]["status"], "applied");
+    let after: s::BackfillProgress = serde_json::from_slice(
+        &std::fs::read(f.canonical.join("candle-store/_progress.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !after.basis_markers.contains_key(&key),
+        "backfill-only hold must be released even when _update basis is absent"
+    );
+    assert_eq!(s::basis_reimport::safety_net_once(root).unwrap(), 0);
+}
+
+#[tokio::test]
 async fn u10_runtime_apply_recovers_only_its_coordinate_v2() {
     use crate::series_ledger_store::paths::READ_TRACE;
     let (f, owner, spec, _) = p5f3_fixture().await;
