@@ -1787,31 +1787,8 @@ fn record_backfill_startup_error(
     }
 }
 
-/// BT #161: a collector-gate refusal must be visible in status without
-/// touching `_progress.json` (#144 r3 keeps that checkpoint byte-identical
-/// while maintenance/pause owns the root).
-static COLLECTOR_DENIED_ERROR: Mutex<Option<(String, String)>> = Mutex::new(None);
-
-fn record_collector_denied_error(data_root: &str, reason: &str) {
-    *COLLECTOR_DENIED_ERROR.lock().unwrap() = Some((data_root.to_string(), reason.to_string()));
-}
-
-fn clear_collector_denied_error(data_root: &str) {
-    let mut guard = COLLECTOR_DENIED_ERROR.lock().unwrap();
-    if guard.as_ref().is_some_and(|(root, _)| root == data_root) {
-        *guard = None;
-    }
-}
-
-/// Status-only last_error from a collector admission refusal.
-pub(crate) fn collector_denied_error(data_root: &str) -> Option<String> {
-    COLLECTOR_DENIED_ERROR
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|(root, _)| root == data_root)
-        .map(|(_, reason)| reason.clone())
-}
+/// BT #161/#164: collector-gate refusals use the shared memory-only status
+/// reason so `_progress.json` stays byte-identical under maintenance/pause.
 
 /// Current backfill progress (in-memory, falls back to the on-disk checkpoint).
 pub fn current_progress(data_root: &str) -> BackfillProgress {
@@ -2032,16 +2009,16 @@ async fn run_backfill_mode(
 ) {
     let _maintenance_writer = match collection_gate::collector(&state.data_root) {
         Ok(writer) => {
-            clear_collector_denied_error(&state.data_root);
+            crate::backfill_util::clear_memory_startup_error(&state.data_root);
             writer
         }
         Err(error) => {
             // No collector admission means maintenance/pause/shutdown owns the
             // checkpoint contract right now. Do not touch _progress.json; leave
             // any armed resumer slot exactly as it was. Expose the refusal via
-            // status-only last_error (#161).
+            // status-only last_error (#161/#164).
             let reason = format!("collector: {error:#}");
-            record_collector_denied_error(&state.data_root, &reason);
+            crate::backfill_util::record_memory_startup_error(&state.data_root, &reason);
             tracing::warn!("candle backfill: collector admission deferred: {error:#}");
             return;
         }
@@ -5782,7 +5759,10 @@ async fn run_update_admitted<E: UpdateExecutor>(
     let _maintenance_writer = match collection_gate::collector(data_root) {
         Ok(writer) => writer,
         Err(error) => {
-            record_update_startup_error(data_root, &format!("collector: {error:#}"));
+            crate::backfill_util::record_memory_startup_error(
+                data_root,
+                &format!("collector: {error:#}"),
+            );
             return Err(error.into());
         }
     };
@@ -5791,12 +5771,18 @@ async fn run_update_admitted<E: UpdateExecutor>(
         Err(error) if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy => {
             // No coordinate has been selected or modified. Keep an interrupted
             // campaign's checkpoint as-is so the next trigger can resume it.
-            record_update_startup_error(data_root, &format!("runtime_write: {error:#}"));
+            crate::backfill_util::record_memory_startup_error(
+                data_root,
+                &format!("runtime_write: {error:#}"),
+            );
             tracing::warn!("candle daily update admission deferred: {error}");
             return Ok(current_update_progress(data_root));
         }
         Err(error) => {
-            record_update_startup_error(data_root, &format!("runtime_write: {error:#}"));
+            crate::backfill_util::record_memory_startup_error(
+                data_root,
+                &format!("runtime_write: {error:#}"),
+            );
             return Err(error.into());
         }
     };
@@ -6203,6 +6189,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
         halt::refresh_selection(data_root, &mut progress, executor).await?;
     }
     progress.last_error = None;
+    crate::backfill_util::clear_memory_startup_error(data_root);
     save_update_progress(data_root, &progress)?;
 
     if resuming {
@@ -9063,6 +9050,14 @@ mod update_checkpoint_tests {
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001"]);
+        save_update_progress(&root, &UpdateProgress {
+            last_error: Some("file-old-error".into()),
+            ..UpdateProgress::default()
+        })
+        .unwrap();
+        let path = update_progress_path(&root);
+        let before = std::fs::read(&path).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let state = fixture_engine(&root, None);
         let maintenance = crate::candle_store::collection_gate::maintenance(&root).unwrap();
         let mut executor = FixtureExecutor::default();
@@ -9078,6 +9073,9 @@ mod update_checkpoint_tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("collectors_paused_or_maintenance"), "{error:#}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "gate refusal must not write _update.json");
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
         let axum::Json(status) =
             crate::store_routes::candle_update_status(axum::extract::State(state.clone())).await;
         assert!(

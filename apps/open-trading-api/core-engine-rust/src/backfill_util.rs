@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
@@ -561,6 +561,30 @@ pub(crate) trait StartupFailureProgress {
     /// the save so 30s retries cannot rewrite the checkpoint with only a new time).
     fn apply_startup_failure(&mut self, reason: &str, transient: bool, auto_retry: bool) -> bool;
     fn stamp_updated_at(&mut self);
+}
+
+static MEMORY_STARTUP_ERRORS: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// BT #164: a gate/writer-less refusal must not touch the progress file. The
+/// reason is exposed through the status API only, shared by KR and US.
+pub(crate) fn record_memory_startup_error(data_root: &str, reason: &str) {
+    MEMORY_STARTUP_ERRORS
+        .lock()
+        .unwrap()
+        .insert(data_root.to_string(), reason.to_string());
+}
+
+pub(crate) fn memory_startup_error(data_root: &str) -> Option<String> {
+    MEMORY_STARTUP_ERRORS
+        .lock()
+        .unwrap()
+        .get(data_root)
+        .cloned()
+}
+
+pub(crate) fn clear_memory_startup_error(data_root: &str) {
+    MEMORY_STARTUP_ERRORS.lock().unwrap().remove(data_root);
 }
 
 /// Shared decision point for startup-failure writes (#161/#164). The save is

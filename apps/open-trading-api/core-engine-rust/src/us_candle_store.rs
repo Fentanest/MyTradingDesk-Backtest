@@ -5726,7 +5726,10 @@ async fn run_update_at(state: Arc<EngineState>, max_calls: u32, now: chrono::Dat
                 if error.kind != crate::series_ledger_store::ErrorKind::GenerationBusy {
                     DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
                 }
-                record_update_startup_error(&state.data_root, &format!("runtime_write: {error:#}"));
+                crate::backfill_util::record_memory_startup_error(
+                    &state.data_root,
+                    &format!("runtime_write: {error:#}"),
+                );
                 tracing::warn!("candle writer admission pending: {error}");
                 update_metrics::early_exit("ledger_admission_pending");
                 return;
@@ -5925,7 +5928,10 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     let campaign = match crate::candle_store::collection_gate::us_campaign(&state.data_root, None) {
         Ok(campaign) => campaign,
         Err(error) => {
-            record_update_startup_error(&state.data_root, &format!("collector: {error:#}"));
+            crate::backfill_util::record_memory_startup_error(
+                &state.data_root,
+                &format!("collector: {error:#}"),
+            );
             return; // Scheduled request remains pending until campaign admission.
         }
     };
@@ -6293,6 +6299,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     st.legs_total = legs.len();
     st.stopped_because = String::new();
     st.last_error = None;
+    crate::backfill_util::clear_memory_startup_error(&state.data_root);
     save_update_state(&state.data_root, &st);
 
     // 요구 4 — **시작 로그**. 종전에는 완료 로그만 있어서 "언제 시작했나 / 시작은
@@ -9269,8 +9276,18 @@ mod tests {
             gateway_internal_url: "http://127.0.0.1:1".into(),
             backtest_jobs: crate::backtester::JobStore::new(),
         });
+        save_update_state(&root, &UsUpdateState {
+            last_error: Some("file-old-error".into()),
+            ..UsUpdateState::default()
+        });
+        let state_path = update_state_path(&root);
+        let before = std::fs::read(&state_path).unwrap();
+        let mtime = std::fs::metadata(&state_path).unwrap().modified().unwrap();
         let maintenance = crate::candle_store::collection_gate::maintenance(&root).unwrap();
         run_daily_update(state.clone(), 0, Utc::now()).await;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(std::fs::read(&state_path).unwrap(), before, "gate refusal must not write US update state");
+        assert_eq!(std::fs::metadata(&state_path).unwrap().modified().unwrap(), mtime);
         let axum::Json(status) =
             crate::store_routes::us_candle_update_status(axum::extract::State(state.clone())).await;
         assert!(
@@ -9290,7 +9307,7 @@ mod tests {
         };
         let frozen_ref = crate::candle_due::freeze_work(&root, &(plan, Vec::<UpdateLeg>::new())).unwrap();
         let mut st = checked_update_state(&root, false).unwrap();
-        assert!(st.last_error.is_some());
+        assert_eq!(st.last_error.as_deref(), Some("file-old-error"));
         st.running = true;
         st.resume_pending = false;
         st.target_date = "2099-01-01".into();

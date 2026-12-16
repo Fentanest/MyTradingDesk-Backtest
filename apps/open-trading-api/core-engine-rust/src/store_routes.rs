@@ -462,7 +462,7 @@ pub(crate) async fn candle_update_start(
 
 pub(crate) async fn candle_backfill_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
     let p = candle_store::current_progress(&state.data_root);
-    let last_error = candle_store::collector_denied_error(&state.data_root)
+    let last_error = crate::backfill_util::memory_startup_error(&state.data_root)
         .or_else(|| p.last_error.clone());
     Json(json!({
         "running": candle_store::is_running(),
@@ -488,6 +488,8 @@ pub(crate) async fn candle_backfill_status(State(state): State<Arc<EngineState>>
 /// two jobs intentionally run independently and persist different checkpoints.
 pub(crate) async fn candle_update_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
     let p = candle_store::current_update_progress(&state.data_root);
+    let last_error = crate::backfill_util::memory_startup_error(&state.data_root)
+        .or_else(|| p.last_error.clone());
     Json(json!({
         "running": candle_store::update_is_running(),
         "checkpoint_running": p.running,
@@ -505,7 +507,7 @@ pub(crate) async fn candle_update_status(State(state): State<Arc<EngineState>>) 
         "finished_at": p.finished_at,
         "retry_pending": p.retry_pending,
         "stopped_because": p.stopped_because,
-        "last_error": p.last_error,
+        "last_error": last_error,
         "failures": p.failures,
         "campaign_id": p.campaign_id,
         "execution_settled": p.execution_settled,
@@ -635,6 +637,8 @@ pub(crate) async fn us_candle_backfill_status(
     State(state): State<Arc<EngineState>>,
 ) -> Json<Value> {
     let p = us_candle_store::current_progress(&state.data_root);
+    let last_error = crate::backfill_util::memory_startup_error(&state.data_root)
+        .or_else(|| p.last_error.clone());
     Json(json!({
         "ticker_identity": crate::us_ticker_identity::summary(),
         "running": us_candle_store::is_running(),
@@ -651,7 +655,7 @@ pub(crate) async fn us_candle_backfill_status(
         "started_at": p.started_at,
         "updated_at": p.updated_at,
         "finished_at": p.finished_at,
-        "last_error": p.last_error,
+        "last_error": last_error,
         "stopped_because": p.stopped_because,
         // **절단된 채 끝난 키**(완료로 찍지 않았으므로 다음 런이 다시 받는다).
         // 이 목록이 없으면 "errors=0 인데 스토어가 얕다"가 조용히 성립한다.
@@ -716,6 +720,8 @@ pub(crate) async fn us_candle_update_start(
 /// GET /api/us-candles/update/status — 백필 상태와 섞지 않는 미장 증분 체크포인트.
 pub(crate) async fn us_candle_update_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
     let p = us_candle_store::current_update_state(&state.data_root);
+    let last_error = crate::backfill_util::memory_startup_error(&state.data_root)
+        .or_else(|| p.last_error.clone());
     Json(json!({
         "ticker_identity": crate::us_ticker_identity::summary(),
         "running": us_candle_store::update_is_running(),
@@ -752,7 +758,7 @@ pub(crate) async fn us_candle_update_status(State(state): State<Arc<EngineState>
         "domestic_delay_seconds": p.domestic_delay_seconds,
         "cursor": p.cursor,
         "stopped_because": p.stopped_because,
-        "last_error": p.last_error,
+        "last_error": last_error,
     }))
 }
 
