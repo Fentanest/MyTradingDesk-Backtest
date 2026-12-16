@@ -1,6 +1,6 @@
 ## 미출고 — BT #154 옛 형식 배율 차이 보류도 자동 다시 받기 (2026-12-16)
 
-- DeepSeek: 12/15 이전 판이 남긴 옛 형식 일봉 보류(`basis_change`의 `ratio`·`reference_bucket` 없음, 또는 `basis_change` 없이 `last_error_class`/`last_error`만 있음)도 상태에 남은 실패 사유가 기존 공용 분류(`basis_issue_kind`)에서 `scale mismatch`로 판정되는 경우에만 국장·미장 D 자동 다시 받기 큐에 넣는다. `existing basis unproved` 등 다른 `basis_other` 사유와 `ls_period_unconfirmed`, W/M/Y는 지금처럼 관리자 목록만 남긴다. 옛 형식 `_update.json` 조각 시험으로 D 배율 차이 자동 큐 적재·목록 `reimporting`, 다른 사유 목록만, W/M 목록만을 고정했다. 정식 검수·통합 대기.
+- DeepSeek: 12/15 이전 판이 남긴 옛 형식 일봉 보류(`basis_change`의 `ratio`·`reference_bucket` 없음, 또는 `basis_change` 없이 `last_error_class`/`last_error`만 있음)도 상태에 남은 실패 사유가 기존 공용 분류(`basis_issue_kind`)에서 `scale mismatch`로 판정되는 경우에만 국장·미장 D 자동 다시 받기 큐에 넣는다. `existing basis unproved` 등 다른 `basis_other` 사유와 `ls_period_unconfirmed`, W/M/Y는 지금처럼 관리자 목록만 남긴다. 옛 형식 `_update.json` 조각 시험으로 D 배율 차이 자동 큐 적재·목록 `reimporting`, 다른 사유 목록만, W/M 목록만을 고정했다. 30초 안전망은 갱신 체크포인트 3파일의 mtime·길이가 그대로면 활성 목록을 재파싱하지 않고 캐시를 재사용하되 누락 적재·해소 정리는 계속하며, 파일이 바뀐 다음 tick에는 다시 읽는다. 정식 검수·통합 대기.
 
 ## 미출고 — BT #154 미장 일봉 소급 변경 감지 (2026-12-15)
 

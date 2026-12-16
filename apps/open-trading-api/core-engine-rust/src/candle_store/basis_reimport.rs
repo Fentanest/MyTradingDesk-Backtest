@@ -28,10 +28,61 @@ static QUEUE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
 #[cfg(test)]
 std::thread_local! {
     static TEST_FAIL_NEXT_ENQUEUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_ACTIVE_CHECKPOINT_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
 pub(crate) fn fail_next_enqueue() {
     TEST_FAIL_NEXT_ENQUEUE.with(|flag| flag.set(true));
+}
+#[cfg(test)]
+fn active_checkpoint_parse_count() -> usize {
+    TEST_ACTIVE_CHECKPOINT_PARSES.with(|count| count.get())
+}
+
+type CheckpointFileSig = Option<(std::time::SystemTime, u64)>;
+type CheckpointSignature = [CheckpointFileSig; 3];
+
+struct CachedActiveStates {
+    signature: CheckpointSignature,
+    states: Vec<basis_change::ActiveCoordinateState>,
+}
+
+static ACTIVE_STATES_CACHE: LazyLock<Mutex<BTreeMap<String, CachedActiveStates>>> =
+    LazyLock::new(Default::default);
+
+fn checkpoint_signature(root: &str) -> CheckpointSignature {
+    let store = Path::new(root).join("candle-store");
+    ["_update.json", "_us_update.json", "_us_period_update.json"].map(|name| {
+        let meta = fs::metadata(store.join(name)).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    })
+}
+
+/// The 30-second safety-net tick must not reparse unchanged multi-megabyte
+/// checkpoints. Active states are reused until one of the three checkpoint
+/// files changes by mtime or length; reconciliation itself still runs so a
+/// missing queue item is re-enqueued.
+fn cached_active_states(root: &str) -> Vec<basis_change::ActiveCoordinateState> {
+    let signature = checkpoint_signature(root);
+    {
+        let cache = ACTIVE_STATES_CACHE.lock().unwrap();
+        if let Some(cached) = cache.get(root) {
+            if cached.signature == signature {
+                return cached.states.clone();
+            }
+        }
+    }
+    #[cfg(test)]
+    TEST_ACTIVE_CHECKPOINT_PARSES.with(|count| count.set(count.get() + 1));
+    let states = basis_change::load_active_states(root);
+    ACTIVE_STATES_CACHE.lock().unwrap().insert(
+        root.to_string(),
+        CachedActiveStates {
+            signature,
+            states: states.clone(),
+        },
+    );
+    states
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,7 +356,7 @@ pub(crate) fn enqueue_from_state(
 }
 
 fn reconcile_active(root: &str, queue: &mut QueueFile) -> Result<()> {
-    let active: Vec<_> = basis_change::load_active_states(root)
+    let active: Vec<_> = cached_active_states(root)
         .into_iter()
         .filter(|entry| {
             entry.state.timeframe == "D" && basis_change::price_mismatch(&entry.state)
@@ -888,6 +939,29 @@ mod tests {
         write_checkpoint(root, &[]);
         assert_eq!(safety_net_once(root).unwrap(), 0);
         assert!(status_snapshot(root).is_empty());
+    }
+
+    #[test]
+    fn bt154_unchanged_checkpoints_are_not_reparsed_on_next_tick() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-cache");
+        let root = dir.to_str().unwrap();
+        write_checkpoint(root, &["005930"]);
+        let before = active_checkpoint_parse_count();
+        assert_eq!(safety_net_once(root).unwrap(), 1);
+        assert_eq!(active_checkpoint_parse_count() - before, 1);
+        assert_eq!(safety_net_once(root).unwrap(), 1);
+        assert_eq!(
+            active_checkpoint_parse_count() - before,
+            1,
+            "unchanged checkpoint files must not be reparsed"
+        );
+        write_checkpoint(root, &["005930", "000660"]);
+        assert_eq!(safety_net_once(root).unwrap(), 2);
+        assert_eq!(
+            active_checkpoint_parse_count() - before,
+            2,
+            "a changed checkpoint file is parsed on the next tick"
+        );
     }
 
     #[tokio::test]
