@@ -1,3 +1,7 @@
+## 미출고 — BT #159 후속 안전망: listing_validity GenerationBusy 보류 (2026-12-17)
+
+- DeepSeek: 미장 일일 갱신 진입부 `listing_validity_hash`의 `GenerationBusy`를 공용 일일계열 Busy 유한 백오프·24시간 상한으로 재예약해 `daily_family_pending`·`DAILY_UPDATE_PENDING` 재무장으로 재개하고, 상한 도달 시 `daily_family_busy_exhausted`로 fail-closed 종료한다. 비-Busy 조회 오류는 기존 `listing_validity_unavailable` 즉시 종료를 유지한다. 회귀 시험 3건 추가. `Refs #159`.
+
 ## 미출고 — BT #169 미장 by-id 자동 기준변경 재수집 불량 행 격리 (2026-12-17)
 
 - DeepSeek: 미장 `UsStoreLayout::ByIdV1` 저장소의 U10 재수집에서 LS 응답에 0원 불량 행이 섞이면 정상 격리되지 않고 `us_identity_migration_required`로 실패하던 결함을 고쳤다. 재수집 좌표가 `by-id/{period}/{security_key}.csv` 경로에서 기간이 일치하는 실제 `security_key`만 해석(`Coordinate::security_key`, 레거시·미지정·기간 불일치는 `None` 유지)해 수집 분류와 적용 후 정산 분류가 `classify_with_key`로 그 키를 전달한다. 저장된 불량 행 수집과 gap 계산도 같은 키로 제한해 같은 티커의 다른 life 항목이 섞이지 않게 했다. by-id 불량 행 수집·적용·정산 회귀 시험과 미지정 키 fail-closed 시험을 추가했다. `Fixes #169`.

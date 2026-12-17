@@ -870,3 +870,311 @@ fn bt159_boot_revival_filters_by_reason_and_runs_once() {
     assert!(late.retry_at.is_empty());
     assert_eq!(second.daily_busy_revived_count, 2);
 }
+
+/// BT #159 follow-up: a readable listing snapshot for `listing_validity_hash`.
+fn bt159_seed_us_listing(root: &str, symbols: &[&str]) {
+    let path = Path::new(root).join("candle-ingestion/series-date-ledger.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let series: Vec<_> = symbols
+        .iter()
+        .map(|symbol| {
+            serde_json::json!({
+                "asset": "equity", "market": "us", "venue": "regular",
+                "symbol": symbol, "timeframe": "D",
+                "store_ref": format!("candle-store/us/D/{symbol}.csv"),
+                "dates": [],
+                "eligibility": {
+                    "listing_start_date": "20260101", "listing_start_proof": "fixture",
+                    "eligibility_start_date": "20260101", "eligibility_start_proof": "fixture",
+                    "listing_end_date": null, "listing_end_proof": "",
+                    "eligibility_end_date": null, "eligibility_end_proof": ""
+                }
+            })
+        })
+        .collect();
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "reconciled_at": "2026-01-01T00:00:00Z",
+            "window_start": "20250101",
+            "window_end": "20261231",
+            "scan_complete": false,
+            "stats": {
+                "files_discovered": 0, "series_scanned": 0, "bytes_read": 0,
+                "entries_written": 0,
+                "limits": {
+                    "max_series": 20000, "max_bytes": 100000000,
+                    "max_entries": 100000, "max_wall_seconds": 60
+                }
+            },
+            "series": series
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn bt159_listing_state(root: &str, url: &str) -> Arc<EngineState> {
+    Arc::new(EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(url)),
+        candle_ingestion: Arc::new(
+            crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+        ),
+        data_root: root.into(),
+        gateway_internal_url: url.into(),
+        backtest_jobs: crate::backtester::JobStore::new(),
+    })
+}
+
+async fn bt159_serve_daily_rows(
+    row_dates: Vec<String>,
+    requests: Arc<Mutex<Vec<String>>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let rows: Vec<serde_json::Value> = row_dates
+        .iter()
+        .map(|date| {
+            serde_json::json!({
+                "date": date, "open": 100, "high": 110, "low": 90,
+                "close": 105, "volume": 1
+            })
+        })
+        .collect();
+    let tr = collection_tr("D");
+    let out_block = format!("{tr}OutBlock");
+    let out_rows = format!("{tr}OutBlock1");
+    let in_block = format!("{tr}InBlock");
+    let app = axum::Router::new()
+        .route(
+            "/v2/capabilities",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "key_pool":"v1",
+                    "trs":{"g3204":{"healthy_keys":1,"unique_keys":1}}
+                }))
+            }),
+        )
+        .route(
+            "/v2/execute",
+            axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let (out_block, out_rows, rows) =
+                    (out_block.clone(), out_rows.clone(), rows.clone());
+                let symbol = request["body"][in_block.as_str()]["symbol"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                let requests = requests.clone();
+                async move {
+                    requests.lock().unwrap().push(symbol);
+                    axum::Json(serde_json::json!({
+                        "status":200,
+                        "headers":{"tr_cont":"N"},
+                        "payload":{
+                            "rsp_cd":"00000",
+                            out_block: {},
+                            out_rows: rows
+                        },
+                        "attempts":1,"result":"success","outcome_unknown":false
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (
+        url,
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+    )
+}
+
+/// BT #159 follow-up: a listing-validity `GenerationBusy` at campaign entry is
+/// a bounded deferral, not a permanent `listing_validity_unavailable` stop. It
+/// re-arms `DAILY_UPDATE_PENDING`, waits for the bounded next retry, and the
+/// resumed campaign clears all Busy accounting on normal completion.
+#[tokio::test]
+async fn bt159_listing_validity_generation_busy_defers_and_rearms_pending() {
+    let _serial = crate::test_update_gate::us().await;
+    let _progress = progress_test_guard();
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let dir = crate::test_temp::TestTempDir::new("bt159-listing-busy");
+    let root = dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+    crate::collection_targets::test_set_minute_default(
+        &root,
+        crate::collection_targets::Market::Us,
+        false,
+    );
+    bt159_seed_us_listing(&root, &["AAPL"]);
+    let now = Utc::now();
+    let target = full_session_settled_date(now.timestamp());
+    let date = NaiveDate::parse_from_str(&target, "%Y-%m-%d").unwrap();
+    let row_dates: Vec<String> = (0..6)
+        .map(|back| {
+            (date - Duration::days(back))
+                .format("%Y%m%d")
+                .to_string()
+        })
+        .collect();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (url, server) = bt159_serve_daily_rows(row_dates, requests.clone()).await;
+    let state = bt159_listing_state(&root, &url);
+
+    let parser = hold_parser(&root);
+    run_daily_update(state.clone(), 20, now).await;
+    drop(parser);
+    let after = current_update_state(&root);
+    assert!(
+        after.stopped_because.starts_with("daily_family_pending:"),
+        "Busy listing validity must defer: {}",
+        after.stopped_because
+    );
+    assert!(after.finished_at.is_none(), "not permanently finished");
+    assert!(after.last_error.is_none(), "not a durable startup error");
+    assert!(
+        after.daily_family_busy_next_retry_at.is_some(),
+        "bounded retry scheduled"
+    );
+    assert_eq!(after.daily_family_busy_retry_count, 1);
+    assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst), "pending re-armed");
+    assert!(requests.lock().unwrap().is_empty(), "no provider call while Busy");
+
+    // The pending tick must not spin before the scheduled retry time.
+    let next_at = chrono::DateTime::parse_from_rfc3339(
+        after
+            .daily_family_busy_next_retry_at
+            .as_deref()
+            .expect("next retry"),
+    )
+    .unwrap()
+    .with_timezone(&Utc);
+    let starts = crate::backfill_util::test_watch_worker_starts(&root);
+    let _ = daily_retry_tick(
+        state.clone(),
+        20,
+        false,
+        next_at - chrono::Duration::seconds(1),
+    );
+    assert!(starts.snapshot().get("us_update").is_none(), "not due yet");
+
+    // Once due and the parser is free, the campaign runs and clears Busy state.
+    run_daily_update(
+        state.clone(),
+        20,
+        next_at + chrono::Duration::seconds(1),
+    )
+    .await;
+    let finished = current_update_state(&root);
+    assert!(
+        requests.lock().unwrap().iter().any(|symbol| symbol == "AAPL"),
+        "resumed campaign reached the provider"
+    );
+    assert_eq!(
+        finished.stopped_because, "finished",
+        "campaign completed normally: {finished:?}"
+    );
+    assert_eq!(finished.daily_family_busy_retry_count, 0);
+    assert!(finished.daily_family_busy_since.is_empty());
+    assert!(finished.daily_family_busy_next_retry_at.is_none());
+    assert!(!DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    server.abort();
+    let _ = server.await;
+}
+
+/// BT #159 follow-up: repeated listing-validity Busy beyond the 24h cap becomes
+/// the visible `daily_family_busy_exhausted` stop and stays fail-closed.
+#[tokio::test]
+async fn bt159_listing_validity_generation_busy_exhausted_stops_after_24h() {
+    let _serial = crate::test_update_gate::us().await;
+    let _progress = progress_test_guard();
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let dir = crate::test_temp::TestTempDir::new("bt159-listing-24h");
+    let root = dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+    crate::collection_targets::test_set_minute_default(
+        &root,
+        crate::collection_targets::Market::Us,
+        false,
+    );
+    bt159_seed_us_listing(&root, &["AAPL"]);
+    save_update_state(
+        &root,
+        &UsUpdateState {
+            daily_family_busy_retry_count: 1,
+            daily_family_busy_since: retry_rfc3339(
+                Utc::now().timestamp() - DAILY_FAMILY_BUSY_MAX_CONSECUTIVE_SECS - 1,
+            ),
+            ..Default::default()
+        },
+    );
+    let state = bt159_listing_state(&root, "http://127.0.0.1:1");
+    let parser = hold_parser(&root);
+    run_daily_update(state.clone(), 20, Utc::now()).await;
+    drop(parser);
+    let after = current_update_state(&root);
+    assert!(
+        after
+            .stopped_because
+            .starts_with("daily_family_busy_exhausted:"),
+        "{}",
+        after.stopped_because
+    );
+    assert!(after.finished_at.is_some(), "exhausted stop is terminal");
+    assert!(after.daily_family_busy_next_retry_at.is_none());
+    assert!(
+        after
+            .last_error
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("daily_family_busy_exhausted:")),
+        "{:?}",
+        after.last_error
+    );
+    assert!(
+        !DAILY_UPDATE_PENDING.load(Ordering::SeqCst),
+        "exhausted stop does not re-arm pending"
+    );
+}
+
+/// BT #159 follow-up: a non-Busy listing-validity failure keeps its existing
+/// immediate fail-closed `listing_validity_unavailable` behavior.
+#[tokio::test]
+async fn bt159_listing_validity_non_busy_error_fails_closed() {
+    let _serial = crate::test_update_gate::us().await;
+    let _progress = progress_test_guard();
+    DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+    let dir = crate::test_temp::TestTempDir::new("bt159-listing-invalid");
+    let root = dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+    crate::collection_targets::test_set_minute_default(
+        &root,
+        crate::collection_targets::Market::Us,
+        false,
+    );
+    let listing = Path::new(&root).join("candle-ingestion/series-date-ledger.json");
+    std::fs::create_dir_all(listing.parent().unwrap()).unwrap();
+    std::fs::write(&listing, b"{not valid json").unwrap();
+    let state = bt159_listing_state(&root, "http://127.0.0.1:1");
+    let started = Utc::now();
+    run_daily_update(state.clone(), 20, started).await;
+    let after = current_update_state(&root);
+    assert!(
+        after.stopped_because.starts_with("listing_validity_unavailable:"),
+        "{}",
+        after.stopped_because
+    );
+    assert!(after.finished_at.is_some());
+    assert_eq!(after.daily_family_busy_retry_count, 0);
+    assert!(after.daily_family_busy_since.is_empty());
+    assert!(after.daily_family_busy_next_retry_at.is_none());
+    assert!(
+        !DAILY_UPDATE_PENDING.load(Ordering::SeqCst),
+        "non-Busy error fails closed"
+    );
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+}

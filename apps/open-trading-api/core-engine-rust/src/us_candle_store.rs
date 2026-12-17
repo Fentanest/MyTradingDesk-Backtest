@@ -6475,6 +6475,28 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             match crate::candle_due::listing_validity_hash(&state.data_root, "us") {
                 Ok(hash) => hash,
                 Err(error) => {
+                    if crate::candle_store::common_engine::is_generation_busy_error(&error) {
+                        let legs = st.frozen_legs.clone();
+                        if record_daily_family_busy(
+                            &mut st,
+                            &error.to_string(),
+                            Utc::now().timestamp(),
+                            &legs,
+                        ) {
+                            st.finished_at = None;
+                            st.last_error = None;
+                            save_update_state(&state.data_root, &st);
+                            DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+                            update_metrics::early_exit("daily_family_busy_deferred");
+                            return;
+                        }
+                        let reason = st.stopped_because.clone();
+                        apply_update_startup_error(&mut st, &reason);
+                        st.finished_at = Some(started.to_rfc3339());
+                        save_update_state(&state.data_root, &st);
+                        update_metrics::early_exit("daily_family_busy_exhausted");
+                        return;
+                    }
                     st.stopped_because = format!("listing_validity_unavailable:{error}");
                     let reason = st.stopped_because.clone();
                     apply_update_startup_error(&mut st, &reason);
