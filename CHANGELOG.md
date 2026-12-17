@@ -1,3 +1,7 @@
+## 미출고 — BT #162 원장 파서 GenerationBusy 경합 자체 감소 (2026-12-17)
+
+- DeepSeek: 원장 파서 점유를 짧은 유한 대기로 흡수하도록 `StoreHandle::acquire_parse`·`acquire_parse_with_timeout`(기본 100ms, 5ms 절단 대기, 해제 condvar 통지)·RAII `ParseGuard`를 추가하고 모든 reader 파서 진입을 통일했다. `open_for_write`·`select`는 SHA-256 검증된 `root_cache` 히트 시 파서를 잡지 않고(미스만 `acquire_parse`로 디코드) 쓰기 커밋 경로의 명시적 파서 확인은 유지해 기존 fail-closed 외부 점유 시험을 보존한다. 전체 스캔(`with_page_scan`)은 공용 `page_cache` 히트를 재사용하되 미스는 캐시에 삽입/축출하지 않는 `decode_page_for_scan`으로 분리하고 `page_cache` 상한을 상한 계약 안에서 조정했다. `listing()`은 쪽 단위 `GenerationBusy`만 유한 백오프(20/50/100ms)로 재시도해 앞쪽 페이지를 다시 읽지 않고 지속 Busy는 fail-closed이며 `candle_due::listing_validity_hash` 바깥 재시도와의 합산 상한을 유지한다. 파서 획득/대기/점유 통계(`ParseStats`, `parse_stats`)와 50ms 초과 점유 경고 로그를 추가했다. `Fixes #162`.
+
 ## 미출고 — BT #159 GenerationBusy 를 보류로: 미장 갱신 정지·재시도 소진 수리 (2026-12-16)
 
 - DeepSeek: r3 검수 수리 — 일봉 갱신 런 끝 Busy 재무장은 종료 가드(종료 신호 없음·`incremental::run` 성공·`execution_settled`·`stopped_because` 가 빈 값/`finished`/`partial_failures`)를 통과할 때만 수행해 `collectors_paused`·종료·`provider_breaker`·`runaway_guard`·`window_exceeded`·`update_failed` 사유를 덮어쓰지 않는다. 미완료 분봉 캠페인에서는 다음 런 진입 시 due 상태인 현재 캠페인 `generation_busy` D 레그를 분봉보다 먼저 재시도하고, `daily_family_busy_next_retry_at` 은 레그의 가장 이른 `next_retry_at` 보다 앞서지 않게 맞춘다. `PendingDailyStorage::usable_for_replay` 에 저장 대상 비교를 추가해 경계 전 보관 응답(승격 여부·대상 불일치)과 6시간 넘은 응답은 LS 재조회로 처리하며, 보관 원문 읽기 직후 해시를 검증하고 `provider-raw` 참조를 증명에 기록한다. `clear_daily_family_busy` 는 분봉 작업 블록 안으로 되돌리고 미사용 import 경고를 제거했다.
