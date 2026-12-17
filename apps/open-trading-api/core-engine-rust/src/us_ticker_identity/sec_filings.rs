@@ -3932,19 +3932,19 @@ mod tests {
 
     fn bt155_stage3_cover(contexts: &str, facts: &str) -> String {
         format!(
-            "<html xmlns:ix=\"http://www.xbrl.org/2013/inlineXBRL\" xmlns:xbrli=\"http://www.xbrl.org/2003/instance\" xmlns:xbrldi=\"http://xbrl.org/2006/xbrldi\" xmlns:dei=\"http://xbrl.sec.gov/dei/2024\"><body>{contexts}{facts}</body></html>"
+            "<html xmlns:ix=\"http://www.xbrl.org/2013/inlineXBRL\" xmlns:xbrli=\"http://www.xbrl.org/2003/instance\" xmlns:xbrldi=\"http://xbrl.org/2006/xbrldi\" xmlns:dei=\"urn:test:dei\"><body>{contexts}{facts}</body></html>"
         )
     }
 
     fn bt155_stage3_plain_context(id: &str) -> String {
         format!(
-            "<xbrli:context id=\"{id}\"><xbrli:entity><xbrli:identifier scheme=\"http://www.sec.gov/CIK\">0001738177</xbrli:identifier></xbrli:entity></xbrli:context>"
+            "<xbrli:context id=\"{id}\"><xbrli:entity><xbrli:identifier scheme=\"urn:test:cik\">0001738177</xbrli:identifier></xbrli:entity></xbrli:context>"
         )
     }
 
     fn bt155_stage3_dim_context(id: &str, dimension: &str, member: &str) -> String {
         format!(
-            "<xbrli:context id=\"{id}\"><xbrli:entity><xbrli:identifier scheme=\"http://www.sec.gov/CIK\">0001738177</xbrli:identifier></xbrli:entity><xbrli:segment><xbrldi:explicitMember dimension=\"{dimension}\">{member}</xbrldi:explicitMember></xbrli:segment></xbrli:context>"
+            "<xbrli:context id=\"{id}\"><xbrli:entity><xbrli:identifier scheme=\"urn:test:cik\">0001738177</xbrli:identifier></xbrli:entity><xbrli:segment><xbrldi:explicitMember dimension=\"{dimension}\">{member}</xbrldi:explicitMember></xbrli:segment></xbrli:context>"
         )
     }
 
@@ -3986,9 +3986,9 @@ mod tests {
 
     #[test]
     fn bt155_stage3_ixbrl_cover_extracts_single_and_multi_row_primary_equity_only() {
-        let single_html = r#"<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:dei="http://xbrl.sec.gov/dei/2024"><body>
+        let single_html = r#"<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:dei="urn:test:dei"><body>
 <!-- <ix:nonNumeric contextRef="c-1" name="dei:TradingSymbol">BAD</ix:nonNumeric> -->
-<context id='c-1'><entity><identifier scheme="http://www.sec.gov/CIK">0001738177</identifier></entity></context>
+<context id='c-1'><entity><identifier scheme="urn:test:cik">0001738177</identifier></entity></context>
 <ix:header><ix:hidden><ix:nonNumeric name="dei:EntityCentralIndexKey" contextRef='c-1'>0001738177</ix:nonNumeric></ix:hidden></ix:header>
 <ix:nonNumeric contextRef='c-1' name="dei:TradingSymbol"><span>LESL</span>&nbsp;</ix:nonNumeric>
 <ix:nonNumeric name = 'dei:SecurityExchangeName' contextRef = "c-1"> &nbsp;NASDAQ&nbsp; </ix:nonNumeric>

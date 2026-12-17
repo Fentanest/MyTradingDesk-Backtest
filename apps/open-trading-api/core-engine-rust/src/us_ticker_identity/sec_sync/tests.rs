@@ -4572,7 +4572,7 @@ async fn bt155_option_b_mid_loop_429_preserves_all_four_queues() {
 
 fn bt155_stage3_ixbrl_html(symbol: &str, exchange: &str, title: &str, cik: &str) -> String {
     format!(
-        r#"<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:dei="http://xbrl.sec.gov/dei/2024"><body><xbrli:context id="c-1"><xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">{cik}</xbrli:identifier></xbrli:entity></xbrli:context><ix:nonNumeric contextRef="c-1" name="dei:EntityCentralIndexKey">{cik}</ix:nonNumeric><ix:nonNumeric contextRef="c-1" name="dei:TradingSymbol">{symbol}</ix:nonNumeric><ix:nonNumeric contextRef="c-1" name="dei:SecurityExchangeName">{exchange}</ix:nonNumeric><ix:nonNumeric contextRef="c-1" name="dei:Security12bTitle">{title}</ix:nonNumeric></body></html>"#
+        r#"<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:dei="urn:test:dei"><body><xbrli:context id="c-1"><xbrli:entity><xbrli:identifier scheme="urn:test:cik">{cik}</xbrli:identifier></xbrli:entity></xbrli:context><ix:nonNumeric contextRef="c-1" name="dei:EntityCentralIndexKey">{cik}</ix:nonNumeric><ix:nonNumeric contextRef="c-1" name="dei:TradingSymbol">{symbol}</ix:nonNumeric><ix:nonNumeric contextRef="c-1" name="dei:SecurityExchangeName">{exchange}</ix:nonNumeric><ix:nonNumeric contextRef="c-1" name="dei:Security12bTitle">{title}</ix:nonNumeric></body></html>"#
     )
 }
 
