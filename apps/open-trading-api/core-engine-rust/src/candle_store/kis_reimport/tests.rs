@@ -1146,6 +1146,140 @@ fn p5f3_basis(f: &Fixture, spec: &RunSpec) -> (String, store_alias::UpdateProgre
 use crate::candle_store as store_alias;
 
 #[tokio::test]
+async fn bt160_u10_settle_releases_real_backfill_hold_and_no_requeue() {
+    use crate::candle_store as s;
+    let f = Fixture::new();
+    let root = f.canonical.to_str().unwrap();
+    let _owner = crate::series_ledger_store::test_owner(&f.canonical);
+    let master = f.canonical.join("shared/catalog/kr/symbols.json");
+    std::fs::create_dir_all(master.parent().unwrap()).unwrap();
+    std::fs::write(
+        &master,
+        serde_json::json!([{"code":"005930","name":"fixture-005930","market":"KOSPI"}]).to_string(),
+    )
+    .unwrap();
+    crate::provider_bad_rows::tests::initialize(root);
+    let coordinate = spec("D", "19850101", "20260918").coordinates[0].clone();
+    f.original(&coordinate, &[row("20260917"), row("20260918")]);
+    let app = axum::Router::new().route(
+        "/internal/candle-ingestion/domestic-equity/:code",
+        axum::routing::get(
+            |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| async move {
+                let from = q.get("from").cloned().unwrap_or_default();
+                let to = q.get("to").cloned().unwrap_or_default();
+                let day = "20260918";
+                let rows = if from.as_str() <= day && day <= to.as_str() {
+                    vec![serde_json::json!({
+                        "stck_bsop_date": day,
+                        "stck_oprc": "50", "stck_hgpr": "51", "stck_lwpr": "49",
+                        "stck_clpr": "50", "acml_vol": "5"
+                    })]
+                } else {
+                    vec![]
+                };
+                let raw = serde_json::json!({
+                    "rt_cd": "0", "msg_cd": "MCA00000", "msg1": "ok", "output2": rows
+                })
+                .to_string();
+                axum::Json(serde_json::json!({
+                    "request": {"from": from, "to": to},
+                    "response": serde_json::from_str::<Value>(&raw).unwrap(),
+                    "response_sha256": crate::candle_csv::sha(raw.as_bytes()),
+                    "raw_response": raw,
+                }))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = Arc::new(crate::state::EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: None,
+        candle_ingestion: Arc::new(
+            crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+        ),
+        data_root: root.into(),
+        gateway_internal_url: url,
+        backtest_jobs: crate::backtester::JobStore::new(),
+    });
+    crate::candle_store::run_backfill(
+        state,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        false,
+    )
+    .await;
+    server.abort();
+    let progress: s::BackfillProgress = serde_json::from_slice(
+        &std::fs::read(f.canonical.join("candle-store/_progress.json")).unwrap(),
+    )
+    .unwrap();
+    let key = s::completed_key("krx", "005930", "D");
+    let hold = progress
+        .basis_markers
+        .get(&key)
+        .expect("real backfill path must persist a D hold");
+    assert!(!hold.bucket_id.is_empty(), "real hold must record its bucket_id");
+    let bucket = hold.bucket_id.trim();
+    let bucket = bucket.strip_prefix("D:").unwrap_or(bucket);
+    let target = bucket.replace('-', "");
+    let settle_coord = Coordinate {
+        venue: "krx".into(),
+        period: "D".into(),
+        code: "005930".into(),
+        start: "19850101".into(),
+        target: target.clone(),
+        path: None,
+    };
+    let settlement = f.staging.join("bt160-backfill-settle.json");
+    let manifest_hash = "a".repeat(64);
+    let pending = || {
+        serde_json::json!({
+            "manifest_sha256": manifest_hash.clone(),
+            "campaign_id": "",
+            "coordinate_revision": 0,
+            "basis": [],
+            "result": "pending"
+        })
+        .to_string()
+    };
+    std::fs::write(&settlement, pending()).unwrap();
+    let short = Coordinate {
+        start: "20260917".into(),
+        ..settle_coord.clone()
+    };
+    operator::settle(root, &settlement, &short, "applied").unwrap();
+    let after_short: s::BackfillProgress = serde_json::from_slice(
+        &std::fs::read(f.canonical.join("candle-store/_progress.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        after_short.basis_markers.contains_key(&key),
+        "short candidate must not release a deep-history backfill hold"
+    );
+    assert!(
+        !after_short.completed.contains(&key),
+        "a hold that remains must not be marked backfill completed"
+    );
+    std::fs::write(&settlement, pending()).unwrap();
+    operator::settle(root, &settlement, &settle_coord, "applied").unwrap();
+    let after: s::BackfillProgress = serde_json::from_slice(
+        &std::fs::read(f.canonical.join("candle-store/_progress.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !after.basis_markers.contains_key(&key),
+        "real-path backfill hold must be released by U10 settle"
+    );
+    assert!(after.completed.contains(&key));
+    assert_eq!(s::basis_reimport::safety_net_once(root).unwrap(), 0);
+}
+
+#[tokio::test]
 async fn u10_runtime_apply_recovers_only_its_coordinate_v2() {
     use crate::series_ledger_store::paths::READ_TRACE;
     let (f, owner, spec, _) = p5f3_fixture().await;

@@ -160,8 +160,21 @@ fn backfill_all(root: &str) -> Value {
     let now = Utc::now();
     let kr = crate::candle_store::current_progress(root);
     let us = crate::us_candle_store::current_progress(root);
+    let mut kr_summary = backfill_summary(crate::candle_store::is_running(), paused, kr.done, kr.total, kr.errors, &kr.started_at, &kr.updated_at, kr.finished_at.as_deref(), now);
+    if !kr.basis_markers.is_empty() {
+        kr_summary["basis_held_count"] = json!(kr.basis_markers.len());
+        if let Some(held) = kr.basis_markers.values().max_by_key(|state| &state.last_seen_at) {
+            kr_summary["basis_held_reason"] = json!({
+                "venue": held.venue,
+                "symbol": held.symbol,
+                "period": held.timeframe,
+                "issue_kind": held.basis_change.as_ref().and_then(|basis| basis.issue_kind.clone()),
+                "last_error": if held.last_error.is_empty() { Value::Null } else { json!(held.last_error) },
+            });
+        }
+    }
     json!({
-        "kr": backfill_summary(crate::candle_store::is_running(), paused, kr.done, kr.total, kr.errors, &kr.started_at, &kr.updated_at, kr.finished_at.as_deref(), now),
+        "kr": kr_summary,
         "us": backfill_summary(crate::us_candle_store::is_running(), paused, us.done, us.total, us.errors, &us.started_at, &us.updated_at, us.finished_at.as_deref(), now),
     })
 }
