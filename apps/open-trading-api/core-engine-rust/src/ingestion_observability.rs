@@ -1331,12 +1331,16 @@ struct ManifestKey {
     hash: String,
     count: u64,
     signature: ManifestSignature,
+    kr: bool,
+    tracks_minute_backlog: bool,
 }
 struct Manifest {
     hash: String,
     count: usize,
     minutes: Vec<(String, chrono::NaiveDate)>,
     signature: ManifestSignature,
+    kr: bool,
+    tracks_minute_backlog: bool,
     _charge: Charge,
 }
 /// Owners may refresh in parallel, so manifest entries are shared by `Arc`
@@ -1385,6 +1389,8 @@ impl ManifestCache {
                 manifest.hash == key.hash
                     && manifest.count as u64 == key.count
                     && manifest.signature == key.signature
+                    && manifest.kr == key.kr
+                    && manifest.tracks_minute_backlog == key.tracks_minute_backlog
             }) {
                 return Ok(existing.clone());
             }
@@ -1591,6 +1597,8 @@ fn campaign(root: &str, owner: &str, manifests: &ManifestCache) -> Result<Arc<Bl
             hash: reference.into(),
             count: total,
             signature: sig.clone(),
+            kr,
+            tracks_minute_backlog: spec.tracks_minute_backlog,
         };
         loaded_manifest = Some(manifests.get_or_load(key, || {
             let bytes = read_file(&manifest_path, MANIFEST_CAP)?;
@@ -1605,6 +1613,8 @@ fn campaign(root: &str, owner: &str, manifests: &ManifestCache) -> Result<Arc<Bl
                 hash: reference.into(),
                 count: task_count,
                 signature: sig,
+                kr,
+                tracks_minute_backlog: spec.tracks_minute_backlog,
                 _charge: Charge::reserve(256 + minutes.capacity() * std::mem::size_of::<(String, chrono::NaiveDate)>()
                     + minutes.iter().map(|(key, _)| key.capacity()).sum::<usize>())?,
                 minutes,
@@ -1879,6 +1889,9 @@ fn campaign(root: &str, owner: &str, manifests: &ManifestCache) -> Result<Arc<Bl
 struct Cached {
     block: Option<Arc<Block>>,
     failure: Option<Failure>,
+    /// Refresh time of the currently served `block`; a failed refresh keeps
+    /// the old block and this timestamp so its age is never reset.
+    block_refreshed: Option<Instant>,
 }
 #[derive(Default)]
 struct OwnerRefreshState {
@@ -2204,16 +2217,21 @@ impl ProjectionCache {
                     Cached {
                         block: Some(block),
                         failure: None,
+                        block_refreshed: Some(refreshed_at),
                     },
                 );
             }
             Err(failure) => {
-                let old = cache.current.remove(owner).and_then(|c| c.block);
+                let previous = cache.current.remove(owner);
+                let (old, block_refreshed) = previous
+                    .map(|cached| (cached.block, cached.block_refreshed))
+                    .unwrap_or((None, None));
                 cache.current.insert(
                     owner,
                     Cached {
                         block: old,
                         failure: Some(failure),
+                        block_refreshed,
                     },
                 );
             }
@@ -2301,10 +2319,11 @@ impl ProjectionCache {
                 Some(Cached {
                     block: Some(block),
                     failure,
-                }) => match cache.owner_refreshed(owner) {
+                    block_refreshed,
+                }) => match block_refreshed {
                     Some(at) => block.summary_with_age(
                         *failure,
-                        freshness_now.saturating_duration_since(at),
+                        freshness_now.saturating_duration_since(*at),
                     ),
                     None => block.summary(*failure),
                 },
@@ -4043,6 +4062,7 @@ mod n7s9 {
             Cached {
                 block: Some(block),
                 failure: None,
+                block_refreshed: None,
             },
         );
         let page = cache
@@ -4081,6 +4101,7 @@ mod n7s9 {
             Cached {
                 block: Some(block),
                 failure: None,
+                block_refreshed: None,
             },
         );
         let page = cache
@@ -4343,6 +4364,7 @@ mod n7s9 {
             Cached {
                 block: Some(block.clone()),
                 failure: None,
+                block_refreshed: None,
             },
         );
         let first = cache
@@ -4440,6 +4462,7 @@ mod n7s9 {
             Cached {
                 block: Some(block.clone()),
                 failure: None,
+                block_refreshed: None,
             },
         );
         let mut times = Vec::new();
@@ -4476,6 +4499,7 @@ mod n7s9 {
             Cached {
                 block: Some(large),
                 failure: None,
+                block_refreshed: None,
             },
         );
         assert_eq!(
@@ -4767,6 +4791,119 @@ mod n7s9 {
         }
         assert_eq!(cache.worker_starts("us_incremental"), 2);
     }
+    #[tokio::test]
+    async fn failed_refresh_preserves_block_age_and_degraded_reason() {
+        let root = Root::new();
+        let mut kr = fixture(&root, true);
+        let mut kr_a = row("a", true);
+        kr_a["campaign_id"] = json!("campaign-current");
+        let mut kr_b = row("b", true);
+        kr_b["campaign_id"] = json!("campaign-current");
+        kr["coordinates"] = json!({
+            "campaign-current:equity:kr:krx:a:D:D:2026-09-04": kr_a,
+            "campaign-current:equity:kr:krx:b:D:D:2026-09-04": kr_b,
+        });
+        save(&root, true, &kr);
+        let mut us = fixture(&root, false);
+        us["isolated"] = json!({
+            "us:regular:AAPL:D:D:2026-09-04": {
+                "state": row("AAPL", false),
+                "leg": {"symbol":{"symbol":"AAPL"},"period":"D","bucket_id":"D:2026-09-04"},
+            },
+            "us:regular:MSFT:D:D:2026-09-04": {
+                "state": row("MSFT", false),
+                "leg": {"symbol":{"symbol":"MSFT"},"period":"D","bucket_id":"D:2026-09-04"},
+            },
+        });
+        save(&root, false, &us);
+        std::fs::write(root.0.join("candle-store/_us_period_update.json"), us.to_string()).unwrap();
+        let state = engine(&root);
+        let cache = state.candle_ingestion.observations.clone();
+        let frozen = Instant::now();
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen);
+        cache.ensure(state.clone()).await.unwrap();
+        cache.wait_all_owners_idle().await;
+        let first = cache.summary().unwrap();
+        let kr_first = &first["ingestion_observability"]["kr_incremental"];
+        assert_eq!(kr_first["availability"], "available");
+        let prior_snapshot = kr_first["snapshot_id"].as_str().unwrap().to_owned();
+        std::fs::write(root.0.join("candle-store/_update.json"), "{").unwrap();
+        let stale_now = frozen + STALE + Duration::from_millis(1);
+        *cache.test_freshness_now.lock().unwrap() = Some(stale_now);
+        let Json(summary) = summary_handler(State(state.clone())).await.unwrap();
+        let kr_after = &summary["ingestion_observability"]["kr_incremental"];
+        assert_eq!(kr_after["availability"], "available");
+        assert_eq!(kr_after["snapshot_id"], prior_snapshot);
+        assert_eq!(kr_after["degraded_reason"], "malformed_checkpoint");
+        assert!(kr_after["projection_age_ms"].as_u64().unwrap() > 15_000);
+        assert_eq!(kr_after["projection_stale"], true);
+        assert_eq!(
+            cache.state.lock().unwrap().owner_refreshed("kr_incremental"),
+            Some(stale_now)
+        );
+        let starts = cache.worker_starts("kr_incremental");
+        let Json(again) = summary_handler(State(state.clone())).await.unwrap();
+        assert_eq!(cache.worker_starts("kr_incremental"), starts);
+        let kr_again = &again["ingestion_observability"]["kr_incremental"];
+        assert_eq!(kr_again["snapshot_id"], prior_snapshot);
+        assert_eq!(kr_again["degraded_reason"], "malformed_checkpoint");
+        assert!(kr_again["projection_age_ms"].as_u64().unwrap() > 15_000);
+        assert_eq!(kr_again["projection_stale"], true);
+        cache.wait_all_owners_idle().await;
+    }
+    #[test]
+    fn manifest_cache_separates_minute_retention_by_owner_flags() {
+        let root = Root::new();
+        let manifest = json!([
+            {},
+            [{
+                "symbol":{"symbol":"AAPL","exchcd":"82","exchange":"NAS","active":true,"source":[]},
+                "period":"5m","tier":"Hot","daily_back_days":1,
+                "target_date":"2026-09-04","bucket_id":"D:2026-09-04",
+            }],
+        ]);
+        let bytes = manifest.to_string().into_bytes();
+        let reference = hash(&bytes);
+        std::fs::write(
+            root.0
+                .join("candle-store/update-campaigns")
+                .join(format!("{reference}.json")),
+            &bytes,
+        )
+        .unwrap();
+        let mut checkpoint = fixture(&root, false);
+        let key = "us:regular:AAPL:5m:D:2026-09-04";
+        checkpoint["frozen_work_ref"] = json!(reference);
+        checkpoint["denominator"]["coordinates_count"] = json!(1);
+        checkpoint["legs_total"] = json!(1);
+        checkpoint["unresolved_count"] = json!(1);
+        checkpoint["done"] = json!(0);
+        checkpoint["next_leg"] = json!(0);
+        checkpoint["journal"] = json!({"settled": {key: true}});
+        let mut state = row("AAPL", false);
+        state["timeframe"] = json!("5m");
+        checkpoint["isolated"] = json!({key: {
+            "state": state,
+            "leg": {
+                "symbol": {"symbol": "AAPL"},
+                "period": "5m",
+                "bucket_id": "D:2026-09-04",
+                "target_date": "2026-09-04",
+            },
+        }});
+        save(&root, false, &checkpoint);
+        std::fs::copy(
+            root.0.join("candle-store/_us_update.json"),
+            root.0.join("candle-store/_us_period_update.json"),
+        )
+        .unwrap();
+        let manifests = ManifestCache::default();
+        let period = campaign(root.str(), OWNERS[3], &manifests).unwrap();
+        assert!(period.minute_work.is_none());
+        let us = campaign(root.str(), OWNERS[2], &manifests).unwrap();
+        let work = us.minute_work.as_ref().expect("us_incremental minute_work");
+        assert_eq!(work.completed, 1);
+    }
     #[test]
     fn immutable_manifest_cache_detects_changed_file_and_byte_cap() {
         let root = Root::new();
@@ -5024,6 +5161,7 @@ mod n7s9 {
                 Cached {
                     block: None,
                     failure: Some(Failure("unavailable", "projection_unavailable")),
+                    block_refreshed: None,
                 },
             );
         }
