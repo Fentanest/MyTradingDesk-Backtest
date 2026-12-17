@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
@@ -127,7 +127,7 @@ pub(crate) async fn yield_to_regular_update(lane: &str, root: &str, what: &str) 
         ended.as_mut().enable();
         if !regular_update_active(lane, root)
             || collection_gate::is_shutting_down(root)
-            || collection_gate::paused(root)
+            || collection_gate::automatic_collection_paused(root)
         {
             break;
         }
@@ -544,6 +544,98 @@ pub fn save_progress_json<T: serde::Serialize>(path: &Path, value: &T) {
 /// task and clear the flag when it finishes. Which crawls share one flag is the
 /// caller's policy (candle: backfill-vs-backfill only; investor-flow: backfill
 /// and updater share one flag).
+/// BT #161: shared outcome for manual backfill starts so the HTTP layer can
+/// distinguish a real running lock from a collection-gate refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartOutcome {
+    Started,
+    AlreadyRunning,
+    GateRefused(&'static str),
+}
+
+/// BT #161: shared startup-failure recording shape for KR/US checkpoints.
+/// Each store keeps its own progress file/lock via the load/save closures, but
+/// the record path is one function instead of market-specific copies.
+pub(crate) trait StartupFailureProgress {
+    /// Returns true when stored failure fields changed (identical repeats skip
+    /// the save so 30s retries cannot rewrite the checkpoint with only a new time).
+    fn apply_startup_failure(&mut self, reason: &str, transient: bool, auto_retry: bool) -> bool;
+    fn stamp_updated_at(&mut self);
+}
+
+/// BT #164 r5: memory-only startup refusals are keyed by market/work lane so
+/// one card's refusal never masks another card's real checkpoint failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum StartupTask {
+    KrBackfill,
+    KrUpdate,
+    UsBackfill,
+    UsUpdate,
+}
+
+type MemoryStartupKey = (String, StartupTask);
+static MEMORY_STARTUP_ERRORS: LazyLock<Mutex<HashMap<MemoryStartupKey, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// BT #164: a gate/writer-less refusal must not touch the progress file. The
+/// reason is exposed through the status API only, shared by KR and US.
+pub(crate) fn record_memory_startup_error(data_root: &str, lane: StartupTask, reason: &str) {
+    MEMORY_STARTUP_ERRORS
+        .lock()
+        .unwrap()
+        .insert((data_root.to_string(), lane), reason.to_string());
+}
+
+pub(crate) fn memory_startup_error(data_root: &str, lane: StartupTask) -> Option<String> {
+    MEMORY_STARTUP_ERRORS
+        .lock()
+        .unwrap()
+        .get(&(data_root.to_string(), lane))
+        .cloned()
+}
+
+pub(crate) fn clear_memory_startup_error(data_root: &str, lane: StartupTask) {
+    MEMORY_STARTUP_ERRORS
+        .lock()
+        .unwrap()
+        .remove(&(data_root.to_string(), lane));
+}
+
+/// Shared decision point for startup-failure writes (#161/#164). The save is
+/// skipped when the error/state is unchanged; a changed error or a cleared
+/// failure (handled by callers on actual start/completion) is always written.
+pub(crate) fn record_startup_failure<P: StartupFailureProgress>(
+    data_root: &str,
+    reason: &str,
+    transient: bool,
+    auto_retry: bool,
+    load: impl FnOnce(&str) -> Option<P>,
+    save: impl FnOnce(&str, &P),
+) -> bool {
+    let Some(mut progress) = load(data_root) else { return false; };
+    if !progress.apply_startup_failure(reason, transient, auto_retry) {
+        return false;
+    }
+    progress.stamp_updated_at();
+    save(data_root, &progress);
+    true
+}
+
+/// Apply a startup failure to an already-loaded checkpoint under the same
+/// unchanged-repeat rule; the caller owns the subsequent save.
+pub(crate) fn apply_startup_failure<P: StartupFailureProgress>(
+    progress: &mut P,
+    reason: &str,
+    transient: bool,
+    auto_retry: bool,
+) -> bool {
+    if !progress.apply_startup_failure(reason, transient, auto_retry) {
+        return false;
+    }
+    progress.stamp_updated_at();
+    true
+}
+
 pub fn spawn_exclusive<F>(flag: &'static AtomicBool, fut: F) -> bool
 where
     F: std::future::Future<Output = ()> + Send + 'static,

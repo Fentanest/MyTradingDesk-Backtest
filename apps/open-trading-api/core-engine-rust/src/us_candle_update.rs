@@ -617,7 +617,9 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
     if shutdown_gate::is_shutting_down(root) {
         return Ok(Disposition::Deferred);
     }
-    if (!manual || crate::candle_store::minute_ncnt(&leg.period).is_some()) && shutdown_gate::paused(root) {
+    let automatic_pause = shutdown_gate::paused(root)
+        || (!manual && shutdown_gate::maintenance_requested(root));
+    if (!manual || crate::candle_store::minute_ncnt(&leg.period).is_some()) && automatic_pause {
         st.stopped_because = "collectors_paused".into();
         persist(root, st, budget)?;
         return Ok(Disposition::Deferred);
@@ -854,7 +856,9 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
     loop {
         let shutting_down = shutdown_gate::is_shutting_down(root);
         let paused = (item.state.manual_retry_id.is_none()
-            || crate::candle_store::minute_ncnt(&leg.period).is_some()) && shutdown_gate::paused(root);
+            || crate::candle_store::minute_ncnt(&leg.period).is_some())
+            && (shutdown_gate::paused(root)
+                || (item.state.manual_retry_id.is_none() && shutdown_gate::maintenance_requested(root)));
         if shutting_down || paused {
             st.inflight = Some(item);
             if !shutting_down {
@@ -4777,9 +4781,14 @@ mod tests {
             bt154_row("20260903", 99.0),
             bt154_row("20260904", 99.0),
         ];
-        let processed = crate::candle_store::basis_reimport::process_once_at(&engine, Utc::now())
-            .await
-            .unwrap();
+        let processed = crate::candle_store::basis_reimport::process_once_at(
+            &engine,
+            DateTime::parse_from_rfc3339("2026-12-16T03:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        )
+        .await
+        .unwrap();
         assert_eq!(processed, 1);
         let after = crate::candle_csv::read(&path).unwrap();
         assert_eq!(
@@ -5100,27 +5109,43 @@ mod tests {
         let root_dir = root("bt154-us-d-campaign-race");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
-        let (engine, rows, seen, server, mut st, l) =
+        let (engine, rows, seen, server, mut st, _l) =
             bt154_seed_us_daily_mismatch_with_state(&root, "campaign-race").await;
         *rows.lock().unwrap() = vec![
             bt154_row("20260903", 99.0),
             bt154_row("20260904", 99.0),
         ];
         let path = Path::new(&root).join("candle-store/us/D/C00.csv");
-        // Real running campaign owns the gate; automatic apply/settle must wait
-        // without consuming an attempt or making provider calls.
+        // 실시간 캠페인이 게이트를 쥐고 있어도 수집은 maintenance 밖에서 진행되고
+        // 적용 창은 drain 대기한다. 캠페인의 다음 정상 체크포인트 저장이 자동 정산을
+        // 되살리지 않아야 하며, 캠페인이 끝나면 같은 manifest로 한 번에 적용한다.
         let campaign = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
         let calls_before = seen.lock().unwrap().len();
-        assert_eq!(
-            crate::candle_store::basis_reimport::process_once_at(&engine, Utc::now())
-                .await
-                .unwrap(),
-            0
-        );
+        let now = DateTime::parse_from_rfc3339("2026-12-16T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let task_engine = engine.clone();
+        let handle = tokio::spawn(async move {
+            crate::candle_store::basis_reimport::process_once_at(&task_engine, now).await
+        });
+        tokio::time::timeout(StdDuration::from_secs(5), async {
+            loop {
+                if crate::candle_store::collection_gate::auto_maintenance_snapshot(&root).is_some() {
+                    break;
+                }
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("automatic collection reached its maintenance wait");
+        let snapshot = crate::candle_store::collection_gate::auto_maintenance_snapshot(&root).unwrap();
+        assert!(!snapshot.applying);
+        assert_eq!(snapshot.targets, 1);
         let q = bt154_queue_json(&root);
         assert_eq!(q["items"]["us:us:C00:D"]["attempts"], 0);
         assert_eq!(q["items"]["us:us:C00:D"]["state"], "queued");
-        assert_eq!(seen.lock().unwrap().len(), calls_before);
+        assert!(q["items"]["us:us:C00:D"]["run_id"].as_str().is_some());
+        assert_eq!(seen.lock().unwrap().len(), calls_before + 1);
         assert_eq!(
             crate::candle_csv::read(&path)
                 .unwrap()
@@ -5129,16 +5154,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![100.0, 100.0]
         );
-        // Simulate the campaign's next normal checkpoint write while active.
+        // Simulate the campaign's next normal checkpoint write while the wait is pending.
         persist(&root, &mut st, &mut RunBudget::new(20)).unwrap();
         assert_eq!(crate::basis_change::load_active_changes(&root).len(), 1);
         drop(campaign);
-        assert_eq!(
-            crate::candle_store::basis_reimport::process_once_at(&engine, Utc::now())
-                .await
-                .unwrap(),
-            1
-        );
+        let processed = tokio::time::timeout(StdDuration::from_secs(5), handle)
+            .await
+            .expect("maintenance wait ended after campaign release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(processed, 1);
         assert_eq!(
             crate::candle_csv::read(&path)
                 .unwrap()
@@ -5148,6 +5173,7 @@ mod tests {
             vec![99.0, 99.0]
         );
         assert!(crate::basis_change::load_active_changes(&root).is_empty());
+        assert_eq!(seen.lock().unwrap().len(), calls_before + 1, "apply reuses the collected manifest");
         server.abort();
         let _ = server.await;
     }
@@ -5208,17 +5234,27 @@ mod tests {
             bt154_row("20260904", 99.0),
         ];
         let calls_before = seen.lock().unwrap().len();
-        let t0 = Utc::now();
+        let t0 = DateTime::parse_from_rfc3339("2026-12-16T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         hook.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let task_engine = engine.clone();
+        let handle = tokio::spawn(async move {
+            crate::candle_store::basis_reimport::process_once_at(&task_engine, t0).await
+        });
         // A real campaign enters while the U10 collect request is in flight.
-        // The collect finishes, then maintenance admission defers without
-        // consuming the attempt or touching the stored candles.
-        assert_eq!(
-            crate::candle_store::basis_reimport::process_once_at(&engine, t0)
-                .await
-                .unwrap(),
-            0
-        );
+        // Collect finishes; the apply window waits for drain without consuming
+        // the attempt or touching the stored candles.
+        tokio::time::timeout(StdDuration::from_secs(5), async {
+            loop {
+                if crate::candle_store::collection_gate::auto_maintenance_snapshot(&root).is_some() {
+                    break;
+                }
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pending maintenance request observed");
         assert!(hook.lease.lock().unwrap().is_some(), "campaign lease must be held");
         assert_eq!(seen.lock().unwrap().len(), calls_before + 1);
         let q = bt154_queue_json(&root);
@@ -5226,9 +5262,9 @@ mod tests {
         assert_eq!(item["attempts"], 0);
         assert_eq!(item["state"], "queued");
         assert_eq!(item["reserved_calls"], 0);
-        assert_eq!(item["defer_reason"], "regular_collection_busy");
-        assert!(item["defer_since"].as_str().is_some());
-        let defer_since = item["defer_since"].as_str().unwrap().to_string();
+        assert!(item["run_id"].as_str().is_some());
+        let snapshot = crate::candle_store::collection_gate::auto_maintenance_snapshot(&root).unwrap();
+        assert_eq!((snapshot.targets, snapshot.applying), (1, false));
         assert_eq!(
             crate::candle_csv::read(&path)
                 .unwrap()
@@ -5237,33 +5273,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![100.0, 100.0]
         );
-        // Next tick while the campaign still runs must not call LS or consume attempts.
-        assert_eq!(
-            crate::candle_store::basis_reimport::process_once_at(
-                &engine,
-                t0 + chrono::Duration::seconds(1)
-            )
-            .await
-            .unwrap(),
-            0
-        );
-        assert_eq!(seen.lock().unwrap().len(), calls_before + 1);
-        let q = bt154_queue_json(&root);
-        let item = &q["items"]["us:us:C00:D"];
-        assert_eq!(item["attempts"], 0);
-        assert_eq!(item["defer_since"], defer_since);
-        // Release the campaign: the next tick reuses the persisted manifest
-        // with no extra provider call and completes the replacement.
+        // Release the campaign within the wait bound: the same manifest is
+        // applied with no extra provider call and no consumed attempt.
         drop(hook.lease.lock().unwrap().take());
-        assert_eq!(
-            crate::candle_store::basis_reimport::process_once_at(
-                &engine,
-                t0 + chrono::Duration::seconds(2)
-            )
+        let processed = tokio::time::timeout(StdDuration::from_secs(5), handle)
             .await
-            .unwrap(),
-            1
-        );
+            .expect("pending window completed after campaign release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(processed, 1);
         assert_eq!(
             seen.lock().unwrap().len(),
             calls_before + 1,
@@ -5284,6 +5302,351 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bt165_window_timeout_defers_then_reuses_manifest_without_extra_call() {
+        if !bt154_spawn_us_child("bt165_window_timeout_defers_then_reuses_manifest_without_extra_call") {
+            return;
+        }
+        let root_dir = root("bt165-us-d-timeout");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let (engine, rows, seen, server) = bt154_seed_us_daily_mismatch(&root, "timeout").await;
+        *rows.lock().unwrap() = vec![
+            bt154_row("20260903", 99.0),
+            bt154_row("20260904", 99.0),
+        ];
+        let path = Path::new(&root).join("candle-store/us/D/C00.csv");
+        let calls_before = seen.lock().unwrap().len();
+        let campaign = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+        let t0 = DateTime::parse_from_rfc3339("2026-12-16T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at_with_drain_wait(
+                &engine,
+                t0,
+                StdDuration::from_millis(40)
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert!(crate::candle_store::collection_gate::auto_maintenance_snapshot(&root).is_none());
+        let q = bt154_queue_json(&root);
+        let item = &q["items"]["us:us:C00:D"];
+        assert_eq!(item["attempts"], 0);
+        assert_eq!(item["state"], "queued");
+        assert_eq!(item["reserved_calls"], 0);
+        assert_eq!(item["defer_reason"], "regular_collection_busy");
+        assert!(item["run_id"].as_str().is_some());
+        assert_eq!(seen.lock().unwrap().len(), calls_before + 1);
+        assert_eq!(
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|r| r.candle.close)
+                .collect::<Vec<_>>(),
+            vec![100.0, 100.0]
+        );
+        drop(campaign);
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(
+                &engine,
+                t0 + chrono::Duration::seconds(1)
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(seen.lock().unwrap().len(), calls_before + 1, "no extra LS call after timeout");
+        assert_eq!(
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|r| r.candle.close)
+                .collect::<Vec<_>>(),
+            vec![99.0, 99.0]
+        );
+        assert!(crate::basis_change::load_active_changes(&root).is_empty());
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bt165_prepared_batch_opens_one_window_after_drain_blackout_and_status() {
+        if !bt154_spawn_us_child(
+            "bt165_prepared_batch_opens_one_window_after_drain_blackout_and_status",
+        ) {
+            return;
+        }
+        use crate::candle_store::collection_gate as gate;
+        let root_dir = root("bt165-us-d-batch");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00", "C01"]);
+        crate::provider_bad_rows::tests::initialize(&root);
+        let catalog = Path::new(&root).join("shared/catalog/us/symbols.json");
+        std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        std::fs::write(
+            &catalog,
+            r#"[{"symbol":"C00","exchcd":"82","exchange":"NAS","source":["master"],"active":true},{"symbol":"C01","exchcd":"82","exchange":"NAS","source":["master"],"active":true}]"#,
+        )
+        .unwrap();
+        let rows = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            bt154_row("20260903", 100.0),
+            bt154_row("20260904", 100.0),
+        ]));
+        let (url, seen, server) = bt154_mock_ls(rows.clone()).await;
+        let engine = bt154_engine(&root, &url);
+        let l0 = leg(0);
+        let l1 = leg(1);
+        let mut st = state();
+        assert_eq!(bt154_run_production(&root, &engine, &mut st, &l0).await, Disposition::Settled(true));
+        assert_eq!(bt154_run_production(&root, &engine, &mut st, &l1).await, Disposition::Settled(true));
+        *rows.lock().unwrap() = vec![
+            bt154_row("20260903", 99.0),
+            bt154_row("20260904", 99.0),
+        ];
+        assert_eq!(bt154_run_production(&root, &engine, &mut st, &l0).await, Disposition::Settled(false));
+        assert_eq!(bt154_run_production(&root, &engine, &mut st, &l1).await, Disposition::Settled(false));
+        let seeded_calls = seen.lock().unwrap().len();
+        gate::reset_auto_maintenance_request_count(&root);
+
+        // Blackout 19:30 KST: two 30-second ticks collect and prepare both items
+        // outside maintenance, but neither opens a window.
+        let blackout = DateTime::parse_from_rfc3339("2026-12-16T10:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(&engine, blackout)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(
+                &engine,
+                blackout + chrono::Duration::seconds(1)
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(gate::auto_maintenance_request_count(&root), 0);
+        assert_eq!(seen.lock().unwrap().len(), seeded_calls + 2);
+        let status = crate::candle_store::basis_reimport::maintenance_status_at(
+            &root,
+            blackout + chrono::Duration::seconds(1),
+        );
+        assert_eq!(status["phase"], "deferred");
+        assert_eq!(status["reason"], "auto_basis_reimport");
+        assert_eq!(status["targets"], 2);
+        assert_eq!(
+            DateTime::parse_from_rfc3339(status["next_window_at"].as_str().unwrap())
+                .unwrap()
+                .with_timezone(&Utc),
+            DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        let q = bt154_queue_json(&root);
+        for key in ["us:us:C00:D", "us:us:C01:D"] {
+            assert_eq!(q["items"][key]["attempts"], 0);
+            assert_eq!(q["items"][key]["state"], "queued");
+            assert!(q["items"][key]["run_id"].as_str().is_some());
+            assert_eq!(q["items"][key]["defer_reason"], "regular_collection_busy");
+        }
+
+        // 21:00 KST window: one drain for both prepared items; new admissions are
+        // refused while waiting; release lets the single window apply both.
+        let allowed = DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let worker_spy = crate::backfill_util::test_watch_worker_starts(&root);
+        let campaign = gate::us_campaign(&root, None).unwrap();
+        let task_engine = engine.clone();
+        let handle = tokio::spawn(async move {
+            crate::candle_store::basis_reimport::process_once_at(&task_engine, allowed).await
+        });
+        tokio::time::timeout(StdDuration::from_secs(5), async {
+            loop {
+                if gate::auto_maintenance_snapshot(&root).is_some() {
+                    break;
+                }
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("prepared batch requested maintenance");
+        let snapshot = gate::auto_maintenance_snapshot(&root).unwrap();
+        assert!(!snapshot.applying);
+        assert_eq!(snapshot.targets, 2);
+        assert!(gate::writer(&root).is_err());
+        assert!(gate::collector(&root).is_err());
+        assert!(gate::us_campaign(&root, None).is_err());
+        assert!(gate::try_enter(&root, "D", 1, 1).is_none());
+        let control = gate::control(&root, "status").unwrap();
+        let exposed = &control["auto_basis_reimport_maintenance"];
+        assert_eq!(exposed["phase"], "waiting");
+        assert_eq!(exposed["reason"], "auto_basis_reimport");
+        assert_eq!(exposed["targets"], 2);
+        assert!(exposed["since"].as_str().is_some());
+        drop(campaign);
+        let processed = tokio::time::timeout(StdDuration::from_secs(5), handle)
+            .await
+            .expect("single maintenance window completed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(processed, 2, "both prepared items applied in one window");
+        assert_eq!(gate::auto_maintenance_request_count(&root), 1, "one drain window for the batch");
+        assert_eq!(
+            worker_spy.snapshot().get("auto_maintenance_release").copied().unwrap_or(0),
+            1,
+            "window release reconnects automatic collection resume paths"
+        );
+        assert_eq!(seen.lock().unwrap().len(), seeded_calls + 2, "apply reused manifests");
+        for symbol in ["C00", "C01"] {
+            let path = Path::new(&root).join(format!("candle-store/us/D/{symbol}.csv"));
+            assert_eq!(
+                crate::candle_csv::read(&path)
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.candle.close)
+                    .collect::<Vec<_>>(),
+                vec![99.0, 99.0]
+            );
+        }
+        assert!(crate::basis_change::load_active_changes(&root).is_empty());
+        assert!(bt154_queue_json(&root)["items"].as_object().unwrap().is_empty());
+        let q = bt154_queue_json(&root);
+        assert_eq!(
+            DateTime::parse_from_rfc3339(q["last_maintenance_window_at"].as_str().unwrap())
+                .unwrap()
+                .with_timezone(&Utc),
+            allowed
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bt165_flat_multi_item_queue_collects_all_before_one_window() {
+        if !bt154_spawn_us_child("bt165_flat_multi_item_queue_collects_all_before_one_window") {
+            return;
+        }
+        use crate::candle_store::collection_gate as gate;
+        let root_dir = root("bt165-us-d-flat-batch");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00", "C01"]);
+        crate::provider_bad_rows::tests::initialize(&root);
+        let catalog = Path::new(&root).join("shared/catalog/us/symbols.json");
+        std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        std::fs::write(
+            &catalog,
+            r#"[{"symbol":"C00","exchcd":"82","exchange":"NAS","source":["master"],"active":true},{"symbol":"C01","exchcd":"82","exchange":"NAS","source":["master"],"active":true}]"#,
+        )
+        .unwrap();
+        let rows = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            bt154_row("20260903", 100.0),
+            bt154_row("20260904", 100.0),
+        ]));
+        let (url, seen, server) = bt154_mock_ls(rows.clone()).await;
+        let engine = bt154_engine(&root, &url);
+        let l0 = leg(0);
+        let l1 = leg(1);
+        let mut st = state();
+        assert_eq!(bt154_run_production(&root, &engine, &mut st, &l0).await, Disposition::Settled(true));
+        assert_eq!(bt154_run_production(&root, &engine, &mut st, &l1).await, Disposition::Settled(true));
+        *rows.lock().unwrap() = vec![
+            bt154_row("20260903", 99.0),
+            bt154_row("20260904", 99.0),
+        ];
+        assert_eq!(bt154_run_production(&root, &engine, &mut st, &l0).await, Disposition::Settled(false));
+        assert_eq!(bt154_run_production(&root, &engine, &mut st, &l1).await, Disposition::Settled(false));
+        let seeded_calls = seen.lock().unwrap().len();
+        gate::reset_auto_maintenance_request_count(&root);
+        let now = DateTime::parse_from_rfc3339("2026-12-16T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(&engine, now)
+                .await
+                .unwrap(),
+            2,
+            "both flat-queued items are collected then applied together"
+        );
+        assert_eq!(gate::auto_maintenance_request_count(&root), 1, "one drain window");
+        assert_eq!(seen.lock().unwrap().len(), seeded_calls + 2, "two collections, no extra apply calls");
+        for symbol in ["C00", "C01"] {
+            let path = Path::new(&root).join(format!("candle-store/us/D/{symbol}.csv"));
+            assert_eq!(
+                crate::candle_csv::read(&path)
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.candle.close)
+                    .collect::<Vec<_>>(),
+                vec![99.0, 99.0]
+            );
+        }
+        assert!(crate::basis_change::load_active_changes(&root).is_empty());
+        let q = bt154_queue_json(&root);
+        assert!(q["items"].as_object().unwrap().is_empty());
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bt165_empty_episode_id_preserves_prepared_run_id_on_apply() {
+        if !bt154_spawn_us_child("bt165_empty_episode_id_preserves_prepared_run_id_on_apply") {
+            return;
+        }
+        let root_dir = root("bt165-us-d-empty-episode");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let (engine, rows, _seen, server) = bt154_seed_us_daily_mismatch(&root, "empty-episode").await;
+        *rows.lock().unwrap() = vec![
+            bt154_row("20260903", 99.0),
+            bt154_row("20260904", 99.0),
+        ];
+        let blackout = DateTime::parse_from_rfc3339("2026-12-16T10:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(&engine, blackout)
+                .await
+                .unwrap(),
+            0,
+            "blackout collects and prepares without opening a window"
+        );
+        let queue_path = Path::new(&root).join("candle-ingestion/basis-reimport/queue.json");
+        let mut q = bt154_queue_json(&root);
+        assert!(q["items"]["us:us:C00:D"]["run_id"].as_str().is_some());
+        q["items"]["us:us:C00:D"]["episode_id"] = serde_json::json!("");
+        std::fs::write(&queue_path, serde_json::to_string_pretty(&q).unwrap()).unwrap();
+        let allowed = DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(&engine, allowed)
+                .await
+                .unwrap(),
+            1
+        );
+        let path = Path::new(&root).join("candle-store/us/D/C00.csv");
+        assert_eq!(
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|r| r.candle.close)
+                .collect::<Vec<_>>(),
+            vec![99.0, 99.0]
+        );
+        assert!(crate::basis_change::load_active_changes(&root).is_empty());
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     async fn bt154_d548_same_coordinate_second_detection_gets_new_run_and_replaces_again() {
         if !bt154_spawn_us_child("bt154_d548_same_coordinate_second_detection_gets_new_run_and_replaces_again") {
             return;
@@ -5298,8 +5661,11 @@ mod tests {
             bt154_row("20260903", 99.0),
             bt154_row("20260904", 99.0),
         ];
+        let first_window = DateTime::parse_from_rfc3339("2026-12-16T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         assert_eq!(
-            crate::candle_store::basis_reimport::process_once_at(&engine, Utc::now())
+            crate::candle_store::basis_reimport::process_once_at(&engine, first_window)
                 .await
                 .unwrap(),
             1
@@ -5337,8 +5703,12 @@ mod tests {
             bt154_row("20260903", 98.0),
             bt154_row("20260904", 98.0),
         ];
+        let second_window = first_window
+            + chrono::Duration::seconds(
+                crate::candle_store::basis_reimport::MAINTENANCE_WINDOW_MIN_INTERVAL_SECS + 1,
+            );
         assert_eq!(
-            crate::candle_store::basis_reimport::process_once_at(&engine, Utc::now())
+            crate::candle_store::basis_reimport::process_once_at(&engine, second_window)
                 .await
                 .unwrap(),
             1

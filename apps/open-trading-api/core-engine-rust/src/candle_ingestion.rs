@@ -1436,7 +1436,7 @@ impl CandleIngestionService {
         &self,
         now: chrono::DateTime<Utc>,
     ) -> Result<usize> {
-        if crate::candle_store::collection_gate::paused(&self.data_root) {
+        if crate::candle_store::collection_gate::automatic_collection_paused(&self.data_root) {
             return Ok(0);
         }
         let mut ledger = self.ledger.lock().unwrap();
@@ -1556,7 +1556,8 @@ impl CandleIngestionService {
             // Registration and retirement acquire the targets lock before the ledger.
             let _targets = crate::collection_targets::lock()?;
             let mut ledger = self.ledger.lock().unwrap();
-            let paused = crate::candle_store::collection_gate::paused(&self.data_root);
+            let paused = crate::candle_store::collection_gate::paused(&self.data_root)
+                || (manual.is_none() && crate::candle_store::collection_gate::maintenance_requested(&self.data_root));
             let admission = |request: &IngestionRequest| {
                 if vetoed.contains(&request.request_id) {
                     return Admission::No;
@@ -1858,7 +1859,8 @@ impl CandleIngestionService {
         {
             let _targets = crate::collection_targets::lock()?;
             let ledger = self.ledger.lock().unwrap();
-            let paused = crate::candle_store::collection_gate::paused(&self.data_root);
+            let paused = crate::candle_store::collection_gate::paused(&self.data_root)
+                || (manual.is_none() && crate::candle_store::collection_gate::maintenance_requested(&self.data_root));
             for request in &ledger.requests {
                 match self.request_admission_locked(&ledger, request, manual, paused) {
                     Admission::Yes => return Ok(true),
@@ -4783,7 +4785,7 @@ fn spawn_worker_for_requests_with_clock(
     if gate::is_shutting_down(&state.data_root) {
         return;
     }
-    if manual.is_none() && crate::candle_store::collection_gate::paused(&state.data_root) { return; }
+    if manual.is_none() && crate::candle_store::collection_gate::automatic_collection_paused(&state.data_root) { return; }
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "ingestion_worker");
     let collector = if manual.is_some() {
@@ -4852,7 +4854,8 @@ fn spawn_worker_for_requests_with_clock(
                 } else {
                     WAKE_MISSED.swap(false, Ordering::SeqCst)
                 };
-                let paused = gate::paused(&state.data_root);
+                let paused = gate::paused(&state.data_root)
+                    || (manual.is_none() && gate::maintenance_requested(&state.data_root));
                 if manual.is_some() {
                     spawn_admission_retry(state.clone(), clock, manual, None);
                     if missed && !paused {
@@ -7113,6 +7116,70 @@ mod tests {
         .await
         .expect("a manual worker's contended admission must not lose the automatic wake");
         assert!(bt127_status_admission(&state).await.is_null());
+    }
+
+    #[tokio::test]
+    async fn bt165_pending_auto_maintenance_blocks_worker_and_ledger_then_release_resumes() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        let (root, service) = service("bt165-pending-worker");
+        let root_str = root.to_string_lossy().into_owned();
+        crate::collection_targets::test_admit(&root_str, &[], &["AAPL"]);
+        let _owner = crate::series_ledger_store::test_owner(&root_str);
+        let state = Arc::new(offline_engine(
+            &root,
+            service,
+            crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"),
+        ));
+        let key = IngestionKey {
+            asset: "equity_us".into(),
+            market: "nas".into(),
+            symbol: "AAPL".into(),
+            timeframe: "1m".into(),
+            physical_id: None,
+            identity_map_revision: None,
+        };
+        state
+            .candle_ingestion
+            .register_required(key, "consumer_store_miss", Some(1786053600), Some(1786053660))
+            .unwrap();
+        let ledger_before = std::fs::read(&state.candle_ingestion.path).unwrap();
+        let spy = crate::backfill_util::test_watch_worker_starts(&root_str);
+        let request = crate::candle_store::collection_gate::request_auto_maintenance(
+            &root_str,
+            "2026-12-16T03:00:00Z".into(),
+            "auto_basis_reimport",
+            1,
+        )
+        .unwrap();
+        spawn_worker(state.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            spy.snapshot().get("ingestion_worker").copied().unwrap_or(0),
+            0,
+            "pending refusal must not start the ingestion worker"
+        );
+        assert_eq!(
+            std::fs::read(&state.candle_ingestion.path).unwrap(),
+            ledger_before,
+            "pending refusal must not rewrite the request ledger"
+        );
+        assert!(!worker_running());
+        drop(request);
+        spawn_worker(state.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while spy.snapshot().get("ingestion_worker").copied().unwrap_or(0) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("release allows the ingestion worker to start immediately");
+        crate::candle_store::collection_gate::begin_shutdown(&root_str);
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while worker_running() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
