@@ -2190,6 +2190,20 @@ struct DirtyJob<'a> {
     carry: Option<SummaryCoordEntry>,
 }
 
+struct PendingCoord<'a> {
+    key: SummaryCoordKey,
+    work: &'a CoordWork,
+    wal: PathBuf,
+    csv: FileStamp,
+    wal_stamp: FileStamp,
+    commit_active: usize,
+    commit_seq: u64,
+    epoch: String,
+    page_sha: Option<String>,
+    cached: Option<SummaryCoordEntry>,
+    witness_ok: bool,
+}
+
 enum Presence {
     Full(Arc<HashSet<String>>),
     Subset(HashSet<String>),
@@ -2211,31 +2225,6 @@ fn ledger_epoch_and_page(view: &crate::series_ledger_store::ReadView, c: &str) -
         .and_then(|i| root.pages.get(i))
         .map(|p| p.sha256.clone());
     (root.ledger_epoch.clone(), page)
-}
-
-fn entry_witness(
-    view: &crate::series_ledger_store::ReadView,
-    c: &str,
-) -> Result<(Option<String>, Option<String>)> {
-    let entry = match crate::candle_wal::retry_store_busy_read(|| view.metadata_entry_scan(c)) {
-        Ok(entry) => entry,
-        Err(error) => {
-            let error: anyhow::Error = error.into();
-            if is_transient_wal_contention(&error) {
-                return Err(error.context(CanonicalTransientContention(
-                    "canonical_transient_contention".into(),
-                )));
-            }
-            return Err(error);
-        }
-    };
-    let Some(entry) = entry else {
-        return Ok((None, None));
-    };
-    let digest = crate::series_ledger_store::format::sha(&crate::series_ledger_store::format::encode(
-        &entry.eligibility,
-    )?);
-    Ok((Some(entry.payload_ref), Some(digest)))
 }
 
 fn payload_path(root: &str, payload_ref: &str) -> PathBuf {
@@ -2374,6 +2363,7 @@ fn compute_summary_incremental(
 
     let mut presence: HashMap<(PathBuf, String), (Presence, i64, String)> = HashMap::new();
     let mut dirty: Vec<DirtyJob<'_>> = Vec::new();
+    let mut pending: Vec<PendingCoord<'_>> = Vec::new();
     for w in &work {
         let c = crate::candle_wal::coordinate(root, &w.path)?;
         let key: SummaryCoordKey = (canonical_root.clone(), c.clone(), w.period.clone());
@@ -2415,57 +2405,134 @@ fn compute_summary_incremental(
             .map_err(|_| anyhow!("badrow_lock_unavailable"))?
             .get(&key)
             .cloned() };
-        let mut carry = None;
-        if let Some(e) = cached {
-            let witness_ok = e.trusted
+        let mut witness_ok = false;
+        if let Some(e) = &cached {
+            witness_ok = e.trusted
                 && !full_verify_expired(e.full_verified_at_unix_secs, now)
                 && commit_active == 0
                 && commit_seq == e.commit_seq
                 && e.ledger_epoch == epoch
                 && e.csv_stamp == csv
                 && e.wal_stamp == wal_stamp;
-            if witness_ok {
-                let ledger_same = if page_sha == e.bucket_page_sha256 {
-                    true
-                } else if let Some(v) = view.as_ref().filter(|v| v.selection() == StoreSelection::New) {
-                    let (pr, ed) = entry_witness(v, &c)?;
-                    pr == e.payload_ref && ed == e.eligibility_digest
-                } else {
-                    false
-                };
+            // Unchanged page/content witness: finish without any metadata page
+            // decode or scan, exactly like the previous warm-hit path.
+            if witness_ok && page_sha == e.bucket_page_sha256 {
                 let payload_same = match &e.payload_ref {
                     Some(pr) => FileStamp::read(&payload_path(root, pr))? == e.payload_stamp,
                     None => true,
                 };
-                if ledger_same && payload_same {
-                    if w.wanted.iter().all(|b| e.checked_buckets.contains(b)) {
-                        presence.insert(
-                            (w.path.clone(), w.period.clone()),
-                            (
-                                Presence::Subset(e.present_buckets),
-                                e.full_verified_at_unix_secs,
-                                e.full_verified_at,
-                            ),
-                        );
-                        continue;
-                    }
-                    carry = Some(e);
+                if payload_same && w.wanted.iter().all(|b| e.checked_buckets.contains(b)) {
+                    presence.insert(
+                        (w.path.clone(), w.period.clone()),
+                        (
+                            Presence::Subset(e.present_buckets.clone()),
+                            e.full_verified_at_unix_secs,
+                            e.full_verified_at.clone(),
+                        ),
+                    );
+                    continue;
                 }
             }
         }
-        let (payload_ref, eligibility_digest) =
-            match view.as_ref().filter(|v| v.selection() == StoreSelection::New) {
-                Some(v) => entry_witness(v, &c)?,
-                None => (None, None),
+        pending.push(PendingCoord {
+            key,
+            work: w,
+            wal,
+            csv,
+            wal_stamp,
+            commit_active,
+            commit_seq,
+            epoch,
+            page_sha,
+            cached,
+            witness_ok,
+        });
+    }
+    let view_is_new = view
+        .as_ref()
+        .is_some_and(|v| v.selection() == StoreSelection::New);
+    let entries = if view_is_new && !pending.is_empty() {
+        let pending_refs: Vec<&str> = pending.iter().map(|p| p.key.1.as_str()).collect();
+        let scanned = match view.as_ref() {
+            Some(v) => v.metadata_entries_scan(&pending_refs),
+            None => Ok(HashMap::new()),
+        };
+        Some(match scanned {
+            Ok(entries) => entries,
+            Err(error) => {
+                let error: anyhow::Error = error.into();
+                if is_transient_wal_contention(&error) {
+                    return Err(error.context(CanonicalTransientContention(
+                        "canonical_transient_contention".into(),
+                    )));
+                }
+                return Err(error);
+            }
+        })
+    } else {
+        None
+    };
+    for p in pending {
+        let (payload_ref, eligibility_digest) = match &entries {
+            Some(entries) => match entries.get(&p.key.1) {
+                Some(Some(entry)) => {
+                    let digest = crate::series_ledger_store::format::sha(
+                        &crate::series_ledger_store::format::encode(&entry.eligibility)?,
+                    );
+                    (Some(entry.payload_ref.clone()), Some(digest))
+                }
+                _ => (None, None),
+            },
+            None => (None, None),
+        };
+        let mut carry = None;
+        if let (Some(e), true) = (&p.cached, p.witness_ok) {
+            let ledger_same = if p.page_sha == e.bucket_page_sha256 {
+                true
+            } else if view_is_new {
+                payload_ref == e.payload_ref && eligibility_digest == e.eligibility_digest
+            } else {
+                false
             };
+            let payload_same = match &e.payload_ref {
+                Some(pr) => FileStamp::read(&payload_path(root, pr))? == e.payload_stamp,
+                None => true,
+            };
+            if ledger_same && payload_same {
+                if p.work.wanted.iter().all(|b| e.checked_buckets.contains(b)) {
+                    presence.insert(
+                        (p.work.path.clone(), p.work.period.clone()),
+                        (
+                            Presence::Subset(e.present_buckets.clone()),
+                            e.full_verified_at_unix_secs,
+                            e.full_verified_at.clone(),
+                        ),
+                    );
+                    continue;
+                }
+                carry = Some(e.clone());
+            }
+        }
         let payload_path = payload_ref.as_deref().map(|pr| payload_path(root, pr));
         let payload = match &payload_path {
             Some(p) => FileStamp::read(p)?,
             None => FileStamp::Missing,
         };
+        let PendingCoord {
+            key,
+            work,
+            wal,
+            csv,
+            wal_stamp,
+            commit_active,
+            commit_seq,
+            epoch,
+            page_sha,
+            ..
+        } = p;
         dirty.push(DirtyJob {
             key,
-            work: w,
+            work,
             wal,
             pre: PreState {
                 ledger_epoch: epoch,
