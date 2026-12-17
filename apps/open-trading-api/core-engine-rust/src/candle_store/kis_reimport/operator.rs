@@ -283,7 +283,7 @@ pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> R
         return Ok(());
     }
     if c.is_us() {
-        crate::us_candle_store::reset_coordinate(root,&c.path())?;
+        crate::us_candle_store::reset_coordinate_for_symbol(root,&c.path(),Some(&c.code))?;
         crate::candle_ingestion::reset_period_requests(root,&c.path())?;
         s.result="settled".into();return write(path,&s);
     }

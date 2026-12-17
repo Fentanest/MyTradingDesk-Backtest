@@ -2292,3 +2292,171 @@ async fn bt169_us_by_id_reimport_unkeyed_coordinate_still_fails_closed() {
     assert_eq!(apply_coordinate(&f.staging, &f.canonical, &spec, 0).await.unwrap().projection, "ineligible");
     server.abort();
 }
+
+#[tokio::test]
+async fn bt170_us_cik_by_id_applied_pending_settlement_recovers_to_settled() {
+    use crate::us_ticker_identity::coords::initialize_by_id_layout;
+    use crate::us_ticker_identity::identity_map::IdentityRecord;
+    use crate::us_ticker_identity::{IdentityMapStore, UsSecurityKey};
+    let f = Fixture::new();
+    let _owner = crate::series_ledger_store::test_owner(&f.canonical);
+    let root = f.canonical.to_str().unwrap();
+    crate::collection_targets::test_admit(&f.canonical, &["005930"], &["EWY"]);
+    initialize_by_id_layout(root, "bt170-generation").unwrap();
+    crate::provider_bad_rows::tests::initialize(root);
+    let catalog = f.canonical.join("shared/catalog/us/symbols.json");
+    std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+    std::fs::write(
+        &catalog,
+        r#"[{"symbol":"EWY","exchcd":"82","exchange":"NAS","source":["master"],"active":true}]"#,
+    )
+    .unwrap();
+    let key = UsSecurityKey::issue(
+        "EWY",
+        "NAS",
+        Some("0000930667"),
+        Some("S000004258"),
+        Some("C000011962"),
+        1,
+    )
+    .unwrap();
+    assert_eq!(key.as_str(), "cik-0000930667__s-S000004258__c-C000011962");
+    assert_eq!(key.symbol(), None);
+    IdentityMapStore::new(&crate::us_ticker_identity::coords::identity_dir(root))
+        .register(
+            IdentityRecord::new(
+                "EWY",
+                "NAS",
+                Some("0000930667"),
+                Some("S000004258"),
+                Some("C000011962"),
+                1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let by_id = format!("candle-store/us/by-id/D/{}.csv", key.as_str());
+    let mut spec = spec("D", "20261028", "20261030");
+    spec.coordinates[0] = Coordinate {
+        venue: "us".into(),
+        period: "D".into(),
+        code: "EWY".into(),
+        start: "20261028".into(),
+        target: "20261030".into(),
+        path: Some(by_id),
+    };
+    spec.badrow_policy = Some(crate::provider_bad_rows::policy::current(root).unwrap());
+    let ls_row = |date: &str, open: f64, high: f64, low: f64, close: f64, volume: f64| {
+        json!({
+            "date": date, "loctime": "093100",
+            "open": open, "high": high, "low": low, "close": close,
+            "volume": volume, "exevol": volume
+        })
+    };
+    let payload = json!({
+        "rsp_cd": "00000",
+        "g3204OutBlock": {"cts_date": "20261028", "cts_info": "0", "cts_time": "093000"},
+        "g3204OutBlock1": [
+            ls_row("20261030", 100., 110., 90., 105., 10.),
+            ls_row("20261029", 0., 0., 0., 0., 0.),
+            ls_row("20261028", 100., 110., 90., 105., 10.),
+            ls_row("20261027", 0., 0., 0., 0., 0.)
+        ]
+    });
+    f.original(&spec.coordinates[0], &[row("20261028"), row("20261030")]);
+    let (ls, _calls, server) = bt169_ls_mock(payload).await;
+    let manifest = collect_sources(&f.staging, &f.canonical, "http://127.0.0.1:1", &spec, Some(&ls))
+        .await
+        .unwrap();
+    let c = &manifest.candidates[0];
+    assert!(c.comparison.eligible, "{:?} {:?}", c.comparison.reasons, c.failure_detail);
+    let receipt = apply_coordinate(&f.staging, &f.canonical, &spec, 0)
+        .await
+        .unwrap();
+    assert_eq!(receipt.projection, "applied", "{:?}", receipt.error);
+    server.abort();
+
+    let run = f.staging.join(&spec.run_id);
+    let hash = sha(&std::fs::read(run.join("manifest.json")).unwrap());
+    let captured = operator::capture(root, &spec.coordinates[0], &hash).unwrap();
+    std::fs::write(run.join("settlement-0.json"), serde_json::to_vec(&captured).unwrap()).unwrap();
+    std::fs::write(
+        run.join("recovery-result.json"),
+        json!([{
+            "settlement_file": "settlement-0.json",
+            "status": "binding_alarm",
+            "reason": "US reset by-id symbol unavailable"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let isolated_id = format!("us:regular:EWY:{}:D:2026-10-30", key.as_str());
+    let update = json!({
+        "campaign_id": "bt170",
+        "target_date": "2026-10-30",
+        "isolated": {
+            (isolated_id.clone()): {
+                "leg": {
+                    "symbol": {
+                        "symbol": "EWY", "exchcd": "82", "exchange": "NAS",
+                        "active": true, "source": ["master"],
+                        "security_key": key.as_str()
+                    },
+                    "period": "D",
+                    "security_key": key.as_str(),
+                    "tier": "Cold",
+                    "daily_back_days": 30,
+                    "target_date": "2026-10-30",
+                    "bucket_id": "2026-10-30"
+                },
+                "state": {
+                    "asset": "equity", "market": "us", "venue": "regular",
+                    "symbol": "EWY", "timeframe": "D", "bucket_id": "2026-10-30",
+                    "basis_change": {"detected_at": "2026-10-30T01:00:00Z"},
+                    "last_error_class": "basis_mismatch",
+                    "last_error": "basis_mismatch: fixture",
+                    "coverage_state": "missing_retryable",
+                    "execution_state": "settled",
+                    "was_isolated": true
+                }
+            }
+        }
+    });
+    std::fs::write(
+        f.canonical.join("candle-store/_us_update.json"),
+        update.to_string(),
+    )
+    .unwrap();
+
+    let sibling = f.root.join("canonical-kis-reimport");
+    std::fs::rename(&f.staging, &sibling).unwrap();
+    operator::recover(root).unwrap();
+
+    let settlement: Value = serde_json::from_slice(
+        &std::fs::read(sibling.join("fixed-run/settlement-0.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settlement["result"], "settled", "{settlement}");
+    let recovery: Value = serde_json::from_slice(
+        &std::fs::read(sibling.join("fixed-run/recovery-result.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recovery[0]["status"], "applied", "{recovery}");
+    assert!(
+        recovery
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["status"] != "binding_alarm"),
+        "{recovery}"
+    );
+    let update: Value = serde_json::from_slice(
+        &std::fs::read(f.canonical.join("candle-store/_us_update.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        update["isolated"].get(&isolated_id).is_none()
+            || update["isolated"].as_object().is_some_and(|map| map.is_empty()),
+        "EWY basis hold must be released: {update}"
+    );
+}

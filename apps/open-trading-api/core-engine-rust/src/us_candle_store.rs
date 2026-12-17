@@ -13895,30 +13895,105 @@ fn scrub_retired_update(root: &str, st: &mut UsUpdateState) -> Result<()> {
 /// Reimport invalidates one physical period, preserving other symbols/periods.
 /// The caller holds maintenance admission and a durable reset receipt/backup.
 pub(crate) fn reset_coordinate(root: &str, coordinate: &str) -> Result<()> {
-    reset_coordinate_impl(root, coordinate, false)
+    reset_coordinate_impl(root, coordinate, false, None)
+}
+
+/// BT #170: operator settlement knows the requested symbol. Validate it
+/// against the by-id coordinate before mutating any checkpoint.
+pub(crate) fn reset_coordinate_for_symbol(
+    root: &str,
+    coordinate: &str,
+    expected_symbol: Option<&str>,
+) -> Result<()> {
+    reset_coordinate_impl(root, coordinate, false, expected_symbol)
 }
 
 /// BT #150: period reset keeps a previously detected basis change visible with
 /// the existing `period_reset_receiving` marker until explicit reception
 /// finishes. U10 settlement still clears it immediately via `reset_coordinate`.
 pub(crate) fn reset_coordinate_preserving_basis(root: &str, coordinate: &str) -> Result<()> {
-    reset_coordinate_impl(root, coordinate, true)
+    reset_coordinate_impl(root, coordinate, true, None)
 }
 
-fn reset_coordinate_impl(root: &str, coordinate: &str, preserve_basis: bool) -> Result<()> {
+/// BT #170: a `by-id` key may not encode its ticker (`cik-...__s-...__c-...`
+/// fund classes). Resolve it only from the canonical identity map, and never
+/// guess when the record or caller symbol disagrees.
+fn resolve_us_by_id_reset_symbol(
+    root: &str,
+    key: &crate::us_ticker_identity::UsSecurityKey,
+    expected_symbol: Option<&str>,
+) -> Result<String> {
+    let expected = expected_symbol
+        .map(|raw| {
+            normalize_symbol(raw)
+                .ok_or_else(|| anyhow::anyhow!("US reset by-id symbol unavailable"))
+        })
+        .transpose()?;
+    if let Some(encoded) = key.symbol() {
+        if let Some(expected) = expected.as_deref() {
+            anyhow::ensure!(
+                encoded == expected,
+                "US reset by-id symbol mismatch for {expected}"
+            );
+        }
+        return Ok(encoded);
+    }
+    let map = crate::us_ticker_identity::IdentityMapStore::new(
+        &crate::us_ticker_identity::coords::identity_dir(root),
+    )
+    .load()
+    .map_err(|error| anyhow::anyhow!("US reset by-id symbol unavailable: {error}"))?;
+    let record = map
+        .record(key)
+        .ok_or_else(|| anyhow::anyhow!("US reset by-id symbol unavailable"))?;
+    let symbol = normalize_symbol(&record.symbol)
+        .ok_or_else(|| anyhow::anyhow!("US reset by-id symbol unavailable"))?;
+    if let Some(expected) = expected.as_deref() {
+        let belongs = symbol == expected
+            || record
+                .aliases()
+                .iter()
+                .any(|alias| normalize_symbol(&alias.symbol).as_deref() == Some(expected));
+        anyhow::ensure!(belongs, "US reset by-id symbol mismatch for {expected}");
+    }
+    Ok(symbol)
+}
+
+fn resolve_us_reset_coordinate(
+    root: &str,
+    coordinate: &str,
+    expected_symbol: Option<&str>,
+) -> Result<(String, String, bool, Option<String>)> {
     crate::candle_trash::validate_coordinate(coordinate)?;
     anyhow::ensure!(coordinate.starts_with("candle-store/us/"),"US reset coordinate required");
-    let target = Path::new(root).join(coordinate);
     let parts:Vec<_>=coordinate.split('/').collect();
-    let (symbol,period,by_id)=match parts.as_slice() {
+    match parts.as_slice() {
         ["candle-store","us","by-id",period,file] => {
             let key = file.trim_end_matches(".csv").parse::<crate::us_ticker_identity::UsSecurityKey>()?;
-            let symbol = key.symbol().ok_or_else(|| anyhow::anyhow!("US reset by-id symbol unavailable"))?;
-            (symbol,*period,true)
+            let symbol = resolve_us_by_id_reset_symbol(root, &key, expected_symbol)?;
+            Ok((symbol,(*period).to_string(),true,Some(key.as_str().to_owned())))
         }
-        ["candle-store","us",period,file] => (file.trim_end_matches(".csv").to_string(),*period,false),
-        _ => return Err(anyhow::anyhow!("US reset coordinate required")),
-    };
+        ["candle-store","us",period,file] => {
+            let symbol = file.trim_end_matches(".csv").to_string();
+            if let Some(expected) = expected_symbol {
+                let expected = normalize_symbol(expected)
+                    .ok_or_else(|| anyhow::anyhow!("US reset symbol unavailable"))?;
+                anyhow::ensure!(symbol == expected, "US reset symbol mismatch for {expected}");
+            }
+            Ok((symbol,(*period).to_string(),false,None))
+        }
+        _ => Err(anyhow::anyhow!("US reset coordinate required")),
+    }
+}
+
+fn reset_coordinate_impl(
+    root: &str,
+    coordinate: &str,
+    preserve_basis: bool,
+    expected_symbol: Option<&str>,
+) -> Result<()> {
+    let target = Path::new(root).join(coordinate);
+    let (symbol,period,by_id,key_str)=resolve_us_reset_coordinate(root,coordinate,expected_symbol)?;
     let leg_symbol = symbol.clone();
     let matches = |item: &incremental::Isolation| {
         if leg_collection_csv_path(root, &item.leg).is_some_and(|path| path == target) {
@@ -13928,8 +14003,10 @@ fn reset_coordinate_impl(root: &str, coordinate: &str, preserve_basis: bool) -> 
     };
     let keep=|key:&str| {
         let p:Vec<_>=key.split(':').collect();
-        !(matches!(p.as_slice(),["us",s,t] | ["us","regular",s,t,_] | [s,t] if *s==leg_symbol && *t==period)
-            || (p.len()==6 && p[0]=="us" && p[1]=="regular" && p[2]==leg_symbol && p[4]==period))
+        if p.len()==6 && p[0]=="us" && p[1]=="regular" && p[2]==leg_symbol && p[4]==period {
+            return by_id && key_str.as_deref() != Some(p[3]);
+        }
+        !(matches!(p.as_slice(),["us",s,t] | ["us","regular",s,t,_] | [s,t] if *s==leg_symbol && *t==period))
     };
     if progress_path(root).try_exists()? { let _:UsProgress=serde_json::from_slice(&std::fs::read(progress_path(root))?)?; }
     if completion_snapshot_path(root).try_exists()? {read_completion_snapshot(&completion_snapshot_path(root))?;}
@@ -13990,19 +14067,36 @@ fn reset_coordinate_impl(root: &str, coordinate: &str, preserve_basis: bool) -> 
             st.isolated.insert(key, item);
         }
         st.period_exhausted.retain(|k,_|keep(k));st.journal.settled.retain(|k,_|keep(k));st.failed_legs.retain(|k|keep(k));
-        if period=="D" {st.daily_retries.retain(|r|r.symbol!=symbol);st.daily_no_trade_skips.retain(|k|!k.starts_with(&format!("{symbol}:")));}
+        if period=="D" {
+            st.daily_retries.retain(|r| {
+                if r.symbol != symbol { return true; }
+                match (by_id, r.security_key.as_deref()) {
+                    (true, Some(k)) => key_str.as_deref() != Some(k),
+                    _ => false,
+                }
+            });
+            st.daily_no_trade_skips.retain(|k|!k.starts_with(&format!("{symbol}:")));
+        }
         if !keep(&st.current) {st.current.clear();}
         st.execution_settled=false;st.coverage_complete=false;st.resume_pending=true;
         if !st.frozen_work_ref.is_empty() {
             let (plan,mut legs):(UpdatePlan,Vec<UpdateLeg>)=crate::candle_due::thaw_work(root,&st.frozen_work_ref)?;
             // Keep the reset leg in the frozen plan: its retired journal must
             // allow the normal collector to fetch it again after explicit resume.
-            for leg in legs.iter_mut().filter(|l|l.symbol.symbol==symbol && l.period==period) {leg.completion=None;}
+            for leg in legs.iter_mut().filter(|l| {
+                l.symbol.symbol==symbol
+                    && l.period==period
+                    && (!by_id
+                        || l.security_key
+                            .as_deref()
+                            .or(l.symbol.security_key.as_deref())
+                            .is_none_or(|k| key_str.as_deref() == Some(k)))
+            }) {leg.completion=None;}
             st.frozen_work_ref=crate::candle_due::freeze_work(root,&(&plan,&legs))?;
             if let Some(d)=&mut st.denominator {d.coordinates_count=legs.len();d.coordinates_hash=crate::calendar_contract::hash(&serde_json::to_vec(&legs)?);}
             st.next_leg=0;parallel_update::project(&mut st,&legs);
         }
-        parallel_update::retire_coordinate_journals(root,&st,&symbol,Some(period))?;
+        parallel_update::retire_coordinate_journals(root,&st,&symbol,Some(period.as_str()))?;
         crate::backfill_util::write_atomic(&native_update_path(root,periods),&serde_json::to_string(&st)?)?;
     }
     Ok(())
@@ -14052,8 +14146,8 @@ pub(crate) fn finish_period_reset(root: &str, coordinate: &str) -> Result<()> {
 }
 
 pub(crate) fn retire_coordinate(root: &str, coordinate: &str) -> Result<()> {
-    crate::candle_trash::validate_coordinate(coordinate)?;
-    let symbol = coordinate.split('/').nth(3).unwrap().trim_end_matches(".csv");
+    let (symbol, _, _, _) = resolve_us_reset_coordinate(root, coordinate, None)?;
+    let symbol = symbol.as_str();
     if progress_path(root).try_exists()? { let _:UsProgress=serde_json::from_slice(&std::fs::read(progress_path(root))?)?; }
     if completion_snapshot_path(root).try_exists()? { read_completion_snapshot(&completion_snapshot_path(root))?; }
     if completion_journal_path(root).try_exists()? { replay_completion_journal(&completion_journal_path(root),&mut CompletionSnapshot::default())?; }
@@ -14391,5 +14485,313 @@ mod bt154_us_reset_tests {
         let cleared = load_us_state(root);
         assert!(!cleared.isolated.contains_key(&id));
         assert!(crate::basis_change::load_active_changes(root).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod bt170_tests {
+    use super::*;
+    use crate::candle_store::UpdateCoordinateState;
+    use crate::us_ticker_identity::coords::initialize_by_id_layout;
+    use crate::us_ticker_identity::identity_map::IdentityRecord;
+    use crate::us_ticker_identity::{IdentityMapStore, UsSecurityKey};
+
+    const EWY_KEY: &str = "cik-0000930667__s-S000004258__c-C000011962";
+    const EWY_COORDINATE: &str =
+        "candle-store/us/by-id/D/cik-0000930667__s-S000004258__c-C000011962.csv";
+
+    fn ewy_key() -> UsSecurityKey {
+        UsSecurityKey::issue(
+            "EWY",
+            "NAS",
+            Some("0000930667"),
+            Some("S000004258"),
+            Some("C000011962"),
+            1,
+        )
+        .unwrap()
+    }
+
+    fn register_ewy(root: &str) {
+        initialize_by_id_layout(root, "bt170-generation").unwrap();
+        let record = IdentityRecord::new(
+            "EWY",
+            "NAS",
+            Some("0000930667"),
+            Some("S000004258"),
+            Some("C000011962"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(record.security_key().as_str(), EWY_KEY);
+        IdentityMapStore::new(&crate::us_ticker_identity::coords::identity_dir(root))
+            .register(record)
+            .unwrap();
+    }
+
+    fn us_leg(symbol: &str, security_key: Option<&str>, bucket: &str) -> UpdateLeg {
+        UpdateLeg {
+            symbol: UsSymbol {
+                security_key: security_key.map(str::to_owned),
+                symbol: symbol.into(),
+                exchcd: "82".into(),
+                exchange: "NAS".into(),
+                active: true,
+                source: vec!["fixture".into()],
+                extra: Default::default(),
+            },
+            period: "D".into(),
+            security_key: security_key.map(str::to_owned),
+            tier: UpdateTier::Cold,
+            daily_back_days: 30,
+            target_date: bucket.into(),
+            bucket_id: bucket.into(),
+            completion: None,
+        }
+    }
+
+    fn basis_isolation(leg: UpdateLeg) -> incremental::Isolation {
+        let symbol = leg.symbol.symbol.clone();
+        let bucket = leg.bucket_id.clone();
+        incremental::Isolation {
+            leg,
+            state: UpdateCoordinateState {
+                asset: "equity".into(),
+                market: "us".into(),
+                venue: "regular".into(),
+                symbol,
+                timeframe: "D".into(),
+                bucket_id: bucket,
+                basis_change: Some(crate::basis_change::BasisChange {
+                    detected_at: "2026-09-04T01:00:00Z".into(),
+                    ..Default::default()
+                }),
+                last_error_class: "basis_mismatch".into(),
+                last_error: "basis_mismatch: fixture".into(),
+                coverage_state: crate::candle_store::UpdateCoverageState::MissingRetryable,
+                execution_state: crate::candle_store::UpdateExecutionState::Settled,
+                was_isolated: true,
+                ..Default::default()
+            },
+            due: None,
+            denominator: None,
+            supply_windows: Vec::new(),
+            busy_retry_count: 0,
+            busy_provider_error: None,
+            busy_provider_retry_at: None,
+            policy_retired_execution: None,
+            minute_resume: None,
+        }
+    }
+
+    fn retry(symbol: &str, key: Option<&str>, date: &str) -> UsDailyRetry {
+        UsDailyRetry {
+            symbol: symbol.into(),
+            exchcd: "82".into(),
+            exchange: "NAS".into(),
+            trading_date: date.into(),
+            security_key: key.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    fn write_state(root: &str, items: Vec<incremental::Isolation>, retries: Vec<UsDailyRetry>) -> Vec<String> {
+        let mut st = UsUpdateState::default();
+        st.campaign_id = "bt170".into();
+        st.target_date = "2026-09-04".into();
+        let mut ids = Vec::new();
+        for item in items {
+            let id = incremental::key(&item.leg);
+            st.isolated.insert(id.clone(), item);
+            ids.push(id);
+        }
+        st.daily_retries = retries;
+        save_update_state(root, &st);
+        ids
+    }
+
+    fn write_progress_fixture(root: &str) {
+        let mut progress = UsProgress::default();
+        progress.completed = HashSet::from(["us:EWY:D".into(), "us:AAPL:D".into()]);
+        progress.resume_edate = BTreeMap::from([
+            ("us:EWY:D".into(), "20260101".into()),
+            ("us:AAPL:D".into(), "20260101".into()),
+        ]);
+        progress.current = "us:EWY:D".into();
+        crate::candle_trash::checkpoint_scope(|| {
+            write_completion_snapshot_unlocked(root, &progress).unwrap();
+        });
+        crate::backfill_util::write_atomic(
+            &progress_path(root),
+            &serde_json::to_string(&progress).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn assert_cleaned_and_preserved(
+        after: &UsUpdateState,
+        progress: &UsProgress,
+        target_id: &str,
+        other_id: &str,
+        aapl_id: &str,
+        other_key: &str,
+    ) {
+        assert!(!after.isolated.contains_key(target_id), "target isolated must be cleared");
+        assert!(after.isolated.contains_key(other_id), "other life isolated must survive");
+        assert!(after.isolated.contains_key(aapl_id), "other symbol isolated must survive");
+        assert!(
+            after.daily_retries.iter().all(|r| r.security_key.as_deref() != Some(EWY_KEY)),
+            "target life retry must be cleared"
+        );
+        assert!(
+            after.daily_retries.iter().any(|r| r.security_key.as_deref() == Some(other_key)),
+            "other life retry for the same ticker must survive"
+        );
+        assert!(after.daily_retries.iter().any(|r| r.symbol == "AAPL"));
+        assert!(!progress.completed.contains("us:EWY:D"));
+        assert!(progress.completed.contains("us:AAPL:D"));
+        assert!(!progress.resume_edate.contains_key("us:EWY:D"));
+        assert!(progress.resume_edate.contains_key("us:AAPL:D"));
+    }
+
+    #[test]
+    fn bt170_us_cik_by_id_reset_and_preserve_basis_resolve_from_identity_map() {
+        let dir = crate::test_temp::TestTempDir::new("bt170-cik-reset");
+        let root = dir.to_str().unwrap();
+        let _owner = crate::series_ledger_store::test_owner(root);
+        register_ewy(root);
+        let key = ewy_key();
+        assert_eq!(key.as_str(), EWY_KEY);
+        assert_eq!(key.symbol(), None);
+        let other_key = UsSecurityKey::issue(
+            "EWY",
+            "NAS",
+            Some("0000930667"),
+            Some("S000004258"),
+            Some("C000011963"),
+            1,
+        )
+        .unwrap();
+        let items = || {
+            vec![
+                basis_isolation(us_leg("EWY", Some(EWY_KEY), "2026-09-04")),
+                basis_isolation(us_leg("EWY", Some(other_key.as_str()), "2026-09-04")),
+                basis_isolation(us_leg("AAPL", None, "2026-09-04")),
+            ]
+        };
+        let retries = || {
+            vec![
+                retry("EWY", Some(EWY_KEY), "2026-09-04"),
+                retry("EWY", Some(other_key.as_str()), "2026-09-04"),
+                retry("AAPL", None, "2026-09-04"),
+            ]
+        };
+        let ids = write_state(root, items(), retries());
+        let (target_id, other_id, aapl_id) = (&ids[0], &ids[1], &ids[2]);
+        write_progress_fixture(root);
+
+        reset_coordinate_preserving_basis(root, EWY_COORDINATE).unwrap();
+        let after = parallel_update::load(root, false).unwrap();
+        assert!(after.isolated.contains_key(target_id));
+        assert_eq!(
+            after.isolated[target_id].state.last_error_class,
+            "period_reset_receiving"
+        );
+        assert!(after.isolated.contains_key(other_id));
+        assert!(after.isolated.contains_key(aapl_id));
+        assert!(
+            after.daily_retries.iter().all(|r| r.security_key.as_deref() != Some(EWY_KEY)),
+            "period reset must clear the target life daily retry"
+        );
+        assert!(after
+            .daily_retries
+            .iter()
+            .any(|r| r.security_key.as_deref() == Some(other_key.as_str())));
+        assert!(after.daily_retries.iter().any(|r| r.symbol == "AAPL"));
+        let progress = load_progress(root);
+        assert!(!progress.completed.contains("us:EWY:D"));
+        assert!(progress.completed.contains("us:AAPL:D"));
+        assert!(!progress.resume_edate.contains_key("us:EWY:D"));
+        assert!(progress.resume_edate.contains_key("us:AAPL:D"));
+        finish_period_reset(root, EWY_COORDINATE).unwrap();
+        assert!(!parallel_update::load(root, false).unwrap().isolated.contains_key(target_id));
+
+        write_state(root, items(), retries());
+        write_progress_fixture(root);
+        reset_coordinate_for_symbol(root, EWY_COORDINATE, Some("EWY")).unwrap();
+        let after = parallel_update::load(root, false).unwrap();
+        let progress = load_progress(root);
+        assert_cleaned_and_preserved(&after, &progress, target_id, other_id, aapl_id, other_key.as_str());
+
+        write_state(root, items(), retries());
+        write_progress_fixture(root);
+        reset_coordinate(root, EWY_COORDINATE).unwrap();
+        let after = parallel_update::load(root, false).unwrap();
+        let progress = load_progress(root);
+        assert_cleaned_and_preserved(&after, &progress, target_id, other_id, aapl_id, other_key.as_str());
+
+        retire_coordinate(root, EWY_COORDINATE).unwrap();
+    }
+
+    #[test]
+    fn bt170_us_cik_by_id_reset_fails_closed_on_unknown_key_or_symbol_mismatch() {
+        let dir = crate::test_temp::TestTempDir::new("bt170-cik-closed");
+        let root = dir.to_str().unwrap();
+        let _owner = crate::series_ledger_store::test_owner(root);
+        register_ewy(root);
+        let unknown = UsSecurityKey::issue(
+            "ZZZ",
+            "NAS",
+            Some("0000930668"),
+            Some("S000004259"),
+            Some("C000011963"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(unknown.symbol(), None);
+        let unknown_coordinate = format!("candle-store/us/by-id/D/{}.csv", unknown.as_str());
+        let error = reset_coordinate(root, &unknown_coordinate).unwrap_err();
+        assert!(
+            error.to_string().contains("US reset by-id symbol unavailable"),
+            "{error}"
+        );
+        let error = reset_coordinate_for_symbol(root, &unknown_coordinate, Some("ZZZ")).unwrap_err();
+        assert!(
+            error.to_string().contains("US reset by-id symbol unavailable"),
+            "{error}"
+        );
+        let error = retire_coordinate(root, &unknown_coordinate).unwrap_err();
+        assert!(
+            error.to_string().contains("US reset by-id symbol unavailable"),
+            "{error}"
+        );
+
+        let error = reset_coordinate_for_symbol(root, EWY_COORDINATE, Some("AAPL")).unwrap_err();
+        assert!(error.to_string().contains("mismatch"), "{error}");
+        let id = write_state(
+            root,
+            vec![basis_isolation(us_leg("EWY", Some(EWY_KEY), "2026-09-04"))],
+            vec![],
+        )
+        .pop()
+        .unwrap();
+        reset_coordinate_for_symbol(root, EWY_COORDINATE, Some("ewy")).unwrap();
+        assert!(!parallel_update::load(root, false).unwrap().isolated.contains_key(&id));
+
+        let fallback = UsSecurityKey::issue("AAPL", "NAS", None, None, None, 1).unwrap();
+        assert_eq!(fallback.as_str(), "fb__exch-NAS__sym-AAPL__g-001");
+        assert_eq!(fallback.symbol().as_deref(), Some("AAPL"));
+        let fallback_coordinate = format!("candle-store/us/by-id/D/{}.csv", fallback.as_str());
+        let id = write_state(
+            root,
+            vec![basis_isolation(us_leg("AAPL", Some(fallback.as_str()), "2026-09-04"))],
+            vec![],
+        )
+        .pop()
+        .unwrap();
+        reset_coordinate_for_symbol(root, &fallback_coordinate, Some("aapl")).unwrap();
+        assert!(!parallel_update::load(root, false).unwrap().isolated.contains_key(&id));
+        let error = reset_coordinate_for_symbol(root, &fallback_coordinate, Some("EWY")).unwrap_err();
+        assert!(error.to_string().contains("US reset by-id"), "{error}");
     }
 }
