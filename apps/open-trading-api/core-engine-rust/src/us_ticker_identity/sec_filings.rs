@@ -1492,8 +1492,8 @@ pub(crate) fn map_ixbrl_exchange(raw: &str) -> Option<&'static str> {
         .filter(|token| !token.is_empty())
         .collect();
     const UNMAPPED_TOKENS: &[&str] = &[
-        "cboe", "bats", "iex", "iexg", "memx", "ltse", "txse", "miax", "chx", "nysechx",
-        "nysenat", "bstx",
+        "cboe", "cboebzx", "cboebyx", "cboeedga", "cboeedgx", "bats", "iex", "iexg", "memx",
+        "ltse", "txse", "miax", "chx", "nysechx", "nysenat", "bstx",
     ];
     if UNMAPPED_TOKENS.iter().any(|token| tokens.contains(token))
         || lower.contains("nasdaq texas")
@@ -1747,7 +1747,7 @@ fn parse_ixbrl_contexts(
         find_open_tag(lower, cursor, &["xbrli:context", "context"])
     {
         let Some(gt) = find_tag_end(cleaned.as_bytes(), open_pos) else {
-            break;
+            return Err(IxbrlCoverReject::ParseOrCik);
         };
         let tag_content = &cleaned[open_pos + 1..gt];
         if tag_content.trim_end().ends_with('/') {
@@ -1798,7 +1798,7 @@ pub(crate) fn extract_ixbrl_cover_ticker(
     let mut cursor = 0usize;
     while let Some((open_pos, tag_name)) = find_open_tag(&lower, cursor, &["ix:nonnumeric"]) {
         let Some(gt) = find_tag_end(cleaned.as_bytes(), open_pos) else {
-            break;
+            return Err(IxbrlCoverReject::ParseOrCik);
         };
         let tag_content = &cleaned[open_pos + 1..gt];
         if tag_content.trim_end().ends_with('/') {
@@ -1810,6 +1810,20 @@ pub(crate) fn extract_ixbrl_cover_ticker(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        let is_target_concept = matches!(
+            concept.as_str(),
+            "dei:entitycentralindexkey"
+                | "dei:tradingsymbol"
+                | "dei:securityexchangename"
+                | "dei:security12btitle"
+                | "dei:notradingsymbolflag"
+        );
+        if !is_target_concept {
+            // Step into non-target wrapper `<ix:nonNumeric>` blocks (e.g.
+            // `us-gaap:*TextBlock`) so nested DEI cover tags are never skipped.
+            cursor = gt + 1;
+            continue;
+        }
         let context_ref = attr_value(&attrs, "contextRef")
             .unwrap_or("")
             .trim()
@@ -1817,7 +1831,7 @@ pub(crate) fn extract_ixbrl_cover_ticker(
         let Some((close_start, close_end)) =
             find_matching_tag_close(&lower, gt + 1, tag_name)
         else {
-            break;
+            return Err(IxbrlCoverReject::ParseOrCik);
         };
         let value = strip_html_and_normalize(&cleaned[gt + 1..close_start])
             .trim()
@@ -1904,6 +1918,7 @@ pub(crate) fn extract_ixbrl_cover_ticker(
     }
 
     let mut validated: Vec<(String, String, String, String)> = Vec::new();
+    let mut saw_non_equity_no_symbol = false;
     for context_ref in &referenced_contexts {
         let flag_true = no_symbol_flags_by_ctx
             .get(context_ref)
@@ -1941,6 +1956,17 @@ pub(crate) fn extract_ixbrl_cover_ticker(
         let titles = nonempty(title_values);
         if symbols.len() > 1 || exchanges.len() > 1 || titles.len() > 1 {
             return Err(IxbrlCoverReject::Ambiguous);
+        }
+        // Exchange-listed corporate debt/notes often omit `dei:TradingSymbol`
+        // without setting `NoTradingSymbolFlag`. Skip unambiguously non-equity
+        // rows without aborting a valid Common Stock row in the same table.
+        if symbols.is_empty()
+            && titles.len() == 1
+            && exchanges.len() <= 1
+            && !is_primary_equity_class(&titles[0])
+        {
+            saw_non_equity_no_symbol = true;
+            continue;
         }
         if symbols.len() != 1 || exchanges.len() != 1 || titles.len() != 1 {
             return Err(IxbrlCoverReject::Ambiguous);
@@ -1981,7 +2007,7 @@ pub(crate) fn extract_ixbrl_cover_ticker(
 
     let mut matched_symbols: BTreeSet<String> = BTreeSet::new();
     let mut saw_exchange_mismatch = false;
-    let mut saw_non_equity = false;
+    let mut saw_non_equity = saw_non_equity_no_symbol;
     for (_context_ref, symbol_raw, exchange_raw, title_raw) in validated {
         let mapped = map_ixbrl_exchange(&exchange_raw);
         if !matches!(mapped, Some(mapped_exchange) if mapped_exchange == expected_exchange) {
@@ -4061,6 +4087,29 @@ mod tests {
             extract_ixbrl_cover_ticker("0001738177", "NAS", &mixed),
             Err(IxbrlCoverReject::Ambiguous)
         );
+        // Pure axis mixing where only the dimensionless row is primary equity
+        // (dimensional row is a warrant): must still fail closed solely via the
+        // axis-mixing guard rather than returning Ok("AAA").
+        let mixed_single_primary = cover(
+            format!(
+                "{}{}",
+                bt155_stage3_plain_context("c-1"),
+                bt155_stage3_dim_context(
+                    "c-2",
+                    "us-gaap:StatementClassOfStockAxis",
+                    "us-gaap:WarrantMember",
+                )
+            ),
+            format!(
+                "{}{}",
+                bt155_stage3_triple_facts("c-1", "AAA", "NASDAQ", "Common Stock"),
+                bt155_stage3_triple_facts("c-2", "AAAW", "NASDAQ", "Redeemable Warrants"),
+            ),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &mixed_single_primary),
+            Err(IxbrlCoverReject::Ambiguous)
+        );
 
         // Duplicate values inside one contextRef for each 12(b) concept.
         let dup_symbol = cover(
@@ -4501,6 +4550,84 @@ mod tests {
                 accession_number: "0009920006-24-006002".into(),
                 primary_document: "page-cover.htm".into(),
             }]
+        );
+    }
+
+    #[test]
+    fn bt155_stage3_r2_nested_textblock_truncated_tag_and_symbolless_debt_row() {
+        // M1: DEI cover facts nested inside an outer `us-gaap:*TextBlock` wrapper
+        // `<ix:nonNumeric>` must still be extracted.
+        let nested_html = r#"<html><body>
+<ix:header><ix:resources>
+  <xbrli:context id="c1"><xbrli:entity><xbrli:identifier>0001821806</xbrli:identifier></xbrli:entity></xbrli:context>
+</ix:resources></ix:header>
+<ix:nonNumeric name="us-gaap:CoverPageTextBlock" contextRef="c1">
+  <div>
+    <ix:nonNumeric name="dei:EntityCentralIndexKey" contextRef="c1">0001821806</ix:nonNumeric>
+    <ix:nonNumeric name="dei:Security12bTitle" contextRef="c1">Common Stock, par value $0.001</ix:nonNumeric>
+    <ix:nonNumeric name="dei:TradingSymbol" contextRef="c1">LESL</ix:nonNumeric>
+    <ix:nonNumeric name="dei:SecurityExchangeName" contextRef="c1">NASDAQ</ix:nonNumeric>
+  </div>
+</ix:nonNumeric>
+</body></html>"#;
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001821806", "NAS", nested_html),
+            Ok("LESL".to_owned())
+        );
+
+        // M2: Truncated/unclosed target `<ix:nonNumeric>` must fail closed (ParseOrCik)
+        // instead of returning a partial match before truncation.
+        let truncated_html = r#"<html><body>
+<ix:header><ix:resources>
+  <xbrli:context id="c1"><xbrli:entity><xbrli:identifier>0001821806</xbrli:identifier><xbrli:segment>
+    <xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">us-gaap:CommonClassAMember</xbrldi:explicitMember>
+  </xbrli:segment></xbrli:entity></xbrli:context>
+  <xbrli:context id="c2"><xbrli:entity><xbrli:identifier>0001821806</xbrli:identifier><xbrli:segment>
+    <xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">us-gaap:CommonClassBMember</xbrldi:explicitMember>
+  </xbrli:segment></xbrli:entity></xbrli:context>
+</ix:resources></ix:header>
+<ix:nonNumeric name="dei:Security12bTitle" contextRef="c1">Class A Common Stock</ix:nonNumeric>
+<ix:nonNumeric name="dei:TradingSymbol" contextRef="c1">FOOA</ix:nonNumeric>
+<ix:nonNumeric name="dei:SecurityExchangeName" contextRef="c1">NASDAQ</ix:nonNumeric>
+<ix:nonNumeric name="dei:TradingSymbol" contextRef="c2">FOOB"#;
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001821806", "NAS", truncated_html),
+            Err(IxbrlCoverReject::ParseOrCik)
+        );
+
+        // M3: Listed debt/notes row omitting `dei:TradingSymbol` without
+        // `NoTradingSymbolFlag` must not abort a valid Common Stock row in the same table.
+        let equity_plus_symbolless_notes = r#"<html><body>
+<ix:header><ix:resources>
+  <xbrli:context id="c_eq"><xbrli:entity><xbrli:identifier>0001821806</xbrli:identifier><xbrli:segment>
+    <xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">us-gaap:CommonStockMember</xbrldi:explicitMember>
+  </xbrli:segment></xbrli:entity></xbrli:context>
+  <xbrli:context id="c_note"><xbrli:entity><xbrli:identifier>0001821806</xbrli:identifier><xbrli:segment>
+    <xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">ex:SeniorNotes2029Member</xbrldi:explicitMember>
+  </xbrli:segment></xbrli:entity></xbrli:context>
+</ix:resources></ix:header>
+<ix:nonNumeric name="dei:Security12bTitle" contextRef="c_eq">Common Stock, $0.01 par value</ix:nonNumeric>
+<ix:nonNumeric name="dei:TradingSymbol" contextRef="c_eq">ACME</ix:nonNumeric>
+<ix:nonNumeric name="dei:SecurityExchangeName" contextRef="c_eq">NYSE</ix:nonNumeric>
+<ix:nonNumeric name="dei:Security12bTitle" contextRef="c_note">5.50% Senior Notes due 2029</ix:nonNumeric>
+<ix:nonNumeric name="dei:SecurityExchangeName" contextRef="c_note">NYSE</ix:nonNumeric>
+</body></html>"#;
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001821806", "NYS", equity_plus_symbolless_notes),
+            Ok("ACME".to_owned())
+        );
+
+        // A primary-equity row omitting `dei:TradingSymbol` STILL fails closed as Ambiguous.
+        let primary_missing_symbol = r#"<html><body>
+<ix:header><ix:resources>
+  <xbrli:context id="c_eq"><xbrli:entity><xbrli:identifier>0001821806</xbrli:identifier></xbrli:entity></xbrli:context>
+</ix:resources></ix:header>
+<ix:nonNumeric name="dei:Security12bTitle" contextRef="c_eq">Common Stock</ix:nonNumeric>
+<ix:nonNumeric name="dei:SecurityExchangeName" contextRef="c_eq">NYSE</ix:nonNumeric>
+</body></html>"#;
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001821806", "NYS", primary_missing_symbol),
+            Err(IxbrlCoverReject::Ambiguous)
         );
     }
 }
