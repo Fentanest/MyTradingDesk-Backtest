@@ -579,11 +579,20 @@ static MEMORY_STARTUP_ERRORS: LazyLock<Mutex<HashMap<MemoryStartupKey, String>>>
 
 /// BT #164: a gate/writer-less refusal must not touch the progress file. The
 /// reason is exposed through the status API only, shared by KR and US.
-pub(crate) fn record_memory_startup_error(data_root: &str, lane: StartupTask, reason: &str) {
-    MEMORY_STARTUP_ERRORS
-        .lock()
-        .unwrap()
-        .insert((data_root.to_string(), lane), reason.to_string());
+/// Returns true only when the stored reason actually changed (or a previously
+/// cleared refusal reappeared) so repeated ticks can avoid duplicate warnings.
+pub(crate) fn record_memory_startup_error(
+    data_root: &str,
+    lane: StartupTask,
+    reason: &str,
+) -> bool {
+    let key = (data_root.to_string(), lane);
+    let mut errors = MEMORY_STARTUP_ERRORS.lock().unwrap();
+    if errors.get(&key).map(String::as_str) == Some(reason) {
+        return false;
+    }
+    errors.insert(key, reason.to_string());
+    true
 }
 
 pub(crate) fn memory_startup_error(data_root: &str, lane: StartupTask) -> Option<String> {
@@ -646,6 +655,29 @@ where
     tokio::spawn(async move {
         fut.await;
         flag.store(false, Ordering::SeqCst);
+    });
+    true
+}
+
+/// BT #163: same exclusion guard, but run `finally` with the future's output
+/// only after the flag has been cleared, so wake-ups observe the released flag.
+pub fn spawn_exclusive_with_finally<F, T, G>(
+    flag: &'static AtomicBool,
+    fut: F,
+    finally: G,
+) -> bool
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+    G: FnOnce(T) + Send + 'static,
+{
+    if flag.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    tokio::spawn(async move {
+        let output = fut.await;
+        flag.store(false, Ordering::SeqCst);
+        finally(output);
     });
     true
 }
