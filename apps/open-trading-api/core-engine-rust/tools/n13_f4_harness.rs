@@ -67,9 +67,189 @@ mod candle_wal {
         check_recovery_state(root, &coordinate(root, path)?)
     }
 
+    pub(crate) fn check_readable_quick(path: &std::path::Path) -> anyhow::Result<()> {
+        check_readable(path)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn readable(path: &std::path::Path) -> bool {
         check_readable(path).is_ok()
+    }
+}
+// The fixed-fixture harness runs no collection shutdown controller; reads never
+// observe a shutdown state here.
+mod candle_store {
+    pub(crate) mod collection_gate {
+        pub(crate) fn is_shutting_down(_root: &str) -> bool {
+            false
+        }
+    }
+}
+// The fixed-fixture harness registers no write owner. Any lookup therefore
+// fails closed, so the reader falls back to its bounded backoff wait.
+#[cfg(not(test))]
+#[allow(dead_code)]
+mod series_ledger_store {
+    use anyhow::Result;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    pub(crate) struct StoreHandle;
+
+    impl StoreHandle {
+        pub(crate) fn for_registered_root(_root: &Path) -> Result<Arc<Self>> {
+            anyhow::bail!("write owners are unavailable in the N13 fixture harness")
+        }
+
+        pub(crate) fn is_commit_active(&self, _coordinate: &str) -> bool {
+            false
+        }
+
+        pub(crate) fn wait_active_commit_clear(
+            &self,
+            _coordinate: &str,
+            _timeout: Duration,
+        ) -> bool {
+            true
+        }
+    }
+}
+// Test-profile compilation of the shared sources references the physical-store
+// fixture; it stays an in-memory owner that is never registered for reads.
+#[cfg(test)]
+#[allow(dead_code)]
+mod series_ledger_store {
+    use anyhow::Result;
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::Path;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    pub(crate) struct StoreHandle {
+        recovery_pending: Mutex<BTreeMap<String, String>>,
+        active_commits: Mutex<HashMap<String, (usize, u64)>>,
+        active_commits_changed: Condvar,
+        pub(crate) parse: Mutex<()>,
+    }
+
+    pub(crate) struct ActiveCommitGuard {
+        handle: Arc<StoreHandle>,
+        coordinate: String,
+    }
+
+    impl Drop for ActiveCommitGuard {
+        fn drop(&mut self) {
+            if let Ok(mut active) = self.handle.active_commits.lock() {
+                if let Some(slot) = active.get_mut(&self.coordinate) {
+                    slot.0 = slot.0.saturating_sub(1);
+                    slot.1 = slot.1.wrapping_add(1);
+                    if slot.0 == 0 {
+                        self.handle.active_commits_changed.notify_all();
+                    }
+                }
+            }
+        }
+    }
+
+    struct FixtureRoot(std::path::PathBuf);
+
+    impl Drop for FixtureRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn test_empty_physical_store() -> (impl Drop, Arc<StoreHandle>, String) {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "n13-f4-owner-fixture-{}-{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let handle = Arc::new(StoreHandle {
+            recovery_pending: Mutex::new(BTreeMap::new()),
+            active_commits: Mutex::new(HashMap::new()),
+            active_commits_changed: Condvar::new(),
+            parse: Mutex::new(()),
+        });
+        let root = root.to_str().unwrap().to_owned();
+        (FixtureRoot(root.clone().into()), handle, root)
+    }
+
+    impl StoreHandle {
+        pub(crate) fn for_registered_root(_root: &Path) -> Result<Arc<Self>> {
+            anyhow::bail!("write owners are unavailable in the N13 fixture harness")
+        }
+
+        pub(crate) fn is_commit_active(&self, coordinate: &str) -> bool {
+            self.active_commits
+                .lock()
+                .ok()
+                .is_some_and(|active| active.get(coordinate).map_or(0, |slot| slot.0) > 0)
+        }
+
+        pub(crate) fn wait_active_commit_clear(
+            &self,
+            coordinate: &str,
+            timeout: Duration,
+        ) -> bool {
+            let deadline = Instant::now() + timeout;
+            let Ok(mut active) = self.active_commits.lock() else {
+                return false;
+            };
+            while active.get(coordinate).map_or(0, |slot| slot.0) > 0 {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                match self.active_commits_changed.wait_timeout(active, left) {
+                    Ok((guard, _)) => active = guard,
+                    Err(_) => return false,
+                }
+            }
+            true
+        }
+
+        pub(crate) fn set_projection_pending(&self, coordinate: &str, reason: Option<&str>) {
+            let mut pending = self.recovery_pending.lock().expect("projection status");
+            if let Some(reason) = reason {
+                pending.insert(coordinate.to_owned(), reason.to_owned());
+            } else {
+                pending.remove(coordinate);
+            }
+        }
+
+        pub(crate) fn begin_active_commit(self: &Arc<Self>, coordinate: &str) -> ActiveCommitGuard {
+            let mut active = self.active_commits.lock().expect("active commits");
+            let slot = active.entry(coordinate.to_owned()).or_insert((0, 0));
+            slot.0 += 1;
+            slot.1 = slot.1.wrapping_add(1);
+            ActiveCommitGuard {
+                handle: Arc::clone(self),
+                coordinate: coordinate.to_owned(),
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod collection_targets {
+    use std::path::Path;
+
+    pub(crate) fn test_admit(root: impl AsRef<Path>, kr: &[&str], _us: &[&str]) {
+        let root = root.as_ref();
+        std::fs::create_dir_all(root).unwrap();
+        if kr.is_empty() {
+            return;
+        }
+        let path = root.join("shared/catalog/kr/symbols.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = kr
+            .iter()
+            .map(|code| serde_json::json!({"code": code, "name": code, "market": "KOSPI"}))
+            .collect::<Vec<_>>();
+        std::fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
     }
 }
 #[path = "../src/historical_reader.rs"]

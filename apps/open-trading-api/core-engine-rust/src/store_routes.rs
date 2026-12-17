@@ -155,61 +155,83 @@ pub(crate) async fn historical_candles_read(
     };
     // Keep the public error classes from the typed reader while binding a
     // successful response to the same physical generation as its cache proof.
+    #[cfg(test)]
+    let retry_limits = crate::historical_reader::retry_limits_for_blocking();
     let mut candles = tokio::task::spawn_blocking(move || {
-        key.store_path(&state.data_root)
-            .map_err(historical_read_error_response)?;
-        crate::candle_trash::require_visible(&state.data_root, key.asset.as_str(), &key.symbol)
-            .map_err(historical_not_collected)?;
-        let authority = crate::historical_reader::HistoricalAuthorityProof::capture(
-            &state.data_root,
-        )
-        .map_err(|message| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"code": "historical_read_failed", "message": message})),
+        let load = move || -> Result<Vec<crate::candle::Candle>, (StatusCode, Json<Value>)> {
+            key.store_path(&state.data_root)
+                .map_err(historical_read_error_response)?;
+            crate::candle_trash::require_visible(&state.data_root, key.asset.as_str(), &key.symbol)
+                .map_err(historical_not_collected)?;
+            let authority = crate::historical_reader::HistoricalAuthorityProof::capture(
+                &state.data_root,
             )
-        })?;
-        let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(authority);
-        let mut reader_error = None;
-        let loaded = state.historical_candles.load_required(
-            &state.data_root,
-            key.clone(),
-            "history-api:raw",
-            required_start_ts,
-            required_end_ts,
-            &snapshot,
-            || {
-                crate::historical_reader::read_required(
-                    &state.data_root,
-                    key,
-                    required_start_ts,
-                    required_end_ts,
-                    state.candle_ingestion.as_ref(),
-                )
-                .map_err(|error| {
-                    let message = error.to_string();
-                    reader_error = Some(error);
-                    message
-                })
-            },
-        );
-        match loaded {
-            Ok(candles) => Ok(candles.to_vec()),
-            Err(error) => {
-                // The cache rechecks visibility; deletion can race the entry check.
-                if let crate::historical_reader::HistoricalCacheLoadError::Source(reason) = &error {
-                    if matches!(reason.as_str(), "휴지통" | "휴지통 확인 불가") {
-                        return Err(historical_not_collected(reason));
-                    }
-                }
-                if let Some(reader_error) = reader_error {
-                    return Err(historical_read_error_response(reader_error));
-                }
-                Err((
+            .map_err(|message| {
+                (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"code": "historical_read_failed", "message": error.to_string()})),
-                ))
+                    Json(json!({"code": "historical_read_failed", "message": message})),
+                )
+            })?;
+            let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(authority);
+            let mut reader_error = None;
+            let loaded = state.historical_candles.load_required_http(
+                &state.data_root,
+                key.clone(),
+                "history-api:raw",
+                required_start_ts,
+                required_end_ts,
+                &snapshot,
+                || {
+                    crate::historical_reader::read_required_http(
+                        &state.data_root,
+                        key,
+                        required_start_ts,
+                        required_end_ts,
+                        state.candle_ingestion.as_ref(),
+                    )
+                    .map_err(|error| {
+                        let message = error.to_string();
+                        reader_error = Some(error);
+                        message
+                    })
+                },
+            );
+            match loaded {
+                Ok(candles) => Ok(candles.to_vec()),
+                Err(error) => {
+                    if let crate::historical_reader::HistoricalCacheLoadError::TransientBusy(
+                        reason,
+                    ) = &error
+                    {
+                        return Err(historical_transient_busy_response(reason.clone()));
+                    }
+                    // The cache rechecks visibility; deletion can race the entry check.
+                    if let crate::historical_reader::HistoricalCacheLoadError::Source(reason) =
+                        &error
+                    {
+                        if matches!(reason.as_str(), "휴지통" | "휴지통 확인 불가") {
+                            return Err(historical_not_collected(reason));
+                        }
+                    }
+                    if let Some(reader_error) = reader_error {
+                        return Err(historical_read_error_response(reader_error));
+                    }
+                    Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(
+                            json!({"code": "historical_read_failed", "message": error.to_string()}),
+                        ),
+                    ))
+                }
             }
+        };
+        #[cfg(test)]
+        {
+            retry_limits.apply(load)
+        }
+        #[cfg(not(test))]
+        {
+            load()
         }
     })
     .await
@@ -247,6 +269,17 @@ fn historical_not_collected(reason: impl AsRef<str>) -> (StatusCode, Json<Value>
     (StatusCode::CONFLICT, Json(json!({"status": "not_collected", "reason": reason.as_ref()})))
 }
 
+fn historical_transient_busy_response(reason: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "code": "storage_temporarily_busy",
+            "message": reason.into(),
+            "retryable": true,
+        })),
+    )
+}
+
 fn historical_read_error_response(
     error: crate::historical_reader::HistoricalReadError,
 ) -> (StatusCode, Json<Value>) {
@@ -272,14 +305,9 @@ fn historical_read_error_response(
         {
             historical_not_collected(reason)
         }
-        crate::historical_reader::HistoricalReadError::TransientBusy { reason, .. } => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "code": "storage_temporarily_busy",
-                "message": reason,
-                "retryable": true,
-            })),
-        ),
+        crate::historical_reader::HistoricalReadError::TransientBusy { reason, .. } => {
+            historical_transient_busy_response(reason)
+        }
         crate::historical_reader::HistoricalReadError::UnsafeComponent(value) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -1790,7 +1818,7 @@ fn load_domestic_store_proven(
     let view = format!("desk:{venue}:{timeframe}:tail={tail_rows:?}");
     state
         .historical_candles
-        .load_required(
+        .load_required_http(
             &state.data_root,
             key.clone(),
             &view,
@@ -1798,7 +1826,7 @@ fn load_domestic_store_proven(
             required_end_ts,
             snapshot,
             || {
-                crate::historical_reader::read_required(
+                crate::historical_reader::read_required_http(
                     &state.data_root,
                     key,
                     None,
@@ -2123,6 +2151,56 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body["code"], "historical_read_failed");
         assert!(body.get("retryable").is_none());
+    }
+
+    #[test]
+    fn bt151_http_recovery_pending_timeout_returns_retryable_503() {
+        use crate::historical_reader::{AssetClass, HistoricalKey};
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        crate::collection_targets::test_admit(std::path::Path::new(&root), &["005930"], &[]);
+        let key = HistoricalKey {
+            asset: AssetClass::EquityKr,
+            market: "krx".into(),
+            symbol: "005930".into(),
+            timeframe: "D".into(),
+            physical_id: None,
+            identity_map_revision: None,
+        };
+        let path = key.store_path(&root).unwrap();
+        let c = crate::candle_wal::coordinate(&root, &path).unwrap();
+        owner.set_projection_pending(&c, Some("projection_incomplete"));
+        let guard = owner.begin_active_commit(&c);
+        let state = n7s9_2f_engine(std::path::Path::new(&root), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let response = crate::historical_reader::with_retry_limits(
+            Duration::from_millis(500),
+            Duration::from_millis(120),
+            || {
+                runtime.block_on(historical_candles_read(
+                    State(state),
+                    Path(("equity_kr".into(), "krx".into(), "005930".into())),
+                    Query(HistoricalCandlesQuery {
+                        timeframe: Some("D".into()),
+                        from: None,
+                        to: None,
+                        required_end: None,
+                        limit: Some(10),
+                    }),
+                ))
+            },
+        );
+        drop(guard);
+        owner.set_projection_pending(&c, None);
+        let error = match response {
+            Ok(_) => panic!("recovery pending timeout must return HTTP 503"),
+            Err(error) => error,
+        };
+        assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.1 .0["code"], "storage_temporarily_busy");
+        assert_eq!(error.1 .0["retryable"], true);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -196,7 +196,7 @@ fn tr1_fix1_sckt_early_synthetic_and_tw_exchange() {
 pub(crate) struct TempRoot(pub std::path::PathBuf);
 impl TempRoot {
     pub(crate) fn new() -> Self {
-        Self(std::env::temp_dir().join(format!("tr1-{}", crate::candle_wal::tx_id())))
+        Self(crate::test_temp::unique_path("tr1"))
     }
 }
 impl Drop for TempRoot {

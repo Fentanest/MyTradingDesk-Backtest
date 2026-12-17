@@ -999,7 +999,7 @@ mod tests {
     fn retirement_probes_only_selected_files_and_invalidates_saved_rows() {
         use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
 
-        let root = std::env::temp_dir().join(format!("scoped-delete-{}", crate::candle_wal::tx_id()));
+        let root = crate::test_temp::unique_path("scoped-delete");
         let _owner = crate::series_ledger_store::test_owner(&root);
         let root_str = root.to_str().unwrap();
         let dir = root.join("candle-store/us/D");
@@ -1097,7 +1097,7 @@ mod tests {
         }
 
         for outcome in [ScanOutcome::Success, ScanOutcome::IoError, ScanOutcome::Panic] {
-            let root = std::env::temp_dir().join(format!("saved-flight-{}", crate::candle_wal::tx_id()));
+            let root = crate::test_temp::unique_path("saved-flight");
             let venue = root.join("candle-store/us");
             fs::create_dir_all(venue.parent().unwrap()).unwrap();
             if outcome == ScanOutcome::IoError {
@@ -1174,7 +1174,7 @@ mod tests {
     fn retired_inventory_cannot_replace_a_new_cache_generation() {
         use std::{fs, sync::mpsc, thread};
 
-        let root = std::env::temp_dir().join(format!("saved-generation-{}", crate::candle_wal::tx_id()));
+        let root = crate::test_temp::unique_path("saved-generation");
         let _owner = crate::series_ledger_store::test_owner(&root);
         let csv = root.join("candle-store/us/D/AAPL.csv");
         fs::create_dir_all(csv.parent().unwrap()).unwrap();

@@ -13,7 +13,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("p5f1-{}", crate::candle_wal::tx_id()));
+        let root = crate::test_temp::unique_path("p5f1");
         let canonical = root.join("canonical");
         let staging = root.join("staging");
         std::fs::create_dir_all(&canonical).unwrap();
