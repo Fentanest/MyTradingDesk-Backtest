@@ -141,6 +141,10 @@ impl Drop for TestBackfillFloorGuard {
 /// per-file locks in `merge_write` (see `FILE_LOCKS`).
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static PROGRESS: Mutex<Option<BackfillProgress>> = Mutex::new(None);
+#[cfg(test)]
+pub(crate) fn reset_progress_cache_for_tests() {
+    *PROGRESS.lock().unwrap() = None;
+}
 /// Incremental-update-vs-incremental-update mutual exclusion. This stays separate
 /// from [`RUNNING`]: a deep backfill must never starve the daily updater again,
 /// while two daily/manual update runs must not race one resume cursor.
@@ -583,6 +587,9 @@ pub struct UpdateProgress {
     #[serde(default)]
     pub scheduled_fire: Option<ScheduledFireOrigin>,
     pub stopped_because: String,
+    /// BT #164: start-stage failure reason visible through the update status API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     pub failures: BTreeMap<String, UpdateFailure>,
     /// Stable identity for one scheduled/manual campaign. A process restart keeps
     /// it; the next scheduled run creates a fresh alert-dedup scope.
@@ -1932,51 +1939,98 @@ const BACKFILL_STARTUP_RETRY_BACKOFF_SECS: [u64; 6] = [5, 15, 45, 135, 405, 1215
 /// record `last_error` but never re-interpret the request as the older
 /// checkpoint scope, and never fabricate `paused_resume_pending` on a finished
 /// checkpoint or disturb an already armed resume slot.
+impl crate::backfill_util::StartupFailureProgress for BackfillProgress {
+    fn apply_startup_failure(&mut self, reason: &str, transient: bool, auto_retry: bool) -> bool {
+        let before = (
+            self.last_error.as_deref() == Some(reason),
+            self.startup_retry_pending,
+            self.startup_retry_attempts,
+            self.startup_retry_next_at.clone(),
+            self.paused_resume_pending,
+        );
+        self.last_error = Some(reason.to_string());
+        if auto_retry {
+            // BT #144 B1: a failure outside an armed retry starts a fresh window.
+            // Otherwise a cap reached in an earlier window leaves attempts=6 and the
+            // next boot / pause->resume gets zero retries.
+            if !self.startup_retry_pending {
+                self.startup_retry_attempts = 0;
+            }
+            if transient
+                && self.startup_retry_attempts < BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
+            {
+                self.startup_retry_pending = true;
+                self.startup_retry_next_at = None;
+                // Only a checkpoint resume reaches here, so reviving the consumed
+                // marker is safe and preserves the #141 pause contract.
+                self.paused_resume_pending = true;
+            } else {
+                self.startup_retry_pending = false;
+                self.startup_retry_next_at = None;
+                if !transient {
+                    // A durable failure ends this retry window; the next fresh
+                    // resume attempt gets the full budget again.
+                    self.startup_retry_attempts = 0;
+                }
+            }
+        } else if !self.startup_retry_pending {
+            // A finished checkpoint's manual/reload failure must not leave a stale
+            // retry count behind, but an armed resume slot stays untouched.
+            self.startup_retry_attempts = 0;
+        }
+        let after = (
+            self.last_error.as_deref() == Some(reason),
+            self.startup_retry_pending,
+            self.startup_retry_attempts,
+            self.startup_retry_next_at.clone(),
+            self.paused_resume_pending,
+        );
+        before != after
+    }
+
+    fn stamp_updated_at(&mut self) {
+        self.updated_at = Utc::now().to_rfc3339();
+    }
+}
+
+impl crate::backfill_util::StartupFailureProgress for UpdateProgress {
+    fn apply_startup_failure(&mut self, reason: &str, _transient: bool, _auto_retry: bool) -> bool {
+        if self.last_error.as_deref() == Some(reason) {
+            return false;
+        }
+        self.last_error = Some(reason.to_string());
+        true
+    }
+
+    fn stamp_updated_at(&mut self) {
+        self.updated_at = Utc::now().to_rfc3339();
+    }
+}
+
+
 fn record_backfill_startup_error(
     data_root: &str,
     reason: &str,
     transient: bool,
     auto_retry: bool,
 ) {
-    let mut progress = load_progress(data_root);
-    progress.last_error = Some(reason.to_string());
-    if auto_retry {
-        // BT #144 B1: a failure outside an armed retry starts a fresh window.
-        // Otherwise a cap reached in an earlier window leaves attempts=6 and the
-        // next boot / pause->resume gets zero retries.
-        if !progress.startup_retry_pending {
-            progress.startup_retry_attempts = 0;
-        }
-        if transient
-            && progress.startup_retry_attempts < BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
-        {
-            progress.startup_retry_pending = true;
-            progress.startup_retry_next_at = None;
-            // Only a checkpoint resume reaches here, so reviving the consumed
-            // marker is safe and preserves the #141 pause contract.
-            progress.paused_resume_pending = true;
-        } else {
-            progress.startup_retry_pending = false;
-            progress.startup_retry_next_at = None;
-            if !transient {
-                // A durable failure ends this retry window; the next fresh
-                // resume attempt gets the full budget again.
-                progress.startup_retry_attempts = 0;
-            }
-        }
-    } else if !progress.startup_retry_pending {
-        // A finished checkpoint's manual/reload failure must not leave a stale
-        // retry count behind, but an armed resume slot stays untouched.
-        progress.startup_retry_attempts = 0;
-    }
-    progress.updated_at = Utc::now().to_rfc3339();
-    save_progress(data_root, &progress);
+    crate::backfill_util::record_startup_failure(
+        data_root,
+        reason,
+        transient,
+        auto_retry,
+        |root| Some(load_progress(root)),
+        save_progress,
+    );
     if auto_retry && transient {
         // Wake the resumer immediately so it arms the next backoff slot (or
         // observes the cap) instead of waiting for the 30s poll tick.
         collection_gate::changed(data_root).notify_waiters();
     }
 }
+
+/// BT #161/#164: collector-gate refusals use the shared memory-only status
+/// reason so `_progress.json` stays byte-identical under maintenance/pause.
 
 /// Current backfill progress (in-memory, falls back to the on-disk checkpoint).
 pub fn current_progress(data_root: &str) -> BackfillProgress {
@@ -2196,11 +2250,24 @@ async fn run_backfill_mode(
     auto_retry_startup: bool,
 ) {
     let _maintenance_writer = match collection_gate::collector(&state.data_root) {
-        Ok(writer) => writer,
+        Ok(writer) => {
+            crate::backfill_util::clear_memory_startup_error(
+                &state.data_root,
+                crate::backfill_util::StartupTask::KrBackfill,
+            );
+            writer
+        }
         Err(error) => {
             // No collector admission means maintenance/pause/shutdown owns the
             // checkpoint contract right now. Do not touch _progress.json; leave
-            // any armed resumer slot exactly as it was. Log only.
+            // any armed resumer slot exactly as it was. Expose the refusal via
+            // status-only last_error (#161/#164).
+            let reason = format!("collector: {error:#}");
+            crate::backfill_util::record_memory_startup_error(
+                &state.data_root,
+                crate::backfill_util::StartupTask::KrBackfill,
+                &reason,
+            );
             tracing::warn!("candle backfill: collector admission deferred: {error:#}");
             return;
         }
@@ -2559,6 +2626,25 @@ pub(crate) fn spawn_backfill_external(
     force: bool,
 ) -> bool {
     spawn_backfill_mode(state, venues, periods, throttle_ms, force, false)
+}
+
+/// BT #161: HTTP start outcome that distinguishes a running lock from a
+/// paused/maintenance gate refusal before spawning the worker.
+pub(crate) fn start_backfill_external_status(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+) -> crate::backfill_util::StartOutcome {
+    if let Some(reason) = collection_gate::gate_refusal(&state.data_root) {
+        return crate::backfill_util::StartOutcome::GateRefused(reason);
+    }
+    if spawn_backfill_mode(state, venues, periods, throttle_ms, force, false) {
+        crate::backfill_util::StartOutcome::Started
+    } else {
+        crate::backfill_util::StartOutcome::AlreadyRunning
+    }
 }
 
 fn spawn_backfill_mode(
@@ -6191,18 +6277,44 @@ async fn run_update_admitted<E: UpdateExecutor>(
     admitted: &mut bool,
     scheduled_fire_date: Option<NaiveDate>,
 ) -> Result<UpdateProgress> {
-    let _maintenance_writer = collection_gate::collector(data_root)?;
+    let _maintenance_writer = match collection_gate::collector(data_root) {
+        Ok(writer) => writer,
+        Err(error) => {
+            crate::backfill_util::record_memory_startup_error(
+                data_root,
+                crate::backfill_util::StartupTask::KrUpdate,
+                &format!("collector: {error:#}"),
+            );
+            return Err(error.into());
+        }
+    };
     let _ledger_permit = match runtime_write_after_contention(data_root).await {
         Ok(permit) => permit,
         Err(error) if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy => {
             // No coordinate has been selected or modified. Keep an interrupted
             // campaign's checkpoint as-is so the next trigger can resume it.
+            crate::backfill_util::record_memory_startup_error(
+                data_root,
+                crate::backfill_util::StartupTask::KrUpdate,
+                &format!("runtime_write: {error:#}"),
+            );
             tracing::warn!("candle daily update admission deferred: {error}");
             return Ok(current_update_progress(data_root));
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            crate::backfill_util::record_memory_startup_error(
+                data_root,
+                crate::backfill_util::StartupTask::KrUpdate,
+                &format!("runtime_write: {error:#}"),
+            );
+            return Err(error.into());
+        }
     };
     *admitted = true;
+    crate::backfill_util::clear_memory_startup_error(
+        data_root,
+        crate::backfill_util::StartupTask::KrUpdate,
+    );
     let previous = parallel_update::load(data_root)?;
     let previous_daily_coverage = previous.daily_coverage.clone();
     let previous_period_exhausted = previous.period_exhausted.clone();
@@ -6397,6 +6509,12 @@ async fn run_update_admitted<E: UpdateExecutor>(
                 progress.coverage_complete = false;
                 progress.retry_pending = true;
                 progress.stopped_because = "scope_blocked(universe_unavailable)".to_string();
+                crate::backfill_util::apply_startup_failure(
+                    &mut progress,
+                    &format!("load_target_symbols: {message}"),
+                    false,
+                    false,
+                );
                 progress.total = 0;
                 progress.done = 0;
                 progress.updated_at = now.to_rfc3339();
@@ -6629,6 +6747,11 @@ async fn run_update_admitted<E: UpdateExecutor>(
     {
         halt::refresh_selection(data_root, &mut progress, executor).await?;
     }
+    progress.last_error = None;
+    crate::backfill_util::clear_memory_startup_error(
+        data_root,
+        crate::backfill_util::StartupTask::KrUpdate,
+    );
     save_update_progress(data_root, &progress)?;
 
     if resuming {
@@ -9635,6 +9758,83 @@ mod update_checkpoint_tests {
         assert!(error.to_string().contains("GenerationBusy"));
         assert!(progress.coordinates.is_empty());
         assert!(executor.calls.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn bt164_kr_update_start_failure_status_and_actual_start_clear() {
+        let root_dir = temp_data_root("bt164-kr-update-start");
+        let root = root_dir.as_str().to_owned();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_master(&root, &["000001"]);
+        save_update_progress(&root, &UpdateProgress {
+            last_error: Some("file-old-error".into()),
+            ..UpdateProgress::default()
+        })
+        .unwrap();
+        let path = update_progress_path(&root);
+        let before = std::fs::read(&path).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let state = fixture_engine(&root, None);
+        let maintenance = crate::candle_store::collection_gate::maintenance(&root).unwrap();
+        let mut executor = FixtureExecutor::default();
+        let error = run_update_with_executor(
+            &root,
+            vec!["krx".into()],
+            vec!["D".into()],
+            0,
+            fixture_now(),
+            fixture_timing(),
+            &mut executor,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("collectors_paused_or_maintenance"), "{error:#}");
+        crate::backfill_util::record_memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsUpdate,
+            "collector: other-lane-error",
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "gate refusal must not write _update.json");
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        let axum::Json(status) =
+            crate::store_routes::candle_update_status(axum::extract::State(state.clone())).await;
+        assert!(
+            status["last_error"].as_str().is_some_and(|reason| reason.contains("collector:")
+                && reason.contains("collectors_paused_or_maintenance")),
+            "{status}"
+        );
+        drop(maintenance);
+        let mut executor = FixtureExecutor::default();
+        let progress = run_update_with_executor(
+            &root,
+            vec!["krx".into()],
+            vec!["D".into()],
+            0,
+            fixture_now(),
+            fixture_timing(),
+            &mut executor,
+        )
+        .await
+        .unwrap();
+        assert!(!executor.calls.is_empty(), "actual start processed a task: {progress:?}");
+        let axum::Json(status) =
+            crate::store_routes::candle_update_status(axum::extract::State(state)).await;
+        assert!(status["last_error"].is_null(), "actual start must clear last_error: {status}");
+        assert_eq!(
+            crate::backfill_util::memory_startup_error(
+                &root,
+                crate::backfill_util::StartupTask::UsUpdate,
+            )
+            .as_deref(),
+            Some("collector: other-lane-error"),
+            "KR admission success must not clear another lane"
+        );
+        crate::backfill_util::clear_memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsUpdate,
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

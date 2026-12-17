@@ -10,7 +10,8 @@ import {
   candleMarketLabel, candlePeriodLabel, issueKindLabel,
   type BasisChangeItem, type BasisChangesValue, type ObservationView,
 } from "@/lib/api/ingestion-observability";
-import { shortTime } from "@/lib/api/ingestion-display";
+import { basisReimportHref, shortTime } from "@/lib/api/ingestion-display";
+export { basisReimportHref };
 import { useSymbolNames } from "@/lib/use-symbol-names";
 
 export function basisChangeDifference(item: BasisChangeItem): string {
@@ -19,11 +20,6 @@ export function basisChangeDifference(item: BasisChangeItem): string {
     return item.reference_bucket ? `겹친 봉 ${item.reference_bucket} · 새/옛 가격 비율 ${ratio}` : `새/옛 가격 비율 ${ratio}`;
   }
   return `${issueKindLabel(item.issue_kind)} · 옛/새 값 대조 필요`;
-}
-
-export function basisReimportHref(item: BasisChangeItem): string {
-  const query = new URLSearchParams({ venue: item.venue, period: item.period, code: item.symbol });
-  return `/markets/candle-reimport?${query.toString()}`;
 }
 
 export function BasisChangePanel({ observations }: { observations: ObservationView | null }) {

@@ -619,6 +619,21 @@ pub(crate) fn paused(root: &str) -> bool {
     // Permission/read errors fail closed too.
     pause_path(root).try_exists().unwrap_or(true)
 }
+/// BT #161: pre-spawn gate refusal status so a paused/maintenance/shutdown
+/// gate is not reported to the operator as "already running".
+pub(crate) fn gate_refusal(root: &str) -> Option<&'static str> {
+    let root = root_key(root);
+    let all = ACTIVE.lock().unwrap();
+    let active = all.get(&root);
+    if active.is_some_and(|a| a.shutting_down) {
+        return Some("shutting_down");
+    }
+    if active.is_some_and(|a| a.maintenance || a.retirement_pending) || paused(&root) {
+        return Some("collectors_paused");
+    }
+    None
+}
+
 pub(crate) fn collector(root: &str) -> Result<Writer> {
     let root = root_key(root);
     let mut all = ACTIVE.lock().unwrap();
