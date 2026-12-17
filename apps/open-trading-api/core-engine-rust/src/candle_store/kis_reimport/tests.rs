@@ -1262,7 +1262,7 @@ async fn bt160_u10_settle_releases_real_backfill_hold_and_no_requeue() {
         "short candidate must not release a deep-history backfill hold"
     );
     assert!(
-        !after_short.completed.contains_key(&key),
+        !after_short.completed.contains(&key),
         "a hold that remains must not be marked backfill completed"
     );
     std::fs::write(&settlement, pending()).unwrap();
@@ -1275,7 +1275,7 @@ async fn bt160_u10_settle_releases_real_backfill_hold_and_no_requeue() {
         !after.basis_markers.contains_key(&key),
         "real-path backfill hold must be released by U10 settle"
     );
-    assert!(after.completed.contains_key(&key));
+    assert!(after.completed.contains(&key));
     assert_eq!(s::basis_reimport::safety_net_once(root).unwrap(), 0);
 }
 
