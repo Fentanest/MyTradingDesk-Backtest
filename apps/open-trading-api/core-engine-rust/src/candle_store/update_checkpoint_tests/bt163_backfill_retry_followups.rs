@@ -232,6 +232,7 @@ async fn bt163_transient_start_failure_notifies_resumer_after_running_clears() {
 
     parser.release();
     collection_gate::begin_shutdown(&root);
+    wait_backfill_idle().await;
     crate::candle_store::reset_progress_cache_for_tests();
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -645,6 +645,14 @@ pub(crate) fn apply_startup_failure<P: StartupFailureProgress>(
     true
 }
 
+struct ClearExclusiveOnDrop(&'static AtomicBool);
+
+impl Drop for ClearExclusiveOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 pub fn spawn_exclusive<F>(flag: &'static AtomicBool, fut: F) -> bool
 where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -653,8 +661,9 @@ where
         return false;
     }
     tokio::spawn(async move {
+        let clear = ClearExclusiveOnDrop(flag);
         fut.await;
-        flag.store(false, Ordering::SeqCst);
+        drop(clear);
     });
     true
 }
@@ -675,8 +684,9 @@ where
         return false;
     }
     tokio::spawn(async move {
+        let clear = ClearExclusiveOnDrop(flag);
         let output = fut.await;
-        flag.store(false, Ordering::SeqCst);
+        drop(clear);
         finally(output);
     });
     true
@@ -965,6 +975,54 @@ mod tests {
         while FLAG.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    #[test]
+    fn spawn_exclusive_with_finally_clears_flag_on_drop_and_panic() {
+        static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            assert!(spawn_exclusive_with_finally(
+                &CANCEL_FLAG,
+                async move {
+                    signal.notify_one();
+                    std::future::pending::<()>().await;
+                },
+                |_| {},
+            ));
+            started.notified().await;
+        });
+        // Dropping the runtime cancels the still-pending task.
+        drop(rt);
+        assert!(
+            !CANCEL_FLAG.load(Ordering::SeqCst),
+            "cancelled task must clear its exclusive flag"
+        );
+
+        static PANIC_FLAG: AtomicBool = AtomicBool::new(false);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert!(spawn_exclusive_with_finally(
+                &PANIC_FLAG,
+                async { panic!("simulated task panic") },
+                |_: ()| {},
+            ));
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while PANIC_FLAG.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("panicking task must clear its exclusive flag");
+        });
     }
 
     #[tokio::test]

@@ -140,7 +140,7 @@ impl Drop for TestBackfillFloorGuard {
 /// same-file safety between a running backfill and the updater comes from the
 /// per-file locks in `merge_write` (see `FILE_LOCKS`).
 static RUNNING: AtomicBool = AtomicBool::new(false);
-static PROGRESS: Mutex<Option<BackfillProgress>> = Mutex::new(None);
+static PROGRESS: Mutex<Option<(String, BackfillProgress)>> = Mutex::new(None);
 #[cfg(test)]
 pub(crate) fn reset_progress_cache_for_tests() {
     *PROGRESS.lock().unwrap() = None;
@@ -1923,7 +1923,7 @@ fn save_progress(data_root: &str, progress: &BackfillProgress) {
         TEST_BACKFILL_PROGRESS_SAVES.with(|count| count.set(count.get() + 1));
         *TEST_BACKFILL_SAVES_BY_ROOT.lock().unwrap().entry(data_root.to_string()).or_default() += 1;
     }
-    *PROGRESS.lock().unwrap() = Some(progress.clone());
+    *PROGRESS.lock().unwrap() = Some((data_root.to_string(), progress.clone()));
 }
 
 /// BT #144: bounded retry schedule for transient startup contention.
@@ -2052,8 +2052,10 @@ async fn record_backfill_startup_failure(
 
 /// Current backfill progress (in-memory, falls back to the on-disk checkpoint).
 pub fn current_progress(data_root: &str) -> BackfillProgress {
-    if let Some(p) = PROGRESS.lock().unwrap().clone() {
-        return p;
+    if let Some((cached_root, p)) = PROGRESS.lock().unwrap().clone() {
+        if cached_root == data_root {
+            return p;
+        }
     }
     load_progress(data_root)
 }
@@ -2350,7 +2352,7 @@ async fn run_backfill_mode(
                 // Record keys only AFTER the cleared checkpoint is durable and
                 // BEFORE fetching. A later full run preserves partial-run work.
                 crate::backfill_util::write_atomic(&progress_path(&state.data_root), &serde_json::to_string(&progress)?)?;
-                *PROGRESS.lock().unwrap() = Some(progress.clone());
+                *PROGRESS.lock().unwrap() = Some((state.data_root.clone(), progress.clone()));
                 crate::collection_targets::mark_reseed_keys(&state.data_root, keys)?;
                 crate::collection_targets::finish_reseed(&state.data_root, crate::collection_targets::Market::Kr,
                     &reseed_finished_for_scope(&reseed, &venues, &periods))

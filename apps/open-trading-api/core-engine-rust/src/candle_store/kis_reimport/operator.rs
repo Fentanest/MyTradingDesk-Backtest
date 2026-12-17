@@ -328,7 +328,7 @@ pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> R
             .completed
             .insert(store::completed_key(&c.venue, &c.code, &c.period));
         write(&progress_path, &backfill)?;
-        *store::PROGRESS.lock().unwrap() = Some(backfill);
+        *store::PROGRESS.lock().unwrap() = Some((root.to_string(), backfill));
         store::recompute_update_totals(&mut p);
         store::record_summary_alert(&mut p, &now);
         #[cfg(test)]
