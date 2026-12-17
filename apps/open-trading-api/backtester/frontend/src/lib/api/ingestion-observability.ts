@@ -165,7 +165,17 @@ export function decodeIngestionObservability(payload: unknown, nested = false): 
   }
   return view;
 }
-export type ObservationFreshness = { receivedAtMs: number | null; readFailed: boolean };
+export type ObservationFreshness = {
+  receivedAtMs: number | null;
+  readFailed: boolean;
+  /** 실패 유예 안: 실패 시작 단조 시각으로 표시를 고정한다(이미 만료된 창은 되감지 않음). */
+  pendingFailure?: boolean;
+  failureSincePerfMs?: number | null;
+  /** 지속 실패 표시 중(transport 실패 또는 저하 응답 유예 초과). */
+  failureShown?: boolean;
+  /** 마지막 정상 수신의 절대 벽시계 시각(ms). */
+  lastSuccessAtMs?: number | null;
+};
 /** Gate for owner-detail requests. While the summary is still loading, or when
  * it already reports no checkpoint, the detail endpoints must not be called:
  * they are fail-closed 503 by design and would only paint console errors for a

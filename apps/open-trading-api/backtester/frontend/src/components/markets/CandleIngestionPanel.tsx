@@ -20,10 +20,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError } from "@/lib/api/client";
 import { candlePeriodLabel, candleMarketLabel, observationError, coordinateStateLabel, coordinateFailureText, getIngestionSummary, getIngestionPage, ownerDetailGate, type ObservationFreshness, type ObservationView, type ObservationPage, type ObservationOwner } from "@/lib/api/ingestion-observability";
+import { INGESTION_FAILURE_GRACE_MS, lastSuccessLabel, observationTransientFailure, stablePresentationPerfNow, useStablePoll } from "@/lib/api/ingestion-stability";
 import {
   coordinateRetryRef,
   expectedRequestIsCurrent,
-  expectedSnapshotUntrusted,
+  expectedSnapshotExpired,
   getCoordinateRetry,
   getExpectedCoordinates,
   requestCoordinateRetry,
@@ -45,22 +46,35 @@ import { BasisChangePanel } from "./BasisChangePanel";
 import { ManualIngestionPanel } from "./ManualIngestionPanel";
 
 export function CandleIngestionPanel() {
-  const [status, setStatus] = useState<ObservationView | null>(null);
-  const [observationFreshness, setObservationFreshness] = useState<ObservationFreshness>({ receivedAtMs: null, readFailed: false });
+  const summaryPoll = useStablePoll<ObservationView>();
+  const { recordSuccess: recordSummarySuccess, recordFailure: recordSummaryFailure } = summaryPoll;
+  const status = summaryPoll.data;
+  const summaryFailedWithData = summaryPoll.failed && summaryPoll.pendingData !== null;
+  const observationFreshness: ObservationFreshness = {
+    receivedAtMs: summaryPoll.displayPerfMs,
+    readFailed: summaryPoll.failed && !summaryFailedWithData,
+    pendingFailure: summaryPoll.failureSincePerfMs !== null && !summaryPoll.failed,
+    failureSincePerfMs: summaryPoll.failureSincePerfMs,
+    failureShown: summaryPoll.failed,
+    lastSuccessAtMs: summaryPoll.lastSuccessAtMs,
+  };
   const [detailOwner, setDetailOwner] = useState<ObservationOwner>("ectl");
   const [filterSymbol, setFilterSymbol] = useState("");
   const [filterState, setFilterState] = useState("");
   const pageSequence = useRef(0);
-  const [page, setPage] = useState<ObservationPage | null>(null);
-  const [detailError, setDetailError] = useState("");
+  // 상세 목록은 자동 폴링이 없으므로 사용자 조작 실패를 유예 없이 즉시 알린다.
+  const detailPoll = useStablePoll<ObservationPage>(0);
+  const { recordSuccess: recordDetailSuccess, recordFailure: recordDetailFailure, reset: resetDetail } = detailPoll;
+  const page = detailPoll.data;
   const [detailNotice, setDetailNotice] = useState("");
   const [detailLoading, setDetailLoading] = useState(false);
-  const [error, setError] = useState("");
   const [expectedOwner, setExpectedOwner] = useState<ExpectedCoordinatePage["owner"]>("kr_incremental");
   const [expectedSymbol, setExpectedSymbol] = useState("005930");
   const [expectedTimeframe, setExpectedTimeframe] = useState("");
-  const [expected, setExpected] = useState<ExpectedCoordinatePage | null>(null);
-  const [expectedError, setExpectedError] = useState("");
+  const expectedPoll = useStablePoll<ExpectedCoordinatePage>();
+  const { recordSuccess: recordExpectedSuccess, recordFailure: recordExpectedFailure, reset: resetExpected } = expectedPoll;
+  const expected = expectedPoll.data;
+  const [expectedActionError, setExpectedActionError] = useState("");
   const [expectedNotice, setExpectedNotice] = useState("");
   const [expectedLoading, setExpectedLoading] = useState(false);
   const expectedSequence = useRef(0);
@@ -74,12 +88,12 @@ export function CandleIngestionPanel() {
   const [masterBusy, setMasterBusy] = useState("");
   const [masterResults, setMasterResults] = useState<Partial<Record<"kr" | "us", string>>>({});
   const [clock, setClock] = useState(0);
-  const [collectors, setCollectors] = useState<Collectors | null>(null);
-  const [collectorsObserved, setCollectorsObserved] = useState(0);
+  const collectorsPoll = useStablePoll<Collectors>();
+  const { recordSuccess: recordCollectorsSuccess, recordFailure: recordCollectorsFailure, reset: resetCollectors } = collectorsPoll;
+  const collectors = collectorsPoll.data;
   const [collectorBusy, setCollectorBusy] = useState(false);
   const [collectorTick, setCollectorTick] = useState(0);
   const [collectorNotice, setCollectorNotice] = useState("");
-  const [collectorError, setCollectorError] = useState("");
   const expectedFilterKey = useRef("");
 
   const nameOf = useSymbolNames([
@@ -95,16 +109,15 @@ export function CandleIngestionPanel() {
     try {
       const next = await getIngestionSummary(signal);
       if (signal?.aborted) return;
-      setStatus(next);
-      setObservationFreshness({ receivedAtMs: performance.now(), readFailed: false });
-      setError("");
-    } catch (cause) {
-      if (!signal?.aborted) {
-        setObservationFreshness(previous => ({ ...previous, readFailed: true }));
-        setError(observationError(cause));
+      if (observationTransientFailure(next)) {
+        recordSummaryFailure("수집 현황을 최신으로 갱신하지 못했습니다. 잠시 후 새로고침해 주세요.", performance.now(), next);
+      } else {
+        recordSummarySuccess(next);
       }
+    } catch (cause) {
+      if (!signal?.aborted) recordSummaryFailure(observationError(cause));
     }
-  }, []);
+  }, [recordSummarySuccess, recordSummaryFailure]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -123,7 +136,7 @@ export function CandleIngestionPanel() {
     const sequence = ++pageSequence.current;
     if (!cursor) { setTrail([]); cur.current = undefined; }
     if (detailGate !== "ready") {
-      setPage(null); setDetailError(""); setDetailLoading(false);
+      resetDetail(); setDetailLoading(false);
       setDetailNotice(detailGate === "absent" ? "아직 수집 기록이 없습니다." : "");
       return;
     }
@@ -139,21 +152,21 @@ export function CandleIngestionPanel() {
         expired = true; setTrail([]); cur.current = undefined;
         next = await getIngestionPage(detailOwner, filters, undefined, signal);
       }
-      if (!signal?.aborted && sequence === pageSequence.current) { setPage(next); setDetailError(""); setDetailNotice(expired ? "목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다." : ""); }
-    } catch (cause) { if (!signal?.aborted && sequence === pageSequence.current) setDetailError(observationError(cause)); }
+      if (!signal?.aborted && sequence === pageSequence.current) { recordDetailSuccess(next); setDetailNotice(expired ? "목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다." : ""); }
+    } catch (cause) { if (!signal?.aborted && sequence === pageSequence.current) recordDetailFailure(observationError(cause)); }
     finally { if (!signal?.aborted && sequence === pageSequence.current) setDetailLoading(false); }
-  }, [detailOwner, filterSymbol, filterState, detailGate]);
+  }, [detailOwner, filterSymbol, filterState, detailGate, recordDetailSuccess, recordDetailFailure, resetDetail]);
   useEffect(() => {
-    const controller = new AbortController(); setPage(null); void loadPage(undefined, controller.signal);
+    const controller = new AbortController(); resetDetail(); void loadPage(undefined, controller.signal);
     return () => controller.abort();
-  }, [loadPage]);
+  }, [loadPage, resetDetail]);
 
   const expectedGate = ownerDetailGate(status, observationFreshness, expectedOwner);
   const loadExpected = useCallback(async (cursor?: string, signal?: AbortSignal, background = false) => {
     const sequence = ++expectedSequence.current;
     if (!cursor) { setExpTrail([]); expCur.current = undefined; }
     if (expectedGate !== "ready") {
-      setExpected(null); setExpectedError(""); setExpectedLoading(false);
+      resetExpected(); setExpectedLoading(false);
       setExpectedNotice(expectedGate === "absent" ? "아직 수집 기록이 없습니다." : "");
       return;
     }
@@ -170,22 +183,31 @@ export function CandleIngestionPanel() {
         expired = true; setExpTrail([]); expCur.current = undefined;
         next = await getExpectedCoordinates(expectedOwner, filters, undefined, signal);
       }
-      if (expectedRequestIsCurrent(sequence, expectedSequence.current, signal?.aborted)) { setExpected(next); setExpectedError(""); if (!background || expired) setExpectedNotice(expired ? "목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다." : ""); setClock(Date.now()); }
+      if (expectedRequestIsCurrent(sequence, expectedSequence.current, signal?.aborted)) {
+        if (next.projection_stale) {
+          recordExpectedFailure("수집 스냅샷을 최신으로 갱신하지 못했습니다. 잠시 후 새로고침해 주세요.", performance.now(), next);
+        } else {
+          recordExpectedSuccess(next);
+          setExpectedActionError("");
+          if (!background || expired) setExpectedNotice(expired ? "목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다." : "");
+          setClock(Date.now());
+        }
+      }
     } catch (cause) {
-      if (expectedRequestIsCurrent(sequence, expectedSequence.current, signal?.aborted)) setExpectedError(observationError(cause));
+      if (expectedRequestIsCurrent(sequence, expectedSequence.current, signal?.aborted)) recordExpectedFailure(observationError(cause));
     } finally {
       if (!background && expectedRequestIsCurrent(sequence, expectedSequence.current, signal?.aborted)) setExpectedLoading(false);
     }
-  }, [expectedOwner, expectedSymbol, expectedTimeframe, expectedGate]);
+  }, [expectedOwner, expectedSymbol, expectedTimeframe, expectedGate, recordExpectedSuccess, recordExpectedFailure, resetExpected]);
 
   useEffect(() => {
     const controller = new AbortController();
     // 같은 필터의 갱신은 기존 행을 유지한 채 원자 교체한다. 필터가 바뀔 때만 비운다.
     const filterKey = `${expectedOwner}|${expectedSymbol.trim()}|${expectedTimeframe}`;
-    if (filterKey !== expectedFilterKey.current) { setExpected(null); expectedFilterKey.current = filterKey; }
+    if (filterKey !== expectedFilterKey.current) { resetExpected(); expectedFilterKey.current = filterKey; }
     void loadExpected(undefined, controller.signal);
     return () => controller.abort();
-  }, [loadExpected, expectedOwner, expectedSymbol, expectedTimeframe]);
+  }, [loadExpected, expectedOwner, expectedSymbol, expectedTimeframe, resetExpected]);
 
   // 15초 신선도 창이 지나 「다시 수집」이 침묵 비활성되지 않도록 첫 페이지를 배경 갱신한다.
   useEffect(() => {
@@ -199,15 +221,15 @@ export function CandleIngestionPanel() {
 
   // 운영자 토큰이 있을 때만 수집기 상태를 읽는다. 배경 갱신은 기존 상태를 지우지 않는다.
   useEffect(() => {
-    if (!operatorToken) { setCollectors(null); setCollectorsObserved(0); setCollectorError(""); return; }
+    if (!operatorToken) { resetCollectors(); return; }
     const controller = new AbortController();
     const load = () => getCollectors(operatorToken, controller.signal)
-      .then(next => { if (!controller.signal.aborted) { setCollectors(next); setCollectorsObserved(performance.now()); setCollectorError(""); } })
-      .catch(cause => { if (!controller.signal.aborted) { setCollectorsObserved(0); setCollectorError(formatOperatorError(cause)); } });
+      .then(next => { if (!controller.signal.aborted) recordCollectorsSuccess(next); })
+      .catch(cause => { if (!controller.signal.aborted) recordCollectorsFailure(formatOperatorError(cause)); });
     void load();
     const timer = window.setInterval(() => { if (document.visibilityState === "visible") void load(); }, SUMMARY_POLL_INTERVAL_MS);
     return () => { controller.abort(); window.clearInterval(timer); };
-  }, [operatorToken, collectorTick]);
+  }, [operatorToken, collectorTick, recordCollectorsSuccess, recordCollectorsFailure, resetCollectors]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setClock(Date.now()), 1_000);
@@ -235,7 +257,7 @@ export function CandleIngestionPanel() {
           .catch(cause => {
             if (controller.signal.aborted) return;
             failures += 1;
-            setExpectedError(formatOperatorError(cause));
+            setExpectedActionError(formatOperatorError(cause));
             poll();
           });
       }, retryPollDelayMs(failures));
@@ -244,12 +266,20 @@ export function CandleIngestionPanel() {
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [operatorToken, retryByCoordinate, loadExpected]);
 
-  const expectedUntrusted = expectedSnapshotUntrusted(expected, expectedError !== "", clock || Date.now());
+  const expectedPendingPerf = expectedPoll.failureSincePerfMs !== null && !expectedPoll.failed ? expectedPoll.failureSincePerfMs : null;
+  const expectedDisplayPerfNow = stablePresentationPerfNow(expectedPoll.displayPerfMs, expectedPendingPerf, performance.now());
+  // clock 은 1초 tick 으로 만료 안내를 재평가한다(#165 도 같은 값을 쓴다).
+  const expectedAgeExpired = expected !== null && !expectedPoll.failed && clock >= 0 && expectedPoll.displayPerfMs !== null
+    ? expectedSnapshotExpired(expected, expectedPoll.displayPerfMs, expectedDisplayPerfNow) : false;
+  const expectedUntrusted = expectedPoll.failed || expectedActionError !== "" || expectedAgeExpired;
+  const expectedLocked = expectedUntrusted || expected === null || expectedPoll.failureSincePerfMs !== null;
+  const collectorsPendingPerf = collectorsPoll.failureSincePerfMs !== null && !collectorsPoll.failed ? collectorsPoll.failureSincePerfMs : null;
+  const collectorsDisplayPerfNow = stablePresentationPerfNow(collectorsPoll.displayPerfMs, collectorsPendingPerf, performance.now());
 
   async function retryCoordinate(row: ExpectedCoordinateRow) {
     const revision = row.retry.coordinate_revision;
-    if (!operatorToken || !revision || !expected || expectedUntrusted) return;
-    setRetryBusy(row.coordinate_id); setExpectedError("");
+    if (!operatorToken || !revision || !expected || expectedLocked) return;
+    setRetryBusy(row.coordinate_id); setExpectedActionError("");
     try {
       const idempotencyKey = `coordinate-retry-${crypto.randomUUID()}`;
       const challenge = await issueOperatorChallenge(operatorToken, {
@@ -270,7 +300,7 @@ export function CandleIngestionPanel() {
       setRetryByCoordinate(previous => ({ ...previous, [row.coordinate_id]: receipt }));
       await loadExpected();
     } catch (cause) {
-      setExpectedError(formatOperatorError(cause));
+      setExpectedActionError(formatOperatorError(cause));
       if (cause instanceof ApiError && [409, 410].includes(cause.statusCode)) await loadExpected();
     } finally {
       setRetryBusy("");
@@ -330,7 +360,7 @@ export function CandleIngestionPanel() {
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><Link href="/provider-bad-rows" className="ds-btn ds-btn--sm">잘못된 봉 처리</Link><Link href="/markets/candle-reimport" className="ds-btn ds-btn--sm">이력 다시 적재</Link></div>
         </header>
 
-        {error ? <div className="ds-card ds-negative" role="alert" style={{ padding: 12, marginBottom: 14 }}>{error}</div> : null}
+        {summaryPoll.failed && summaryPoll.pendingError ? <div className="ds-card ds-negative" role="alert" style={{ padding: 12, marginBottom: 14 }}>{summaryPoll.pendingError} · {lastSuccessLabel(summaryPoll.lastSuccessAtMs)}</div> : null}
 
         <IngestionObservationCards observations={status} freshness={observationFreshness} />
 
@@ -369,8 +399,8 @@ export function CandleIngestionPanel() {
 
         <section className="ds-card" style={sectionStyle}>
           <h2 style={{ margin: 0 }}>수집기 제어</h2>
-          <CollectorControlBar hasToken={operatorToken !== ""} collectors={collectors} fresh={collectorsObserved > 0 && performance.now() - collectorsObserved < 15000} busy={collectorBusy} summaryPausedFallback={!observationFreshness.readFailed && summaryShowsPaused(status)} onDrain={() => void runCollector("drain")} onResume={() => void runCollector("resume")} onRefresh={() => setCollectorTick(t => t + 1)} />
-          {collectorError ? <p role="alert" className="ds-negative" style={secondary}>{collectorError}</p> : null}
+          <CollectorControlBar hasToken={operatorToken !== ""} collectors={collectors} fresh={collectors !== null && !collectorsPoll.failed && collectorsPoll.displayPerfMs !== null && collectorsDisplayPerfNow - collectorsPoll.displayPerfMs < INGESTION_FAILURE_GRACE_MS} busy={collectorBusy} summaryPausedFallback={!observationFreshness.readFailed && summaryShowsPaused(status)} onDrain={() => void runCollector("drain")} onResume={() => void runCollector("resume")} onRefresh={() => setCollectorTick(t => t + 1)} />
+          {collectorsPoll.failed && collectorsPoll.pendingError ? <p role="alert" className="ds-negative" style={secondary}>{collectorsPoll.pendingError} · {lastSuccessLabel(collectorsPoll.lastSuccessAtMs)}</p> : null}
           {collectorNotice ? <p role="status" style={secondary}>{collectorNotice}</p> : null}
         </section>
 
@@ -393,11 +423,12 @@ export function CandleIngestionPanel() {
           </div>
           {expectedNotice && <p role="status" style={secondary}>{expectedNotice}</p>}
           {expected?.authority === "campaign_scope_blocked" ? <p role="status" style={secondary}>수집이 막혀 있어 조회 대상이 아직 없습니다: {coordinateStateLabel(expected.reason ?? "campaign_scope_blocked")} · {expected.blocker_count ?? 0}건</p> : null}
-          {expectedError ? <p role="alert" className="ds-negative" style={secondary}>{expectedError}</p> : null}
+          {expectedPoll.failed && expectedPoll.pendingError ? <p role="alert" className="ds-negative" style={secondary}>{expectedPoll.pendingError} · {lastSuccessLabel(expectedPoll.lastSuccessAtMs)}</p> : null}
+          {expectedActionError ? <p role="alert" className="ds-negative" style={secondary}>{expectedActionError}</p> : null}
           <div role="status" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 12 }}>
             {tile("조회 대상", expected?.total)}{tile("자료 확인 완료", expected?.counts.certified)}{tile("미완료", expected?.counts.incomplete)}{tile("자료 확인 필요", expected?.counts.unavailable)}{tile("충돌", expected?.counts.conflict, expected?.counts.conflict ? "var(--ds-down)" : undefined)}
           </div>
-          {expectedUntrusted && expected ? <p className="ds-muted" style={secondary}>스냅샷 유효기간(15초)이 지나 재수집 버튼이 잠겼습니다. <button className="ds-btn ds-btn--sm" disabled={expectedLoading} onClick={() => void loadExpected()}>지금 새로고침</button></p> : null}
+          {expectedUntrusted && expected ? <p className="ds-muted" style={secondary}>스냅샷 유효기간(15초)이 지나 재수집 버튼이 잠겼습니다.{expectedPoll.failed ? ` · ${lastSuccessLabel(expectedPoll.lastSuccessAtMs)}` : ""} <button className="ds-btn ds-btn--sm" disabled={expectedLoading} onClick={() => void loadExpected()}>지금 새로고침</button></p> : null}
           <div className="ds-table-scroll"><table className="ds-table ing-table" style={tableStyle}>
             <thead><tr><th style={{ width: "26%" }}>수집 항목</th><th style={{ width: "22%" }}>진행 상태</th><th style={{ width: "26%" }}>저장 자료</th><th style={{ width: "26%" }}>재수집</th></tr></thead>
             <tbody>{expected?.rows.map(row => {
@@ -409,7 +440,7 @@ export function CandleIngestionPanel() {
                 <td>{(() => { const ev = expectedEvidencePresentation(row.evidence, expectedUntrusted); return <>{ev.scopeTooLarge ? <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setExpectedSymbol(row.identity.symbol)}>이 종목 자료 확인</button> : null}<span style={{ whiteSpace: "normal" }} className={`ds-badge ds-badge--${ev.tone}`}>{ev.badge}</span><br /><small className="ds-muted">{ev.note}</small></>; })()}</td>
                 <td>
                   {retry ? <div><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(retry.state)}</span>{retry.reason ? ` ${coordinateStateLabel(retry.reason)}` : ""}<br /><small className="ds-muted">{attemptsText(retry.attempts, row.retry.native_owner)}</small></div> : null}
-                  {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn ds-btn--sm" disabled={expectedUntrusted || !operatorToken || retryBusy === row.coordinate_id || Boolean(retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state))} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <small className="ds-muted">{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</small>}
+                  {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn ds-btn--sm" disabled={expectedLocked || !operatorToken || retryBusy === row.coordinate_id || Boolean(retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state))} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <small className="ds-muted">{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</small>}
                   {retry?.not_before ? <small className="ds-muted"><br />다음 가능 {shortTime(retry.not_before, retry.not_before)}</small> : null}
                 </td>
               </tr>;
@@ -434,7 +465,7 @@ export function CandleIngestionPanel() {
             </select>
           </div>
           {detailNotice && <p role="status" style={secondary}>{detailNotice}</p>}
-          {detailError ? <p role="alert" style={secondary}>{detailError}</p> : null}
+          {detailPoll.failed && detailPoll.pendingError ? <p role="alert" style={secondary}>{detailPoll.pendingError} · {lastSuccessLabel(detailPoll.lastSuccessAtMs)}</p> : null}
           <div className="ds-muted">조건에 맞는 수집 기록 <b>{page?.total?.toLocaleString("ko-KR") ?? "—"}</b>건 · 이번 페이지 {page?.returned_count ?? "—"}건</div>
           <div className="ds-table-scroll"><table className="ds-table ing-table" style={tableStyle}>
             <thead><tr><th style={{ width: "24%" }}>종목·시장·주기</th><th style={{ width: "20%" }}>상태</th><th style={{ width: "14%" }}>수집 출처</th><th style={{ width: "26%" }}>저장 내역</th><th style={{ width: "16%" }}>오류 원인</th></tr></thead>
