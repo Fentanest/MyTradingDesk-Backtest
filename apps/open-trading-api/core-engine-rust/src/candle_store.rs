@@ -2030,23 +2030,6 @@ fn record_backfill_startup_error(
 #[cfg(test)]
 static BT163_TEST_HOLD_AFTER_STARTUP_ERROR: AtomicBool = AtomicBool::new(false);
 
-/// BT #163: record a startup failure, then (in the dedicated multi-thread
-/// regression test) hold the worker briefly so the resumer can observe the
-/// still-held RUNNING flag before the post-clear notification arrives.
-async fn record_backfill_startup_failure(
-    data_root: &str,
-    reason: &str,
-    transient: bool,
-    auto_retry: bool,
-) -> bool {
-    let wake_resumer = record_backfill_startup_error(data_root, reason, transient, auto_retry);
-    #[cfg(test)]
-    if BT163_TEST_HOLD_AFTER_STARTUP_ERROR.load(Ordering::SeqCst) {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    wake_resumer
-}
-
 /// BT #161/#164: collector-gate refusals use the shared memory-only status
 /// reason so `_progress.json` stays byte-identical under maintenance/pause.
 
@@ -2316,13 +2299,12 @@ async fn run_backfill_mode(
             let error = anyhow::Error::new(error);
             let reason = format!("runtime_write: {error:#}");
             tracing::warn!("candle writer admission pending: {error}");
-            return record_backfill_startup_failure(
+            return record_backfill_startup_error(
                 &state.data_root,
                 &reason,
                 transient,
                 auto_retry_startup,
-            )
-            .await;
+            );
         }
     };
     let symbols: Vec<Symbol> = match load_target_symbols(&state.data_root) {
@@ -2332,13 +2314,12 @@ async fn run_backfill_mode(
                 || common_engine::is_generation_busy_error(&error);
             let reason = format!("load_target_symbols: {error:#}");
             tracing::warn!("candle backfill: collection targets unavailable; skipping this run: {error:#}");
-            return record_backfill_startup_failure(
+            return record_backfill_startup_error(
                 &state.data_root,
                 &reason,
                 transient,
                 auto_retry_startup,
-            )
-            .await;
+            );
         }
     };
     let mut progress = load_progress(&state.data_root);
@@ -2362,13 +2343,12 @@ async fn run_backfill_mode(
                     || common_engine::is_generation_busy_error(&error);
                 let reason = format!("reseed: {error:#}");
                 tracing::warn!("candle backfill: reseed finish pending: {error:#}");
-                return record_backfill_startup_failure(
+                return record_backfill_startup_error(
                     &state.data_root,
                     &reason,
                     transient,
                     auto_retry_startup,
-                )
-                .await;
+                );
             }
             tracing::info!("candle backfill: reseeding {} newly targeted symbols", reseed.len());
         }
@@ -2716,15 +2696,26 @@ fn spawn_backfill_mode_with_collector(
     let data_root = state.data_root.clone();
     crate::backfill_util::spawn_exclusive_with_finally(
         &RUNNING,
-        run_backfill_mode(
-            state,
-            venues,
-            periods,
-            throttle_ms,
-            force,
-            auto_retry_startup,
-            pre_admitted_collector,
-        ),
+        async move {
+            let wake_resumer = run_backfill_mode(
+                state,
+                venues,
+                periods,
+                throttle_ms,
+                force,
+                auto_retry_startup,
+                pre_admitted_collector,
+            )
+            .await;
+            // BT #163: hold RUNNING while `_maintenance_writer` drops and fires
+            // Writer::drop's notify_waiters, so the resumer only wakes from the
+            // post-clear notification below.
+            #[cfg(test)]
+            if wake_resumer && BT163_TEST_HOLD_AFTER_STARTUP_ERROR.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            wake_resumer
+        },
         move |wake_resumer| {
             // BT #163: the resumer must see RUNNING=false when it services the
             // retry slot, so notify only after spawn_exclusive cleared the flag.
