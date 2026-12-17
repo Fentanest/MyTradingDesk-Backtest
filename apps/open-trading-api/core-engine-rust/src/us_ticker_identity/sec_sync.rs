@@ -43,6 +43,8 @@ const DEFAULT_SUBMISSIONS_DOC_BUDGET: usize = 25;
 const DEFAULT_HISTORICAL_SUBMISSIONS_DOC_BUDGET: usize = 10;
 const REQUEST_TIMEOUT: f64 = 25.0;
 const BULK_DOWNLOAD_TIMEOUT: f64 = 300.0;
+/// Hard cap for a single historical Inline XBRL cover-page document fetch.
+const MAX_IXBRL_COVER_BYTES: usize = 16 * 1024 * 1024;
 /// WTS refreshes the SEC ticker map once a day (`us_sec.py:876-883, 1306`).
 pub(crate) const SEC_SYNC_INTERVAL_SECS: f64 = 86_400.0;
 const ERROR_RETRY_SECS: f64 = 3_600.0;
@@ -772,6 +774,9 @@ pub(crate) fn spawn_sec_sync(state: std::sync::Arc<crate::state::EngineState>) {
                                 docs_inspected = sub_report.documents_inspected,
                                 form25_verified = sub_report.form25_verified,
                                 historical_form25_verified = sub_report.historical_form25_verified,
+                                historical_ixbrl_cover_inspected =
+                                    sub_report.historical_ixbrl_cover_inspected,
+                                historical_ixbrl_verified = sub_report.historical_ixbrl_verified,
                                 form25_pre_rejected_local = sub_report.form25_pre_rejected_local,
                                 form25_pre_rejected_exchange_self_filing =
                                     sub_report.form25_pre_rejected_exchange_self_filing,
@@ -1180,6 +1185,79 @@ impl RateGate {
         }
     }
 
+    async fn get_bytes_capped(
+        &self,
+        client: &Client,
+        url: Url,
+        endpoint_class: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        self.ensure_recovery_clear()?;
+        self.reserve().await?;
+        let started_at = Utc::now();
+        let host = url.host_str().unwrap_or("unknown").to_lowercase();
+        let response = client.get(url).send().await;
+        match response {
+            Ok(mut response) => {
+                let status = response.status();
+                let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
+                let retry_after_str =
+                    retry_after.as_ref().and_then(|value| value.to_str().ok());
+                if !status.is_success() || status == StatusCode::PARTIAL_CONTENT {
+                    self.complete("http_error", Some(status), retry_after_str)?;
+                    if matches!(status, StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) {
+                        self.record_recovery_required(status, started_at, &host, endpoint_class)?;
+                    }
+                    return Err(SecHttpError(status).into());
+                }
+                if response
+                    .content_length()
+                    .is_some_and(|len| len > max_bytes as u64)
+                {
+                    self.complete("http_ok", Some(status), retry_after_str)?;
+                    return Ok(None);
+                }
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                                self.complete("http_ok", Some(status), retry_after_str)?;
+                                return Ok(None);
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            let result = if error.is_timeout() {
+                                "transport_error:Timeout"
+                            } else if error.is_body() || error.is_decode() {
+                                "transport_error:ChunkedEncodingError"
+                            } else {
+                                "transport_error:ConnectionError"
+                            };
+                            self.complete(result, None, None)?;
+                            bail!("SEC {result}");
+                        }
+                    }
+                }
+                self.complete("http_ok", Some(status), retry_after_str)?;
+                Ok(Some(buf))
+            }
+            Err(error) => {
+                let result = if error.is_timeout() {
+                    "transport_error:Timeout"
+                } else if error.is_body() || error.is_decode() {
+                    "transport_error:ChunkedEncodingError"
+                } else {
+                    "transport_error:ConnectionError"
+                };
+                self.complete(result, None, None)?;
+                bail!("SEC {result}");
+            }
+        }
+    }
+
     async fn download_to_file(
         &self,
         client: &Client,
@@ -1333,6 +1411,8 @@ pub(crate) struct HistoricalCikMeta {
     pub is_investment_company: bool,
     #[serde(default)]
     pub latest_listing_filing_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ixbrl_cover_filings: Vec<sec_filings::IxbrlCoverFiling>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1342,6 +1422,8 @@ pub(crate) struct SecSubmissionsState {
     pub bulk_imported_at_utc: Option<DateTime<Utc>>,
     #[serde(default)]
     pub historical_bulk_scanned_at_utc: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub historical_ixbrl_scanned_at_utc: Option<DateTime<Utc>>,
     #[serde(default)]
     pub inspected_accessions: BTreeSet<String>,
     #[serde(default)]
@@ -1416,6 +1498,20 @@ impl SecSubmissionsState {
                     .map_or(latest, |prev| prev.max(latest)),
             );
         }
+        let mut ixbrl_by_accession: BTreeMap<String, sec_filings::IxbrlCoverFiling> = meta
+            .ixbrl_cover_filings
+            .iter()
+            .map(|filing| (filing.accession_number.clone(), filing.clone()))
+            .collect();
+        for filing in &summary.ixbrl_cover_filings {
+            ixbrl_by_accession.insert(filing.accession_number.clone(), filing.clone());
+        }
+        meta.ixbrl_cover_filings = ixbrl_by_accession.into_values().collect();
+        meta.ixbrl_cover_filings.sort_by(|a, b| {
+            b.filing_date
+                .cmp(&a.filing_date)
+                .then_with(|| b.accession_number.cmp(&a.accession_number))
+        });
     }
 
     fn pending_accession_keys(&self) -> HashSet<String> {
@@ -1545,6 +1641,22 @@ pub(crate) struct SecSubmissionsSyncReport {
     pub bulk_historical_entries_skipped_error: usize,
     #[serde(default)]
     pub historical_form25_verified: usize,
+    #[serde(default)]
+    pub historical_ixbrl_cover_inspected: usize,
+    #[serde(default)]
+    pub historical_ixbrl_verified: usize,
+    #[serde(default)]
+    pub historical_ixbrl_rejected_no_candidate: usize,
+    #[serde(default)]
+    pub historical_ixbrl_rejected_ambiguous: usize,
+    #[serde(default)]
+    pub historical_ixbrl_rejected_exchange_mismatch: usize,
+    #[serde(default)]
+    pub historical_ixbrl_rejected_non_equity: usize,
+    #[serde(default)]
+    pub historical_ixbrl_rejected_parse_or_cik: usize,
+    #[serde(default)]
+    pub historical_ixbrl_deferred_budget: usize,
     pub incremental_ciks_fetched: usize,
     pub incremental_ciks_not_found: usize,
     pub documents_inspected: usize,
@@ -1615,7 +1727,10 @@ fn cik_is_final_delisted(rows: &[CikRecordSummary]) -> bool {
 enum PhaseCTier {
     /// Tier 2a: historical non-current CIK Form 25 with tickers present.
     EligibleHistoricalWithTicker,
-    /// Tier 2b: historical non-current CIK Form 25 without tickers (explicit
+    /// Tier 2b: historical non-current CIK Form 25 with an iXBRL cover
+    /// candidate but no submissions tickers.
+    EligibleHistoricalWithIxbrl,
+    /// Tier 2c: historical non-current CIK Form 25 without tickers (explicit
     /// Form 25 XML label may still verify).
     EligibleHistoricalNoTicker,
 }
@@ -1728,6 +1843,29 @@ fn record_form25_rejection(report: &mut SecSubmissionsSyncReport, reject: Form25
         }
     }
     report.form25_rejected_other += 1;
+}
+
+fn record_ixbrl_cover_rejection(
+    report: &mut SecSubmissionsSyncReport,
+    reject: sec_filings::IxbrlCoverReject,
+) {
+    match reject {
+        sec_filings::IxbrlCoverReject::NoCandidate => {
+            report.historical_ixbrl_rejected_no_candidate += 1;
+        }
+        sec_filings::IxbrlCoverReject::Ambiguous => {
+            report.historical_ixbrl_rejected_ambiguous += 1;
+        }
+        sec_filings::IxbrlCoverReject::ExchangeMismatch => {
+            report.historical_ixbrl_rejected_exchange_mismatch += 1;
+        }
+        sec_filings::IxbrlCoverReject::NonEquity => {
+            report.historical_ixbrl_rejected_non_equity += 1;
+        }
+        sec_filings::IxbrlCoverReject::ParseOrCik => {
+            report.historical_ixbrl_rejected_parse_or_cik += 1;
+        }
+    }
 }
 
 fn record_form25_pre_rejection(
@@ -1860,8 +1998,10 @@ pub(crate) async fn sync_submissions_and_apply_from(
     let bulk_stale = state.bulk_imported_at_utc.is_none_or(|ts| {
         (now - ts).num_seconds() as f64 >= BULK_REFRESH_INTERVAL_SECS
     });
-    let bulk_needed =
-        options.enable_bulk && (bulk_stale || state.historical_bulk_scanned_at_utc.is_none());
+    let bulk_needed = options.enable_bulk
+        && (bulk_stale
+            || state.historical_bulk_scanned_at_utc.is_none()
+            || state.historical_ixbrl_scanned_at_utc.is_none());
     if bulk_needed {
         let cache_path = directory.join(SUBMISSIONS_BULK_CACHE_NAME);
         let mut bulk_applied = false;
@@ -1903,6 +2043,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
                     );
                     state.bulk_imported_at_utc = Some(cache_mtime);
                     state.historical_bulk_scanned_at_utc = Some(now);
+                    state.historical_ixbrl_scanned_at_utc = Some(now);
                     bulk_applied = true;
                 }
                 Err(error) => {
@@ -1967,6 +2108,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
             );
             state.bulk_imported_at_utc = Some(now);
             state.historical_bulk_scanned_at_utc = Some(now);
+            state.historical_ixbrl_scanned_at_utc = Some(now);
         }
         state.save(&directory, gate.gid)?;
     }
@@ -2149,10 +2291,17 @@ pub(crate) async fn sync_submissions_and_apply_from(
                         );
                         continue;
                     }
-                    let tier = if meta.tickers.is_empty() {
-                        PhaseCTier::EligibleHistoricalNoTicker
-                    } else {
+                    let tier = if !meta.tickers.is_empty() {
                         PhaseCTier::EligibleHistoricalWithTicker
+                    } else if sec_filings::select_ixbrl_cover_for_form25(
+                        &meta.ixbrl_cover_filings,
+                        cand.filing_date,
+                    )
+                    .is_some()
+                    {
+                        PhaseCTier::EligibleHistoricalWithIxbrl
+                    } else {
+                        PhaseCTier::EligibleHistoricalNoTicker
                     };
                     historical_eligible.push((tier, cand));
                     continue;
@@ -2294,7 +2443,6 @@ pub(crate) async fn sync_submissions_and_apply_from(
             };
             drop(_flock);
             report.documents_inspected += 1;
-            state.mark_inspected(&cand.cik, &cand.accession_number);
 
             if matches!(cand.form.as_str(), "25-NSE" | "25")
                 && !records_by_cik.contains_key(&cand.cik)
@@ -2312,16 +2460,136 @@ pub(crate) async fn sync_submissions_and_apply_from(
                         public_evidence_url.clone(),
                     ) {
                         Ok(found) => {
+                            state.mark_inspected(&cand.cik, &cand.accession_number);
                             for ev in found {
                                 report.historical_form25_verified += 1;
                                 historical_evidences.push(ev);
                             }
+                            continue;
                         }
-                        Err(reject) => record_form25_rejection(&mut report, reject),
+                        Err(Form25EvaluationReject::HistoricalTickerUnavailable)
+                            if cand.form == "25-NSE"
+                                && !sec_filings::has_non_otc_submissions_ticker(
+                                    &meta.tickers,
+                                    &meta.exchanges,
+                                ) =>
+                        {
+                            let Some(cover) = sec_filings::select_ixbrl_cover_for_form25(
+                                &meta.ixbrl_cover_filings,
+                                cand.filing_date,
+                            )
+                            .cloned()
+                            else {
+                                state.mark_inspected(&cand.cik, &cand.accession_number);
+                                record_ixbrl_cover_rejection(
+                                    &mut report,
+                                    sec_filings::IxbrlCoverReject::NoCandidate,
+                                );
+                                record_form25_rejection(
+                                    &mut report,
+                                    Form25EvaluationReject::HistoricalTickerUnavailable,
+                                );
+                                continue;
+                            };
+                            if docs_attempted >= options.doc_budget {
+                                report.historical_ixbrl_deferred_budget += 1;
+                                if options.doc_budget >= 2 && historical_reserved >= 2 {
+                                    remaining_candidates.push(cand);
+                                } else {
+                                    state.mark_inspected(&cand.cik, &cand.accession_number);
+                                    record_form25_rejection(
+                                        &mut report,
+                                        Form25EvaluationReject::HistoricalTickerUnavailable,
+                                    );
+                                }
+                                continue;
+                            }
+                            let ixbrl_acc_nodash = cover.accession_number.replace('-', "");
+                            let ixbrl_rel_path = format!(
+                                "{cik_num}/{ixbrl_acc_nodash}/{}",
+                                cover.primary_document
+                            );
+                            let ixbrl_url = archives_base.join(&ixbrl_rel_path)?;
+                            docs_attempted += 1;
+                            historical_docs_attempted += 1;
+                            let lp = lock_path.clone();
+                            let gid = gate.gid;
+                            let _flock = tokio::task::spawn_blocking(move || {
+                                storage::lock_exclusive(&lp, gid)
+                            })
+                            .await??;
+                            let ixbrl_result = gate
+                                .get_bytes_capped(
+                                    &client,
+                                    ixbrl_url,
+                                    "archives",
+                                    MAX_IXBRL_COVER_BYTES,
+                                )
+                                .await;
+                            drop(_flock);
+                            match ixbrl_result {
+                                Err(err) if is_http_not_found(&err) => {
+                                    state.mark_inspected(&cand.cik, &cand.accession_number);
+                                    report.documents_not_found += 1;
+                                    report.historical_ixbrl_rejected_parse_or_cik += 1;
+                                    record_form25_rejection(
+                                        &mut report,
+                                        Form25EvaluationReject::HistoricalTickerUnavailable,
+                                    );
+                                }
+                                Err(err) => {
+                                    remaining_candidates.push(cand);
+                                    deferred_error = Some(err);
+                                    break;
+                                }
+                                Ok(None) => {
+                                    report.documents_inspected += 1;
+                                    report.historical_ixbrl_cover_inspected += 1;
+                                    state.mark_inspected(&cand.cik, &cand.accession_number);
+                                    report.historical_ixbrl_rejected_parse_or_cik += 1;
+                                    record_form25_rejection(
+                                        &mut report,
+                                        Form25EvaluationReject::HistoricalTickerUnavailable,
+                                    );
+                                }
+                                Ok(Some(ixbrl_bytes)) => {
+                                    report.documents_inspected += 1;
+                                    report.historical_ixbrl_cover_inspected += 1;
+                                    state.mark_inspected(&cand.cik, &cand.accession_number);
+                                    let ixbrl_text = String::from_utf8_lossy(&ixbrl_bytes);
+                                    match sec_filings::evaluate_historical_form25_with_ixbrl_cover(
+                                        &cand,
+                                        &xml,
+                                        latest_listing,
+                                        &ixbrl_text,
+                                        public_evidence_url.clone(),
+                                    ) {
+                                        Ok(ev) => {
+                                            report.historical_form25_verified += 1;
+                                            report.historical_ixbrl_verified += 1;
+                                            historical_evidences.push(ev);
+                                        }
+                                        Err(reject) => {
+                                            record_ixbrl_cover_rejection(&mut report, reject);
+                                            record_form25_rejection(
+                                                &mut report,
+                                                Form25EvaluationReject::HistoricalTickerUnavailable,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Err(reject) => {
+                            state.mark_inspected(&cand.cik, &cand.accession_number);
+                            record_form25_rejection(&mut report, reject);
+                            continue;
+                        }
                     }
-                    continue;
                 }
             }
+            state.mark_inspected(&cand.cik, &cand.accession_number);
             let Some(recs) = records_by_cik.get(&cand.cik) else {
                 continue;
             };
