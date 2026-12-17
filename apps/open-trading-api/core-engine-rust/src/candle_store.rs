@@ -4050,14 +4050,20 @@ impl LegTiming {
     pub(crate) fn inc_calls(&self) {
         self.calls.fetch_add(1, Ordering::Relaxed);
     }
+    #[cfg(test)]
+    pub(crate) fn lock_slot_wait_ms(&self) -> u64 {
+        self.lock_slot_wait_ms.load(Ordering::Relaxed)
+    }
 }
 tokio::task_local! { pub(crate) static LEG_TIMING: Arc<LegTiming>; }
 pub(crate) fn leg_timing(f: impl FnOnce(&LegTiming)) {
     let _ = LEG_TIMING.try_with(|timing| f(timing));
 }
-pub(crate) fn emit_leg_timing(task: &UpdateTask, timing: &LegTiming) {
+pub(crate) fn emit_leg_timing(task: &UpdateTask, timing: &LegTiming, require_target: bool) {
+    let mode = if require_target { "update" } else { "backfill" };
     tracing::info!(
         event = "kr_update_leg_timing",
+        mode,
         coordinate = %task.key,
         venue = %task.venue,
         symbol = %task.code,
@@ -5289,6 +5295,9 @@ async fn run_one_update_task<E: UpdateExecutor>(
     started: std::time::Instant,
 ) -> Result<TaskDisposition> {
     let leg_timing = Arc::new(LegTiming::default());
+    if let Some(wait) = parallel_update::worker_scheduler_wait() {
+        leg_timing.add_lock_slot_wait(wait);
+    }
     let lock = collection_gate::coordinate_lock(data_root, &task.venue, &task.period, &task.code);
     let lock_wait = std::time::Instant::now();
     let _coordinate = if parallel_update::in_worker() {
