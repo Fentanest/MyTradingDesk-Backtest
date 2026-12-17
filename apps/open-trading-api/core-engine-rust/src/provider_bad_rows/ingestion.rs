@@ -752,6 +752,17 @@ pub(crate) fn gaps(
     period: &str,
     bounds: Option<(i64, i64)>,
 ) -> Result<Gaps> {
+    gaps_with_key(root, market, venue, symbol, period, bounds, None)
+}
+pub(crate) fn gaps_with_key(
+    root: &str,
+    market: &str,
+    venue: &str,
+    symbol: &str,
+    period: &str,
+    bounds: Option<(i64, i64)>,
+    security_key: Option<&str>,
+) -> Result<Gaps> {
     let doc = load_cached(root)?;
     let mut buckets = BTreeMap::<String, bool>::new();
     let mut out = Gaps::default();
@@ -762,6 +773,9 @@ pub(crate) fn gaps(
     {
         let o = &item.observation;
         if o.market != market || o.venue != venue || o.symbol != symbol || o.period != period {
+            continue;
+        }
+        if security_key.is_some_and(|key| o.security_key.as_deref() != Some(key)) {
             continue;
         }
         let Some(ts) = o.timestamp else { continue };

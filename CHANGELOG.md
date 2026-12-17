@@ -1,3 +1,7 @@
+## 미출고 — BT #169 미장 by-id 자동 기준변경 재수집 불량 행 격리 (2026-12-17)
+
+- DeepSeek: 미장 `UsStoreLayout::ByIdV1` 저장소의 U10 재수집에서 LS 응답에 0원 불량 행이 섞이면 정상 격리되지 않고 `us_identity_migration_required`로 실패하던 결함을 고쳤다. 재수집 좌표가 `by-id/{period}/{security_key}.csv` 경로에서 기간이 일치하는 실제 `security_key`만 해석(`Coordinate::security_key`, 레거시·미지정·기간 불일치는 `None` 유지)해 수집 분류와 적용 후 정산 분류가 `classify_with_key`로 그 키를 전달한다. 저장된 불량 행 수집과 gap 계산도 같은 키로 제한해 같은 티커의 다른 life 항목이 섞이지 않게 했다. by-id 불량 행 수집·적용·정산 회귀 시험과 미지정 키 fail-closed 시험을 추가했다. `Fixes #169`.
+
 ## 미출고 — BT #166 r4 수집 현황 오너별 일시 stale 유예·정지 사유 문구 통일 (2026-12-17)
 
 - DeepSeek: 운영 반영 검증에서 남은 `/backtest/markets/candle-store` 깜빡임을 막았다. 정지 캠페인의 `campaignHealth` 문구를 fresh/stale 모두 「기록된 중단 사유: …」로 통일하고(stale의 `warning: false`·`ageMs: null`·`averagePerHour: null` 안전 동작 유지), `observationTransientFailure`는 일부 오너 일시 `projection_stale`만으로 200 응답 전체를 보류하지 않으며 전체 오너 일시 저하/stale 또는 `projection_timeout`·`projection_unavailable`·`projection_busy`·전송 오류일 때만 기존 전역 유예를 쓴다. 영구·구조 `degraded_reason`은 오너에 즉시 격리 표시하고, 오너별로 직전 정상 표시가 미완료/미확인이면 stale 시작 단조 시각부터 15초 동안만 유지하며 완료 기록(`complete: true`) 오너는 15초 경계 초과·`projection_stale` 즉시 「관측 갱신 지연」으로 전환한다(N7-§9-O 유지). 상단 요약 배지·설명·로컬 타이머도 안정화된 오너 뷰와 오너별 유예 만료 시각에 맞췄다. `flicker-candle-store-t2.json` 톱니파 재현 Playwright 1초 표본에서 토글 줄 0건, 단위 시험·기존 #166 E2E 전원 통과. `Refs #166`.
