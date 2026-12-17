@@ -16,7 +16,7 @@ use reqwest::{header, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     env, fs, io,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
@@ -771,7 +771,12 @@ pub(crate) fn spawn_sec_sync(state: std::sync::Arc<crate::state::EngineState>) {
                                 incremental_ciks = sub_report.incremental_ciks_fetched,
                                 docs_inspected = sub_report.documents_inspected,
                                 form25_verified = sub_report.form25_verified,
+                                historical_form25_verified = sub_report.historical_form25_verified,
                                 form25_pre_rejected_local = sub_report.form25_pre_rejected_local,
+                                form25_pre_rejected_exchange_self_filing =
+                                    sub_report.form25_pre_rejected_exchange_self_filing,
+                                form25_pre_rejected_non_xml =
+                                    sub_report.form25_pre_rejected_non_xml,
                                 form25_deferred_recent_active =
                                     sub_report.form25_deferred_recent_active,
                                 valid_from_verified = sub_report.valid_from_explicit_verified,
@@ -1503,11 +1508,12 @@ impl Default for SecSubmissionsSyncOptions {
 /// - Local pre-rejection (zero HTTP) is **document-level**:
 ///   `form25_pre_rejected_local` counts every pre-rejected Form 25 document.
 ///   Its reason sub-counters `form25_pre_rejected_active_listing`,
-///   `form25_pre_rejected_exchange_transfer` and
-///   `form25_pre_rejected_unknown_cik` are mutually exclusive but may not cover
+///   `form25_pre_rejected_exchange_transfer`, `form25_pre_rejected_unknown_cik`,
+///   `form25_pre_rejected_exchange_self_filing`, and
+///   `form25_pre_rejected_non_xml` are mutually exclusive but may not cover
 ///   every pre-rejection: when all target records already have `valid_to`,
 ///   `PreRejected(None)` increments only `form25_pre_rejected_local`. Thus
-///   `form25_pre_rejected_local >=` the sum of those three sub-counters.
+///   `form25_pre_rejected_local >=` the sum of those five sub-counters.
 ///   `form25_deferred_recent_active` counts recent active Form 25 documents
 ///   deferred without marking inspected.
 /// - HTTP XML evaluation rejection is **record-evaluation-level** (one per
@@ -1559,6 +1565,10 @@ pub(crate) struct SecSubmissionsSyncReport {
     #[serde(default)]
     pub form25_pre_rejected_unknown_cik: usize,
     #[serde(default)]
+    pub form25_pre_rejected_exchange_self_filing: usize,
+    #[serde(default)]
+    pub form25_pre_rejected_non_xml: usize,
+    #[serde(default)]
     pub form25_deferred_recent_active: usize,
     #[serde(default)]
     pub form25_rejected_active_listing: usize,
@@ -1603,13 +1613,13 @@ fn cik_is_final_delisted(rows: &[CikRecordSummary]) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PhaseCTier {
-    /// Tier 0: existing identity-map unknown/OTC Form 25 (newest-first).
+    /// Tier 0a: existing identity-map unknown/OTC Form 25 (newest-first).
     EligibleExisting,
-    /// Tier 1: existing current CERT/8-A12B (conflicted CIK first, then oldest).
-    CertOr8a,
-    /// Tier 2: historical non-current CIK Form 25 with tickers present.
+    /// Tier 0b: existing conflicted-CIK CERT/8-A12B (oldest-first).
+    ConflictedCertOr8a,
+    /// Tier 2a: historical non-current CIK Form 25 with tickers present.
     EligibleHistoricalWithTicker,
-    /// Tier 2: historical non-current CIK Form 25 without tickers (explicit
+    /// Tier 2b: historical non-current CIK Form 25 without tickers (explicit
     /// Form 25 XML label may still verify).
     EligibleHistoricalNoTicker,
 }
@@ -1743,6 +1753,16 @@ fn record_form25_pre_rejection(
 fn record_form25_pre_rejection_unknown_cik(report: &mut SecSubmissionsSyncReport) {
     report.form25_pre_rejected_local += 1;
     report.form25_pre_rejected_unknown_cik += 1;
+}
+
+fn record_form25_pre_rejection_exchange_self_filing(report: &mut SecSubmissionsSyncReport) {
+    report.form25_pre_rejected_local += 1;
+    report.form25_pre_rejected_exchange_self_filing += 1;
+}
+
+fn record_form25_pre_rejection_non_xml(report: &mut SecSubmissionsSyncReport) {
+    report.form25_pre_rejected_local += 1;
+    report.form25_pre_rejected_non_xml += 1;
 }
 
 /// Production SEC EDGAR submissions sync (bulk `submissions.zip` bootstrap +
@@ -2028,24 +2048,41 @@ pub(crate) async fn sync_submissions_and_apply_from(
 
     // Phase C: local pre-filter, priority ordering, then inspect pending
     // Form 25/25-NSE & non-PDF CERT/8-A12B documents.
-    // Tier 0 `EligibleExisting` (newest-first) -> Tier 1 `CertOr8a` (conflicted
-    // CIK first, then oldest-first so an issuer's IPO 8-A12B runs ahead of
-    // later secondary filings) -> Tier 2 historical non-current CIK Form 25
-    // (newest-first) under its own `historical_doc_budget` sub-cap so stale
-    // fail-closed historical candidates never starve current CERT/8-A12B
-    // `valid_from` proofs. Pre-rejected and deferred Form 25 documents never
-    // consume `doc_budget`.
+    // Priority & reserved-budget contract (BT #167):
+    // 1. High priority: Tier 0 existing identity-map Form 25 (newest-first),
+    //    then conflicted-CIK CERT/8-A12B (oldest-first).
+    // 2. Reserved Tier 2: up to `historical_doc_budget` (default 10) from the
+    //    remaining `doc_budget` is reserved for historical non-current CIK
+    //    Form 25 (WithTicker newest-first, then NoTicker newest-first) so a
+    //    large non-conflicted CERT/8-A12B backlog never starves Tier 2.
+    // 3. Non-conflicted CERT/8-A12B (oldest-first) consumes the rest of
+    //    `doc_budget` (including any unused Tier 2 reservation).
+    // 4. Bidirectional rollover: if `historical_doc_budget > 0` and budget
+    //    remains after non-conflicted CERT/8-A12B is exhausted, remaining
+    //    slots roll over to Tier 2.
+    // Archive HTTP attempts (both 200 and 404) consume `doc_budget` (and
+    // `historical_doc_budget` for Tier 2) so consecutive missing archives
+    // cannot cause unbounded HTTP traffic in a single cycle.
+    // Pre-rejected (active, transfer, unknown CIK, exchange self-indexed
+    // 25-NSE, non-XML Form 25) and deferred Form 25 documents never consume
+    // `doc_budget`.
     let mut evidences: Vec<SecFilingLifecycleEvidence> = Vec::new();
     let mut historical_evidences: Vec<HistoricalDelistingEvidence> = Vec::new();
     let mut remaining_candidates: Vec<SubmissionFilingCandidate> = Vec::new();
-    let mut docs_fetched = 0usize;
 
     let pending = std::mem::take(&mut state.pending_candidates);
     if deferred_error.is_some() {
         remaining_candidates = pending;
     } else {
         let today_utc = Utc::now().date_naive();
-        let mut eligible: Vec<(PhaseCTier, SubmissionFilingCandidate)> = Vec::new();
+        let is_conflicted_cik = |cik: &str| {
+            records_by_cik
+                .get(cik)
+                .is_some_and(|rows| rows.iter().any(|row| row.3 != ConflictState::None))
+        };
+        let mut high_priority_eligible: Vec<(PhaseCTier, SubmissionFilingCandidate)> = Vec::new();
+        let mut historical_eligible: Vec<(PhaseCTier, SubmissionFilingCandidate)> = Vec::new();
+        let mut provisional_cert_eligible: Vec<SubmissionFilingCandidate> = Vec::new();
         for cand in pending {
             if state.is_inspected(&cand.cik, &cand.accession_number) {
                 continue;
@@ -2057,11 +2094,25 @@ pub(crate) async fn sync_submissions_and_apply_from(
                     report.valid_from_kept_provisional += 1;
                     continue;
                 }
-                eligible.push((PhaseCTier::CertOr8a, cand));
+                if is_conflicted_cik(&cand.cik) {
+                    high_priority_eligible.push((PhaseCTier::ConflictedCertOr8a, cand));
+                } else {
+                    provisional_cert_eligible.push(cand);
+                }
                 continue;
             }
             if !matches!(cand.form.as_str(), "25-NSE" | "25") {
-                eligible.push((PhaseCTier::CertOr8a, cand));
+                provisional_cert_eligible.push(cand);
+                continue;
+            }
+            if sec_filings::is_exchange_self_indexed_25_nse(&cand) {
+                state.mark_inspected(&cand.cik, &cand.accession_number);
+                record_form25_pre_rejection_exchange_self_filing(&mut report);
+                continue;
+            }
+            if !sec_filings::is_form25_xml_document(&cand.primary_document) {
+                state.mark_inspected(&cand.cik, &cand.accession_number);
+                record_form25_pre_rejection_non_xml(&mut report);
                 continue;
             }
             if !records_by_cik.contains_key(&cand.cik) {
@@ -2097,7 +2148,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
                     } else {
                         PhaseCTier::EligibleHistoricalWithTicker
                     };
-                    eligible.push((tier, cand));
+                    historical_eligible.push((tier, cand));
                     continue;
                 }
             }
@@ -2123,7 +2174,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
                 today_utc,
             ) {
                 Form25LocalDecision::Eligible => {
-                    eligible.push((PhaseCTier::EligibleExisting, cand));
+                    high_priority_eligible.push((PhaseCTier::EligibleExisting, cand));
                 }
                 Form25LocalDecision::DeferredRecentActive => {
                     report.form25_deferred_recent_active += 1;
@@ -2135,39 +2186,59 @@ pub(crate) async fn sync_submissions_and_apply_from(
                 }
             }
         }
-        eligible.sort_by(|(tier_a, a), (tier_b, b)| {
+        high_priority_eligible.sort_by(|(tier_a, a), (tier_b, b)| {
             tier_a
                 .cmp(tier_b)
                 .then_with(|| match tier_a {
-                    PhaseCTier::CertOr8a => {
-                        let conflicted = |cand: &SubmissionFilingCandidate| {
-                            records_by_cik.get(&cand.cik).is_some_and(|rows| {
-                                rows.iter().any(|row| row.3 != ConflictState::None)
-                            })
-                        };
-                        conflicted(b)
-                            .cmp(&conflicted(a))
-                            .then_with(|| a.filing_date.cmp(&b.filing_date))
-                    }
+                    PhaseCTier::ConflictedCertOr8a => a.filing_date.cmp(&b.filing_date),
                     _ => b.filing_date.cmp(&a.filing_date),
                 })
                 .then_with(|| a.accession_number.cmp(&b.accession_number))
         });
-        let historical_budget_cap = options.historical_doc_budget.min(options.doc_budget);
-        let mut historical_docs_fetched = 0usize;
-        let mut iter = eligible.into_iter();
-        while let Some((tier, cand)) = iter.next() {
-            let is_historical = matches!(
-                tier,
-                PhaseCTier::EligibleHistoricalWithTicker
-                    | PhaseCTier::EligibleHistoricalNoTicker
-            );
-            if docs_fetched >= options.doc_budget
-                || (is_historical && historical_docs_fetched >= historical_budget_cap)
+        historical_eligible.sort_by(|(tier_a, a), (tier_b, b)| {
+            tier_a
+                .cmp(tier_b)
+                .then_with(|| b.filing_date.cmp(&a.filing_date))
+                .then_with(|| a.accession_number.cmp(&b.accession_number))
+        });
+        provisional_cert_eligible.sort_by(|a, b| {
+            a.filing_date
+                .cmp(&b.filing_date)
+                .then_with(|| a.accession_number.cmp(&b.accession_number))
+        });
+
+        let mut high_priority: VecDeque<SubmissionFilingCandidate> = high_priority_eligible
+            .into_iter()
+            .map(|(_, cand)| cand)
+            .collect();
+        let mut historical: VecDeque<SubmissionFilingCandidate> = historical_eligible
+            .into_iter()
+            .map(|(_, cand)| cand)
+            .collect();
+        let mut provisional_cert_or_8a: VecDeque<SubmissionFilingCandidate> =
+            provisional_cert_eligible.into();
+
+        let historical_reserved = options.historical_doc_budget.min(options.doc_budget);
+        let mut docs_attempted = 0usize;
+        let mut historical_docs_attempted = 0usize;
+        while docs_attempted < options.doc_budget {
+            let next = if let Some(cand) = high_priority.pop_front() {
+                Some((false, cand))
+            } else if historical_reserved > 0
+                && historical_docs_attempted < historical_reserved
+                && !historical.is_empty()
             {
-                remaining_candidates.push(cand);
-                continue;
-            }
+                historical.pop_front().map(|cand| (true, cand))
+            } else if let Some(cand) = provisional_cert_or_8a.pop_front() {
+                Some((false, cand))
+            } else if historical_reserved > 0 && !historical.is_empty() {
+                historical.pop_front().map(|cand| (true, cand))
+            } else {
+                None
+            };
+            let Some((is_historical, cand)) = next else {
+                break;
+            };
             let Some(cik_num) = cand.cik.parse::<u64>().ok() else {
                 state.mark_inspected(&cand.cik, &cand.accession_number);
                 continue;
@@ -2177,8 +2248,9 @@ pub(crate) async fn sync_submissions_and_apply_from(
             let fetch_url = archives_base.join(&rel_path)?;
             let public_evidence_url = format!("{SEC_ARCHIVES_DATA_BASE}{rel_path}");
 
+            docs_attempted += 1;
             if is_historical {
-                historical_docs_fetched += 1;
+                historical_docs_attempted += 1;
             }
             let lp = lock_path.clone();
             let gid = gate.gid;
@@ -2195,13 +2267,11 @@ pub(crate) async fn sync_submissions_and_apply_from(
                         continue;
                     }
                     remaining_candidates.push(cand);
-                    remaining_candidates.extend(iter.map(|(_, rest)| rest));
                     deferred_error = Some(err);
                     break;
                 }
             };
             drop(_flock);
-            docs_fetched += 1;
             report.documents_inspected += 1;
             state.mark_inspected(&cand.cik, &cand.accession_number);
 
@@ -2315,6 +2385,9 @@ pub(crate) async fn sync_submissions_and_apply_from(
                 }
             }
         }
+        remaining_candidates.extend(high_priority);
+        remaining_candidates.extend(historical);
+        remaining_candidates.extend(provisional_cert_or_8a);
     }
     state.pending_candidates = remaining_candidates;
     state.prune_historical_cik_meta(&target_ciks);

@@ -87,6 +87,11 @@ export function expectedSnapshotUntrusted(page: ExpectedCoordinatePage | null, r
   return !Number.isFinite(observedAt) || page.projection_age_ms + Math.max(0, nowMs - observedAt) > 15_000;
 }
 
+/** 서버 관측 시각과 벽시계 차이를 겹쳐 세지 않도록 수신 후 경과만 더한다. */
+export function expectedSnapshotExpired(page: ExpectedCoordinatePage, receivedAtPerfMs: number, nowPerfMs: number): boolean {
+  return page.projection_stale || page.projection_age_ms + Math.max(0, nowPerfMs - receivedAtPerfMs) > 15_000;
+}
+
 export function retryPollDelayMs(consecutiveFailures: number): number {
   return Math.min(15_000, 2_000 * 2 ** Math.min(3, Math.max(0, consecutiveFailures)));
 }

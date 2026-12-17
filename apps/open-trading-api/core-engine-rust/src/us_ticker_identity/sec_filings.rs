@@ -128,12 +128,43 @@ pub(crate) fn is_pdf_document(primary_document: &str, bytes: &[u8]) -> bool {
         || bytes.starts_with(b"%PDF")
 }
 
+/// Extract the 10-digit EDGAR submitter CIK prefix from a standard accession
+/// number (`CCCCCCCCCC-YY-NNNNNN`).
+pub(crate) fn accession_submitter_cik(accession_number: &str) -> Option<&str> {
+    let prefix = accession_number.trim().split('-').next()?;
+    (prefix.len() == 10 && prefix.bytes().all(|b| b.is_ascii_digit())).then_some(prefix)
+}
+
+/// SEC EDGAR indexes exchange-filed Form `25-NSE` under BOTH the issuer's CIK
+/// and the submitting exchange's own CIK. In the exchange's own submissions
+/// feed, the 10-digit accession submitter prefix equals the feed's CIK.
+/// Skipping `form == "25-NSE"` entries whose submitter prefix equals `cand.cik`
+/// drops exchange self-indexed copies locally while leaving issuer-filed Form
+/// `25` untouched. Structurally, the only edge case this skips is a rare
+/// filing where submitter CIK == issuer CIK on `25-NSE`, which fails closed
+/// (omits `valid_to`, never produces a false delisting).
+pub(crate) fn is_exchange_self_indexed_25_nse(cand: &SubmissionFilingCandidate) -> bool {
+    cand.form == "25-NSE" && accession_submitter_cik(&cand.accession_number) == Some(cand.cik.as_str())
+}
+
+/// Form `25` / `25-NSE` XML parsing (`parse_form25_xml`) requires an XML
+/// primary document (`<notificationOfRemoval>`). Legacy `.htm`, `.paper`, and
+/// `.txt` Form 25 filings always fail `InvalidXml` and are skipped locally
+/// before spending HTTP document budget.
+pub(crate) fn is_form25_xml_document(primary_document: &str) -> bool {
+    primary_document.trim().to_ascii_lowercase().ends_with(".xml")
+}
+
 /// Map official Form 25-NSE / 8-A12B exchange strings to canonical identity-map
-/// exchanges (`NAS` / `NYS` / `AMS`). Unrecognized venues and NYSE Arca stay
-/// `None` (never guessed, matching `sec_sync::mapped_exchange`).
+/// exchanges (`NAS` / `NYS` / `AMS`). NYSE Arca maps to `AMS` to match the
+/// identity-map's existing convention for NYSE Arca ETFs; Cboe BZX / BATS and
+/// other unrecognized venues stay `None` (never guessed).
 pub(crate) fn map_filing_exchange(raw: &str) -> Option<&'static str> {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("nasdaq texas") || lower.contains("cboe") || lower.contains("bats") {
         return None;
     }
     if lower.contains("nasdaq") {
@@ -141,13 +172,14 @@ pub(crate) fn map_filing_exchange(raw: &str) -> Option<&'static str> {
     }
     if lower.contains("nyse american")
         || lower.contains("nyse mkt")
+        || lower.contains("nyse amex")
+        || lower.contains("nyse alternext")
+        || lower.contains("nyse arca")
+        || contains_ascii_word(&lower, "arca")
         || lower.contains("american stock exchange")
         || lower == "amex"
     {
         return Some("AMS");
-    }
-    if lower.contains("arca") || lower.contains("cboe") || lower.contains("bats") {
-        return None;
     }
     if lower == "nyse" || lower.contains("new york stock exchange") {
         return Some("NYS");
@@ -485,15 +517,18 @@ fn scan_submissions_zip_internal(
             .and_then(|recent| recent.get("form"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        let had_form25 = summary
-            .candidates
-            .iter()
-            .any(|candidate| matches!(candidate.form.as_str(), "25" | "25-NSE"));
+        let had_form25 = summary.candidates.iter().any(|candidate| {
+            matches!(candidate.form.as_str(), "25" | "25-NSE")
+                && !is_exchange_self_indexed_25_nse(candidate)
+                && is_form25_xml_document(&candidate.primary_document)
+        });
         if had_form25 || recent_len >= 1000 || has_paginated_files {
             historical_interest.insert(cik.clone());
         }
         summary.candidates.retain(|candidate| {
             matches!(candidate.form.as_str(), "25" | "25-NSE")
+                && !is_exchange_self_indexed_25_nse(candidate)
+                && is_form25_xml_document(&candidate.primary_document)
                 && historical_since.is_none_or(|since| candidate.filing_date >= since)
         });
         filter_historical_superseded_candidates(&mut summary);
@@ -555,6 +590,11 @@ fn scan_submissions_zip_internal(
             .collect();
         for candidate in page_summary.candidates {
             if !matches!(candidate.form.as_str(), "25" | "25-NSE") {
+                continue;
+            }
+            if is_exchange_self_indexed_25_nse(&candidate)
+                || !is_form25_xml_document(&candidate.primary_document)
+            {
                 continue;
             }
             if historical_since.is_some_and(|since| candidate.filing_date < since) {
@@ -1401,15 +1441,114 @@ fn is_primary_equity_cover(cover: &str) -> bool {
     PRIMARY_EQUITY_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// Collect every distinct canonical exchange (`NAS` / `AMS` / `NYS`) explicitly
+/// referenced in a free-text sentence. Unlike `map_filing_exchange` (which
+/// classifies a single exchange entity name), this detects mixed-exchange
+/// transfer sentences (e.g., `"cease on Nasdaq and commence on NYSE Arca"`) so
+/// `extract_explicit_first_trading_date` fails closed instead of attributing a
+/// transfer date to the first matching venue.
+fn mapped_exchanges_in_text(text: &str) -> BTreeSet<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let mut found = BTreeSet::new();
+    if lower.is_empty() {
+        return found;
+    }
+    let nasdaq_scrubbed = if lower.contains("nasdaq texas") {
+        lower.replace("nasdaq texas", " ")
+    } else {
+        lower.clone()
+    };
+    if nasdaq_scrubbed.contains("nasdaq") {
+        found.insert("NAS");
+    }
+    if lower.contains("nyse american")
+        || lower.contains("nyse mkt")
+        || lower.contains("nyse amex")
+        || lower.contains("nyse alternext")
+        || lower.contains("nyse arca")
+        || contains_ascii_word(&lower, "arca")
+        || lower.contains("american stock exchange")
+        || contains_ascii_word(&lower, "amex")
+    {
+        found.insert("AMS");
+    }
+    // Strip compound "nyse <other>" venue names before checking standalone
+    // "nyse" so "NYSE Arca" / "NYSE American" / "NYSE Amex" / "NYSE Texas"
+    // never also match NYS.
+    let mut nyse_scrubbed = lower;
+    for compound in [
+        "nyse american",
+        "nyse mkt",
+        "nyse amex",
+        "nyse alternext",
+        "nyse arca",
+        "nyse chicago",
+        "nyse texas",
+        "nyse national",
+    ] {
+        if nyse_scrubbed.contains(compound) {
+            nyse_scrubbed = nyse_scrubbed.replace(compound, " ");
+        }
+    }
+    if contains_ascii_word(&nyse_scrubbed, "nyse")
+        || nyse_scrubbed.contains("new york stock exchange")
+    {
+        found.insert("NYS");
+    }
+    found
+}
+
 fn mentions_unmapped_exchange(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("nyse arca")
-        || contains_ascii_word(&lower, "arca")
-        || contains_ascii_word(&lower, "cboe")
+    if contains_ascii_word(&lower, "cboe")
         || contains_ascii_word(&lower, "bats")
         || contains_ascii_word(&lower, "iex")
+        || contains_ascii_word(&lower, "txse")
+        || contains_ascii_word(&lower, "memx")
+        || contains_ascii_word(&lower, "miax")
+        || contains_ascii_word(&lower, "ltse")
+        || lower.contains("nyse chicago")
+        || lower.contains("nyse texas")
+        || lower.contains("nyse national")
+        || lower.contains("nasdaq texas")
         || contains_ascii_word(&lower, "otc")
         || lower.contains("over-the-counter")
+    {
+        return true;
+    }
+    // General fail-closed guard: after scrubbing all known mapped exchanges
+    // and standard SEC statute phrases, any remaining "exchange" or
+    // "stock market" reference indicates an unmapped venue (e.g., Texas Stock
+    // Exchange, Investors Exchange, Long-Term Stock Exchange, Chicago Stock
+    // Exchange) and must fail closed instead of inheriting `expected_exchange`.
+    let mut scrubbed = lower;
+    for allowed in [
+        "securities and exchange commission",
+        "securities exchange act",
+        "exchange act",
+        "nasdaq global select market",
+        "nasdaq global market",
+        "nasdaq capital market",
+        "nasdaq stock market",
+        "new york stock exchange",
+        "american stock exchange",
+        "nyse american exchange",
+        "nyse mkt exchange",
+        "nyse amex exchange",
+        "nyse alternext exchange",
+        "nyse arca equities exchange",
+        "nyse arca exchange",
+        "nyse american",
+        "nyse mkt",
+        "nyse amex",
+        "nyse alternext",
+        "nyse arca",
+    ] {
+        if scrubbed.contains(allowed) {
+            scrubbed = scrubbed.replace(allowed, " ");
+        }
+    }
+    contains_ascii_word(&scrubbed, "exchange") || scrubbed.contains("stock market")
 }
 
 /// Case-sensitive explicit ticker match requiring symbol/ticker context or
@@ -1520,10 +1659,12 @@ pub(crate) fn extract_explicit_first_trading_date(
             if mentions_unmapped_exchange(sentence) {
                 return Err(FirstTradingDateSkip::ExchangeMismatch);
             }
-            found.insert(date);
-            if let Some(ex) = map_filing_exchange(sentence) {
-                matched_exchanges.insert(ex);
+            let sentence_exchanges = mapped_exchanges_in_text(sentence);
+            if sentence_exchanges.len() > 1 {
+                return Err(FirstTradingDateSkip::ExchangeMismatch);
             }
+            found.insert(date);
+            matched_exchanges.extend(sentence_exchanges);
         }
     }
 
@@ -1543,11 +1684,10 @@ pub(crate) fn extract_explicit_first_trading_date(
     if date < min_date || date > max_date {
         return Err(FirstTradingDateSkip::OutOfFilingWindow);
     }
-    let detected_exchange = if matched_exchanges.len() == 1 {
-        matched_exchanges.into_iter().next()
-    } else {
-        None
-    };
+    if matched_exchanges.len() > 1 {
+        return Err(FirstTradingDateSkip::ExchangeMismatch);
+    }
+    let detected_exchange = matched_exchanges.into_iter().next();
     if let (Some(exp), Some(det)) = (expected_exchange, detected_exchange) {
         if exp != det {
             return Err(FirstTradingDateSkip::ExchangeMismatch);
@@ -2254,14 +2394,14 @@ mod tests {
         let page_json = serde_json::json!({
             "form": ["25-NSE"],
             "filingDate": ["2019-03-01"],
-            "accessionNumber": ["0009300001-19-000001"],
+            "accessionNumber": ["0001354457-19-000001"],
             "primaryDocument": ["xslF25X02/primary_doc.xml"],
             "primaryDocDescription": [""]
         });
         let nointerest_page = serde_json::json!({
             "form": ["25-NSE"],
             "filingDate": ["2019-03-01"],
-            "accessionNumber": ["0009300002-19-000002"],
+            "accessionNumber": ["0001354457-19-000002"],
             "primaryDocument": ["xslF25X02/primary_doc.xml"],
             "primaryDocDescription": [""]
         });
@@ -2494,7 +2634,7 @@ mod tests {
                 "recent": {
                     "form": ["25-NSE"],
                     "filingDate": ["2024-05-01"],
-                    "accessionNumber": ["0009300003-24-000003"],
+                    "accessionNumber": ["0001354457-24-000003"],
                     "primaryDocument": ["xslF25X02/primary_doc.xml"],
                     "primaryDocDescription": [""]
                 },
@@ -2516,7 +2656,7 @@ mod tests {
                 "recent": {
                     "form": ["25-NSE"],
                     "filingDate": ["2024-05-01"],
-                    "accessionNumber": ["0009300004-24-000005"],
+                    "accessionNumber": ["0001354457-24-000005"],
                     "primaryDocument": ["xslF25X02/primary_doc.xml"],
                     "primaryDocDescription": [""]
                 },
@@ -2565,5 +2705,418 @@ mod tests {
             !scan.historical.contains_key("0009300004"),
             "paginated CERT within the 30-day transfer guard supersedes the Form 25"
         );
+    }
+
+    #[test]
+    fn bt167_exchange_self_indexed_25_nse_and_non_xml_filters_have_zero_false_positives() {
+        let mk = |cik: &str, form: &str, acc: &str, doc: &str| SubmissionFilingCandidate {
+            cik: cik.into(),
+            form: form.into(),
+            filing_date: NaiveDate::from_ymd_opt(2024, 5, 1).unwrap(),
+            accession_number: acc.into(),
+            primary_document: doc.into(),
+            primary_doc_description: String::new(),
+        };
+        // Representative SEC exchange CIKs self-indexed on 25-NSE -> true.
+        for exch_cik in [
+            "0000876661",
+            "0001354457",
+            "0001143362",
+            "0001143313",
+            "0001417835",
+            "0001296945",
+            "0000876882",
+            "0000876798",
+        ] {
+            let acc = format!("{exch_cik}-24-000001");
+            assert!(
+                is_exchange_self_indexed_25_nse(&mk(exch_cik, "25-NSE", &acc, "primary_doc.xml")),
+                "exchange CIK {exch_cik} self-indexed 25-NSE must be excluded"
+            );
+        }
+        // Real issuer 25-NSE (submitter CIK != issuer CIK) -> false (0 false positives).
+        assert!(!is_exchange_self_indexed_25_nse(&mk(
+            "0001738177",
+            "25-NSE",
+            "0001354457-24-000111",
+            "primary_doc.xml"
+        )));
+        // Issuer-filed voluntary Form 25 (submitter CIK == issuer CIK, form == "25") -> false.
+        assert!(!is_exchange_self_indexed_25_nse(&mk(
+            "0001738177",
+            "25",
+            "0001738177-24-000111",
+            "primary_doc.xml"
+        )));
+        // Malformed accession prefix never panics or false-matches.
+        assert!(!is_exchange_self_indexed_25_nse(&mk(
+            "0001738177",
+            "25-NSE",
+            "bad-acc",
+            "primary_doc.xml"
+        )));
+
+        // Non-XML extension check (case-insensitive).
+        assert!(is_form25_xml_document("primary_doc.xml"));
+        assert!(is_form25_xml_document("PRIMARY_DOC.XML"));
+        assert!(!is_form25_xml_document("form25.htm"));
+        assert!(!is_form25_xml_document("9999999997-05-026330.paper"));
+        assert!(!is_form25_xml_document("miacform_25.txt"));
+        assert!(!is_form25_xml_document(""));
+
+        // Bulk historical scan excludes exchange self-indexed 25-NSEs (main + paginated)
+        // and non-XML Form 25s, while keeping real issuer 25-NSEs and XML Form 25s.
+        let exchange_main = serde_json::json!({
+            "entityType": "other",
+            "filings": {
+                "recent": {
+                    "form": ["25-NSE"],
+                    "filingDate": ["2024-05-01"],
+                    "accessionNumber": ["0000876661-24-000001"],
+                    "primaryDocument": ["xslF25X02/primary_doc.xml"],
+                    "primaryDocDescription": [""]
+                },
+                "files": [{"name": "CIK0000876661-submissions-001.json"}]
+            }
+        });
+        let exchange_page = serde_json::json!({
+            "form": ["25-NSE"],
+            "filingDate": ["2023-05-01"],
+            "accessionNumber": ["0000876661-23-000002"],
+            "primaryDocument": ["xslF25X02/primary_doc.xml"],
+            "primaryDocDescription": [""]
+        });
+        let real_issuer_25nse = serde_json::json!({
+            "entityType": "operating",
+            "filings": {
+                "recent": {
+                    "form": ["25-NSE", "25", "25"],
+                    "filingDate": ["2024-05-01", "2024-04-01", "2024-03-01"],
+                    "accessionNumber": [
+                        "0000876661-24-000001",
+                        "0009500001-24-000010",
+                        "0009500001-24-000011"
+                    ],
+                    "primaryDocument": [
+                        "xslF25X02/primary_doc.xml",
+                        "form25.htm",
+                        "9999999997-24-000011.paper"
+                    ],
+                    "primaryDocDescription": ["", "", ""]
+                }
+            }
+        });
+        let real_issuer_xml_25 = serde_json::json!({
+            "entityType": "operating",
+            "filings": {
+                "recent": {
+                    "form": ["25"],
+                    "filingDate": ["2024-05-02"],
+                    "accessionNumber": ["0009500002-24-000020"],
+                    "primaryDocument": ["xslF25X02/primary_doc.xml"],
+                    "primaryDocDescription": [""]
+                }
+            }
+        });
+        let non_xml_only_issuer = serde_json::json!({
+            "entityType": "operating",
+            "filings": {
+                "recent": {
+                    "form": ["25", "25"],
+                    "filingDate": ["2024-05-03", "2024-05-04"],
+                    "accessionNumber": ["0009500003-24-000030", "0009500003-24-000031"],
+                    "primaryDocument": ["form25.htm", "legacy.txt"],
+                    "primaryDocDescription": ["", ""]
+                }
+            }
+        });
+        let zip_bytes = build_zip(&[
+            ("CIK0000876661.json", &serde_json::to_vec(&exchange_main).unwrap(), false),
+            (
+                "CIK0000876661-submissions-001.json",
+                &serde_json::to_vec(&exchange_page).unwrap(),
+                true,
+            ),
+            (
+                "CIK0009500001.json",
+                &serde_json::to_vec(&real_issuer_25nse).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009500002.json",
+                &serde_json::to_vec(&real_issuer_xml_25).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009500003.json",
+                &serde_json::to_vec(&non_xml_only_issuer).unwrap(),
+                false,
+            ),
+        ]);
+        let dir = crate::test_temp::TestTempDir::new("bt167-bulk-filter");
+        let zip_path = dir.join("submissions.zip");
+        std::fs::write(&zip_path, zip_bytes).unwrap();
+        let targets = HashSet::from(["0009999999".to_owned()]);
+        let active = HashSet::new();
+        let scan =
+            scan_submissions_zip_with_historical(&zip_path, &targets, &active, None).unwrap();
+        assert!(
+            !scan.historical.contains_key("0000876661"),
+            "exchange CIK with only self-indexed 25-NSEs must be excluded from historical scan"
+        );
+        assert!(
+            !scan.historical.contains_key("0009500003"),
+            "issuer with only non-XML Form 25s must be excluded from historical scan"
+        );
+        let issuer1 = scan
+            .historical
+            .get("0009500001")
+            .expect("real issuer 25-NSE must survive bulk scan");
+        assert_eq!(issuer1.candidates.len(), 1);
+        assert_eq!(issuer1.candidates[0].accession_number, "0000876661-24-000001");
+        let issuer2 = scan
+            .historical
+            .get("0009500002")
+            .expect("issuer-filed XML Form 25 must survive bulk scan");
+        assert_eq!(issuer2.candidates.len(), 1);
+        assert_eq!(issuer2.candidates[0].form, "25");
+    }
+
+    #[test]
+    fn bt167_nyse_arca_maps_to_ams_while_cboe_stays_none_and_active_listings_stay_protected() {
+        assert_eq!(map_filing_exchange("NYSE Arca, Inc."), Some("AMS"));
+        assert_eq!(map_filing_exchange("NYSE ARCA"), Some("AMS"));
+        assert_eq!(map_filing_exchange("Arca"), Some("AMS"));
+        assert_eq!(map_filing_exchange("NYSE American LLC"), Some("AMS"));
+        assert_eq!(map_filing_exchange("NYSE Amex LLC"), Some("AMS"));
+        assert_eq!(map_filing_exchange("NYSE Alternext US LLC"), Some("AMS"));
+        assert_eq!(map_filing_exchange("New York Stock Exchange LLC"), Some("NYS"));
+        assert_eq!(map_filing_exchange("Nasdaq Stock Market LLC"), Some("NAS"));
+        assert_eq!(map_filing_exchange("Cboe BZX Exchange, Inc."), None);
+        assert_eq!(map_filing_exchange("BATS BZX Exchange"), None);
+        assert_eq!(map_filing_exchange("Nasdaq Texas"), None);
+        assert_eq!(map_filing_exchange("NYSE Texas"), None);
+
+        let cand = SubmissionFilingCandidate {
+            cik: "0001742912".into(),
+            form: "25-NSE".into(),
+            filing_date: NaiveDate::from_ymd_opt(2025, 7, 17).unwrap(),
+            accession_number: "0001143362-25-000100".into(),
+            primary_document: "primary_doc.xml".into(),
+            primary_doc_description: String::new(),
+        };
+        let arca_xml = sample_form25_xml(
+            "0001742912",
+            "NYSE Arca, Inc.",
+            "Tidal Trust I - Delisted Arca ETF (DELA)",
+        );
+        // Active NYSE Arca ETF sibling stays protected despite Arca -> AMS mapping.
+        assert_eq!(
+            evaluate_form25_delisting(
+                &cand,
+                &arca_xml,
+                "DELA",
+                Some("S000099001"),
+                true,
+                0,
+                None,
+                &BTreeSet::from(["AMS".to_owned()]),
+                true,
+                "https://example.invalid/arca-25.xml".into(),
+            )
+            .unwrap_err(),
+            Form25EvaluationReject::CurrentlyListedOnExchange
+        );
+        // Active NYSE Arca operating equity stays protected despite Arca -> AMS mapping.
+        let arca_eq_xml =
+            sample_form25_xml("0001742912", "NYSE Arca, Inc.", "Common Stock (ACTA)");
+        assert_eq!(
+            evaluate_form25_delisting(
+                &cand,
+                &arca_eq_xml,
+                "ACTA",
+                None,
+                false,
+                1,
+                None,
+                &BTreeSet::from(["AMS".to_owned()]),
+                false,
+                "https://example.invalid/arca-eq.xml".into(),
+            )
+            .unwrap_err(),
+            Form25EvaluationReject::CurrentlyListedOnExchange
+        );
+        // Inactive matched NYSE Arca ETF delists cleanly as AMS.
+        let ev = evaluate_form25_delisting(
+            &cand,
+            &arca_xml,
+            "DELA",
+            Some("S000099001"),
+            true,
+            0,
+            None,
+            &BTreeSet::new(),
+            false,
+            "https://example.invalid/arca-25.xml".into(),
+        )
+        .expect("inactive matched NYSE Arca ETF must verify as AMS");
+        assert_eq!(ev.exchange.as_deref(), Some("AMS"));
+        assert_eq!(
+            ev.valid_to,
+            Some(NaiveDate::from_ymd_opt(2025, 7, 27).unwrap())
+        );
+        // Cboe BZX stays unmapped (None -> UnmappedExchange).
+        let cboe_xml = sample_form25_xml(
+            "0001742912",
+            "Cboe BZX Exchange, Inc.",
+            "Tidal Trust I - Cboe ETF (DELA)",
+        );
+        assert_eq!(
+            evaluate_form25_delisting(
+                &cand,
+                &cboe_xml,
+                "DELA",
+                Some("S000099001"),
+                true,
+                0,
+                None,
+                &BTreeSet::new(),
+                false,
+                "https://example.invalid/cboe-25.xml".into(),
+            )
+            .unwrap_err(),
+            Form25EvaluationReject::UnmappedExchange
+        );
+
+        // First-trading-date extraction accepts NYSE Arca for AMS, rejects for NAS,
+        // and still rejects Cboe BZX even for AMS.
+        let filing = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        let arca_html = b"<html><body>Common Stock (ARCAX) will commence trading on NYSE Arca on June 12, 2026.</body></html>";
+        let ok = extract_explicit_first_trading_date(
+            "arca-8a12b.htm",
+            arca_html,
+            filing,
+            Some("ARCAX"),
+            Some("AMS"),
+            true,
+        )
+        .expect("NYSE Arca first trading date must map to AMS");
+        assert_eq!(ok.exchange, Some("AMS"));
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "arca-8a12b.htm",
+                arca_html,
+                filing,
+                Some("ARCAX"),
+                Some("NAS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        let cboe_html = b"<html><body>Common Stock (CBOEX) will commence trading on Cboe BZX Exchange on June 12, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "cboe-8a12b.htm",
+                cboe_html,
+                filing,
+                Some("CBOEX"),
+                Some("AMS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        // Audit M1 counterexample: mixed-exchange transfer sentence mentioning BOTH
+        // Nasdaq and NYSE Arca must fail closed for BOTH expected_exchange=NAS and AMS
+        // so an Arca listing start date is never attributed to a prior Nasdaq record.
+        let mixed_nas_arca = b"<html><body>Common Stock (XFER) trading on The Nasdaq Stock Market will cease and trading will commence on NYSE Arca on June 12, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "mixed-nas-arca-8a12b.htm",
+                mixed_nas_arca,
+                filing,
+                Some("XFER"),
+                Some("NAS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "mixed-nas-arca-8a12b.htm",
+                mixed_nas_arca,
+                filing,
+                Some("XFER"),
+                Some("AMS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        let mixed_nyse_nas = b"<html><body>Common Stock (XFER) will commence trading on The Nasdaq Stock Market after transferring from the New York Stock Exchange on June 12, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "mixed-nyse-nas-8a12b.htm",
+                mixed_nyse_nas,
+                filing,
+                Some("XFER"),
+                Some("NAS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        let nyse_texas_html = b"<html><body>Common Stock (TXFX) will commence trading on NYSE Texas on June 12, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "texas-8a12b.htm",
+                nyse_texas_html,
+                filing,
+                Some("TXFX"),
+                Some("NYS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        // Audit M-R2-1: full-name unmapped exchanges (Texas Stock Exchange, Investors
+        // Exchange, MIAX, Long-Term Stock Exchange, Chicago Stock Exchange) fail closed
+        // via the general scrubbed-text guard instead of inheriting expected_exchange.
+        for (venue, expected_exch) in [
+            ("the Texas Stock Exchange", "NYS"),
+            ("Investors Exchange LLC", "NAS"),
+            ("MIAX Pearl Equities", "NAS"),
+            ("the Long-Term Stock Exchange", "NYS"),
+            ("the Chicago Stock Exchange", "NYS"),
+            ("Nasdaq Texas", "NAS"),
+        ] {
+            let html = format!(
+                "<html><body>Common Stock (UNMP) will commence trading on {venue} on June 12, 2026.</body></html>"
+            );
+            assert_eq!(
+                extract_explicit_first_trading_date(
+                    "unmapped-8a12b.htm",
+                    html.as_bytes(),
+                    filing,
+                    Some("UNMP"),
+                    Some(expected_exch),
+                    true,
+                ),
+                Err(FirstTradingDateSkip::ExchangeMismatch),
+                "unmapped venue {venue} must fail closed"
+            );
+        }
+        // Audit m-R2-1: historical NYSE Amex / NYSE Alternext map cleanly to AMS.
+        for venue in ["NYSE Amex", "NYSE Alternext US"] {
+            let html = format!(
+                "<html><body>Common Stock (AMEXX) will commence trading on {venue} on June 12, 2026.</body></html>"
+            );
+            let ok = extract_explicit_first_trading_date(
+                "amex-8a12b.htm",
+                html.as_bytes(),
+                filing,
+                Some("AMEXX"),
+                Some("AMS"),
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{venue} must map to AMS: {e:?}"));
+            assert_eq!(ok.exchange, Some("AMS"));
+        }
     }
 }

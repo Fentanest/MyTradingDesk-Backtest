@@ -19,7 +19,11 @@ use crate::state::EngineState;
 const MAX_WINDOWS: usize = 40;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
-static PROGRESS: Mutex<Option<InvestorBackfillProgress>> = Mutex::new(None);
+/// 데이터 루트까지 함께 기억한다. 테스트는 루트마다 진행 파일을 병렬로 쓰므로
+/// 메모리 캐시가 다른 루트의 진행 상태를 답하면 안 된다(운영은 루트가 하나라 동작 불변).
+static PROGRESS: Mutex<Option<(String, InvestorBackfillProgress)>> = Mutex::new(None);
+static AUTO_BACKFILL_RESUME_ARMED: AtomicBool = AtomicBool::new(false);
+static AUTO_UPDATE_RETRY_ARMED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct InvestorBackfillProgress {
@@ -396,13 +400,15 @@ fn load_progress(data_root: &str) -> InvestorBackfillProgress {
 
 fn save_progress(data_root: &str, progress: &InvestorBackfillProgress) {
     crate::backfill_util::save_progress_json(&progress_path(data_root), progress);
-    *PROGRESS.lock().unwrap() = Some(progress.clone());
+    *PROGRESS.lock().unwrap() = Some((data_root.to_owned(), progress.clone()));
 }
 
-/// 현재 백필 진행 상태 (메모리 우선, 없으면 on-disk 체크포인트).
+/// 현재 백필 진행 상태 (같은 루트의 메모리 사본 우선, 없으면 on-disk 체크포인트).
 pub fn current_progress(data_root: &str) -> InvestorBackfillProgress {
-    if let Some(p) = PROGRESS.lock().unwrap().clone() {
-        return p;
+    if let Some((root, progress)) = PROGRESS.lock().unwrap().clone() {
+        if root == data_root {
+            return progress;
+        }
     }
     load_progress(data_root)
 }
@@ -420,7 +426,79 @@ fn parse_yyyymmdd_date(s: &str) -> Option<NaiveDate> {
 }
 
 fn collection_paused(root: &str, automatic: bool) -> bool {
-    collection_gate::is_shutting_down(root) || automatic && collection_gate::paused(root)
+    collection_gate::is_shutting_down(root)
+        || automatic && collection_gate::automatic_collection_paused(root)
+}
+
+fn auto_maintenance_stop(root: &str) -> bool {
+    !collection_gate::is_shutting_down(root)
+        && !collection_gate::paused(root)
+        && collection_gate::maintenance_requested(root)
+}
+
+async fn wait_for_automatic_collection_open(root: &str) -> bool {
+    loop {
+        if collection_gate::is_shutting_down(root) {
+            return false;
+        }
+        if !collection_gate::automatic_collection_paused(root) {
+            return true;
+        }
+        let changed = collection_gate::changed(root);
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !collection_gate::automatic_collection_paused(root) {
+            return true;
+        }
+        tokio::select! {
+            _ = collection_gate::wait_for_shutdown(root) => return false,
+            _ = &mut notified => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+        }
+    }
+}
+
+fn arm_auto_backfill_resume(state: Arc<EngineState>) {
+    if AUTO_BACKFILL_RESUME_ARMED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        let root = state.data_root.clone();
+        let open = wait_for_automatic_collection_open(&root).await;
+        AUTO_BACKFILL_RESUME_ARMED.store(false, Ordering::SeqCst);
+        if open {
+            resume_investor_backfill(state);
+        }
+    });
+}
+
+fn arm_auto_update_retry(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    throttle_ms: u64,
+    days: i64,
+) {
+    if AUTO_UPDATE_RETRY_ARMED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        let root = state.data_root.clone();
+        let open = wait_for_automatic_collection_open(&root).await;
+        AUTO_UPDATE_RETRY_ARMED.store(false, Ordering::SeqCst);
+        if open {
+            run_daily_update(&state, &venues, throttle_ms, days).await;
+        }
+    });
+}
+
+fn note_auto_pause(state: &Arc<EngineState>, automatic: bool, backfill: bool) {
+    if !automatic || !auto_maintenance_stop(&state.data_root) {
+        return;
+    }
+    if backfill {
+        arm_auto_backfill_resume(state.clone());
+    }
 }
 
 // A scheduled collector owns its writer through persistence, but a drain
@@ -548,6 +626,7 @@ async fn run_investor_backfill(
             reason = if collection_gate::is_shutting_down(&state.data_root) { "core_engine_shutting_down" } else { "collectors_paused" },
             "automatic investor backfill stopped before processing its checkpoint"
         );
+        note_auto_pause(&state, automatic, true);
         return;
     }
     let symbols: Vec<_> = candle_store::load_symbols(&state.data_root)
@@ -590,6 +669,7 @@ async fn run_investor_backfill(
                         symbol = %symbol.code,
                         "automatic investor backfill stopped with its checkpoint preserved"
                     );
+                    note_auto_pause(&state, automatic, true);
                     return;
                 }
                 Err(err) => {
@@ -607,6 +687,7 @@ async fn run_investor_backfill(
                     reason = if collection_gate::is_shutting_down(&state.data_root) { "core_engine_shutting_down" } else { "collectors_paused" },
                     "automatic investor backfill stopped with its checkpoint preserved"
                 );
+                note_auto_pause(&state, automatic, true);
                 return;
             }
         }
@@ -646,6 +727,9 @@ pub(crate) fn resume_investor_backfill(state: Arc<EngineState>) {
     let collector = match collection_gate::collector(&state.data_root) {
         Ok(collector) => collector,
         Err(err) => {
+            if auto_maintenance_stop(&state.data_root) {
+                arm_auto_backfill_resume(state.clone());
+            }
             tracing::info!(
                 reason = %err,
                 "skipping automatic investor backfill checkpoint resume"
@@ -701,6 +785,14 @@ async fn run_investor_update(
                         symbol = %symbol.code,
                         "automatic investor update stopped before its next request"
                     );
+                    if automatic && auto_maintenance_stop(&state.data_root) {
+                        arm_auto_update_retry(
+                            state.clone(),
+                            venues.to_vec(),
+                            throttle_ms,
+                            days,
+                        );
+                    }
                     return;
                 }
                 Err(err) => tracing::warn!(
@@ -713,6 +805,14 @@ async fn run_investor_update(
                     reason = if collection_gate::is_shutting_down(&state.data_root) { "core_engine_shutting_down" } else { "collectors_paused" },
                     "automatic investor update stopped before its next request"
                 );
+                if automatic && auto_maintenance_stop(&state.data_root) {
+                    arm_auto_update_retry(
+                        state.clone(),
+                        venues.to_vec(),
+                        throttle_ms,
+                        days,
+                    );
+                }
                 return;
             }
         }
@@ -764,6 +864,17 @@ async fn run_daily_update(state: &Arc<EngineState>, venues: &[String], throttle_
             }
             Ok(_) => break,
             Err(err) => {
+                if auto_maintenance_stop(&state.data_root) && attempt < 72 {
+                    tracing::info!(
+                        reason = %err,
+                        attempt,
+                        "scheduled investor update waiting for automatic maintenance window"
+                    );
+                    if !wait_for_automatic_collection_open(&state.data_root).await {
+                        return;
+                    }
+                    continue;
+                }
                 tracing::info!(reason = %err, "skipping scheduled investor update");
                 break;
             }
@@ -1003,6 +1114,147 @@ mod tests {
 
         assert_eq!(fixture.calls(), 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), checkpoint);
+    }
+
+    #[tokio::test]
+    async fn bt165_auto_daily_update_admission_waits_for_maintenance_release() {
+        let _serial = AUTO_TEST.lock().await;
+        let fixture = AutoFixture::new(false).await;
+        let request = collection_gate::request_auto_maintenance(
+            fixture.root(),
+            "2026-12-16T03:00:00Z".into(),
+            "auto_basis_reimport",
+            1,
+        )
+        .unwrap();
+        let state = fixture.state.clone();
+        let task = tokio::spawn(async move {
+            run_daily_update(&state, &["krx".into()], 1, 3).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(!task.is_finished(), "admission waits while auto maintenance is pending");
+        assert_eq!(fixture.calls(), 0);
+        drop(request);
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("release lets the occurrence retry")
+            .unwrap();
+        fixture.wait_for_worker().await;
+        let stored = read_kis(fixture.root(), "krx", "005930").unwrap().unwrap();
+        assert_eq!(fixture.calls(), 2);
+        assert_eq!(stored.rows.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn bt165_auto_daily_update_midrun_stop_retries_after_release() {
+        let _serial = AUTO_TEST.lock().await;
+        let fixture = AutoFixture::new(true).await;
+        fixture.scheduled_tick().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), fixture.first_request.notified())
+            .await
+            .expect("first request reaches gateway");
+        let request = collection_gate::request_auto_maintenance(
+            fixture.root(),
+            "2026-12-16T03:00:00Z".into(),
+            "auto_basis_reimport",
+            1,
+        )
+        .unwrap();
+        fixture.release_response.notify_one();
+        fixture.wait_for_worker().await;
+        let stopped = read_kis(fixture.root(), "krx", "005930").unwrap().unwrap();
+        assert!(stopped.rows.contains_key(&fixture.first_date));
+        assert_eq!(stopped.rows.len(), 1, "continuation stops once maintenance is requested");
+        assert_eq!(fixture.calls(), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(fixture.calls(), 1, "retry waits for window release");
+        drop(request);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let stored = read_kis(fixture.root(), "krx", "005930").unwrap().unwrap();
+                if stored.rows.len() == 2 && !is_running() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("release retries the interrupted automatic daily update");
+        assert_eq!(fixture.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn bt165_auto_backfill_interrupted_resumes_after_release() {
+        let _serial = AUTO_TEST.lock().await;
+        let fixture = AutoFixture::new(true).await;
+        let checkpoint = r#"{"running":true,"total":1,"done":0,"errors":0,"current":"krx:005930","venues":["krx"],"throttle_ms":1,"depth_days":3,"started_at":"","updated_at":"","finished_at":null,"completed":[]}"#;
+        let path = progress_path(fixture.root());
+        crate::backfill_util::write_atomic(&path, checkpoint).unwrap();
+        resume_investor_backfill(fixture.state.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(5), fixture.first_request.notified())
+            .await
+            .expect("first request reaches gateway");
+        let request = collection_gate::request_auto_maintenance(
+            fixture.root(),
+            "2026-12-16T03:00:00Z".into(),
+            "auto_basis_reimport",
+            1,
+        )
+        .unwrap();
+        fixture.release_response.notify_one();
+        fixture.wait_for_worker().await;
+        let stored = read_kis(fixture.root(), "krx", "005930").unwrap().unwrap();
+        assert_eq!(stored.rows.len(), 1);
+        assert!(current_progress(fixture.root()).running, "checkpoint stays resumable");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(fixture.calls(), 1, "interrupted backfill waits for release");
+        drop(request);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let stored = read_kis(fixture.root(), "krx", "005930").unwrap().unwrap();
+                if stored.rows.len() == 2 && !current_progress(fixture.root()).running {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("release resumes the interrupted automatic backfill");
+        assert_eq!(fixture.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn bt165_auto_backfill_refused_resumes_after_release() {
+        let _serial = AUTO_TEST.lock().await;
+        let fixture = AutoFixture::new(false).await;
+        let checkpoint = r#"{"running":true,"total":1,"done":0,"errors":0,"current":"krx:005930","venues":["krx"],"throttle_ms":1,"depth_days":3,"started_at":"","updated_at":"","finished_at":null,"completed":[]}"#;
+        let path = progress_path(fixture.root());
+        crate::backfill_util::write_atomic(&path, checkpoint).unwrap();
+        let request = collection_gate::request_auto_maintenance(
+            fixture.root(),
+            "2026-12-16T03:00:00Z".into(),
+            "auto_basis_reimport",
+            1,
+        )
+        .unwrap();
+        resume_investor_backfill(fixture.state.clone());
+        assert_eq!(fixture.calls(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), checkpoint);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(fixture.calls(), 0, "refused automatic backfill waits for release");
+        drop(request);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let stored = read_kis(fixture.root(), "krx", "005930").unwrap().unwrap();
+                if stored.rows.len() == 2 && !current_progress(fixture.root()).running {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("release resumes the refused automatic backfill");
+        assert_eq!(fixture.calls(), 2);
     }
 
     async fn fixture_write(

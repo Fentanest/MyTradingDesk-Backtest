@@ -1922,9 +1922,14 @@ async fn bt154_d548_kr_daily_mismatch_enqueues_and_u10_replaces_then_clears() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let worker = fixture_engine_with_gateway(&root, None, &url);
-    let processed = crate::candle_store::basis_reimport::process_once_at(&worker, Utc::now())
-        .await
-        .unwrap();
+    let processed = crate::candle_store::basis_reimport::process_once_at(
+        &worker,
+        chrono::DateTime::parse_from_rfc3339("2026-12-16T03:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    )
+    .await
+    .unwrap();
     assert_eq!(processed, 1);
     let stored = read_candles(&root, "krx", "D", "000001");
     let debug_queue: Value = serde_json::from_slice(

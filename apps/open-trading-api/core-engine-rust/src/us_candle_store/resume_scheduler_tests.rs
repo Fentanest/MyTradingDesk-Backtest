@@ -387,7 +387,7 @@ fn legacy_csv_files(dir: &Path, out: &mut Vec<PathBuf>) {
 #[tokio::test]
 async fn bt15_target_mode_switch_while_paused_resumes_into_first_us_leg() {
     use crate::collection_targets::{self as targets, Market, Mode};
-    let _progress = super::tests::progress_test_guard();
+    let _progress = crate::us_candle_store::progress_test_guard();
     let _serial = crate::test_update_gate::us().await;
     let root_dir = crate::test_temp::TestTempDir::new("bt15-us-mode-switch");
     let root = root_dir.as_str().to_owned();

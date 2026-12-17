@@ -15,15 +15,65 @@ struct Active {
     retirement_pending: bool,
     us_campaigns: HashMap<u64, Option<std::collections::BTreeSet<String>>>,
     maintenance: bool,
+    auto_maintenance: Option<AutoMaintenanceState>,
     next_ticket: u64,
     changed: Arc<tokio::sync::Notify>,
     slots: TrSlotPool,
+}
+
+/// BT #165: automatic basis reimport asks for a bounded maintenance window while
+/// collection continues. Only new admissions are held back; in-flight legs finish.
+pub(crate) const MAINTENANCE_DRAIN_WAIT: Duration = Duration::from_secs(1_800);
+
+#[derive(Clone, Debug)]
+pub(crate) struct AutoMaintenanceSnapshot {
+    pub since: String,
+    pub reason: &'static str,
+    pub targets: usize,
+    pub applying: bool,
+}
+
+struct AutoMaintenanceState {
+    since: String,
+    reason: &'static str,
+    targets: usize,
+    applying: bool,
+}
+
+impl Active {
+    fn auto_pending(&self) -> bool {
+        // BT #165 B1: both waiting and applying remain closed to automatic
+        // collectors until Maintenance::drop atomically clears the request.
+        self.auto_maintenance.is_some()
+    }
 }
 #[derive(Debug, thiserror::Error)]
 #[error("core_engine_shutting_down")]
 pub(crate) struct ShuttingDown;
 
 static ACTIVE: LazyLock<Mutex<HashMap<String, Active>>> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+static AUTO_MAINTENANCE_REQUESTS: LazyLock<Mutex<BTreeMap<String, usize>>> =
+    LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn auto_maintenance_request_count(root: &str) -> usize {
+    AUTO_MAINTENANCE_REQUESTS
+        .lock()
+        .unwrap()
+        .get(&root_key(root))
+        .copied()
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_auto_maintenance_request_count(root: &str) {
+    AUTO_MAINTENANCE_REQUESTS
+        .lock()
+        .unwrap()
+        .remove(&root_key(root));
+}
 
 /// KR/U S 공용 admission 상한. 두 스토어가 같은 환경변수와 같은 clamp 를 쓴다.
 pub(crate) fn max_inflight_cap() -> usize {
@@ -127,7 +177,7 @@ pub(crate) fn try_enter(root: &str, period: &str, healthy: usize, ceiling: usize
     let tr = tr(period);
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
-    if active.shutting_down || active.maintenance {
+    if active.shutting_down || active.maintenance || active.auto_pending() {
         return None;
     }
     let limit = healthy.min(ceiling);
@@ -294,7 +344,7 @@ impl Waiter {
     pub(crate) fn try_enter(&self, healthy: usize, ceiling: usize) -> Option<Slot> {
         let mut all = ACTIVE.lock().unwrap();
         let active = all.get_mut(&self.root).expect("queued store");
-        if active.shutting_down || active.maintenance {
+        if active.shutting_down || active.maintenance || active.auto_pending() {
             return None;
         }
         if active
@@ -385,7 +435,7 @@ pub(crate) fn writer(root: &str) -> Result<Writer> {
     let inside_maintenance = MAINTENANCE_ROOT.try_with(|r| r == &root).unwrap_or(false);
     anyhow::ensure!(!active.shutting_down || inside_maintenance, ShuttingDown);
     anyhow::ensure!(
-        (!active.maintenance && !active.retirement_pending) || inside_maintenance,
+        (!active.maintenance && !active.auto_pending() && !active.retirement_pending) || inside_maintenance,
         "reimport_maintenance_busy"
     );
     active.writers += 1;
@@ -402,30 +452,155 @@ impl Drop for Writer {
 }
 pub(crate) struct Maintenance {
     root: String,
+    auto: bool,
 }
 pub(crate) fn maintenance(root: &str) -> Result<Maintenance> {
     let root = root_key(root);
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
     anyhow::ensure!(!active.shutting_down, ShuttingDown);
+    // Manual/operator U10 has priority over an automatic drain request.
+    if active
+        .auto_maintenance
+        .as_ref()
+        .is_some_and(|state| !state.applying)
+    {
+        active.auto_maintenance = None;
+        active.changed.notify_waiters();
+    }
     anyhow::ensure!(
         !active.maintenance && active.writers == 0 && active.slots.inflight() == 0 && active.us_campaigns.is_empty(),
         "reimport_writer_busy"
     );
     active.maintenance = true;
     active.retirement_pending = false;
-    Ok(Maintenance { root })
+    Ok(Maintenance { root, auto: false })
 }
 impl Drop for Maintenance {
     fn drop(&mut self) {
         let mut all = ACTIVE.lock().unwrap();
         let active = all.get_mut(&self.root).unwrap();
         active.maintenance = false;
+        if self.auto {
+            active.auto_maintenance = None;
+        }
         active.changed.notify_waiters();
     }
 }
 
+pub(crate) struct MaintenanceRequest {
+    root: String,
+    active: bool,
+}
+impl Drop for MaintenanceRequest {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut all = ACTIVE.lock().unwrap();
+        if let Some(active) = all.get_mut(&self.root) {
+            if active.auto_maintenance.as_ref().is_some_and(|state| !state.applying) {
+                active.auto_maintenance = None;
+                active.changed.notify_waiters();
+            }
+        }
+    }
+}
+pub(crate) fn request_auto_maintenance(
+    root: &str,
+    since: String,
+    reason: &'static str,
+    targets: usize,
+) -> Result<MaintenanceRequest> {
+    let root = root_key(root);
+    anyhow::ensure!(!paused(&root), "collectors_paused_or_maintenance");
+    let mut all = ACTIVE.lock().unwrap();
+    let active = all.entry(root.clone()).or_default();
+    anyhow::ensure!(!active.shutting_down, ShuttingDown);
+    anyhow::ensure!(
+        !active.maintenance && !active.auto_pending() && active.auto_maintenance.is_none() && !active.retirement_pending,
+        "reimport_writer_busy"
+    );
+    active.auto_maintenance = Some(AutoMaintenanceState {
+        since,
+        reason,
+        targets,
+        applying: false,
+    });
+    #[cfg(test)]
+    {
+        *AUTO_MAINTENANCE_REQUESTS
+            .lock()
+            .unwrap()
+            .entry(root.clone())
+            .or_default() += 1;
+    }
+    active.changed.notify_waiters();
+    Ok(MaintenanceRequest { root, active: true })
+}
+impl MaintenanceRequest {
+    /// Drain to zero and acquire the existing maintenance exclusion atomically.
+    pub(crate) fn try_acquire(&mut self) -> Result<Option<Maintenance>> {
+        let mut all = ACTIVE.lock().unwrap();
+        let active = all.get_mut(&self.root).expect("requested store");
+        anyhow::ensure!(!active.shutting_down, ShuttingDown);
+        if active.auto_maintenance.is_none()
+            || active.maintenance
+            || active.retirement_pending
+            || active.writers != 0
+            || active.slots.inflight() != 0
+            || !active.us_campaigns.is_empty()
+        {
+            return Ok(None);
+        }
+        active.maintenance = true;
+        active.retirement_pending = false;
+        if let Some(state) = active.auto_maintenance.as_mut() {
+            state.applying = true;
+        }
+        self.active = false;
+        Ok(Some(Maintenance { root: self.root.clone(), auto: true }))
+    }
+}
+
+pub(crate) fn auto_maintenance_snapshot(root: &str) -> Option<AutoMaintenanceSnapshot> {
+    ACTIVE.lock().unwrap().get(&root_key(root)).and_then(|active| {
+        active.auto_maintenance.as_ref().map(|state| AutoMaintenanceSnapshot {
+            since: state.since.clone(),
+            reason: state.reason,
+            targets: state.targets,
+            applying: state.applying,
+        })
+    })
+}
+
+/// Non-durable "maintenance requested by automatic basis reimport" latch.
+pub(crate) fn maintenance_requested(root: &str) -> bool {
+    ACTIVE.lock().unwrap().get(&root_key(root)).is_some_and(|active| {
+        active.auto_maintenance.is_some()
+    })
+}
+
+/// Operator pause and automatic maintenance request both stop automatic
+/// collectors at their existing cooperative boundaries (manual operations keep
+/// using `paused` alone where they intentionally bypass the pause latch).
+pub(crate) fn automatic_collection_paused(root: &str) -> bool {
+    paused(root) || maintenance_requested(root)
+}
+
+/// True when a manual maintenance (or queued retirement gap) already owns the
+/// store, so an automatic request must step aside instead of preempting it.
+pub(crate) fn maintenance_or_retirement_active(root: &str) -> bool {
+    ACTIVE.lock().unwrap().get(&root_key(root)).is_some_and(|active| {
+        active.maintenance || active.retirement_pending
+    })
+}
+
 tokio::task_local! { static MAINTENANCE_ROOT: String; }
+pub(crate) fn inside_maintenance(root: &str) -> bool {
+    let root = root_key(root);
+    MAINTENANCE_ROOT.try_with(|r| r == &root).unwrap_or(false)
+}
 impl Maintenance {
     pub(crate) async fn scope<T>(&self, future: impl Future<Output = T>) -> T {
         MAINTENANCE_ROOT.scope(self.root.clone(), future).await
@@ -444,12 +619,30 @@ pub(crate) fn paused(root: &str) -> bool {
     // Permission/read errors fail closed too.
     pause_path(root).try_exists().unwrap_or(true)
 }
+/// BT #161: pre-spawn gate refusal status so a paused/maintenance/shutdown
+/// gate is not reported to the operator as "already running".
+pub(crate) fn gate_refusal(root: &str) -> Option<&'static str> {
+    let root = root_key(root);
+    let all = ACTIVE.lock().unwrap();
+    let active = all.get(&root);
+    if active.is_some_and(|a| a.shutting_down) {
+        return Some("shutting_down");
+    }
+    if active.is_some_and(|a| a.maintenance || a.retirement_pending) || paused(&root) {
+        return Some("collectors_paused");
+    }
+    None
+}
+
 pub(crate) fn collector(root: &str) -> Result<Writer> {
     let root = root_key(root);
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
     anyhow::ensure!(!active.shutting_down, ShuttingDown);
-    anyhow::ensure!(!paused(&root) && !active.maintenance && !active.retirement_pending, "collectors_paused_or_maintenance");
+    anyhow::ensure!(
+        !paused(&root) && !active.maintenance && !active.auto_pending() && !active.retirement_pending,
+        "collectors_paused_or_maintenance"
+    );
     active.writers += 1;
     active.collectors += 1;
     Ok(Writer { root, collector: true })
@@ -465,27 +658,32 @@ pub(super) fn admission_blocked(root: &str) -> bool {
 }
 pub(crate) fn control(root: &str, action: &str) -> Result<Value> {
     let root = root_key(root);
-    let mut all = ACTIVE.lock().unwrap();
-    let active = all.entry(root.clone()).or_default();
-    anyhow::ensure!(action == "status" || !active.shutting_down, ShuttingDown);
-    match action {
-        "drain" => {
-            let path = pause_path(&root);
-            crate::candle_wal::create_parent(&path)?;
-            crate::backfill_util::write_atomic(&path, &serde_json::json!({"paused_at": Utc::now().to_rfc3339()}).to_string())?;
-            active.changed.notify_waiters();
+    let (writers, us_campaigns, inflight, maintenance) = {
+        let mut all = ACTIVE.lock().unwrap();
+        let active = all.entry(root.clone()).or_default();
+        anyhow::ensure!(action == "status" || !active.shutting_down, ShuttingDown);
+        match action {
+            "drain" => {
+                let path = pause_path(&root);
+                crate::candle_wal::create_parent(&path)?;
+                crate::backfill_util::write_atomic(&path, &serde_json::json!({"paused_at": Utc::now().to_rfc3339()}).to_string())?;
+                active.changed.notify_waiters();
+            }
+            "resume" => {
+                anyhow::ensure!(!active.maintenance && active.writers == 0 && active.slots.inflight() == 0 && active.us_campaigns.is_empty(), "collectors_not_drained");
+                let path = pause_path(&root);
+                if path.try_exists()? { std::fs::remove_file(&path)?; crate::backfill_util::sync_parent(&path)?; }
+                active.changed.notify_waiters();
+            }
+            "status" => {},
+            _ => anyhow::bail!("unknown collector action"),
         }
-        "resume" => {
-            anyhow::ensure!(!active.maintenance && active.writers == 0 && active.slots.inflight() == 0 && active.us_campaigns.is_empty(), "collectors_not_drained");
-            let path = pause_path(&root);
-            if path.try_exists()? { std::fs::remove_file(&path)?; crate::backfill_util::sync_parent(&path)?; }
-            active.changed.notify_waiters();
-        }
-        "status" => {},
-        _ => anyhow::bail!("unknown collector action"),
-    }
-    Ok(serde_json::json!({"paused":paused(&root), "drained":paused(&root) && active.writers == 0 && active.slots.inflight() == 0 && active.us_campaigns.is_empty() && !active.maintenance,
-        "writers":active.writers,"us_campaigns":active.us_campaigns.len(),"inflight":active.slots.inflight(),"maintenance":active.maintenance,"observed_at":Utc::now().to_rfc3339()}))
+        (active.writers, active.us_campaigns.len(), active.slots.inflight(), active.maintenance)
+    };
+    Ok(serde_json::json!({"paused":paused(&root), "drained":paused(&root) && writers == 0 && inflight == 0 && us_campaigns == 0 && !maintenance,
+        "writers":writers,"us_campaigns":us_campaigns,"inflight":inflight,"maintenance":maintenance,
+        "auto_basis_reimport_maintenance": crate::candle_store::basis_reimport::maintenance_status(&root),
+        "observed_at":Utc::now().to_rfc3339()}))
 }
 pub(crate) async fn get_handler(axum::extract::State(state): axum::extract::State<Arc<EngineState>>) -> axum::Json<Value> {
     let root = state.data_root.clone();
@@ -574,6 +772,63 @@ mod u10_tests {
     }
 
     #[tokio::test]
+    async fn bt165_pending_blocks_new_admissions_waits_writer_and_manual_priority() {
+        let root_dir = crate::test_temp::TestTempDir::new("bt165-pending");
+        let root = root_dir.to_str().unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        let existing = writer(root).unwrap();
+        let mut request =
+            request_auto_maintenance(root, "2026-12-16T03:00:00Z".into(), "auto_basis_reimport", 2)
+                .unwrap();
+        let snapshot = auto_maintenance_snapshot(root).expect("pending snapshot");
+        assert!(!snapshot.applying);
+        assert_eq!(snapshot.targets, 2);
+        assert!(writer(root).is_err(), "new writer refused while pending");
+        assert!(collector(root).is_err(), "new collector refused while pending");
+        assert!(us_campaign(root, None).is_err(), "new US campaign refused while pending");
+        assert!(try_enter(root, "D", 1, 1).is_none(), "new slot refused while pending");
+        assert!(request.try_acquire().unwrap().is_none(), "existing writer holds drain");
+        drop(existing);
+        let applied = request.try_acquire().unwrap().expect("drained -> maintenance");
+        assert!(auto_maintenance_snapshot(root).unwrap().applying);
+        assert!(writer(root).is_err(), "new writer refused while applying");
+        assert!(collector(root).is_err(), "new collector refused while applying");
+        assert!(us_campaign(root, None).is_err(), "new US campaign refused while applying");
+        assert!(try_enter(root, "D", 1, 1).is_none(), "new slot refused while applying");
+        assert!(maintenance_requested(root));
+        assert!(automatic_collection_paused(root));
+        assert!(maintenance(root).is_err(), "manual maintenance cannot preempt applying");
+        assert!(auto_maintenance_snapshot(root).is_some(), "applying snapshot preserved");
+        applied.sync_scope(|| assert!(writer(root).is_ok(), "maintenance scope may write"));
+        let status = control(root, "status").unwrap();
+        assert_eq!(status["auto_basis_reimport_maintenance"]["phase"], "applying");
+        assert_eq!(status["auto_basis_reimport_maintenance"]["targets"], 2);
+        assert_eq!(status["auto_basis_reimport_maintenance"]["reason"], "auto_basis_reimport");
+        drop(applied);
+        assert!(auto_maintenance_snapshot(root).is_none());
+        assert!(writer(root).is_ok(), "marker released after drop");
+
+        // Operator pause/retirement are not preempted by an automatic request.
+        control(root, "drain").unwrap();
+        assert!(request_auto_maintenance(root, "2026-12-16T03:00:00Z".into(), "auto_basis_reimport", 1).is_err());
+        control(root, "resume").unwrap();
+
+        // Manual U10 has priority: maintenance() cancels the automatic request.
+        let existing = writer(root).unwrap();
+        let mut request =
+            request_auto_maintenance(root, "2026-12-16T03:00:00Z".into(), "auto_basis_reimport", 1)
+                .unwrap();
+        assert!(maintenance(root).is_err(), "manual still needs actual drain");
+        assert!(auto_maintenance_snapshot(root).is_none(), "manual call cancels automatic request");
+        assert!(request.try_acquire().unwrap().is_none());
+        drop(existing);
+        let manual = maintenance(root).unwrap();
+        assert!(auto_maintenance_snapshot(root).is_none());
+        drop(manual);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn u10_drain_closes_admission_preserves_commit_and_requires_actual_drain() {
         let root_dir = crate::test_temp::TestTempDir::new("u10-drain");
         let root = root_dir.to_path_buf();
@@ -613,7 +868,10 @@ pub(crate) struct UsCampaign { root: String, id: u64 }
 pub(crate) fn us_campaign(root: &str, symbols: Option<std::collections::BTreeSet<String>>) -> Result<UsCampaign> {
     let root = root_key(root); let mut all = ACTIVE.lock().unwrap(); let a = all.entry(root.clone()).or_default();
     anyhow::ensure!(!a.shutting_down, ShuttingDown);
-    anyhow::ensure!(!a.maintenance && !a.retirement_pending && !paused(&root), "collectors_paused_or_maintenance");
+    anyhow::ensure!(
+        !a.maintenance && !a.auto_pending() && !a.retirement_pending && !paused(&root),
+        "collectors_paused_or_maintenance"
+    );
     a.next_ticket += 1; let id = a.next_ticket; a.us_campaigns.insert(id, symbols); Ok(UsCampaign {root,id})
 }
 impl UsCampaign {
@@ -637,7 +895,7 @@ pub(crate) fn retirement_maintenance(root: &str, market: crate::collection_targe
     // Reserve the next gap: physical transactions drain before the next tick.
     a.retirement_pending = true;
     anyhow::ensure!(a.writers == 0 && a.slots.inflight() == 0, "retirement_transactions_draining");
-    a.retirement_pending = false; a.maintenance = true; Ok(Maintenance {root})
+    a.retirement_pending = false; a.maintenance = true; Ok(Maintenance {root, auto: false})
 }
 
 pub(crate) fn cancel_retirement_request(root: &str) {
