@@ -140,7 +140,7 @@ impl Drop for TestBackfillFloorGuard {
 /// same-file safety between a running backfill and the updater comes from the
 /// per-file locks in `merge_write` (see `FILE_LOCKS`).
 static RUNNING: AtomicBool = AtomicBool::new(false);
-static PROGRESS: Mutex<Option<BackfillProgress>> = Mutex::new(None);
+static PROGRESS: Mutex<Option<(String, BackfillProgress)>> = Mutex::new(None);
 #[cfg(test)]
 pub(crate) fn reset_progress_cache_for_tests() {
     *PROGRESS.lock().unwrap() = None;
@@ -2079,7 +2079,7 @@ fn save_progress(data_root: &str, progress: &BackfillProgress) {
         TEST_BACKFILL_PROGRESS_SAVES.with(|count| count.set(count.get() + 1));
         *TEST_BACKFILL_SAVES_BY_ROOT.lock().unwrap().entry(data_root.to_string()).or_default() += 1;
     }
-    *PROGRESS.lock().unwrap() = Some(saved);
+    *PROGRESS.lock().unwrap() = Some((data_root.to_string(), saved));
 }
 
 /// BT #144: bounded retry schedule for transient startup contention.
@@ -2169,7 +2169,7 @@ fn record_backfill_startup_error(
     reason: &str,
     transient: bool,
     auto_retry: bool,
-) {
+) -> bool {
     crate::backfill_util::record_startup_failure(
         data_root,
         reason,
@@ -2178,20 +2178,23 @@ fn record_backfill_startup_error(
         |root| Some(load_progress(root)),
         save_progress,
     );
-    if auto_retry && transient {
-        // Wake the resumer immediately so it arms the next backoff slot (or
-        // observes the cap) instead of waiting for the 30s poll tick.
-        collection_gate::changed(data_root).notify_waiters();
-    }
+    // BT #163: do not wake the resumer here while RUNNING is still held; the
+    // spawn wrapper notifies from its finally hook after RUNNING is cleared.
+    auto_retry && transient
 }
+
+#[cfg(test)]
+static BT163_TEST_HOLD_AFTER_STARTUP_ERROR: AtomicBool = AtomicBool::new(false);
 
 /// BT #161/#164: collector-gate refusals use the shared memory-only status
 /// reason so `_progress.json` stays byte-identical under maintenance/pause.
 
 /// Current backfill progress (in-memory, falls back to the on-disk checkpoint).
 pub fn current_progress(data_root: &str) -> BackfillProgress {
-    if let Some(p) = PROGRESS.lock().unwrap().clone() {
-        return p;
+    if let Some((cached_root, p)) = PROGRESS.lock().unwrap().clone() {
+        if cached_root == data_root {
+            return p;
+        }
     }
     load_progress(data_root)
 }
@@ -2389,7 +2392,7 @@ async fn run_backfill(
     throttle_ms: u64,
     force: bool,
 ) {
-    run_backfill_mode(state, venues, periods, throttle_ms, force, true).await
+    run_backfill_mode(state, venues, periods, throttle_ms, force, true, None).await;
 }
 
 /// `auto_retry_startup`: checkpoint resumes (#139/#68/#141 and their resumer
@@ -2397,6 +2400,9 @@ async fn run_backfill(
 /// false: their request scope/force is external, so a checkpoint-scoped retry
 /// would silently change what the caller asked for. They still record
 /// `last_error` for the status API and the operator/reseed tick to act on.
+///
+/// Returns true when a transient auto-retry failure was recorded and the
+/// resumer must be notified after RUNNING is released.
 async fn run_backfill_mode(
     state: Arc<EngineState>,
     venues: Vec<String>,
@@ -2404,29 +2410,41 @@ async fn run_backfill_mode(
     throttle_ms: u64,
     force: bool,
     auto_retry_startup: bool,
-) {
-    let _maintenance_writer = match collection_gate::collector(&state.data_root) {
-        Ok(writer) => {
+    pre_admitted_collector: Option<collection_gate::Writer>,
+) -> bool {
+    let _maintenance_writer = match pre_admitted_collector {
+        Some(writer) => {
             crate::backfill_util::clear_memory_startup_error(
                 &state.data_root,
                 crate::backfill_util::StartupTask::KrBackfill,
             );
             writer
         }
-        Err(error) => {
-            // No collector admission means maintenance/pause/shutdown owns the
-            // checkpoint contract right now. Do not touch _progress.json; leave
-            // any armed resumer slot exactly as it was. Expose the refusal via
-            // status-only last_error (#161/#164).
-            let reason = format!("collector: {error:#}");
-            crate::backfill_util::record_memory_startup_error(
-                &state.data_root,
-                crate::backfill_util::StartupTask::KrBackfill,
-                &reason,
-            );
-            tracing::warn!("candle backfill: collector admission deferred: {error:#}");
-            return;
-        }
+        None => match collection_gate::collector(&state.data_root) {
+            Ok(writer) => {
+                crate::backfill_util::clear_memory_startup_error(
+                    &state.data_root,
+                    crate::backfill_util::StartupTask::KrBackfill,
+                );
+                writer
+            }
+            Err(error) => {
+                // No collector admission means maintenance/pause/shutdown owns the
+                // checkpoint contract right now. Do not touch _progress.json; leave
+                // any armed resumer slot exactly as it was. Expose the refusal via
+                // status-only last_error (#161/#164).
+                let reason = format!("collector: {error:#}");
+                let changed = crate::backfill_util::record_memory_startup_error(
+                    &state.data_root,
+                    crate::backfill_util::StartupTask::KrBackfill,
+                    &reason,
+                );
+                if changed {
+                    tracing::warn!("candle backfill: collector admission deferred: {error:#}");
+                }
+                return false;
+            }
+        },
     };
     let _ledger_permit = match crate::series_ledger_store::runtime_write(&state.data_root) {
         Ok(permit) => permit,
@@ -2437,13 +2455,12 @@ async fn run_backfill_mode(
             let error = anyhow::Error::new(error);
             let reason = format!("runtime_write: {error:#}");
             tracing::warn!("candle writer admission pending: {error}");
-            record_backfill_startup_error(
+            return record_backfill_startup_error(
                 &state.data_root,
                 &reason,
                 transient,
                 auto_retry_startup,
             );
-            return;
         }
     };
     let symbols: Vec<Symbol> = match load_target_symbols(&state.data_root) {
@@ -2453,13 +2470,12 @@ async fn run_backfill_mode(
                 || common_engine::is_generation_busy_error(&error);
             let reason = format!("load_target_symbols: {error:#}");
             tracing::warn!("candle backfill: collection targets unavailable; skipping this run: {error:#}");
-            record_backfill_startup_error(
+            return record_backfill_startup_error(
                 &state.data_root,
                 &reason,
                 transient,
                 auto_retry_startup,
             );
-            return;
         }
     };
     let mut progress = load_progress(&state.data_root);
@@ -2474,7 +2490,7 @@ async fn run_backfill_mode(
                 // Record keys only AFTER the cleared checkpoint is durable and
                 // BEFORE fetching. A later full run preserves partial-run work.
                 crate::backfill_util::write_atomic(&progress_path(&state.data_root), &serde_json::to_string(&progress)?)?;
-                *PROGRESS.lock().unwrap() = Some(progress.clone());
+                *PROGRESS.lock().unwrap() = Some((state.data_root.clone(), progress.clone()));
                 crate::collection_targets::mark_reseed_keys(&state.data_root, keys)?;
                 crate::collection_targets::finish_reseed(&state.data_root, crate::collection_targets::Market::Kr,
                     &reseed_finished_for_scope(&reseed, &venues, &periods))
@@ -2484,13 +2500,12 @@ async fn run_backfill_mode(
                     || common_engine::is_generation_busy_error(&error);
                 let reason = format!("reseed: {error:#}");
                 tracing::warn!("candle backfill: reseed finish pending: {error:#}");
-                record_backfill_startup_error(
+                return record_backfill_startup_error(
                     &state.data_root,
                     &reason,
                     transient,
                     auto_retry_startup,
                 );
-                return;
             }
             tracing::info!("candle backfill: reseeding {} newly targeted symbols", reseed.len());
         }
@@ -2685,7 +2700,7 @@ async fn run_backfill_mode(
         if unsaved_legs > 0 || pending_nxt_skips > 0 {
             save_progress(&state.data_root, &progress);
         }
-        return;
+        return false;
     }
     progress.running = false;
     progress.current = String::new();
@@ -2699,6 +2714,7 @@ async fn run_backfill_mode(
         progress.finished_at = Some(Utc::now().to_rfc3339());
     }
     save_progress(&state.data_root, &progress);
+    false
 }
 
 /// BT #68: batched checkpoint write — every `BACKFILL_FLUSH_BATCH` legs or
@@ -2855,18 +2871,58 @@ fn spawn_backfill_mode(
     force: bool,
     auto_retry_startup: bool,
 ) -> bool {
+    spawn_backfill_mode_with_collector(
+        state,
+        venues,
+        periods,
+        throttle_ms,
+        force,
+        auto_retry_startup,
+        None,
+    )
+}
+
+fn spawn_backfill_mode_with_collector(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+    auto_retry_startup: bool,
+    pre_admitted_collector: Option<collection_gate::Writer>,
+) -> bool {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "kr_backfill");
-    crate::backfill_util::spawn_exclusive(
+    let data_root = state.data_root.clone();
+    crate::backfill_util::spawn_exclusive_with_finally(
         &RUNNING,
-        run_backfill_mode(
-            state,
-            venues,
-            periods,
-            throttle_ms,
-            force,
-            auto_retry_startup,
-        ),
+        async move {
+            let wake_resumer = run_backfill_mode(
+                state,
+                venues,
+                periods,
+                throttle_ms,
+                force,
+                auto_retry_startup,
+                pre_admitted_collector,
+            )
+            .await;
+            // BT #163: hold RUNNING while `_maintenance_writer` drops and fires
+            // Writer::drop's notify_waiters, so the resumer only wakes from the
+            // post-clear notification below.
+            #[cfg(test)]
+            if wake_resumer && BT163_TEST_HOLD_AFTER_STARTUP_ERROR.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            wake_resumer
+        },
+        move |wake_resumer| {
+            // BT #163: the resumer must see RUNNING=false when it services the
+            // retry slot, so notify only after spawn_exclusive cleared the flag.
+            if wake_resumer {
+                collection_gate::changed(&data_root).notify_waiters();
+            }
+        },
     )
 }
 
@@ -7867,18 +7923,21 @@ fn startup_retry_next_at_naive(value: &str) -> Option<chrono::NaiveDateTime> {
 fn spawn_backfill_startup_retry(
     state: &Arc<EngineState>,
     progress: &BackfillProgress,
+    collector: collection_gate::Writer,
 ) -> bool {
     let (venues, periods) = if progress.venues.is_empty() || progress.periods.is_empty() {
         (parse_venues("krx,nxt"), parse_periods_arg(None))
     } else {
         (progress.venues.clone(), progress.periods.clone())
     };
-    let started = spawn_backfill(
+    let started = spawn_backfill_mode_with_collector(
         state.clone(),
         venues,
         periods,
         resumed_backfill_throttle_ms(progress.throttle_ms),
         false,
+        true,
+        Some(collector),
     );
     #[cfg(test)]
     if started {
@@ -7943,11 +8002,19 @@ fn service_backfill_startup_retry(
             }
         }
         Some(at) if at <= now => {
+            // BT #163: acquire collector admission under the writer guard before
+            // clearing the slot. A paused/maintenance/auto-pending/retirement or
+            // shutdown refusal leaves the checkpoint and retry budget untouched,
+            // and the admitted Writer transfers through the spawned task so no
+            // maintenance window can open between clearing the slot and start.
+            let Ok(collector) = collection_gate::collector(&state.data_root) else {
+                return None;
+            };
             let mut firing = load_progress(&state.data_root);
             firing.startup_retry_next_at = None;
             firing.updated_at = Utc::now().to_rfc3339();
             save_progress(&state.data_root, &firing);
-            if spawn_backfill_startup_retry(state, &firing) {
+            if spawn_backfill_startup_retry(state, &firing, collector) {
                 tracing::info!(
                     attempt = firing.startup_retry_attempts,
                     "candle backfill: retrying transient startup failure"
@@ -8540,6 +8607,7 @@ mod update_checkpoint_tests {
     mod bt131_takeover_boundary;
     mod bt139_boot_paused_resume;
     mod bt144_backfill_start_retry;
+    mod bt163_backfill_retry_followups;
     mod bt148_forming_daily;
     mod bt158_breaker_provisional;
     mod cal0c_target;
