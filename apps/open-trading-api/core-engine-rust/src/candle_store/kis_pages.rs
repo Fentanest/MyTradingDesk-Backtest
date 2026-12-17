@@ -749,7 +749,7 @@ pub(super) async fn collect(
             collect_inner(state, task, target, now, progress, require_target).await
         })
         .await;
-    super::emit_leg_timing(task, &timing);
+    super::emit_leg_timing(task, &timing, require_target);
     result
 }
 

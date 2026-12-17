@@ -186,7 +186,7 @@ async fn generation_busy_pending_releases_without_refetch_and_replays_committed_
 }
 
 #[tokio::test]
-async fn generation_busy_pending_exhausts_without_cursor_or_budget_change_and_other_task_advances()
+async fn generation_busy_pending_exhausts_keeps_staged_and_budget_and_allows_other_task_and_replay()
 {
     let (_data, owner, root) = crate::series_ledger_store::test_empty_physical_store();
     write_master(&root, &["005930", "005931"]);

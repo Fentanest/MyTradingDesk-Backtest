@@ -2,6 +2,14 @@
 
 - DeepSeek: 원장 파서 점유를 짧은 유한 대기로 흡수하도록 `StoreHandle::acquire_parse`·`acquire_parse_with_timeout`(기본 100ms, 5ms 절단 대기, 해제 condvar 통지)·RAII `ParseGuard`를 추가하고 모든 reader 파서 진입을 통일했다. `open_for_write`·`select`는 SHA-256 검증된 `root_cache` 히트 시 파서를 잡지 않고(미스만 `acquire_parse`로 디코드) 쓰기 커밋 경로의 명시적 파서 확인은 유지해 기존 fail-closed 외부 점유 시험을 보존한다. 전체 스캔(`with_page_scan`)은 공용 `page_cache` 히트를 재사용하되 미스는 캐시에 삽입/축출하지 않는 `decode_page_for_scan`으로 분리하고 `page_cache` 상한을 상한 계약 안에서 조정했다. `listing()`은 쪽 단위 `GenerationBusy`만 유한 백오프(20/50/100ms)로 재시도해 앞쪽 페이지를 다시 읽지 않고 지속 Busy는 fail-closed이며 `candle_due::listing_validity_hash` 바깥 재시도와의 합산 상한을 유지한다. 파서 획득/대기/점유 통계(`ParseStats`, `parse_stats`)와 50ms 초과 점유 경고 로그를 추가했다. `Fixes #162`.
 
+## 미출고 — BT #169 미장 by-id 자동 기준변경 재수집 불량 행 격리 (2026-12-17)
+
+- DeepSeek: 미장 `UsStoreLayout::ByIdV1` 저장소의 U10 재수집에서 LS 응답에 0원 불량 행이 섞이면 정상 격리되지 않고 `us_identity_migration_required`로 실패하던 결함을 고쳤다. 재수집 좌표가 `by-id/{period}/{security_key}.csv` 경로에서 기간이 일치하는 실제 `security_key`만 해석(`Coordinate::security_key`, 레거시·미지정·기간 불일치는 `None` 유지)해 수집 분류와 적용 후 정산 분류가 `classify_with_key`로 그 키를 전달한다. 저장된 불량 행 수집과 gap 계산도 같은 키로 제한해 같은 티커의 다른 life 항목이 섞이지 않게 했다. by-id 불량 행 수집·적용·정산 회귀 시험과 미지정 키 fail-closed 시험을 추가했다. `Fixes #169`.
+
+## 미출고 — BT #166 r4 수집 현황 오너별 일시 stale 유예·정지 사유 문구 통일 (2026-12-17)
+
+- DeepSeek: 운영 반영 검증에서 남은 `/backtest/markets/candle-store` 깜빡임을 막았다. 정지 캠페인의 `campaignHealth` 문구를 fresh/stale 모두 「기록된 중단 사유: …」로 통일하고(stale의 `warning: false`·`ageMs: null`·`averagePerHour: null` 안전 동작 유지), `observationTransientFailure`는 일부 오너 일시 `projection_stale`만으로 200 응답 전체를 보류하지 않으며 전체 오너 일시 저하/stale 또는 `projection_timeout`·`projection_unavailable`·`projection_busy`·전송 오류일 때만 기존 전역 유예를 쓴다. 영구·구조 `degraded_reason`은 오너에 즉시 격리 표시하고, 오너별로 직전 정상 표시가 미완료/미확인이면 stale 시작 단조 시각부터 15초 동안만 유지하며 완료 기록(`complete: true`) 오너는 15초 경계 초과·`projection_stale` 즉시 「관측 갱신 지연」으로 전환한다(N7-§9-O 유지). 상단 요약 배지·설명·로컬 타이머도 안정화된 오너 뷰와 오너별 유예 만료 시각에 맞췄다. `flicker-candle-store-t2.json` 톱니파 재현 Playwright 1초 표본에서 토글 줄 0건, 단위 시험·기존 #166 E2E 전원 통과. `Refs #166`.
+
 ## 미출고 — BT #159 GenerationBusy 를 보류로: 미장 갱신 정지·재시도 소진 수리 (2026-12-16)
 
 - DeepSeek: r3 검수 수리 — 일봉 갱신 런 끝 Busy 재무장은 종료 가드(종료 신호 없음·`incremental::run` 성공·`execution_settled`·`stopped_because` 가 빈 값/`finished`/`partial_failures`)를 통과할 때만 수행해 `collectors_paused`·종료·`provider_breaker`·`runaway_guard`·`window_exceeded`·`update_failed` 사유를 덮어쓰지 않는다. 미완료 분봉 캠페인에서는 다음 런 진입 시 due 상태인 현재 캠페인 `generation_busy` D 레그를 분봉보다 먼저 재시도하고, `daily_family_busy_next_retry_at` 은 레그의 가장 이른 `next_retry_at` 보다 앞서지 않게 맞춘다. `PendingDailyStorage::usable_for_replay` 에 저장 대상 비교를 추가해 경계 전 보관 응답(승격 여부·대상 불일치)과 6시간 넘은 응답은 LS 재조회로 처리하며, 보관 원문 읽기 직후 해시를 검증하고 `provider-raw` 참조를 증명에 기록한다. `clear_daily_family_busy` 는 분봉 작업 블록 안으로 되돌리고 미사용 import 경고를 제거했다.
@@ -34,6 +42,7 @@
 - DeepSeek: 재검수 차단 4건 수리. 재큐잉은 `krx_finality == Some(false)` 이면서 해당 행 proof 의 관측 시각(`response_at`)이 발화일 venue 정산 시각(20:10)보다 앞선 좌표만 대상으로 하고(정산 하한 뒤 관측 행·이미 확정된 행·정산 전 재개는 제외), 달력 `BoundaryPlan` Due 조건을 제거했다. 「3연속 transient 소진」 계수는 `coverage_state` 가 미완료인 좌표만 세어 회복한 좌표를 제외한다. 차단기 재시도 타이머는 정비·일시정지·입장 실패·저장소 오류에서 슬롯을 유지하고 `collection_gate` 해제 알림이나 다음 대기 뒤 재시도하며 캠페인이 실제 재개돼 체크포인트가 차단기 상태를 벗어날 때만 종료한다. 차단기로 끝난 예약 발화는 완료로 표시하지 않는다. 수동 실행은 `target == 오늘` 인 차단기 캠페인만 재개하고(자동 재시도는 원래 발화일을 유지), 상태 API·수집 요약·체크포인트 뷰에 `requeued_provisional_count` 를 노출한다. 계약 문서에 확정성 정보 재요청 근거와 국장 갱신 차단기 항목을 추가했다.
 - DeepSeek: r3 재검수 수리. 예약 발화 폴링은 `provider_breaker` 대기 캠페인을 재개하거나 같은 target 의 새 캠페인으로 바꾸지 않고 기다리며, 차단기 재개는 타이머가 맡는다. 타이머 재개 실행이 발화일 캠페인을 정상 종료(`settled_with_gaps` 포함)하면 `scheduled_run_finished` 기준으로 그 캠페인 venue 들을 발화일 완료로 표시한다. 타이머의 재개 확인 읽기 간격을 1초로 늘렸고, 계약 문서의 NXT 재방문 문구를 KRX 전용으로 정정했다.
 - DeepSeek: r4 재검수 수리. 예약 폴링의 차단기 대기는 캠페인 `target == 발화일` 일 때만 적용하고, 지난 target 차단기 캠페인은 #131 대로 다음 발화가 인계한다. 타이머는 캠페인 target 의 다음 예약 발화 시각이 지나면 재개하지 않고 슬롯을 정리한다. 체크포인트에 `scheduled_fire`(venue·fire_date) 출처를 기록하고, 예약 발화에서 시작된 캠페인이 `scheduled_periods()` 를 모두 포함해 정상 종료될 때만 타이머가 해당 발화를 완료로 표시하며 수동 캠페인은 표시하지 않는다.
+- DeepSeek: r5 후속. 예약 발화가 출처 없는 캠페인을 이어받거나 합류할 때(`resuming`/`same_day_merge`) 그 캠페인의 주기가 `scheduled_periods()` 를 모두 포함하고 캠페인 target 이 발화일과 같으며 캠페인 venue 에 발화 venue 가 있을 때만 출처를 이번 발화(venue·fire_date)로 기록한다. 수동 D 전용·다른 venue·다른 target 캠페인은 출처를 남기지 않아 예약 발화가 별도로 실행된다. 차단기 타이머 재개는 예약 발화가 아니므로 출처를 새로 만들지 않는다.
 
 ## 미출고 — BT #154 옛 형식 배율 차이 보류도 자동 다시 받기 (2026-12-16)
 

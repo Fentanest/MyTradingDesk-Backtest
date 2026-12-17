@@ -1613,10 +1613,6 @@ fn cik_is_final_delisted(rows: &[CikRecordSummary]) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PhaseCTier {
-    /// Tier 0a: existing identity-map unknown/OTC Form 25 (newest-first).
-    EligibleExisting,
-    /// Tier 0b: existing conflicted-CIK CERT/8-A12B (oldest-first).
-    ConflictedCertOr8a,
     /// Tier 2a: historical non-current CIK Form 25 with tickers present.
     EligibleHistoricalWithTicker,
     /// Tier 2b: historical non-current CIK Form 25 without tickers (explicit
@@ -2048,18 +2044,27 @@ pub(crate) async fn sync_submissions_and_apply_from(
 
     // Phase C: local pre-filter, priority ordering, then inspect pending
     // Form 25/25-NSE & non-PDF CERT/8-A12B documents.
-    // Priority & reserved-budget contract (BT #167):
-    // 1. High priority: Tier 0 existing identity-map Form 25 (newest-first),
-    //    then conflicted-CIK CERT/8-A12B (oldest-first).
-    // 2. Reserved Tier 2: up to `historical_doc_budget` (default 10) from the
-    //    remaining `doc_budget` is reserved for historical non-current CIK
-    //    Form 25 (WithTicker newest-first, then NoTicker newest-first) so a
-    //    large non-conflicted CERT/8-A12B backlog never starves Tier 2.
-    // 3. Non-conflicted CERT/8-A12B (oldest-first) consumes the rest of
-    //    `doc_budget` (including any unused Tier 2 reservation).
-    // 4. Bidirectional rollover: if `historical_doc_budget > 0` and budget
-    //    remains after non-conflicted CERT/8-A12B is exhausted, remaining
-    //    slots roll over to Tier 2.
+    // Priority & reserved-budget contract (BT #155 Option B):
+    // Phase C drains four queues in one `doc_budget` pass:
+    // 1. `existing_form25`: Tier 0 existing identity-map Form 25/25-NSE
+    //    (newest-first, accession asc). Always highest priority and uncapped
+    //    within `doc_budget`.
+    // 2. `conflicted_cert_or_8a`: Tier 0b conflicted-CIK CERT/8-A12B
+    //    (oldest-first, accession asc). Runs ahead of Tier 2 only while
+    //    remaining slots exceed the still-needed Tier 2 reservation.
+    // 3. `historical`: Tier 2 historical non-current CIK Form 25 (WithTicker
+    //    then NoTicker, newest-first, accession asc). Up to
+    //    `historical_doc_budget` (default 10) slots of `doc_budget` are
+    //    reserved so large conflicted or non-conflicted CERT/8-A12B backlogs
+    //    never starve Tier 2.
+    // 4. `provisional_cert_or_8a`: Tier 1 non-conflicted CERT/8-A12B and other
+    //    provisional forms (oldest-first, accession asc). Takes leftover slots
+    //    only after the other queues (including their rollover) are exhausted.
+    // Bidirectional rollover: unused Tier 2 reservation rolls over to
+    // `conflicted_cert_or_8a` first, then `provisional_cert_or_8a`; unused
+    // Tier 0/0b/1 budget rolls over to `historical` when
+    // `historical_doc_budget > 0`. When `historical_doc_budget == 0`, Tier 2
+    // is disabled and `conflicted_cert_or_8a` is uncapped.
     // Archive HTTP attempts (both 200 and 404) consume `doc_budget` (and
     // `historical_doc_budget` for Tier 2) so consecutive missing archives
     // cannot cause unbounded HTTP traffic in a single cycle.
@@ -2080,7 +2085,8 @@ pub(crate) async fn sync_submissions_and_apply_from(
                 .get(cik)
                 .is_some_and(|rows| rows.iter().any(|row| row.3 != ConflictState::None))
         };
-        let mut high_priority_eligible: Vec<(PhaseCTier, SubmissionFilingCandidate)> = Vec::new();
+        let mut existing_form25_eligible: Vec<SubmissionFilingCandidate> = Vec::new();
+        let mut conflicted_cert_eligible: Vec<SubmissionFilingCandidate> = Vec::new();
         let mut historical_eligible: Vec<(PhaseCTier, SubmissionFilingCandidate)> = Vec::new();
         let mut provisional_cert_eligible: Vec<SubmissionFilingCandidate> = Vec::new();
         for cand in pending {
@@ -2095,7 +2101,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
                     continue;
                 }
                 if is_conflicted_cik(&cand.cik) {
-                    high_priority_eligible.push((PhaseCTier::ConflictedCertOr8a, cand));
+                    conflicted_cert_eligible.push(cand);
                 } else {
                     provisional_cert_eligible.push(cand);
                 }
@@ -2174,7 +2180,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
                 today_utc,
             ) {
                 Form25LocalDecision::Eligible => {
-                    high_priority_eligible.push((PhaseCTier::EligibleExisting, cand));
+                    existing_form25_eligible.push(cand);
                 }
                 Form25LocalDecision::DeferredRecentActive => {
                     report.form25_deferred_recent_active += 1;
@@ -2186,13 +2192,14 @@ pub(crate) async fn sync_submissions_and_apply_from(
                 }
             }
         }
-        high_priority_eligible.sort_by(|(tier_a, a), (tier_b, b)| {
-            tier_a
-                .cmp(tier_b)
-                .then_with(|| match tier_a {
-                    PhaseCTier::ConflictedCertOr8a => a.filing_date.cmp(&b.filing_date),
-                    _ => b.filing_date.cmp(&a.filing_date),
-                })
+        existing_form25_eligible.sort_by(|a, b| {
+            b.filing_date
+                .cmp(&a.filing_date)
+                .then_with(|| a.accession_number.cmp(&b.accession_number))
+        });
+        conflicted_cert_eligible.sort_by(|a, b| {
+            a.filing_date
+                .cmp(&b.filing_date)
                 .then_with(|| a.accession_number.cmp(&b.accession_number))
         });
         historical_eligible.sort_by(|(tier_a, a), (tier_b, b)| {
@@ -2207,10 +2214,10 @@ pub(crate) async fn sync_submissions_and_apply_from(
                 .then_with(|| a.accession_number.cmp(&b.accession_number))
         });
 
-        let mut high_priority: VecDeque<SubmissionFilingCandidate> = high_priority_eligible
-            .into_iter()
-            .map(|(_, cand)| cand)
-            .collect();
+        let mut existing_form25: VecDeque<SubmissionFilingCandidate> =
+            existing_form25_eligible.into();
+        let mut conflicted_cert_or_8a: VecDeque<SubmissionFilingCandidate> =
+            conflicted_cert_eligible.into();
         let mut historical: VecDeque<SubmissionFilingCandidate> = historical_eligible
             .into_iter()
             .map(|(_, cand)| cand)
@@ -2222,13 +2229,27 @@ pub(crate) async fn sync_submissions_and_apply_from(
         let mut docs_attempted = 0usize;
         let mut historical_docs_attempted = 0usize;
         while docs_attempted < options.doc_budget {
-            let next = if let Some(cand) = high_priority.pop_front() {
+            let remaining_slots = options.doc_budget - docs_attempted;
+            let historical_reserved_needed = if historical_reserved > 0 {
+                historical_reserved
+                    .saturating_sub(historical_docs_attempted)
+                    .min(historical.len())
+            } else {
+                0
+            };
+            let next = if let Some(cand) = existing_form25.pop_front() {
                 Some((false, cand))
+            } else if remaining_slots > historical_reserved_needed
+                && !conflicted_cert_or_8a.is_empty()
+            {
+                conflicted_cert_or_8a.pop_front().map(|cand| (false, cand))
             } else if historical_reserved > 0
                 && historical_docs_attempted < historical_reserved
                 && !historical.is_empty()
             {
                 historical.pop_front().map(|cand| (true, cand))
+            } else if let Some(cand) = conflicted_cert_or_8a.pop_front() {
+                Some((false, cand))
             } else if let Some(cand) = provisional_cert_or_8a.pop_front() {
                 Some((false, cand))
             } else if historical_reserved > 0 && !historical.is_empty() {
@@ -2385,7 +2406,8 @@ pub(crate) async fn sync_submissions_and_apply_from(
                 }
             }
         }
-        remaining_candidates.extend(high_priority);
+        remaining_candidates.extend(existing_form25);
+        remaining_candidates.extend(conflicted_cert_or_8a);
         remaining_candidates.extend(historical);
         remaining_candidates.extend(provisional_cert_or_8a);
     }

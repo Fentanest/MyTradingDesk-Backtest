@@ -4113,3 +4113,454 @@ async fn bt167_m1_m4_404_consumes_doc_budget_and_429_preserves_all_three_queues(
         assert!(saved.historical_cik_meta.contains_key("0009820022"));
     }
 }
+
+#[tokio::test]
+async fn bt155_option_b_conflicted_cert_queue_respects_tier2_reservation_and_rollover() {
+    use super::super::identity_map::IdentityRecord;
+    use axum::{extract::Path as AxumPath, http::StatusCode as AxumStatus};
+    use std::sync::{Arc, Mutex};
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+
+    // Helper running one Phase C sync from pre-seeded state against a loopback archive server.
+    async fn run_case(
+        t0_ciks: &[&str],
+        conflicted_t1_ciks: &[&str],
+        normal_t1_ciks: &[&str],
+        hist_ciks: &[&str],
+        doc_budget: usize,
+        historical_doc_budget: usize,
+    ) -> (SecSubmissionsSyncReport, Vec<String>, SecSubmissionsState) {
+        let temp = TempRoot::new();
+        let root = temp.0.to_str().unwrap();
+        coords::initialize_by_id_layout(root, "generation-1").unwrap();
+        let identity_dir = coords::identity_dir(root);
+        let store = IdentityMapStore::new(&identity_dir);
+        let mut pending = Vec::new();
+        let mut hist_meta = BTreeMap::new();
+        let mut archives: HashMap<String, Vec<u8>> = HashMap::new();
+
+        for (i, cik) in t0_ciks.iter().enumerate() {
+            let sym = format!("T0S{i}");
+            store
+                .register(IdentityRecord::new(&sym, "NAS", Some(cik), None, None, 1).unwrap())
+                .unwrap();
+            pending.push(SubmissionFilingCandidate {
+                cik: (*cik).into(),
+                form: "25-NSE".into(),
+                filing_date: NaiveDate::from_ymd_opt(2024, 5, 1).unwrap()
+                    + chrono::Duration::days(i as i64),
+                accession_number: format!("0001354457-24-{:06}", 10 + i),
+                primary_document: "primary_doc.xml".into(),
+                primary_doc_description: String::new(),
+            });
+            let num = cik.parse::<u64>().unwrap().to_string();
+            archives.insert(
+                num,
+                form25_xml_payload(cik, "Nasdaq Stock Market LLC", "Common Stock"),
+            );
+        }
+        for (i, cik) in conflicted_t1_ciks.iter().enumerate() {
+            let sym = format!("CF{i}");
+            let mut rec = IdentityRecord::new(&sym, "NAS", Some(cik), None, None, 1).unwrap();
+            rec.conflict_state = ConflictState::OverlappingAliasConflict;
+            store.register(rec).unwrap();
+            pending.push(SubmissionFilingCandidate {
+                cik: (*cik).into(),
+                form: "8-A12B".into(),
+                filing_date: NaiveDate::from_ymd_opt(2021, 1, 1).unwrap()
+                    + chrono::Duration::days(i as i64),
+                accession_number: format!("{cik}-21-{:06}", 10 + i),
+                primary_document: "8a.htm".into(),
+                primary_doc_description: String::new(),
+            });
+            archives.insert(cik.parse::<u64>().unwrap().to_string(), b"Common Stock".to_vec());
+        }
+        for (i, cik) in normal_t1_ciks.iter().enumerate() {
+            let sym = format!("T1S{i}");
+            store
+                .register(IdentityRecord::new(&sym, "NAS", Some(cik), None, None, 1).unwrap())
+                .unwrap();
+            pending.push(SubmissionFilingCandidate {
+                cik: (*cik).into(),
+                form: "8-A12B".into(),
+                filing_date: NaiveDate::from_ymd_opt(2020, 1, 1).unwrap()
+                    + chrono::Duration::days(i as i64),
+                accession_number: format!("{cik}-20-{:06}", 10 + i),
+                primary_document: "8a.htm".into(),
+                primary_doc_description: String::new(),
+            });
+            archives.insert(cik.parse::<u64>().unwrap().to_string(), b"Common Stock".to_vec());
+        }
+        for (i, cik) in hist_ciks.iter().enumerate() {
+            let sym = format!("HS{i:02}");
+            pending.push(SubmissionFilingCandidate {
+                cik: (*cik).into(),
+                form: "25-NSE".into(),
+                filing_date: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap()
+                    + chrono::Duration::days(i as i64),
+                accession_number: format!("0001354457-24-{:06}", 500 + i),
+                primary_document: "primary_doc.xml".into(),
+                primary_doc_description: String::new(),
+            });
+            hist_meta.insert(
+                (*cik).to_owned(),
+                HistoricalCikMeta {
+                    tickers: vec![sym.clone()],
+                    exchanges: vec![Some("NASDAQ".into())],
+                    is_investment_company: false,
+                    latest_listing_filing_date: None,
+                },
+            );
+            archives.insert(
+                cik.parse::<u64>().unwrap().to_string(),
+                form25_xml_payload(
+                    cik,
+                    "Nasdaq Stock Market LLC",
+                    &format!("Common Stock (Ticker: {sym})"),
+                ),
+            );
+        }
+        write_snapshot_for_active_listings(&identity_dir, &[]);
+        let state = SecSubmissionsState {
+            schema_version: 2,
+            bulk_imported_at_utc: Some(Utc::now()),
+            historical_bulk_scanned_at_utc: Some(Utc::now()),
+            pending_candidates: pending,
+            historical_cik_meta: hist_meta,
+            ..SecSubmissionsState::default()
+        };
+        state.save(&identity_dir, None).unwrap();
+
+        let invoked = Arc::new(Mutex::new(Vec::new()));
+        let archives = Arc::new(archives);
+        let arch_handler = {
+            let invoked = invoked.clone();
+            let archives = archives.clone();
+            move |AxumPath((cik, _acc, _doc)): AxumPath<(String, String, String)>| {
+                let invoked = invoked.clone();
+                let archives = archives.clone();
+                async move {
+                    invoked.lock().unwrap().push(cik.clone());
+                    match archives.get(&cik) {
+                        Some(body) => (AxumStatus::OK, body.clone()),
+                        None => (AxumStatus::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }
+        };
+        let app = Router::new()
+            .route(
+                "/bulk/submissions.zip",
+                get(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()) }),
+            )
+            .route(
+                "/submissions/:file",
+                get(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()) }),
+            )
+            .route("/archives/:cik/:acc/:doc", get(arch_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let opts = SecSubmissionsSyncOptions {
+            enable_bulk: false,
+            incremental_cik_budget: 0,
+            doc_budget,
+            historical_doc_budget,
+        };
+        let report = sync_submissions_and_apply_from(
+            &temp.0,
+            &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+            &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+            &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+            opts,
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let order = invoked.lock().unwrap().clone();
+        let saved = SecSubmissionsState::load_or_default(&identity_dir);
+        (report, order, saved)
+    }
+
+    // (a) Large ConflictedCertOr8a backlog must not starve Tier 2.
+    // doc_budget=6, historical_doc_budget=2 -> 1 Tier 0 + 3 Conflicted + 2 Tier 2;
+    // 0 non-conflicted Tier 1; 10 remaining candidates preserved.
+    let (rep_a, order_a, saved_a) = run_case(
+        &["0009510001"],
+        &[
+            "0009510101",
+            "0009510102",
+            "0009510103",
+            "0009510104",
+            "0009510105",
+        ],
+        &[
+            "0009510011",
+            "0009510012",
+            "0009510013",
+            "0009510014",
+            "0009510015",
+        ],
+        &[
+            "0009520001",
+            "0009520002",
+            "0009520003",
+            "0009520004",
+            "0009520005",
+        ],
+        6,
+        2,
+    )
+    .await;
+    assert_eq!(rep_a.documents_inspected, 6);
+    assert_eq!(rep_a.form25_verified, 1);
+    assert_eq!(rep_a.historical_form25_verified, 2);
+    assert_eq!(
+        order_a,
+        vec![
+            "9510001", // Tier 0 existing Form 25
+            "9510101", // Conflicted 8-A12B oldest-first
+            "9510102", // Conflicted 8-A12B
+            "9510103", // Conflicted 8-A12B (last slot above Tier 2 reservation)
+            "9520005", // Tier 2 reserved slot 1 (newest-first)
+            "9520004", // Tier 2 reserved slot 2
+        ]
+    );
+    let saved_a_ciks: BTreeSet<String> = saved_a
+        .pending_candidates
+        .iter()
+        .map(|c| c.cik.clone())
+        .collect();
+    assert_eq!(
+        saved_a_ciks,
+        BTreeSet::from([
+            "0009510104".to_owned(),
+            "0009510105".to_owned(),
+            "0009520001".to_owned(),
+            "0009520002".to_owned(),
+            "0009520003".to_owned(),
+            "0009510011".to_owned(),
+            "0009510012".to_owned(),
+            "0009510013".to_owned(),
+            "0009510014".to_owned(),
+            "0009510015".to_owned(),
+        ]),
+        "remaining 2 conflicted + 3 Tier 2 + 5 non-conflicted Tier 1 must be preserved"
+    );
+
+    // (b) Tier 0 Form 25 has absolute priority over ConflictedCertOr8a and Tier 2.
+    // doc_budget=4, historical_doc_budget=2 -> 3 Tier 0 + 1 Tier 2; 0 Conflicted.
+    let (rep_b, order_b, saved_b) = run_case(
+        &["0009530001", "0009530002", "0009530003"],
+        &["0009550001", "0009550002", "0009550003"],
+        &[],
+        &["0009540001", "0009540002", "0009540003"],
+        4,
+        2,
+    )
+    .await;
+    assert_eq!(rep_b.documents_inspected, 4);
+    assert_eq!(rep_b.form25_verified, 3);
+    assert_eq!(rep_b.historical_form25_verified, 1);
+    assert_eq!(
+        order_b,
+        vec![
+            "9530003", // Tier 0 newest-first
+            "9530002",
+            "9530001",
+            "9540003", // Tier 2 newest-first (reserved)
+        ]
+    );
+    let saved_b_ciks: BTreeSet<String> = saved_b
+        .pending_candidates
+        .iter()
+        .map(|c| c.cik.clone())
+        .collect();
+    assert_eq!(
+        saved_b_ciks,
+        BTreeSet::from([
+            "0009550001".to_owned(),
+            "0009550002".to_owned(),
+            "0009550003".to_owned(),
+            "0009540001".to_owned(),
+            "0009540002".to_owned(),
+        ]),
+        "3 conflicted + 2 Tier 2 candidates must remain pending"
+    );
+
+    // (c) Unused Tier 2 reservation rolls over to ConflictedCertOr8a ahead of
+    // non-conflicted Tier 1. doc_budget=5, historical_doc_budget=3, only 1 Tier 2
+    // available -> 4 Conflicted + 1 Tier 2 = 5; 0 non-conflicted Tier 1.
+    let (rep_c, order_c, saved_c) = run_case(
+        &[],
+        &[
+            "0009560001",
+            "0009560002",
+            "0009560003",
+            "0009560004",
+        ],
+        &["0009580001", "0009580002", "0009580003"],
+        &["0009570001"],
+        5,
+        3,
+    )
+    .await;
+    assert_eq!(rep_c.documents_inspected, 5);
+    assert_eq!(rep_c.historical_form25_verified, 1);
+    assert_eq!(
+        order_c,
+        vec![
+            "9560001", // Conflicted oldest-first
+            "9560002",
+            "9560003",
+            "9560004",
+            "9570001", // Only Tier 2 item; unused reservation rolled over to Conflicted
+        ]
+    );
+    let saved_c_ciks: BTreeSet<String> = saved_c
+        .pending_candidates
+        .iter()
+        .map(|c| c.cik.clone())
+        .collect();
+    assert_eq!(
+        saved_c_ciks,
+        BTreeSet::from([
+            "0009580001".to_owned(),
+            "0009580002".to_owned(),
+            "0009580003".to_owned(),
+        ]),
+        "non-conflicted Tier 1 must wait behind ConflictedCertOr8a"
+    );
+}
+
+#[tokio::test]
+async fn bt155_option_b_mid_loop_429_preserves_all_four_queues() {
+    use super::super::identity_map::IdentityRecord;
+    use axum::{extract::Path as AxumPath, http::StatusCode as AxumStatus};
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&identity_dir);
+    for (sym, cik) in [
+        ("EQ1", "0009830001"),
+        ("EQ2", "0009830002"),
+        ("PQ1", "0009830011"),
+        ("PQ2", "0009830012"),
+    ] {
+        store
+            .register(IdentityRecord::new(sym, "NAS", Some(cik), None, None, 1).unwrap())
+            .unwrap();
+    }
+    for (sym, cik) in [("CQ1", "0009830101"), ("CQ2", "0009830102")] {
+        let mut rec = IdentityRecord::new(sym, "NAS", Some(cik), None, None, 1).unwrap();
+        rec.conflict_state = ConflictState::OverlappingAliasConflict;
+        store.register(rec).unwrap();
+    }
+    write_snapshot_for_active_listings(&identity_dir, &[]);
+    let mut hist_meta = BTreeMap::new();
+    for cik in ["0009830021", "0009830022"] {
+        hist_meta.insert(cik.to_owned(), HistoricalCikMeta::default());
+    }
+    let d = NaiveDate::from_ymd_opt(2024, 5, 1).unwrap();
+    let mk = |cik: &str, form: &str, days: i64, acc: &str, doc: &str| SubmissionFilingCandidate {
+        cik: cik.into(),
+        form: form.into(),
+        filing_date: d + chrono::Duration::days(days),
+        accession_number: acc.into(),
+        primary_document: doc.into(),
+        primary_doc_description: String::new(),
+    };
+    let state = SecSubmissionsState {
+        schema_version: 2,
+        bulk_imported_at_utc: Some(Utc::now()),
+        historical_bulk_scanned_at_utc: Some(Utc::now()),
+        pending_candidates: vec![
+            // existing_form25 (2 items; first triggers 429)
+            mk("0009830001", "25-NSE", 2, "0001354457-24-000951", "primary_doc.xml"),
+            mk("0009830002", "25-NSE", 1, "0001354457-24-000952", "primary_doc.xml"),
+            // conflicted_cert_or_8a (2 items)
+            mk("0009830101", "8-A12B", 2, "0009830101-21-000953", "8a.htm"),
+            mk("0009830102", "8-A12B", 1, "0009830102-21-000954", "8a.htm"),
+            // historical (2 items)
+            mk("0009830021", "25-NSE", 2, "0001354457-24-000955", "primary_doc.xml"),
+            mk("0009830022", "25-NSE", 1, "0001354457-24-000956", "primary_doc.xml"),
+            // provisional_cert_or_8a (2 items)
+            mk("0009830011", "8-A12B", 1, "0009830011-24-000957", "8a.htm"),
+            mk("0009830012", "8-A12B", 2, "0009830012-24-000958", "8a.htm"),
+        ],
+        historical_cik_meta: hist_meta,
+        ..SecSubmissionsState::default()
+    };
+    state.save(&identity_dir, None).unwrap();
+
+    let app = Router::new()
+        .route(
+            "/bulk/submissions.zip",
+            get(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()) }),
+        )
+        .route(
+            "/submissions/:file",
+            get(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()) }),
+        )
+        .route(
+            "/archives/:cik/:acc/:doc",
+            get(|AxumPath((_cik, _acc, _doc)): AxumPath<(String, String, String)>| async {
+                (AxumStatus::TOO_MANY_REQUESTS, Vec::new())
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: false,
+        incremental_cik_budget: 0,
+        doc_budget: 10,
+        historical_doc_budget: 2,
+    };
+    let err = sync_submissions_and_apply_from(
+        &temp.0,
+        &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+        &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+        &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+        opts,
+    )
+    .await
+    .expect_err("429 must propagate after preserving all 4 queues");
+    server.abort();
+    assert!(err.to_string().contains("429"), "unexpected err: {err:#}");
+
+    let saved = SecSubmissionsState::load_or_default(&identity_dir);
+    let saved_ciks: BTreeSet<String> = saved
+        .pending_candidates
+        .iter()
+        .map(|c| c.cik.clone())
+        .collect();
+    assert_eq!(
+        saved_ciks,
+        BTreeSet::from([
+            "0009830001".to_owned(),
+            "0009830002".to_owned(),
+            "0009830101".to_owned(),
+            "0009830102".to_owned(),
+            "0009830021".to_owned(),
+            "0009830022".to_owned(),
+            "0009830011".to_owned(),
+            "0009830012".to_owned(),
+        ]),
+        "all 8 candidates across existing/conflicted/historical/provisional queues must survive 429"
+    );
+    assert!(saved.historical_cik_meta.contains_key("0009830021"));
+    assert!(saved.historical_cik_meta.contains_key("0009830022"));
+}

@@ -186,12 +186,17 @@ export function ownerDetailGate(observations: ObservationView | null, freshness:
   const block = observations[owner];
   return block?.status === "ok" && block.value.availability === "absent" ? "absent" : "ready";
 }
+export function observationBlockStale(block: DecodedBlock, freshness?: ObservationFreshness, nowMs = performance.now()): boolean {
+  if (block.status !== "ok") return false;
+  const v = block.value;
+  const elapsed = freshness?.receivedAtMs == null ? null : nowMs - freshness.receivedAtMs;
+  return v.projection_stale || v.projection_age_ms === null || v.projection_age_ms > 15_000
+    || freshness !== undefined && (elapsed === null || elapsed < 0 || v.projection_age_ms + elapsed > 15_000);
+}
 export function observationPresentation(block: DecodedBlock, freshness?: ObservationFreshness, nowMs = performance.now()) {
   if (block.status !== "ok") return { complete: false, label: coordinateStateLabel(block.status), processing: block.legacyProcessing === undefined ? "—" : `${block.legacyProcessing.toFixed(1)}%`, coverage: "—", target: "—" };
   const v = block.value;
-  const elapsed = freshness?.receivedAtMs == null ? null : nowMs - freshness.receivedAtMs;
-  const stale = v.projection_stale || v.projection_age_ms === null || v.projection_age_ms > 15_000
-    || freshness !== undefined && (elapsed === null || elapsed < 0 || v.projection_age_ms + elapsed > 15_000);
+  const stale = observationBlockStale(block, freshness, nowMs);
   const failed = freshness?.readFailed === true;
   const complete = v.availability === "available" && v.coverage_state === "reported_complete" && v.coverage_complete && v.reported_coverage_complete === true && v.blocker_count === 0 && !stale && !failed && !v.degraded_reason && (!v.calendar_wait || Object.keys(v.calendar_wait).length === 0);
   const labels = { reported_complete: "수집 완료 기록", reported_incomplete: "수집 미완료 기록", blocked: "차단 사유 있음", empty: "대상 없음", unavailable: "수집 상태 미확인" };
@@ -205,7 +210,7 @@ export function campaignHealth(block: DecodedBlock, servedAt: string | null | un
   const elapsed = freshness.receivedAtMs === null ? NaN : nowMs - freshness.receivedAtMs;
   if (block.status !== "ok" || freshness.readFailed || !Number.isFinite(elapsed) || elapsed < 0) return unknown;
   const v = block.value;
-  if (v.availability !== "available" || v.projection_stale || v.projection_age_ms === null || v.projection_age_ms + elapsed > 15_000 || v.degraded_reason) return v.availability === "available" && v.stopped_reason ? { ...unknown, label: v.stopped_reason === "collectors_paused" ? "수집 일시 정지 중 (마지막 기록)" : `마지막 중단: ${stoppedReasonLabel(v.stopped_reason)}` } : unknown;
+  if (v.availability !== "available" || v.projection_stale || v.projection_age_ms === null || v.projection_age_ms + elapsed > 15_000 || v.degraded_reason) return v.availability === "available" && v.stopped_reason ? { ...unknown, label: v.stopped_reason === "collectors_paused" ? "수집 일시 정지 중 (마지막 기록)" : `기록된 중단 사유: ${stoppedReasonLabel(v.stopped_reason)}` } : unknown;
   const served = servedAt ? Date.parse(servedAt) : NaN;
   const source = v.source_updated_at ? Date.parse(v.source_updated_at) : NaN;
   if (!Number.isFinite(served) || !Number.isFinite(source) || source > served + elapsed) return unknown;
