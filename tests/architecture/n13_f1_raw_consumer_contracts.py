@@ -59,7 +59,7 @@ ALLOW = {
     ("apps/open-trading-api/core-engine-rust/src/ls_overseas_chart.rs", "load_us_store_proven"): {
         "purpose": "desk chart conversion after authority and canonical validation",
         "owner": "US desk chart",
-        "required": ("load_required(", "read_required("),
+        "required": ("load_required_http(", "read_required_http("),
     },
     ("apps/open-trading-api/core-engine-rust/src/series_fetch.rs", "fetch_us_historical_candles_for_session_proven"): {
         "purpose": "shared trading historical conversion after captured proof",
@@ -76,7 +76,7 @@ ALLOW = {
     ("apps/open-trading-api/core-engine-rust/src/store_routes.rs", "load_domestic_store_proven"): {
         "purpose": "domestic desk conversion after authority and canonical validation",
         "owner": "candle store routes",
-        "required": ("load_required(", "read_required("),
+        "required": ("load_required_http(", "read_required_http("),
     },
     ("apps/open-trading-api/core-engine-rust/src/store_routes/today_tests.rs", "n13_u11_cost_old130_against_whole_day_cold_and_warm"): {
         "purpose": "frozen raw-reader performance comparison fixture",
