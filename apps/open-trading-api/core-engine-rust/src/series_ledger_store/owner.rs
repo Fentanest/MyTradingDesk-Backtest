@@ -901,31 +901,19 @@ impl Drop for ParseGuard<'_> {
         }
     }
 }
+/// Single bounded wait used by write admission checks. Callers already own
+/// bounded retry layers, so this must not add another unbounded/multiplied
+/// wait: a sustained parser hold fails closed here after at most 200 ms.
+const SELECT_DURING_WRITE_PARSE_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// A writer already holds the generation permit, so a reader briefly occupying
 /// the parser while it decodes is contention, not a store fault. The write
 /// path still explicitly verifies parser availability (the legacy contract
-/// that a held parser fails closed) and waits out a short occupancy bounded.
+/// that a held parser fails closed) and absorbs a short occupancy once.
 fn select_during_write(handle: &StoreHandle) -> Result<reader::StoreSelection> {
-    let deadline = Instant::now() + Duration::from_millis(1200);
-    let mut delay_ms = 1u64;
-    loop {
-        let attempt = match handle.acquire_parse() {
-            Ok(guard) => {
-                drop(guard);
-                reader::select(handle)
-            }
-            Err(error) => Err(error),
-        };
-        match attempt {
-            Err(error)
-                if error.kind == ErrorKind::GenerationBusy && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-                delay_ms = (delay_ms * 2).min(20);
-            }
-            result => return result,
-        }
-    }
+    let parse = handle.acquire_parse_with_timeout(SELECT_DURING_WRITE_PARSE_TIMEOUT)?;
+    drop(parse);
+    reader::select(handle)
 }
 pub(crate) struct ActiveCommitGuard {
     handle: Arc<StoreHandle>,
