@@ -454,6 +454,15 @@ pub(crate) fn collector(root: &str) -> Result<Writer> {
     active.collectors += 1;
     Ok(Writer { root, collector: true })
 }
+/// BT #158: state-only admission block shared with breaker retry wakeups.
+/// Paused is file-backed and checked separately by the caller.
+pub(super) fn admission_blocked(root: &str) -> bool {
+    let root = root_key(root);
+    let all = ACTIVE.lock().unwrap();
+    all.get(&root).is_some_and(|active| {
+        active.shutting_down || active.maintenance || active.retirement_pending
+    })
+}
 pub(crate) fn control(root: &str, action: &str) -> Result<Value> {
     let root = root_key(root);
     let mut all = ACTIVE.lock().unwrap();

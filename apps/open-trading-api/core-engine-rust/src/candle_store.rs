@@ -542,6 +542,15 @@ pub(crate) fn resumed_backfill_throttle_ms(saved: u64) -> u64 {
 /// coordinate may settle with incomplete coverage, so `done`/`next_key` are never
 /// interpreted as data completeness. A crash can repeat one idempotent merge; it
 /// cannot skip an unwritten task.
+/// BT #158 r4: origin of a campaign started by a scheduled fire. Manual and
+/// legacy campaigns leave this absent so a breaker auto-resume never completes
+/// a scheduled fire on their behalf.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScheduledFireOrigin {
+    pub venue: String,
+    pub fire_date: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateProgress {
@@ -562,6 +571,17 @@ pub struct UpdateProgress {
     /// future safe campaign. Only `running=true` resumes the same crash-interrupted
     /// campaign; this flag never pins a settled campaign to one failed key.
     pub retry_pending: bool,
+    /// BT #158: finite breaker backoff state, exposed in the status API.
+    #[serde(default)]
+    pub breaker_retry_count: u32,
+    #[serde(default)]
+    pub breaker_next_retry_at: Option<String>,
+    /// BT #158: settled provisional coordinates requeued in this campaign.
+    #[serde(default)]
+    pub requeued_provisional_count: usize,
+    /// BT #158 r4: scheduled venue/fire date that created this campaign.
+    #[serde(default)]
+    pub scheduled_fire: Option<ScheduledFireOrigin>,
     pub stopped_because: String,
     pub failures: BTreeMap<String, UpdateFailure>,
     /// Stable identity for one scheduled/manual campaign. A process restart keeps
@@ -738,6 +758,196 @@ fn stored_target_row(data_root: &str, task: &UpdateTask, target: &str) -> bool {
             .any(|c| day(c) == Some(target));
     }
     false
+}
+
+/// BT #158: read only the recent canonical rows with their provenance.
+fn read_row_tail(path: &Path, max_rows: usize) -> Vec<crate::candle_csv::Row> {
+    use std::io::{Read, Seek, SeekFrom};
+    if max_rows == 0 || !crate::candle_wal::readable(path) {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return Vec::new();
+    };
+    if len == 0 {
+        return Vec::new();
+    }
+    let span = (max_rows as u64)
+        .saturating_mul(256)
+        .max(8 * 1024)
+        .min(len);
+    let start = len.saturating_sub(span);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let body = if start > 0 {
+        match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        &text[..]
+    };
+    let mut rows: Vec<_> = body
+        .lines()
+        .filter_map(|line| crate::candle_csv::Row::parse(line).ok())
+        .collect();
+    if rows.len() > max_rows {
+        rows.drain(..rows.len() - max_rows);
+    }
+    rows
+}
+
+/// BT #158: a canonical KRX row is requeue-eligible when its proof says
+/// `krx_finality == Some(false)` for that exact row content and the row was
+/// observed before this fire's venue settlement time. This uses the existing
+/// settlement floor, never a calendar decision.
+fn canonical_bucket_row_provisional(
+    root: &str,
+    task: &UpdateTask,
+    bucket: &str,
+    settlement_at: chrono::DateTime<Utc>,
+) -> bool {
+    if !matches!(task.period.as_str(), "D" | "W" | "M" | "Y") || task.catch_up.is_some() {
+        return false;
+    }
+    let path = csv_path(root, &task.venue, &task.period, &task.code);
+    let rows = read_row_tail(&path, 64);
+    let Some(row) = rows.iter().rev().find(|row| {
+        let date = chrono::DateTime::from_timestamp(normalize_daily_ts(row.candle.ts), 0)
+            .map(|at| at.date_naive());
+        date.is_some_and(|date| {
+            update_bucket_id(&date.format("%Y-%m-%d").to_string(), &task.period) == bucket
+        })
+    }) else {
+        return false;
+    };
+    if row.source != "kis" || !crate::candle_csv::is_hash(&row.proof_id) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(crate::candle_provenance::path(root, &row.proof_id)) else {
+        return false;
+    };
+    if crate::candle_csv::sha(&bytes) != row.proof_id {
+        return false;
+    }
+    let Ok(proof) = serde_json::from_slice::<crate::candle_provenance::Proof>(&bytes) else {
+        return false;
+    };
+    if proof
+        .krx_finality
+        .as_ref()
+        .and_then(|values| values.get(&row.content_hash()))
+        .copied()
+        != Some(false)
+    {
+        return false;
+    }
+    let Some(observed_at) = proof
+        .provider_proofs
+        .iter()
+        .map(|page| {
+            chrono::DateTime::parse_from_rfc3339(&page.response_at)
+                .ok()
+                .map(|at| at.with_timezone(&Utc))
+        })
+        .collect::<Option<Vec<_>>>()
+        .and_then(|times| times.into_iter().min())
+    else {
+        return false;
+    };
+    observed_at < settlement_at
+}
+
+/// BT #158: after the D settlement boundary, a scheduled fire (or its breaker
+/// auto-resume) that resumes or extends the same target campaign revisits only
+/// previously settled coordinates whose canonical row was observed before the
+/// fire's venue settlement time and is still provisional. The frozen manifest,
+/// denominator and coordinate ids stay untouched. No calendar decision gates it.
+fn requeue_provisional_settled_coords(
+    root: &str,
+    progress: &mut UpdateProgress,
+    tasks: &[UpdateTask],
+    now: chrono::DateTime<Utc>,
+    scheduled_fire_date: Option<NaiveDate>,
+    resuming: bool,
+    same_day_merge: bool,
+) -> Result<usize> {
+    let Some(fire_date) = scheduled_fire_date else {
+        return Ok(0);
+    };
+    if !(resuming || same_day_merge) {
+        return Ok(0);
+    }
+    let mut requeued = 0usize;
+    for task in tasks {
+        if task.catch_up.is_some()
+            || !matches!(task.period.as_str(), "D" | "W" | "M" | "Y")
+        {
+            continue;
+        }
+        let id = coordinate_id(progress, task);
+        let eligible = progress.coordinates.get(&id).is_some_and(|state| {
+            state.execution_state == UpdateExecutionState::Settled
+                && state.coverage_state.is_complete()
+        });
+        if !eligible {
+            continue;
+        }
+        let Some(date) = parse_target_date(task_target_date(progress, task)) else {
+            continue;
+        };
+        if date != fire_date {
+            continue;
+        }
+        let (hh, mm) = venue_settle_hhmm(&task.venue);
+        let Some(settlement_at) = fire_date
+            .and_hms_opt(hh, mm, 0)
+            .map(|naive| naive.and_utc() - Duration::hours(9))
+        else {
+            continue;
+        };
+        if now < settlement_at {
+            continue;
+        }
+        let bucket = task_bucket_id(progress, task);
+        if !canonical_bucket_row_provisional(root, task, &bucket, settlement_at) {
+            continue;
+        }
+        let state = progress
+            .coordinates
+            .get_mut(&id)
+            .expect("eligible settled coordinate");
+        state.execution_state = UpdateExecutionState::Queued;
+        state.coverage_state = UpdateCoverageState::MissingRetryable;
+        state.next_retry_at = None;
+        state.last_error_class.clear();
+        state.last_error.clear();
+        state.proof_ids.clear();
+        state.resolved_at = None;
+        state.was_isolated = false;
+        state.source.clear();
+        state.kis_pages = None;
+        state.commit_intent = None;
+        state.kis_attempts = 0;
+        state.ls_attempts = 0;
+        requeued += 1;
+    }
+    if requeued > 0 {
+        progress.requeued_provisional_count = progress
+            .requeued_provisional_count
+            .saturating_add(requeued);
+        parallel_update::project(progress, tasks);
+    }
+    Ok(requeued)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -4335,6 +4545,251 @@ enum PersistedRetry {
     Wait,
 }
 
+/// BT #158: bounded exponential breaker backoff (seconds). A real provider-wide
+/// outage retries without human action; each retry count/time is durable.
+const PROVIDER_BREAKER_BACKOFF_SECS: [u64; 5] = [60, 300, 900, 1800, 3600];
+
+fn provider_breaker_backoff(attempt: u32) -> chrono::Duration {
+    let index = (attempt.saturating_sub(1) as usize).min(PROVIDER_BREAKER_BACKOFF_SECS.len() - 1);
+    chrono::Duration::seconds(PROVIDER_BREAKER_BACKOFF_SECS[index] as i64)
+}
+
+pub(super) fn open_provider_breaker(progress: &mut UpdateProgress, now: chrono::DateTime<Utc>) {
+    progress.stopped_because = "provider_breaker".to_string();
+    progress.retry_pending = true;
+    progress.breaker_retry_count = progress.breaker_retry_count.saturating_add(1);
+    let due = now + provider_breaker_backoff(progress.breaker_retry_count);
+    progress.breaker_next_retry_at = Some(due.to_rfc3339());
+}
+
+fn breaker_retry_due_at(progress: &UpdateProgress) -> Option<chrono::DateTime<Utc>> {
+    progress
+        .breaker_next_retry_at
+        .as_deref()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|at| at.with_timezone(&Utc))
+}
+
+fn breaker_next_fire_passed(progress: &UpdateProgress, now: chrono::DateTime<Utc>) -> bool {
+    let Some(target) = parse_target_date(&progress.target_date) else {
+        return false;
+    };
+    let venues = if progress.venues.is_empty() {
+        default_update_venues()
+    } else {
+        progress.venues.clone()
+    };
+    let now_kst = now.with_timezone(&crate::util::kst_offset()).naive_local();
+    venues
+        .iter()
+        .map(|venue| {
+            next_fire_after(target, parse_hhmm(&venue_update_time(venue)))
+        })
+        .min()
+        .is_some_and(|next| now_kst >= next)
+}
+
+fn load_breaker_retry_update(
+    data_root: &str,
+    now: chrono::DateTime<Utc>,
+) -> Option<(Vec<String>, Vec<String>, u64, NaiveDate, Option<ScheduledFireOrigin>)> {
+    let progress = parallel_update::load(data_root).ok()?;
+    if progress.stopped_because != "provider_breaker" || !progress.retry_pending {
+        return None;
+    }
+    if breaker_next_fire_passed(&progress, now) {
+        return None;
+    }
+    if now < breaker_retry_due_at(&progress)? {
+        return None;
+    }
+    let fire_date = parse_target_date(&progress.target_date)?;
+    let venues = if progress.venues.is_empty() {
+        default_update_venues()
+    } else {
+        progress.venues.clone()
+    };
+    let periods = if progress.periods.is_empty() {
+        parse_periods_arg(None)
+    } else {
+        progress.periods.clone()
+    };
+    let throttle_ms = if progress.throttle_ms == 0 {
+        250
+    } else {
+        progress.throttle_ms
+    };
+    Some((venues, periods, throttle_ms, fire_date, progress.scheduled_fire))
+}
+
+#[cfg(test)]
+fn resume_breaker_update_if_due_at(
+    state: &Arc<EngineState>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    if update_resume_blocked(&state.data_root) {
+        return false;
+    }
+    match load_breaker_retry_update(&state.data_root, now) {
+        Some((venues, periods, throttle_ms, fire_date, scheduled_fire)) => {
+            spawn_breaker_retry_update(
+                state.clone(),
+                venues,
+                periods,
+                throttle_ms,
+                fire_date,
+                scheduled_fire,
+            )
+        }
+        None => false,
+    }
+}
+
+static BREAKER_TIMERS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(test)]
+fn breaker_timer_count_for(root: &str) -> usize {
+    let prefix = format!("{root}|");
+    BREAKER_TIMERS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|key| key.starts_with(&prefix))
+        .count()
+}
+
+fn schedule_breaker_retry_if_needed(state: &Arc<EngineState>, progress: &UpdateProgress) {
+    if progress.stopped_because != "provider_breaker" || !progress.retry_pending {
+        return;
+    }
+    if breaker_next_fire_passed(progress, Utc::now()) {
+        return;
+    }
+    let Some(due) = breaker_retry_due_at(progress) else {
+        return;
+    };
+    schedule_breaker_retry_timer(state.clone(), due);
+}
+
+fn breaker_admission_blocked(root: &str) -> bool {
+    collection_gate::paused(root)
+        || collection_gate::admission_blocked(root)
+        || update_is_running()
+}
+
+async fn wait_until_breaker_admission(root: &str) {
+    let wake = collection_gate::changed(root);
+    let notified = wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if !breaker_admission_blocked(root) || collection_gate::is_shutting_down(root) {
+        return;
+    }
+    tokio::select! {
+        _ = &mut notified => {}
+        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+    }
+}
+
+async fn wait_for_breaker_signal(root: &str, timeout: std::time::Duration) {
+    let wake = collection_gate::changed(root);
+    let notified = wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    tokio::select! {
+        _ = &mut notified => {}
+        _ = tokio::time::sleep(timeout) => {}
+    }
+}
+
+fn schedule_breaker_retry_timer(state: Arc<EngineState>, due: chrono::DateTime<Utc>) {
+    let root = state.data_root.clone();
+    let key = format!("{root}|{}", due.to_rfc3339());
+    {
+        let mut timers = BREAKER_TIMERS.lock().unwrap();
+        if !timers.insert(key.clone()) {
+            return;
+        }
+    }
+    tokio::spawn(async move {
+        'timer: loop {
+            if collection_gate::is_shutting_down(&root) {
+                break;
+            }
+            if breaker_admission_blocked(&root) {
+                wait_until_breaker_admission(&root).await;
+                continue;
+            }
+            let now = Utc::now();
+            if now < due {
+                wait_for_breaker_signal(&root, (due - now).to_std().unwrap_or_default()).await;
+                continue;
+            }
+            let Some((venues, periods, throttle_ms, fire_date, scheduled_fire)) =
+                load_breaker_retry_update(&root, now)
+            else {
+                match parallel_update::load(&root) {
+                    Ok(progress) => {
+                        if breaker_next_fire_passed(&progress, Utc::now()) {
+                            break;
+                        }
+                        let same = progress.stopped_because == "provider_breaker"
+                            && progress.retry_pending
+                            && breaker_retry_due_at(&progress) == Some(due);
+                        if !same {
+                            break;
+                        }
+                    }
+                    Err(_) => {}
+                }
+                wait_for_breaker_signal(&root, std::time::Duration::from_secs(30)).await;
+                continue;
+            };
+            if breaker_admission_blocked(&root) {
+                continue;
+            }
+            if !spawn_breaker_retry_update(
+                state.clone(),
+                venues,
+                periods,
+                throttle_ms,
+                fire_date,
+                scheduled_fire,
+            ) {
+                wait_for_breaker_signal(&root, std::time::Duration::from_secs(30)).await;
+                continue;
+            }
+            // The attempt only counts when admission actually starts the
+            // campaign and its checkpoint leaves this breaker state. Failed
+            // admission keeps this timer slot and retries on release/backoff.
+            loop {
+                if collection_gate::is_shutting_down(&root) {
+                    break 'timer;
+                }
+                if let Ok(progress) = parallel_update::load(&root) {
+                    let same = progress.stopped_because == "provider_breaker"
+                        && progress.retry_pending
+                        && breaker_retry_due_at(&progress) == Some(due);
+                    if !same {
+                        break 'timer;
+                    }
+                }
+                if !update_is_running() {
+                    if breaker_admission_blocked(&root) {
+                        wait_until_breaker_admission(&root).await;
+                    } else {
+                        wait_for_breaker_signal(&root, std::time::Duration::from_secs(30)).await;
+                    }
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+        BREAKER_TIMERS.lock().unwrap().remove(&key);
+    });
+}
+
 fn retry_delay(
     timing: &UpdateTiming,
     kind: UpdateErrorKind,
@@ -4637,6 +5092,7 @@ async fn resume_retired_kr_minutes<E: UpdateExecutor>(
                     let bucket = task_bucket_id(&checkpoint, &task);
                     let proofs = checkpoint.coordinates.get(&id)
                         .map(|state| state.proof_ids.clone()).unwrap_or_default();
+                    let now = Utc::now();
                     record_alert(
                         progress,
                         &id,
@@ -4645,9 +5101,9 @@ async fn resume_retired_kr_minutes<E: UpdateExecutor>(
                         "critical",
                         None,
                         &proofs,
-                        &Utc::now().to_rfc3339(),
+                        &now.to_rfc3339(),
                     );
-                    progress.stopped_because = "provider_breaker".into();
+                    open_provider_breaker(progress, now);
                 }
                 if !checkpoint.stopped_because.is_empty() {
                     progress.stopped_because = checkpoint.stopped_because.clone();
@@ -4890,44 +5346,54 @@ async fn run_one_update_task<E: UpdateExecutor>(
         ) && attempts >= kis_attempt_limit(persisted.kind)
         {
             let now = Utc::now().to_rfc3339();
-            let severity = if persisted.kind == UpdateErrorKind::Global {
-                "critical"
+            if persisted.kind == UpdateErrorKind::Global {
+                // BT #158: a provider breaker retry starts the blocked coordinate
+                // fresh instead of treating the breaker itself as an attempt.
+                let state = progress.coordinates.get_mut(&id).expect("coordinate");
+                state.execution_state = UpdateExecutionState::KisQueued;
+                state.kis_attempts = 0;
+                state.next_retry_at = None;
+                attempts = 0;
             } else {
-                "error"
-            };
-            record_alert(
-                progress,
-                &id,
-                &task_bucket_id(progress, task),
-                &persisted.error_class,
-                severity,
-                None,
-                &persisted.proof_ids,
-                &now,
-            );
-            if matches!(
-                persisted.kind,
-                UpdateErrorKind::Transient | UpdateErrorKind::Global
-            ) {
-                progress.stopped_because = "provider_breaker".to_string();
-                progress.retry_pending = true;
-                progress.next_key = task.key.clone();
-                save_update_progress(data_root, progress)?;
-                return Ok(TaskDisposition::Breaker);
+                let severity = "error";
+                record_alert(
+                    progress,
+                    &id,
+                    &task_bucket_id(progress, task),
+                    &persisted.error_class,
+                    severity,
+                    None,
+                    &persisted.proof_ids,
+                    &now,
+                );
+                if persisted.kind == UpdateErrorKind::Transient {
+                    // A single transient error is coordinate-local, never a
+                    // global provider breaker.
+                    settle_task(
+                        progress,
+                        task,
+                        UpdateCoverageState::MissingRetryable,
+                        "kis",
+                        &persisted.proof_ids,
+                        &now,
+                    );
+                    progress.retry_pending = true;
+                    return Ok(TaskDisposition::Settled);
+                }
+                settle_task(
+                    progress,
+                    task,
+                    UpdateCoverageState::MissingTerminal,
+                    "kis",
+                    &persisted.proof_ids,
+                    &now,
+                );
+                *progress
+                    .fallback_counts
+                    .entry("kis_failed".to_string())
+                    .or_default() += 1;
+                return Ok(TaskDisposition::Settled);
             }
-            settle_task(
-                progress,
-                task,
-                UpdateCoverageState::MissingTerminal,
-                "kis",
-                &persisted.proof_ids,
-                &now,
-            );
-            *progress
-                .fallback_counts
-                .entry("kis_failed".to_string())
-                .or_default() += 1;
-            return Ok(TaskDisposition::Settled);
         }
     }
     loop {
@@ -5146,8 +5612,13 @@ async fn run_one_update_task<E: UpdateExecutor>(
                         &error.proof_ids,
                         &now,
                     );
-                    progress.stopped_because = "provider_breaker".to_string();
-                    progress.retry_pending = true;
+                    if let Some(state) = progress.coordinates.get_mut(&coord) {
+                        state.execution_state = UpdateExecutionState::KisQueued;
+                        state.kis_attempts = 0;
+                        state.next_retry_at = None;
+                        state.coverage_state = UpdateCoverageState::MissingRetryable;
+                    }
+                    open_provider_breaker(progress, now_dt);
                     progress.next_key = task.key.clone();
                     save_update_progress(data_root, progress)?;
                     return Ok(TaskDisposition::Breaker);
@@ -5196,11 +5667,20 @@ async fn run_one_update_task<E: UpdateExecutor>(
                         &error.proof_ids,
                         &now,
                     );
-                    progress.stopped_because = "provider_breaker".to_string();
+                    if let Some(state) = progress.coordinates.get_mut(&coord) {
+                        state.next_retry_at = None;
+                    }
+                    settle_task(
+                        progress,
+                        task,
+                        UpdateCoverageState::MissingRetryable,
+                        "kis",
+                        &error.proof_ids,
+                        &now,
+                    );
                     progress.retry_pending = true;
-                    progress.next_key = task.key.clone();
                     save_update_progress(data_root, progress)?;
-                    return Ok(TaskDisposition::Breaker);
+                    return Ok(TaskDisposition::Settled);
                 }
                 record_alert(
                     progress,
@@ -5753,6 +6233,12 @@ async fn run_update_admitted<E: UpdateExecutor>(
         requested_at: now.to_rfc3339(),
         completed_at: Some(now.to_rfc3339()),
     };
+    let breaker_resume = previous.stopped_because == "provider_breaker"
+        && previous.retry_pending
+        && previous.target_date == fire_target
+        && requested_venues
+            .iter()
+            .all(|venue| previous.venues.contains(venue));
     let resuming = !stale_running && previous.running || policy_resume
         || (previous.stopped_because == "collectors_paused"
             && (previous.target_date == today
@@ -5762,7 +6248,8 @@ async fn run_update_admitted<E: UpdateExecutor>(
                         parse_hhmm(&venue_update_time(venue)),
                     ))
                 }))
-            && requested_venues.iter().all(|venue| previous.venues.contains(venue)));
+            && requested_venues.iter().all(|venue| previous.venues.contains(venue)))
+        || breaker_resume;
     // BT #68: a later venue's fire on the SAME trading day (KRX 20:10, then NXT
     // 20:30) must extend the day's campaign instead of replacing it. Replacing it
     // discarded the first venue's coordinates, failures and alerts from
@@ -5781,6 +6268,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
         && !previous.venues.is_empty()
         && !added_venues.is_empty()
         && requested_periods.iter().all(|period| previous.periods.contains(period));
+    let requested_venue_primary = requested_venues.first().cloned().unwrap_or_default();
     let venues = if resuming && !previous.venues.is_empty() {
         previous.venues.clone()
     } else if same_day_merge {
@@ -5822,6 +6310,13 @@ async fn run_update_admitted<E: UpdateExecutor>(
         progress.daily_coverage = previous_daily_coverage;
         progress.period_exhausted = previous_period_exhausted;
         progress.basis_markers = previous_basis_markers;
+        progress.breaker_retry_count = 0;
+        progress.breaker_next_retry_at = None;
+        progress.requeued_provisional_count = 0;
+        progress.scheduled_fire = scheduled_fire_date.map(|fire_date| ScheduledFireOrigin {
+            venue: normalize_venue(&requested_venue_primary).to_string(),
+            fire_date: fire_date.format("%Y-%m-%d").to_string(),
+        });
         progress.campaign_id = format!("kr-equity-{}-{}", target_date, now.timestamp_millis());
         progress.started_at = now.to_rfc3339();
         progress.errors = 0;
@@ -5837,6 +6332,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
     progress.execution_settled = false;
     progress.coverage_complete = false;
     progress.retry_pending = false;
+    progress.breaker_next_retry_at = None;
     progress.stopped_because.clear();
     progress.calendar_wait.clear();
     progress.scope_blocks.retain(|_, block| !block.reason.starts_with("boundary_wait_calendar"));
@@ -6085,6 +6581,15 @@ async fn run_update_admitted<E: UpdateExecutor>(
             crate::candle_due::freeze_work(data_root, &progress.frozen_tasks)?;
     }
     let tasks = progress.frozen_tasks.clone();
+    requeue_provisional_settled_coords(
+        data_root,
+        &mut progress,
+        &tasks,
+        now,
+        scheduled_fire_date,
+        resuming,
+        same_day_merge,
+    )?;
     // BT #139: settle the denominator-consistent totals BEFORE the halt refresh
     // saves an intermediate checkpoint, so an interruption there never persists
     // `denominator.coordinates_count != total` (503 inconsistent_checkpoint).
@@ -6231,6 +6736,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
                         progress.coordinates.get(&coordinate).is_some_and(|state| {
                             state.execution_state == UpdateExecutionState::Settled
                                 && state.source == "kis"
+                                && !state.coverage_state.is_complete()
                                 && state.last_error_class == "provider_transient"
                         });
                     if transient_supplement {
@@ -6239,7 +6745,8 @@ async fn run_update_admitted<E: UpdateExecutor>(
                         consecutive_ls_exhausted = 0;
                     }
                     if consecutive_ls_exhausted >= 3 && progress.done < progress.total {
-                        let now = Utc::now().to_rfc3339();
+                        let now_dt = Utc::now();
+                        let now = now_dt.to_rfc3339();
                         let bucket_id = task_bucket_id(&progress, task);
                         let proof_ids = progress
                             .coordinates
@@ -6257,8 +6764,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
                             &now,
                         );
                         progress.running = false;
-                        progress.retry_pending = true;
-                        progress.stopped_because = "provider_breaker".to_string();
+                        open_provider_breaker(&mut progress, now_dt);
                         progress.current.clear();
                         progress.updated_at = now;
                         progress.finished_at = Some(progress.updated_at.clone());
@@ -6386,6 +6892,7 @@ async fn run_update(
     requested_venues: Vec<String>,
     requested_periods: Vec<String>,
     requested_throttle_ms: u64,
+    scheduled_fire_date: Option<NaiveDate>,
 ) {
     let mut admitted = false;
     run_update_tracked(
@@ -6394,7 +6901,7 @@ async fn run_update(
         requested_periods,
         requested_throttle_ms,
         &mut admitted,
-        None,
+        scheduled_fire_date,
     )
     .await;
 }
@@ -6429,7 +6936,10 @@ async fn run_update_tracked(
     )
     .await
     {
-        Ok(progress) => Some(progress),
+        Ok(progress) => {
+            schedule_breaker_retry_if_needed(state, &progress);
+            Some(progress)
+        }
         Err(error) => {
             tracing::error!(
                 "candle daily update aborted because durable state could not be preserved: {error:#}"
@@ -6454,10 +6964,85 @@ pub fn spawn_update(
     periods: Vec<String>,
     throttle_ms: u64,
 ) -> bool {
+    spawn_update_with_fire(state, venues, periods, throttle_ms, None)
+}
+
+/// BT #158: breaker auto-resume keeps the campaign's frozen fire date so the
+/// same target campaign can resume even after midnight; manual runs call
+/// `spawn_update` with `None` and only resume a same-day target.
+fn spawn_breaker_retry_update(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    fire_date: NaiveDate,
+    scheduled_fire: Option<ScheduledFireOrigin>,
+) -> bool {
+    #[cfg(test)]
+    crate::backfill_util::test_record_worker_start(&state.data_root, "kr_update");
+    let started = crate::backfill_util::spawn_exclusive(&UPDATE_RUNNING, async move {
+        let mut admitted = false;
+        let result = run_update_tracked(
+            &state,
+            venues,
+            periods,
+            throttle_ms,
+            &mut admitted,
+            Some(fire_date),
+        )
+        .await;
+        let Some(origin) = scheduled_fire else {
+            return;
+        };
+        let scheduled = scheduled_periods();
+        let finished = admitted
+            && result.as_ref().is_some_and(|progress| {
+                !progress.venues.is_empty()
+                    && progress.venues.iter().all(|venue| {
+                        scheduled_run_finished(admitted, Some(progress), venue, &scheduled)
+                    })
+            });
+        if !finished {
+            return;
+        }
+        let Some(origin_date) = parse_target_date(&origin.fire_date) else {
+            return;
+        };
+        let Some(progress) = result.as_ref() else {
+            return;
+        };
+        if origin.venue.is_empty() {
+            for venue in &progress.venues {
+                mark_scheduled_done(&state.data_root, venue, origin_date);
+            }
+        } else {
+            mark_campaign_venues_done(&state.data_root, &origin.venue, progress, origin_date);
+        }
+    });
+    if !started {
+        tracing::warn!("candle daily update: previous incremental run is still active");
+    }
+    started
+}
+
+fn spawn_update_with_fire(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    scheduled_fire_date: Option<NaiveDate>,
+) -> bool {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "kr_update");
     let started = crate::backfill_util::spawn_exclusive(
-        &UPDATE_RUNNING, run_update(state, venues, periods, throttle_ms),
+        &UPDATE_RUNNING,
+        run_update(
+            state,
+            venues,
+            periods,
+            throttle_ms,
+            scheduled_fire_date,
+        ),
     );
     if !started {
         tracing::warn!("candle daily update: previous incremental run is still active");
@@ -7051,7 +7636,10 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
             // A read error must not turn an interrupted fire into a day's sleep.
             let mut boot_fire = loop {
                 match parallel_update::load(&state.data_root) {
-                    Ok(progress) => break scheduled_boot_fire(&progress, &venue, now_kst(), (hh, mm)),
+                    Ok(progress) => {
+                        schedule_breaker_retry_if_needed(&state, &progress);
+                        break scheduled_boot_fire(&progress, &venue, now_kst(), (hh, mm));
+                    }
                     Err(error) => {
                         tracing::warn!("candle daily startup checkpoint unavailable: {error:#}");
                         tokio::time::sleep(std::time::Duration::from_secs(SCHEDULED_RETRY_POLL_SECS)).await;
@@ -7259,6 +7847,17 @@ fn scheduled_fire_step(
         );
         return FireStep::Poll;
     }
+    // BT #158 r3/r4: a breaker campaign belongs to the breaker retry timer. A
+    // scheduled poll waits only when the breaker campaign is for this fire date;
+    // an older target keeps yielding to the next scheduled fire (#131).
+    if matches!(
+        parallel_update::load(root),
+        Ok(progress) if progress.stopped_because == "provider_breaker"
+            && progress.retry_pending
+            && parse_target_date(&progress.target_date) == Some(fire_date)
+    ) {
+        return FireStep::Poll;
+    }
     // Only a run of an OLDER target date yields; a same-day run keeps the gate.
     let takeover = crate::backfill_util::request_overdue_takeover(
         UPDATE_LANE, root, fire_date, false, venue, &at, Some(&wake),
@@ -7320,8 +7919,8 @@ fn spawn_scheduled_update(
 }
 
 /// A scheduled run finishes its fire only when admitted, not drained
-/// (`collectors_paused`) or superseded by a later fire, and it covers this venue
-/// and the scheduled periods.
+/// (`collectors_paused`), not stopped by the provider breaker, or superseded by
+/// a later fire, and it covers this venue and the scheduled periods.
 fn scheduled_run_finished(
     admitted: bool,
     result: Option<&UpdateProgress>,
@@ -7331,6 +7930,7 @@ fn scheduled_run_finished(
     admitted
         && result.is_some_and(|progress| {
             progress.stopped_because != "collectors_paused"
+                && progress.stopped_because != "provider_breaker"
                 && !progress.stopped_because.starts_with("superseded")
                 && progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(venue))
                 && periods.iter().all(|period| progress.periods.contains(period))
@@ -7404,6 +8004,7 @@ mod update_checkpoint_tests {
     mod bt139_boot_paused_resume;
     mod bt144_backfill_start_retry;
     mod bt148_forming_daily;
+    mod bt158_breaker_provisional;
     mod cal0c_target;
     mod cal0h_periods;
     mod fire_loss;
@@ -9256,12 +9857,15 @@ mod update_checkpoint_tests {
         assert!(!progress.execution_settled);
         assert!(!progress.coverage_complete);
         assert_eq!(progress.unresolved_count, 2);
+        assert_eq!(progress.breaker_retry_count, 1);
+        assert!(progress.breaker_next_retry_at.is_some());
+        assert!(progress.retry_pending);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
-    async fn kis_transient_budget_is_three_then_breaker_preserves_the_tail() {
-        let root_dir = temp_data_root("n7c-kis-breaker");
+    async fn kis_transient_budget_is_coordinate_local_and_preserves_the_tail() {
+        let root_dir = temp_data_root("n7c-kis-transient-local");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
@@ -9287,7 +9891,7 @@ mod update_checkpoint_tests {
             &mut executor,
         )
         .await
-        .expect("breaker campaign");
+        .expect("campaign continues after transient coordinate");
         assert_eq!(
             executor
                 .calls
@@ -9296,14 +9900,25 @@ mod update_checkpoint_tests {
                 .count(),
             3
         );
-        assert!(!executor
+        assert!(executor
             .calls
             .iter()
             .any(|call| call.starts_with("krx:000002")));
-        assert_eq!(progress.done, 0);
-        assert_eq!(progress.stopped_because, "provider_breaker");
-        assert!(!progress.execution_settled);
+        assert_ne!(progress.stopped_because, "provider_breaker");
+        assert_eq!(progress.done, 2);
+        assert!(progress.execution_settled);
         assert!(!progress.coverage_complete);
+        let failed = progress
+            .coordinates
+            .values()
+            .find(|state| state.symbol == "000001")
+            .expect("failed coordinate");
+        assert_eq!(failed.coverage_state, UpdateCoverageState::MissingRetryable);
+        assert_eq!(failed.last_error_class, "provider_transient");
+        assert!(!progress
+            .alerts
+            .values()
+            .any(|alert| alert.error_class == "provider_global"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -9571,7 +10186,7 @@ mod update_checkpoint_tests {
     }
 
     #[tokio::test]
-    async fn restart_at_kis_attempt_limit_opens_breaker_without_fourth_call() {
+    async fn restart_at_kis_attempt_limit_settles_transient_retryable_without_fourth_call() {
         let root_dir = temp_data_root("n7c-kis-resume-limit");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -9626,10 +10241,15 @@ mod update_checkpoint_tests {
         .await
         .expect("resumed campaign");
         assert!(executor.calls.is_empty());
-        assert_eq!(progress.done, 0);
-        assert_eq!(progress.stopped_because, "provider_breaker");
-        assert!(!progress.execution_settled);
+        assert_eq!(progress.done, 1);
+        assert_ne!(progress.stopped_because, "provider_breaker");
+        assert!(progress.execution_settled);
         assert!(!progress.coverage_complete);
+        assert!(progress.retry_pending);
+        assert_eq!(
+            progress.coordinates.values().next().unwrap().coverage_state,
+            UpdateCoverageState::MissingRetryable
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

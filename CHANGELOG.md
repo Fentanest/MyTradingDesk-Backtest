@@ -1,3 +1,9 @@
+## 미출고 — BT #158 국장 일봉 재방문·차단기 자동 재개 (2026-12-16)
+
+- DeepSeek: 재검수 차단 4건 수리. 재큐잉은 `krx_finality == Some(false)` 이면서 해당 행 proof 의 관측 시각(`response_at`)이 발화일 venue 정산 시각(20:10)보다 앞선 좌표만 대상으로 하고(정산 하한 뒤 관측 행·이미 확정된 행·정산 전 재개는 제외), 달력 `BoundaryPlan` Due 조건을 제거했다. 「3연속 transient 소진」 계수는 `coverage_state` 가 미완료인 좌표만 세어 회복한 좌표를 제외한다. 차단기 재시도 타이머는 정비·일시정지·입장 실패·저장소 오류에서 슬롯을 유지하고 `collection_gate` 해제 알림이나 다음 대기 뒤 재시도하며 캠페인이 실제 재개돼 체크포인트가 차단기 상태를 벗어날 때만 종료한다. 차단기로 끝난 예약 발화는 완료로 표시하지 않는다. 수동 실행은 `target == 오늘` 인 차단기 캠페인만 재개하고(자동 재시도는 원래 발화일을 유지), 상태 API·수집 요약·체크포인트 뷰에 `requeued_provisional_count` 를 노출한다. 계약 문서에 확정성 정보 재요청 근거와 국장 갱신 차단기 항목을 추가했다.
+- DeepSeek: r3 재검수 수리. 예약 발화 폴링은 `provider_breaker` 대기 캠페인을 재개하거나 같은 target 의 새 캠페인으로 바꾸지 않고 기다리며, 차단기 재개는 타이머가 맡는다. 타이머 재개 실행이 발화일 캠페인을 정상 종료(`settled_with_gaps` 포함)하면 `scheduled_run_finished` 기준으로 그 캠페인 venue 들을 발화일 완료로 표시한다. 타이머의 재개 확인 읽기 간격을 1초로 늘렸고, 계약 문서의 NXT 재방문 문구를 KRX 전용으로 정정했다.
+- DeepSeek: r4 재검수 수리. 예약 폴링의 차단기 대기는 캠페인 `target == 발화일` 일 때만 적용하고, 지난 target 차단기 캠페인은 #131 대로 다음 발화가 인계한다. 타이머는 캠페인 target 의 다음 예약 발화 시각이 지나면 재개하지 않고 슬롯을 정리한다. 체크포인트에 `scheduled_fire`(venue·fire_date) 출처를 기록하고, 예약 발화에서 시작된 캠페인이 `scheduled_periods()` 를 모두 포함해 정상 종료될 때만 타이머가 해당 발화를 완료로 표시하며 수동 캠페인은 표시하지 않는다.
+
 ## 미출고 — BT #154 옛 형식 배율 차이 보류도 자동 다시 받기 (2026-12-16)
 
 - DeepSeek: 12/15 이전 판이 남긴 옛 형식 일봉 보류(`basis_change`의 `ratio`·`reference_bucket` 없음, 또는 `basis_change` 없이 `last_error_class`/`last_error`만 있음)도 상태에 남은 실패 사유가 기존 공용 분류(`basis_issue_kind`)에서 `scale mismatch`로 판정되는 경우에만 국장·미장 D 자동 다시 받기 큐에 넣는다. `existing basis unproved` 등 다른 `basis_other` 사유와 `ls_period_unconfirmed`, W/M/Y는 지금처럼 관리자 목록만 남긴다. 옛 형식 `_update.json` 조각 시험으로 D 배율 차이 자동 큐 적재·목록 `reimporting`, 다른 사유 목록만, W/M 목록만을 고정했다. 30초 안전망은 갱신 체크포인트 3파일의 mtime·길이가 그대로면 활성 목록을 재파싱하지 않고 캐시를 재사용하되 누락 적재·해소 정리는 계속하며, 파일이 바뀐 다음 tick에는 다시 읽는다. 정식 검수·통합 대기.

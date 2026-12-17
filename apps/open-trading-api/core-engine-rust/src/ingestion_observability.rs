@@ -1651,6 +1651,27 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         Value::Null
     };
+    summary["breaker_retry_count"] = if kr {
+        match raw.get("breaker_retry_count") {
+            None | Some(Value::Null) => json!(0),
+            Some(v) => json!(v.as_u64().ok_or_else(invalid)?),
+        }
+    } else {
+        Value::Null
+    };
+    summary["breaker_next_retry_at"] = if kr {
+        optional_time(raw.get("breaker_next_retry_at"))?
+    } else {
+        Value::Null
+    };
+    summary["requeued_provisional_count"] = if kr {
+        match raw.get("requeued_provisional_count") {
+            None | Some(Value::Null) => json!(0),
+            Some(v) => json!(v.as_u64().ok_or_else(invalid)?),
+        }
+    } else {
+        Value::Null
+    };
     summary["stopped_reason"] = raw.get("stopped_reason").cloned().unwrap_or(Value::Null);
     summary["source_updated_at"] = updated;
     summary["campaign_id"] = json!(campaign_id);

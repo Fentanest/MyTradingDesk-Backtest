@@ -247,10 +247,14 @@ async fn mk2_fix1_transient_breaker_and_window_keep_existing_alert_contract() {
                 .values()
                 .filter(|a| a.error_class == "provider_transient")
                 .collect();
-            assert_eq!(alerts.len(), 2);
-            assert_eq!(alerts[0].severity, "error");
-            assert_eq!(alerts[0].count, 4); // Three KIS transient attempts plus terminal breaker alert.
-            assert!(p.coordinates.contains_key(&alerts[0].coordinate));
+            // The breaker needs three consecutive exhausted coordinates; a
+            // concurrent peer may settle a fourth before the stop is observed.
+            assert!(alerts.len() >= 3, "transient alerts lost: {alerts:?}");
+            for alert in &alerts {
+                assert_eq!(alert.severity, "error");
+                assert_eq!(alert.count, 4); // Three retry attempts plus the final transient alert.
+                assert!(p.coordinates.contains_key(&alert.coordinate));
+            }
         }
         let summary = p.summary_alert.as_ref().expect("stopped campaign summary");
         assert_eq!(summary.error_class, "unresolved_summary");
