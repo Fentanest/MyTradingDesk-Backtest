@@ -2,8 +2,9 @@
 //! A settled request is not bucket evidence; sparse exception rows cannot be
 //! expanded into successful coordinates. Default-filled campaign getters, live
 //! CSV/proof/WAL scans, retry transitions and mutable pagination were rejected.
-//! Snapshot memory is charged until the final reader drops it; a timed-out
-//! blocking refresh retains the singleton permit until it actually finishes.
+//! Snapshot memory is charged until the final reader drops it; every owner has
+//! an independent refresh permit, and a timed-out blocking refresh retains its
+//! owner's permit until it actually finishes.
 use crate::{
     candle_ingestion::{CandleIngestionService, IngestionRequest, RequestState},
     state::EngineState,
@@ -847,8 +848,11 @@ impl Block {
             < RETENTION
     }
     fn summary(&self, failure: Option<Failure>) -> Value {
+        self.summary_with_age(failure, self.created.elapsed())
+    }
+    fn summary_with_age(&self, failure: Option<Failure>, age: Duration) -> Value {
         let mut value: Value = serde_json::from_str(&self.summary).expect("encoded projection");
-        let age = self.created.elapsed().as_millis() as u64;
+        let age = age.as_millis() as u64;
         value["projection_age_ms"] = json!(age);
         value["projection_stale"] = json!(age > 15_000);
         value["degraded_reason"] = failure.map(|e| json!(e.1)).unwrap_or(Value::Null);
@@ -1321,14 +1325,105 @@ fn manifest_count(
     }
 }
 
+type ManifestSignature = (u64, u64, u64, std::time::SystemTime);
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ManifestKey {
+    hash: String,
+    count: u64,
+    signature: ManifestSignature,
+}
 struct Manifest {
     hash: String,
     count: usize,
     minutes: Vec<(String, chrono::NaiveDate)>,
-    signature: (u64, u64, u64, std::time::SystemTime),
+    signature: ManifestSignature,
     _charge: Charge,
 }
-fn signature(path: &Path) -> Result<(u64, u64, u64, std::time::SystemTime)> {
+/// Owners may refresh in parallel, so manifest entries are shared by `Arc`
+/// instead of being moved out of the cache by one sequential worker. The cache
+/// keeps at most `OWNERS.len() - 1` entries and deduplicates concurrent loads
+/// of the same key before reading or charging the file.
+#[derive(Default)]
+struct ManifestCache {
+    inner: Mutex<ManifestCacheInner>,
+    ready: std::sync::Condvar,
+}
+#[derive(Default)]
+struct ManifestCacheInner {
+    entries: VecDeque<Arc<Manifest>>,
+    loading: BTreeSet<ManifestKey>,
+}
+struct ManifestLoadingGuard<'a> {
+    cache: &'a ManifestCache,
+    key: Option<ManifestKey>,
+}
+impl Drop for ManifestLoadingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.cache
+                .inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .loading
+                .remove(&key);
+            self.cache.ready.notify_all();
+        }
+    }
+}
+impl ManifestCache {
+    fn get_or_load(
+        &self,
+        key: ManifestKey,
+        load: impl FnOnce() -> Result<Manifest>,
+    ) -> Result<Arc<Manifest>> {
+        loop {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(existing) = inner.entries.iter().find(|manifest| {
+                manifest.hash == key.hash
+                    && manifest.count as u64 == key.count
+                    && manifest.signature == key.signature
+            }) {
+                return Ok(existing.clone());
+            }
+            if inner.loading.insert(key.clone()) {
+                let mut guard = ManifestLoadingGuard {
+                    cache: self,
+                    key: Some(key.clone()),
+                };
+                drop(inner);
+                let loaded = load();
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                inner.loading.remove(&key);
+                guard.key = None;
+                let result = match loaded {
+                    Ok(manifest) => {
+                        while inner.entries.len() >= OWNERS.len() - 1 {
+                            inner.entries.pop_front();
+                        }
+                        let manifest = Arc::new(manifest);
+                        inner.entries.push_back(manifest.clone());
+                        Ok(manifest)
+                    }
+                    Err(failure) => Err(failure),
+                };
+                drop(inner);
+                self.ready.notify_all();
+                return result;
+            }
+            inner = self
+                .ready
+                .wait(inner)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+}
+fn signature(path: &Path) -> Result<ManifestSignature> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).map_err(|_| Failure("io_error", "manifest_io_error"))?;
     Ok((
@@ -1339,7 +1434,7 @@ fn signature(path: &Path) -> Result<(u64, u64, u64, std::time::SystemTime)> {
             .map_err(|_| Failure("io_error", "manifest_io_error"))?,
     ))
 }
-fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Result<Arc<Block>> {
+fn campaign(root: &str, owner: &str, manifests: &ManifestCache) -> Result<Arc<Block>> {
     // Unknown owners keep the historical `_us_update.json` fallback.
     let spec = campaign_spec(owner).unwrap_or(&OWNER_SPECS[2]);
     let kr = spec.is_kr;
@@ -1464,6 +1559,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     {
         return Err(invalid());
     }
+    let mut loaded_manifest: Option<Arc<Manifest>> = None;
     if !no_manifest {
         if raw["denominator"].is_null() || reference.is_empty() {
             return Err(Failure("legacy", "required_checkpoint_field_missing"));
@@ -1491,10 +1587,12 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
             .join("candle-store/update-campaigns")
             .join(format!("{reference}.json"));
         let sig = signature(&manifest_path)?;
-        if !manifests
-            .iter()
-            .any(|m| m.hash == reference && m.count as u64 == total && m.signature == sig)
-        {
+        let key = ManifestKey {
+            hash: reference.into(),
+            count: total,
+            signature: sig.clone(),
+        };
+        loaded_manifest = Some(manifests.get_or_load(key, || {
             let bytes = read_file(&manifest_path, MANIFEST_CAP)?;
             if hash(&bytes) != reference {
                 return Err(Failure("invalid", "manifest_hash_mismatch"));
@@ -1503,18 +1601,15 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
             if task_count as u64 != total {
                 return Err(invalid());
             }
-            if manifests.len() >= OWNERS.len() - 1 {
-                manifests.pop_front();
-            }
-            manifests.push_back(Manifest {
+            Ok(Manifest {
                 hash: reference.into(),
                 count: task_count,
                 signature: sig,
                 _charge: Charge::reserve(256 + minutes.capacity() * std::mem::size_of::<(String, chrono::NaiveDate)>()
                     + minutes.iter().map(|(key, _)| key.capacity()).sum::<usize>())?,
                 minutes,
-            });
-        }
+            })
+        })?);
     }
     let mut rows = Vec::new();
     let mut basis_changes = Vec::new();
@@ -1773,7 +1868,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     }
     let mut block = Block::new_with_basis(summary, rows, basis_changes, format!("{owner}-{generation}"), interner)?;
     if spec.tracks_minute_backlog {
-        if let Some(manifest) = manifests.iter().find(|m| m.hash == reference) {
+        if let Some(manifest) = loaded_manifest.as_ref() {
             Arc::get_mut(&mut block).expect("new snapshot").minute_work =
                 Some(MinuteWork::project(&raw, &manifest.minutes));
         }
@@ -1786,15 +1881,35 @@ struct Cached {
     failure: Option<Failure>,
 }
 #[derive(Default)]
+struct OwnerRefreshState {
+    refreshed: Option<Instant>,
+}
+#[derive(Default)]
 struct CacheState {
     current: BTreeMap<&'static str, Cached>,
     snapshots: VecDeque<Arc<Block>>,
-    manifests: VecDeque<Manifest>,
-    refreshed: Option<Instant>,
-    /// Set to `true` only after all 4 owners have been built in a single
-    /// spawn_blocking pass. Guards against premature `ensure()` short-circuit
-    /// when only a subset of owners is loaded (e.g. during cold start).
+    owners: BTreeMap<&'static str, OwnerRefreshState>,
+    /// Set to `true` only after all 4 owners have completed at least one
+    /// refresh. Guards against premature `ensure()` short-circuit when only a
+    /// subset of owners is loaded (e.g. during cold start).
     populated: bool,
+}
+impl CacheState {
+    fn owner_refreshed(&self, owner: &str) -> Option<Instant> {
+        self.owners.get(owner).and_then(|state| state.refreshed)
+    }
+    fn mark_refreshed(&mut self, owner: &'static str, at: Instant) {
+        self.owners.entry(owner).or_default().refreshed = Some(at);
+        self.populated = OWNERS
+            .iter()
+            .all(|owner| self.owner_refreshed(owner).is_some());
+    }
+    fn stale_owners(&self, now: Instant) -> bool {
+        OWNERS.iter().any(|owner| {
+            self.owner_refreshed(owner)
+                .is_some_and(|at| now.saturating_duration_since(at) >= STALE)
+        })
+    }
 }
 /// 테스트 전용 워커 게이트. 실시간 sleep(지연 ms) 대신 워커가 시작했음을 신호로
 /// 알리고, 테스트가 열어 줄 때까지 워커를 세워 둔다 — 호출자 마감과 워커 완료의
@@ -1830,41 +1945,70 @@ mod owner_spec_tests {
 #[cfg(test)]
 #[derive(Default)]
 struct WorkerGate {
-    held: std::sync::Mutex<bool>,
+    held: std::sync::Mutex<BTreeMap<&'static str, bool>>,
     released: std::sync::Condvar,
     /// 워커가 `workers_started` 를 올린 직후 보내는 신호(permit 저장형).
     started: tokio::sync::Notify,
 }
 #[cfg(test)]
 impl WorkerGate {
-    /// 다음 워커를 시작 직후 멈춰 세운다. 반환 가드가 drop 되면(단언 실패로 되감길
-    /// 때 포함) 게이트가 열려 blocking 스레드가 남지 않는다.
+    /// 모든 오너 워커를 시작 직후 멈춰 세운다. 반환 가드가 drop 되면(단언 실패로
+    /// 되감길 때 포함) 게이트가 열려 blocking 스레드가 남지 않는다.
     fn hold(&self) -> WorkerHold<'_> {
-        *self.held.lock().unwrap() = true;
-        WorkerHold(self)
+        let mut held = self.held.lock().unwrap();
+        for owner in OWNERS {
+            held.insert(owner, true);
+        }
+        WorkerHold {
+            gate: self,
+            owner: None,
+        }
     }
-    fn release(&self) {
-        *self.held.lock().unwrap() = false;
+    /// 지정한 오너의 워커만 멈춰 세운다.
+    fn hold_owner(&self, owner: &'static str) -> WorkerHold<'_> {
+        self.held.lock().unwrap().insert(owner, true);
+        WorkerHold {
+            gate: self,
+            owner: Some(owner),
+        }
+    }
+    fn release_owner(&self, owner: &'static str) {
+        self.held.lock().unwrap().insert(owner, false);
         self.released.notify_all();
     }
-    fn wait_released(&self) {
+    fn release_all(&self) {
         let mut held = self.held.lock().unwrap();
-        while *held {
+        for value in held.values_mut() {
+            *value = false;
+        }
+        drop(held);
+        self.released.notify_all();
+    }
+    fn wait_released(&self, owner: &'static str) {
+        let mut held = self.held.lock().unwrap();
+        while held.get(owner).copied().unwrap_or(false) {
             held = self.released.wait(held).unwrap();
         }
     }
 }
 #[cfg(test)]
-struct WorkerHold<'a>(&'a WorkerGate);
+struct WorkerHold<'a> {
+    gate: &'a WorkerGate,
+    owner: Option<&'static str>,
+}
 #[cfg(test)]
 impl Drop for WorkerHold<'_> {
     fn drop(&mut self) {
-        self.0.release();
+        match self.owner {
+            Some(owner) => self.gate.release_owner(owner),
+            None => self.gate.release_all(),
+        }
     }
 }
 pub(crate) struct ProjectionCache {
     state: Mutex<CacheState>,
-    refresh: Arc<tokio::sync::Mutex<()>>,
+    refresh: BTreeMap<&'static str, Arc<tokio::sync::Mutex<()>>>,
+    manifests: ManifestCache,
     notify: tokio::sync::Notify,
     #[cfg(test)]
     test_freshness_now: Mutex<Option<Instant>>,
@@ -1874,12 +2018,18 @@ pub(crate) struct ProjectionCache {
     deadline_ms: AtomicUsize,
     #[cfg(test)]
     workers_started: AtomicUsize,
+    #[cfg(test)]
+    worker_starts: Mutex<BTreeMap<&'static str, usize>>,
 }
 impl Default for ProjectionCache {
     fn default() -> Self {
         Self {
             state: Mutex::new(CacheState::default()),
-            refresh: Arc::new(tokio::sync::Mutex::new(())),
+            refresh: OWNERS
+                .iter()
+                .map(|owner| (*owner, Arc::new(tokio::sync::Mutex::new(()))))
+                .collect(),
+            manifests: ManifestCache::default(),
             notify: tokio::sync::Notify::new(),
             #[cfg(test)]
             test_freshness_now: Mutex::new(None),
@@ -1889,6 +2039,8 @@ impl Default for ProjectionCache {
             deadline_ms: AtomicUsize::new(PROJECTION_TIMEOUT.as_millis() as usize),
             #[cfg(test)]
             workers_started: AtomicUsize::new(0),
+            #[cfg(test)]
+            worker_starts: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -1900,135 +2052,227 @@ impl ProjectionCache {
         }
         Instant::now()
     }
-
-    async fn ensure(self: &Arc<Self>, engine: Arc<EngineState>) -> Result<()> {
-        if self
-            .state
+    #[cfg(test)]
+    fn worker_starts(&self, owner: &str) -> usize {
+        self.worker_starts
             .lock()
             .unwrap()
-            .refreshed
-            .is_some_and(|at| self.freshness_now().saturating_duration_since(at) < REFRESH)
-        {
-            return Ok(());
+            .get(owner)
+            .copied()
+            .unwrap_or(0)
+    }
+    #[cfg(test)]
+    fn owner_permit(&self, owner: &'static str) -> Arc<tokio::sync::Mutex<()>> {
+        self.refresh
+            .get(owner)
+            .expect("registered owner permit")
+            .clone()
+    }
+    #[cfg(test)]
+    async fn wait_owner_idle(&self, owner: &'static str) {
+        let permit = self.owner_permit(owner).lock_owned().await;
+        drop(permit);
+    }
+    #[cfg(test)]
+    async fn wait_all_owners_idle(&self) {
+        for owner in OWNERS {
+            self.wait_owner_idle(owner).await;
         }
-        let notified = self.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if let Ok(permit) = self.refresh.clone().try_lock_owned() {
+    }
+    #[cfg(test)]
+    async fn wait_workers_started(&self, expected: usize) {
+        loop {
+            let started = self.worker_gate.started.notified();
+            tokio::pin!(started);
+            started.as_mut().enable();
+            if self.workers_started.load(Ordering::SeqCst) >= expected {
+                break;
+            }
+            started.await;
+        }
+    }
+    #[cfg(test)]
+    async fn wait_owner_started(&self, owner: &'static str, expected: usize) {
+        loop {
+            let started = self.worker_gate.started.notified();
+            tokio::pin!(started);
+            started.as_mut().enable();
+            if self.worker_starts(owner) >= expected {
+                break;
+            }
+            started.await;
+        }
+    }
+    #[cfg(test)]
+    fn reset_owner_refreshed(&self) {
+        let mut cache = self.state.lock().unwrap();
+        for owner in OWNERS {
+            cache.owners.entry(owner).or_default().refreshed = None;
+        }
+    }
+
+    fn spawn_due_refreshes(self: &Arc<Self>, engine: &Arc<EngineState>) {
+        let now = self.freshness_now();
+        let due: Vec<&'static str> = {
+            let cache = self.state.lock().unwrap();
+            OWNERS
+                .iter()
+                .copied()
+                .filter(|owner| {
+                    cache
+                        .owner_refreshed(owner)
+                        .is_none_or(|at| now.saturating_duration_since(at) >= REFRESH)
+                })
+                .collect()
+        };
+        for owner in due {
+            let Some(permit) = self.refresh.get(owner) else {
+                continue;
+            };
+            let Ok(permit) = permit.clone().try_lock_owned() else {
+                continue;
+            };
             let this = self.clone();
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                #[cfg(test)]
-                {
-                    this.workers_started.fetch_add(1, Ordering::SeqCst);
-                    this.worker_gate.started.notify_one();
-                    this.worker_gate.wait_released();
+            let engine = engine.clone();
+            tokio::task::spawn_blocking(move || this.run_owner_refresh(owner, permit, engine));
+        }
+    }
+    fn run_owner_refresh(
+        self: Arc<Self>,
+        owner: &'static str,
+        permit: tokio::sync::OwnedMutexGuard<()>,
+        engine: Arc<EngineState>,
+    ) {
+        let _permit = permit;
+        #[cfg(test)]
+        {
+            self.workers_started.fetch_add(1, Ordering::SeqCst);
+            *self.worker_starts.lock().unwrap().entry(owner).or_default() += 1;
+            self.worker_gate.started.notify_waiters();
+            self.worker_gate.wait_released(owner);
+        }
+        // Parsing/hashing stays off the async executor. The state lock is
+        // released during I/O so cached pages remain serviceable.
+        {
+            let mut cache = self.state.lock().unwrap();
+            // Reclaim expired cursor generations before reserving the next snapshot.
+            cache.snapshots.retain(|block| block.retained());
+        }
+        // Each owner refreshes independently. If the budget is exhausted, the
+        // owner's superseded block (not pinned by a cursor) is released and the
+        // build is retried once.
+        let result = build_with_release(
+            || {
+                if owner == "ectl" {
+                    ectl(&engine.candle_ingestion)
+                } else {
+                    campaign(&engine.data_root, owner, &self.manifests)
                 }
-                // Parsing/hashing stays off the async executor. The state lock
-                // is released during I/O so cached pages remain serviceable.
-                let mut manifests = {
-                    let mut cache = this.state.lock().unwrap();
-                    // Reclaim expired cursor generations before reserving the next snapshot.
-                    cache.snapshots.retain(|block| block.retained());
-                    std::mem::take(&mut cache.manifests)
-                };
-                // Owners build one at a time. If the budget is exhausted, the
-                // owner's superseded block (not pinned by a cursor) is released
-                // and the build is retried once.
-                for (index, owner) in OWNERS.into_iter().enumerate() {
-                    let result = build_with_release(
-                        || {
-                            if index == 0 {
-                                ectl(&engine.candle_ingestion)
-                            } else {
-                                campaign(&engine.data_root, owner, &mut manifests)
-                            }
-                        },
-                        |failure: &Failure| failure.1 == "snapshot_memory_limit",
-                        || {
-                            let mut cache = this.state.lock().unwrap();
-                            cache.snapshots.retain(|block| block.retained());
-                            cache
-                                .current
-                                .get_mut(owner)
-                                .and_then(|cached| {
-                                    // A block another holder still references would
-                                    // free nothing, so only sole-owned unpinned ones go.
-                                    let pinned = cached.block.as_ref().is_some_and(|b| {
-                                        Arc::strong_count(b) > 1
-                                            || b.acquired.lock().unwrap().is_some()
-                                    });
-                                    if pinned { None } else { cached.block.take() }
-                                })
-                                .is_some()
-                        },
-                    );
-                    // Swap each owner in as soon as it builds, so the superseded
-                    // block is released before the next owner builds instead of
-                    // all four old+new generations coexisting.
-                    let mut cache = this.state.lock().unwrap();
-                    cache.snapshots.retain(|b| b.retained());
-                    match result {
-                        Ok(block) => {
-                            if let Some(old) = cache.current.remove(owner).and_then(|c| c.block) {
-                                if old.retained() && old.acquired.lock().unwrap().is_some() {
-                                    cache.snapshots.push_back(old);
-                                }
-                            }
-                            cache.current.insert(
-                                owner,
-                                Cached {
-                                    block: Some(block),
-                                    failure: None,
-                                },
-                            );
-                        }
-                        Err(failure) => {
-                            let old = cache.current.remove(owner).and_then(|c| c.block);
-                            cache.current.insert(
-                                owner,
-                                Cached {
-                                    block: old,
-                                    failure: Some(failure),
-                                },
-                            );
-                        }
+            },
+            |failure: &Failure| failure.1 == "snapshot_memory_limit",
+            || {
+                let mut cache = self.state.lock().unwrap();
+                cache.snapshots.retain(|block| block.retained());
+                cache
+                    .current
+                    .get_mut(owner)
+                    .and_then(|cached| {
+                        // A block another holder still references would free
+                        // nothing, so only sole-owned unpinned ones go.
+                        let pinned = cached.block.as_ref().is_some_and(|b| {
+                            Arc::strong_count(b) > 1
+                                || b.acquired.lock().unwrap().is_some()
+                        });
+                        if pinned { None } else { cached.block.take() }
+                    })
+                    .is_some()
+            },
+        );
+        let refreshed_at = self.freshness_now();
+        // Publish this owner's snapshot immediately; other owners keep building.
+        let mut cache = self.state.lock().unwrap();
+        cache.snapshots.retain(|b| b.retained());
+        match result {
+            Ok(block) => {
+                if let Some(old) = cache.current.remove(owner).and_then(|c| c.block) {
+                    if old.retained() && old.acquired.lock().unwrap().is_some() {
+                        cache.snapshots.push_back(old);
                     }
                 }
-                let mut cache = this.state.lock().unwrap();
-                cache.manifests = manifests;
-                cache.refreshed = Some(this.freshness_now());
-                cache.populated = true;
-                drop(cache);
-                this.notify.notify_waiters();
-            });
-        }
-        #[cfg(not(test))]
-        let deadline = PROJECTION_TIMEOUT;
-        #[cfg(test)]
-        let deadline = Duration::from_millis(self.deadline_ms.load(Ordering::SeqCst) as u64);
-        let (has_cache, stale) = {
-            let cache = self.state.lock().unwrap();
-            (
-                cache.populated && !cache.current.is_empty(),
-                cache
-                    .refreshed
-                    .is_some_and(|at| self.freshness_now().saturating_duration_since(at) >= STALE),
-            )
-        };
-        if has_cache {
-            if stale {
-                // After idle the cache can be hours old. Give the single-flight
-                // refresh a short bounded chance to land, then keep serving the
-                // cached snapshot (flagged projection_stale) instead of failing.
-                let _ = tokio::time::timeout(STALE_WAIT.min(deadline), notified).await;
+                cache.current.insert(
+                    owner,
+                    Cached {
+                        block: Some(block),
+                        failure: None,
+                    },
+                );
             }
-            return Ok(());
+            Err(failure) => {
+                let old = cache.current.remove(owner).and_then(|c| c.block);
+                cache.current.insert(
+                    owner,
+                    Cached {
+                        block: old,
+                        failure: Some(failure),
+                    },
+                );
+            }
         }
-        tokio::time::timeout(deadline, notified)
-            .await
-            .map_err(|_| Failure("unavailable", "projection_timeout"))?;
-        Ok(())
+        cache.mark_refreshed(owner, refreshed_at);
+        drop(cache);
+        self.notify.notify_waiters();
+    }
+
+    async fn ensure(self: &Arc<Self>, engine: Arc<EngineState>) -> Result<()> {
+        #[cfg(not(test))]
+        let deadline_duration = PROJECTION_TIMEOUT;
+        #[cfg(test)]
+        let deadline_duration =
+            Duration::from_millis(self.deadline_ms.load(Ordering::SeqCst) as u64);
+        let started_at = tokio::time::Instant::now();
+        let projection_deadline = started_at + deadline_duration;
+        let stale_deadline = started_at + STALE_WAIT.min(deadline_duration);
+        self.spawn_due_refreshes(&engine);
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let now = self.freshness_now();
+            let (has_cache, populated, stale) = {
+                let cache = self.state.lock().unwrap();
+                (
+                    cache.populated && !cache.current.is_empty(),
+                    cache.populated,
+                    cache.stale_owners(now),
+                )
+            };
+            if populated && has_cache {
+                if !stale {
+                    return Ok(());
+                }
+                // After idle the cache can be hours old, or one slow owner can
+                // lag past STALE while its peers keep refreshing. Wait for all
+                // stale owners within the bounded window, then keep serving the
+                // cached snapshot instead of failing.
+                let remaining =
+                    stale_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero()
+                    || tokio::time::timeout(remaining, notified).await.is_err()
+                {
+                    return Ok(());
+                }
+                continue;
+            }
+            // Cold start: all 4 owners must complete at least once before
+            // callers can be served.
+            let remaining =
+                projection_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero()
+                || tokio::time::timeout(remaining, notified).await.is_err()
+            {
+                return Err(Failure("unavailable", "projection_timeout"));
+            }
+        }
     }
     /// Non-blocking startup warmup: populates all owners and the immutable
     /// manifest cache via the same single-flight path so the first summary or
@@ -2043,6 +2287,7 @@ impl ProjectionCache {
         }
     }
     fn summary(&self) -> Result<Value> {
+        let freshness_now = self.freshness_now();
         let cache = self.state.lock().unwrap();
         if cache.current.is_empty() {
             return Err(Failure("unavailable", "projection_unavailable"));
@@ -2056,7 +2301,13 @@ impl ProjectionCache {
                 Some(Cached {
                     block: Some(block),
                     failure,
-                }) => block.summary(*failure),
+                }) => match cache.owner_refreshed(owner) {
+                    Some(at) => block.summary_with_age(
+                        *failure,
+                        freshness_now.saturating_duration_since(at),
+                    ),
+                    None => block.summary(*failure),
+                },
                 Some(Cached {
                     failure: Some(failure),
                     ..
@@ -2648,7 +2899,7 @@ pub async fn coordinates_handler(
 /// without starting the background projection cache or any transport.
 #[cfg(test)]
 pub(crate) fn campaign_summary_for_test(root: &str, owner: &str) -> Value {
-    match campaign(root, owner, &mut VecDeque::new()) {
+    match campaign(root, owner, &ManifestCache::default()) {
         Ok(block) => block.summary(None),
         Err(failure) => unavailable(owner, failure),
     }
@@ -2979,7 +3230,7 @@ mod n7s9 {
         File::create(&path).unwrap().set_len(CHECKPOINT_CAP as u64 + 1).unwrap();
         let error = checkpoint::read(&path, CHECKPOINT_CAP).err().unwrap();
         assert_eq!((error.0, error.1), ("too_large", "too_large"));
-        let error = campaign(root.str(), "kr_incremental", &mut VecDeque::new()).err().unwrap();
+        let error = campaign(root.str(), "kr_incremental", &ManifestCache::default()).err().unwrap();
         assert_eq!((error.0, error.1), ("too_large", "too_large"));
         crate::ingestion_coordinates::test_checkpoint_budget(root.str(), checkpoint::READ_CAP);
     }
@@ -3192,7 +3443,7 @@ mod n7s9 {
         save(&root, false, &progress);
         drop(progress);
 
-        let block = campaign(root.str(), owner, &mut VecDeque::new()).unwrap();
+        let block = campaign(root.str(), owner, &ManifestCache::default()).unwrap();
         assert_eq!(block.rows.len(), 108_000);
         let summary = block.minute_work.as_ref().unwrap().summary(
             "2026-09-06T00:00:00Z".parse().unwrap(), 1, 1.15, 0.75,
@@ -3224,7 +3475,7 @@ mod n7s9 {
         progress["isolated"] = Value::Object(isolated);
         save(&root, false, &progress);
 
-        let block = campaign(root.str(), "us_incremental", &mut VecDeque::new()).unwrap();
+        let block = campaign(root.str(), "us_incremental", &ManifestCache::default()).unwrap();
         assert_eq!(block.rows.len(), 128_000, "the summary reads the supported bound");
         let summary = block.summary(None);
         assert_eq!(summary["isolated_truncated"], true);
@@ -3248,7 +3499,7 @@ mod n7s9 {
             "next_leg":1, "done":1, "errors":0, "legs_total":2, "archive_ref":"a".repeat(64)
         });
         save(&root, false, &v);
-        let summary = campaign(root.str(), OWNERS[2], &mut VecDeque::new())
+        let summary = campaign(root.str(), OWNERS[2], &ManifestCache::default())
             .unwrap()
             .summary(None);
         assert_eq!(summary["last_superseded"], v["last_superseded"]);
@@ -3258,7 +3509,7 @@ mod n7s9 {
         v.as_object_mut().unwrap().remove("last_superseded");
         v.as_object_mut().unwrap().remove("superseded_count");
         save(&root, false, &v);
-        let legacy = campaign(root.str(), OWNERS[2], &mut VecDeque::new())
+        let legacy = campaign(root.str(), OWNERS[2], &ManifestCache::default())
             .unwrap()
             .summary(None);
         assert_eq!(legacy["superseded_count"], 0);
@@ -3328,7 +3579,7 @@ mod n7s9 {
             });
             assert_eq!(parsed_halt, expected_halt.as_ref());
 
-            let block = campaign(root.str(), "kr_incremental", &mut VecDeque::new()).unwrap();
+            let block = campaign(root.str(), "kr_incremental", &ManifestCache::default()).unwrap();
             assert_eq!(block.rows.len(), 1);
             let projected = block.text(&block.rows[0]);
             let value: Value = serde_json::from_str(&projected).unwrap();
@@ -3583,9 +3834,9 @@ mod n7s9 {
     #[test]
     fn raw_failures_and_kr_blockers_are_distinct() {
         let root = Root::new();
-        let mut manifests = VecDeque::new();
+        let manifests = ManifestCache::default();
         assert_eq!(
-            campaign(root.str(), OWNERS[1], &mut manifests)
+            campaign(root.str(), OWNERS[1], &manifests)
                 .err()
                 .unwrap()
                 .0,
@@ -3593,7 +3844,7 @@ mod n7s9 {
         );
         std::fs::write(root.0.join("candle-store/_update.json"), "{").unwrap();
         assert_eq!(
-            campaign(root.str(), OWNERS[1], &mut manifests)
+            campaign(root.str(), OWNERS[1], &manifests)
                 .err()
                 .unwrap()
                 .1,
@@ -3603,7 +3854,7 @@ mod n7s9 {
         v.as_object_mut().unwrap().remove("coverage_complete");
         save(&root, true, &v);
         assert_eq!(
-            campaign(root.str(), OWNERS[1], &mut manifests)
+            campaign(root.str(), OWNERS[1], &manifests)
                 .err()
                 .unwrap()
                 .0,
@@ -3613,7 +3864,7 @@ mod n7s9 {
         v["scope_blocks"] = json!({"a":{},"b":{},"c":{}});
         v["unresolved_count"] = json!(5);
         save(&root, true, &v);
-        let b = campaign(root.str(), OWNERS[1], &mut manifests).unwrap();
+        let b = campaign(root.str(), OWNERS[1], &manifests).unwrap();
         let s = b.summary(None);
         assert_eq!(s["coverage_state"], "blocked");
         assert_eq!(s["coverage_rate_percent"], 0.0);
@@ -3622,7 +3873,7 @@ mod n7s9 {
         assert_eq!(s["target_freshness"], "not_evaluated");
         v["calendar_wait"] = json!({"krx":{"since_target_date":"2026-09-04","open_days":2}});
         save(&root, true, &v);
-        let waiting = campaign(root.str(), OWNERS[1], &mut manifests)
+        let waiting = campaign(root.str(), OWNERS[1], &manifests)
             .unwrap()
             .summary(None);
         assert_eq!(waiting["calendar_wait"]["krx"]["open_days"], 2);
@@ -3631,7 +3882,7 @@ mod n7s9 {
         v["coverage_complete"] = json!(true);
         save(&root, true, &v);
         assert_eq!(
-            campaign(root.str(), OWNERS[1], &mut manifests)
+            campaign(root.str(), OWNERS[1], &manifests)
                 .err()
                 .unwrap()
                 .1,
@@ -3640,7 +3891,7 @@ mod n7s9 {
         v["coverage_complete"] = json!(false);
         v["frozen_work_ref"] = json!("0".repeat(64));
         save(&root, true, &v);
-        assert!(campaign(root.str(), OWNERS[1], &mut manifests).is_err());
+        assert!(campaign(root.str(), OWNERS[1], &manifests).is_err());
     }
     fn scope_blocked_kr() -> Value {
         let mut v = serde_json::to_value(crate::candle_store::UpdateProgress::default()).unwrap();
@@ -3660,9 +3911,9 @@ mod n7s9 {
     #[test]
     fn real_kr_scope_blocked_checkpoint_is_a_normal_blocked_state() {
         let root = Root::new();
-        let mut manifests = VecDeque::new();
+        let manifests = ManifestCache::default();
         save(&root, true, &scope_blocked_kr());
-        let s = campaign(root.str(), OWNERS[1], &mut manifests).unwrap().summary(None);
+        let s = campaign(root.str(), OWNERS[1], &manifests).unwrap().summary(None);
         assert_eq!(s["availability"], "available");
         assert_eq!(s["coverage_state"], "blocked");
         assert_eq!(s["reason"], "campaign_scope_blocked");
@@ -3674,7 +3925,7 @@ mod n7s9 {
     #[test]
     fn corrupt_scope_blocked_variants_stay_fail_closed() {
         let root = Root::new();
-        let mut manifests = VecDeque::new();
+        let manifests = ManifestCache::default();
         let cases: [(&str, Value); 5] = [
             ("campaign_id", json!("")),
             ("updated_at", json!("")),
@@ -3689,14 +3940,14 @@ mod n7s9 {
                 v["unresolved_count"] = json!(0);
             }
             save(&root, true, &v);
-            let error = campaign(root.str(), OWNERS[1], &mut manifests).err();
+            let error = campaign(root.str(), OWNERS[1], &manifests).err();
             assert!(error.is_some(), "{key} must not be accepted");
         }
         let mut v = scope_blocked_kr();
         v["coordinates"] = json!({"krx:a:D":{}});
         save(&root, true, &v);
         assert_eq!(
-            campaign(root.str(), OWNERS[1], &mut manifests).err().unwrap().1,
+            campaign(root.str(), OWNERS[1], &manifests).err().unwrap().1,
             "inconsistent_checkpoint"
         );
     }
@@ -3711,7 +3962,7 @@ mod n7s9 {
             bytes.resize((8 << 20) + 1024, b' ');
             let path = root.0.join("candle-store").join(if kr { "_update.json" } else { "_us_update.json" });
             std::fs::write(&path, bytes).unwrap();
-            assert!(campaign(root.str(), if kr { OWNERS[1] } else { OWNERS[2] }, &mut VecDeque::new()).is_ok());
+            assert!(campaign(root.str(), if kr { OWNERS[1] } else { OWNERS[2] }, &ManifestCache::default()).is_ok());
             File::create(&path).unwrap().set_len(CHECKPOINT_CAP as u64 + 1).unwrap();
             assert_eq!(read_file(&path, CHECKPOINT_CAP).unwrap_err().0, "too_large");
         }
@@ -3726,19 +3977,19 @@ mod n7s9 {
         let engine = engine(&root);
         let cache = engine.candle_ingestion.observations.clone();
         cache.ensure(engine.clone()).await.unwrap();
+        cache.wait_all_owners_idle().await;
         assert_eq!(cache.summary().unwrap()["ingestion_observability"][OWNERS[3]]["availability"], "available");
         for _ in 0..3 {
-            cache.state.lock().unwrap().refreshed = None;
+            cache.reset_owner_refreshed();
             cache.ensure(engine.clone()).await.unwrap();
-            // Warm ensure returns immediately; wait for the refresh permit itself.
-            let permit = cache.refresh.lock().await;
-            drop(permit);
+            // Warm ensure returns immediately; wait for each owner permit itself.
+            cache.wait_all_owners_idle().await;
         }
         assert!(cache.state.lock().unwrap().snapshots.is_empty());
         let first = cache.page(PageQuery::parse(None, false).unwrap()).unwrap();
-        cache.state.lock().unwrap().refreshed = None;
+        cache.reset_owner_refreshed();
         cache.ensure(engine.clone()).await.unwrap();
-        drop(cache.refresh.lock().await);
+        cache.wait_all_owners_idle().await;
         assert!(cache.state.lock().unwrap().snapshots.iter().any(|block| block.id == first["snapshot_id"]));
     }
 
@@ -3766,7 +4017,7 @@ mod n7s9 {
         });
         save(&root, true, &checkpoint);
 
-        let block = campaign(root.str(), OWNERS[1], &mut VecDeque::new()).unwrap();
+        let block = campaign(root.str(), OWNERS[1], &ManifestCache::default()).unwrap();
         let summary = block.summary(None);
         assert_eq!(summary["availability"], "available");
         assert_eq!(summary["coverage_complete"], false);
@@ -3820,7 +4071,7 @@ mod n7s9 {
         });
         save(&root, true, &checkpoint);
 
-        let block = campaign(root.str(), OWNERS[1], &mut VecDeque::new()).unwrap();
+        let block = campaign(root.str(), OWNERS[1], &ManifestCache::default()).unwrap();
         let summary = block.summary(None);
         assert_eq!(summary["availability"], "available");
         assert_eq!(summary["coverage_complete"], false);
@@ -3862,7 +4113,7 @@ mod n7s9 {
         current["ls_attempts"] = json!(1);
         v["inflight"] = json!({"state":current,"leg":{"symbol":{"symbol":"AAPL"},"period":"D","bucket_id":"D:2026-09-04"}});
         save(&root, false, &v);
-        let b = campaign(root.str(), OWNERS[2], &mut VecDeque::new()).unwrap();
+        let b = campaign(root.str(), OWNERS[2], &ManifestCache::default()).unwrap();
         let s = b.summary(None);
         assert_eq!(s["coverage_rate_percent"], 100.0);
         assert_eq!(s["coverage_complete"], false);
@@ -3898,7 +4149,7 @@ mod n7s9 {
         checkpoint["isolated"] = Value::Object(isolated);
         save(&root, false, &checkpoint);
 
-        let block = campaign(root.str(), OWNERS[2], &mut VecDeque::new()).unwrap();
+        let block = campaign(root.str(), OWNERS[2], &ManifestCache::default()).unwrap();
         assert_eq!(block.rows.len(), 2);
         let decoded: Vec<Value> = block
             .rows
@@ -3961,7 +4212,7 @@ mod n7s9 {
         checkpoint["unresolved_count"] = json!(0);
         checkpoint["coverage_counts"] = json!({"complete_ls": 1, "target_removed": 1});
         save(&root, true, &checkpoint);
-        let block = campaign(root.str(), OWNERS[1], &mut VecDeque::new()).unwrap();
+        let block = campaign(root.str(), OWNERS[1], &ManifestCache::default()).unwrap();
         assert_eq!(block.summary(None)["coverage_complete"], true);
         assert_eq!(block.rows.len(), 2);
 
@@ -3983,7 +4234,7 @@ mod n7s9 {
         .unwrap();
         checkpoint["isolated"] = json!({key:{"state":state,"leg":{"symbol":{"symbol":"AAPL"},"period":"D","bucket_id":"D:2026-09-04"}}});
         save(&root, false, &checkpoint);
-        let block = campaign(root.str(), OWNERS[2], &mut VecDeque::new()).unwrap();
+        let block = campaign(root.str(), OWNERS[2], &ManifestCache::default()).unwrap();
         assert_eq!(block.summary(None)["retained_unresolved_count"], 0);
         assert!(PageQuery::parse(Some("owner=us_incremental&coverage_state=target_removed&error_class=target_removed"), true).is_ok());
     }
@@ -4005,7 +4256,7 @@ mod n7s9 {
         .unwrap();
         checkpoint["isolated"] = json!({key:{"state":state,"leg":{"symbol":{"symbol":"AAPL"},"period":"D","bucket_id":"D:2026-09-04"}}});
         save(&root, false, &checkpoint);
-        let block = campaign(root.str(), OWNERS[2], &mut VecDeque::new()).unwrap();
+        let block = campaign(root.str(), OWNERS[2], &ManifestCache::default()).unwrap();
         let summary = block.summary(None);
         assert_eq!(summary["retained_unresolved_count"], 1);
         assert_eq!(summary["coverage_complete"], false);
@@ -4261,15 +4512,15 @@ mod n7s9 {
                 "projection_timeout"
             );
         }
-        cache.worker_gate.started.notified().await;
-        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
+        cache.wait_workers_started(OWNERS.len()).await;
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), OWNERS.len());
+        for owner in OWNERS {
+            assert_eq!(cache.worker_starts(owner), 1);
+        }
         assert!(summary_handler(State(state.clone())).await.is_err());
-        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
-        let done = cache.notify.notified();
-        tokio::pin!(done);
-        done.as_mut().enable();
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), OWNERS.len());
         drop(hold);
-        done.await;
+        cache.wait_all_owners_idle().await;
         // The external wait exceeds the real TTL, but it must not advance the
         // cache's freshness clock. A warm GET still observes the first worker.
         std::thread::sleep(REFRESH + Duration::from_millis(20));
@@ -4279,7 +4530,10 @@ mod n7s9 {
                 .await
                 .is_ok());
         }
-        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), OWNERS.len());
+        for owner in OWNERS {
+            assert_eq!(cache.worker_starts(owner), 1);
+        }
         let reads = READS.lock().unwrap();
         let counts: Vec<_> = reads
             .iter()
@@ -4287,7 +4541,7 @@ mod n7s9 {
             .collect();
         assert_eq!(counts.len(), OWNERS.len() - 1);
         assert!(counts.iter().all(|(_, count)| **count == 1));
-        println!("n7s9 repeated GET file_reads={counts:?} singleton_workers=1");
+        println!("n7s9 repeated GET file_reads={counts:?} singleton_workers_per_owner=1");
     }
     #[tokio::test]
     async fn freshness_ttl_boundary_starts_exactly_one_new_worker() {
@@ -4297,27 +4551,28 @@ mod n7s9 {
         let frozen = Instant::now();
         *cache.test_freshness_now.lock().unwrap() = Some(frozen);
         assert!(summary_handler(State(state.clone())).await.is_ok());
-        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
-        // A notified GET can return before the blocking worker drops its permit.
-        // Acquiring the same lock proves the first refresh has fully ended.
-        drop(cache.refresh.lock().await);
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), OWNERS.len());
+        // A notified GET can return before the blocking workers drop their permits.
+        // Acquiring each owner permit proves the first refresh has fully ended.
+        cache.wait_all_owners_idle().await;
 
         *cache.test_freshness_now.lock().unwrap() =
             Some(frozen + REFRESH - Duration::from_nanos(1));
         assert!(summary_handler(State(state.clone())).await.is_ok());
-        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), OWNERS.len());
 
         *cache.test_freshness_now.lock().unwrap() = Some(frozen + REFRESH);
-        let done = cache.notify.notified();
-        tokio::pin!(done);
-        done.as_mut().enable();
         assert!(summary_handler(State(state.clone())).await.is_ok());
-        done.await;
-        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 2);
+        cache.wait_workers_started(2 * OWNERS.len()).await;
+        cache.wait_all_owners_idle().await;
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 2 * OWNERS.len());
+        for owner in OWNERS {
+            assert_eq!(cache.worker_starts(owner), 2);
+        }
         for _ in 0..8 {
             assert!(summary_handler(State(state.clone())).await.is_ok());
         }
-        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 2 * OWNERS.len());
     }
     #[tokio::test]
     async fn stale_cache_waits_for_refresh_instead_of_serving_idle_snapshot() {
@@ -4328,7 +4583,7 @@ mod n7s9 {
         *cache.test_freshness_now.lock().unwrap() = Some(frozen);
         let Json(first) = summary_handler(State(state.clone())).await.unwrap();
         assert_eq!(first["ingestion_observability"][OWNERS[1]]["reason"], "checkpoint_absent");
-        drop(cache.refresh.lock().await);
+        cache.wait_all_owners_idle().await;
         std::fs::write(root.0.join("candle-store/_update.json"), "{").unwrap();
         // Past STALE the caller receives the refreshed snapshot, not the idle one.
         *cache.test_freshness_now.lock().unwrap() = Some(frozen + STALE + Duration::from_secs(6_000));
@@ -4338,15 +4593,189 @@ mod n7s9 {
             "malformed_checkpoint"
         );
     }
+    #[tokio::test]
+    async fn owners_refresh_independently_while_one_owner_is_slow() {
+        let root = Root::new();
+        let mut kr = fixture(&root, true);
+        let mut kr_a = row("a", true);
+        kr_a["campaign_id"] = json!("campaign-current");
+        let mut kr_b = row("b", true);
+        kr_b["campaign_id"] = json!("campaign-current");
+        kr["coordinates"] = json!({
+            "campaign-current:equity:kr:krx:a:D:D:2026-09-04": kr_a,
+            "campaign-current:equity:kr:krx:b:D:D:2026-09-04": kr_b,
+        });
+        save(&root, true, &kr);
+        let mut us = fixture(&root, false);
+        us["isolated"] = json!({
+            "us:regular:AAPL:D:D:2026-09-04": {
+                "state": row("AAPL", false),
+                "leg": {"symbol":{"symbol":"AAPL"},"period":"D","bucket_id":"D:2026-09-04"},
+            },
+            "us:regular:MSFT:D:D:2026-09-04": {
+                "state": row("MSFT", false),
+                "leg": {"symbol":{"symbol":"MSFT"},"period":"D","bucket_id":"D:2026-09-04"},
+            },
+        });
+        save(&root, false, &us);
+        std::fs::write(root.0.join("candle-store/_us_period_update.json"), us.to_string()).unwrap();
+        let state = engine(&root);
+        let cache = state.candle_ingestion.observations.clone();
+        let frozen = Instant::now();
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen);
+        cache.ensure(state.clone()).await.unwrap();
+        cache.wait_all_owners_idle().await;
+        let snapshot_ids = |cache: &ProjectionCache| -> BTreeMap<&'static str, String> {
+            let summary = cache.summary().unwrap();
+            OWNERS
+                .iter()
+                .map(|owner| {
+                    let item = &summary["ingestion_observability"][owner];
+                    assert_eq!(item["availability"], "available", "{owner}: {item}");
+                    (
+                        *owner,
+                        item["snapshot_id"].as_str().expect("snapshot id").to_owned(),
+                    )
+                })
+                .collect()
+        };
+        let owner_ages = |cache: &ProjectionCache| -> BTreeMap<&'static str, (u64, bool)> {
+            let summary = cache.summary().unwrap();
+            OWNERS
+                .iter()
+                .map(|owner| {
+                    let item = &summary["ingestion_observability"][owner];
+                    (
+                        *owner,
+                        (
+                            item["projection_age_ms"].as_u64().expect("age"),
+                            item["projection_stale"].as_bool().expect("stale"),
+                        ),
+                    )
+                })
+                .collect()
+        };
+        let initial = snapshot_ids(&cache);
+        let hold = cache.worker_gate.hold_owner("us_incremental");
+        let fast = [OWNERS[0], OWNERS[1], OWNERS[3]];
+        let mut previous = initial.clone();
+        for cycle in 1..=2 {
+            *cache.test_freshness_now.lock().unwrap() = Some(frozen + REFRESH * cycle);
+            cache.ensure(state.clone()).await.unwrap();
+            if cycle == 1 {
+                cache.wait_owner_started("us_incremental", 2).await;
+            }
+            for owner in fast {
+                cache.wait_owner_idle(owner).await;
+            }
+            let ids = snapshot_ids(&cache);
+            for owner in fast {
+                assert_ne!(
+                    ids[owner], previous[owner],
+                    "{owner} must publish a new snapshot on cycle {cycle}"
+                );
+            }
+            assert_eq!(
+                ids["us_incremental"], initial["us_incremental"],
+                "slow owner keeps its old snapshot while gated"
+            );
+            let ages = owner_ages(&cache);
+            for owner in fast {
+                assert!(ages[owner].0 <= 15_000, "{owner} age {:?}", ages[owner]);
+                assert!(!ages[owner].1, "{owner} must not be stale");
+            }
+            assert!(!ages["us_incremental"].1, "slow owner is not stale before STALE");
+            previous = ids;
+            assert_eq!(cache.worker_starts("us_incremental"), 2);
+            cache.ensure(state.clone()).await.unwrap();
+            assert_eq!(
+                cache.worker_starts("us_incremental"),
+                2,
+                "slow owner permit still blocks a duplicate worker"
+            );
+        }
+        let stale_now = frozen + STALE + Duration::from_millis(1);
+        *cache.test_freshness_now.lock().unwrap() = Some(stale_now);
+        let fast_before_stale = previous.clone();
+        let slow_before_stale = initial["us_incremental"].clone();
+        let waiter = tokio::spawn({
+            let cache = cache.clone();
+            let state = state.clone();
+            async move { cache.ensure(state).await }
+        });
+        for owner in fast {
+            cache.wait_owner_started(owner, 4).await;
+            cache.wait_owner_idle(owner).await;
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !waiter.is_finished(),
+            "warm STALE wait must not exit on a fast owner's notification while the slow owner is stale"
+        );
+        let mut extra = Vec::new();
+        for _ in 0..4 {
+            let cache = cache.clone();
+            let state = state.clone();
+            extra.push(tokio::spawn(async move { cache.ensure(state).await }));
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            cache.worker_starts("us_incremental"),
+            2,
+            "concurrent ensure calls must not spawn a duplicate slow-owner worker"
+        );
+        let ids = snapshot_ids(&cache);
+        for owner in fast {
+            assert_ne!(
+                ids[owner], fast_before_stale[owner],
+                "{owner} refreshes while the slow owner is stale"
+            );
+        }
+        assert_eq!(ids["us_incremental"], slow_before_stale);
+        let ages = owner_ages(&cache);
+        for owner in fast {
+            assert!(ages[owner].0 <= 15_000, "{owner} age {:?}", ages[owner]);
+            assert!(!ages[owner].1, "{owner} must stay fresh while the slow owner is stale");
+        }
+        assert!(
+            ages["us_incremental"].0 > 15_000,
+            "slow owner age {:?}",
+            ages["us_incremental"]
+        );
+        assert!(ages["us_incremental"].1, "slow owner must be reported stale");
+        drop(hold);
+        waiter.await.unwrap().unwrap();
+        for task in extra {
+            task.await.unwrap().unwrap();
+        }
+        cache.wait_owner_idle("us_incremental").await;
+        let ids = snapshot_ids(&cache);
+        assert_ne!(ids["us_incremental"], slow_before_stale);
+        let ages = owner_ages(&cache);
+        assert!(
+            !ages["us_incremental"].1,
+            "slow owner must recover immediately after release: {:?}",
+            ages["us_incremental"]
+        );
+        assert!(ages["us_incremental"].0 <= 15_000);
+        for owner in OWNERS {
+            assert!(!ages[owner].1, "{owner} must be fresh after recovery");
+        }
+        assert_eq!(cache.worker_starts("us_incremental"), 2);
+    }
     #[test]
     fn immutable_manifest_cache_detects_changed_file_and_byte_cap() {
         let root = Root::new();
         let v = fixture(&root, true);
         save(&root, true, &v);
-        let mut manifests = VecDeque::new();
-        let b = campaign(root.str(), OWNERS[1], &mut manifests).unwrap();
+        let manifests = ManifestCache::default();
+        let b = campaign(root.str(), OWNERS[1], &manifests).unwrap();
         let id = b.id.clone();
-        let b2 = campaign(root.str(), OWNERS[1], &mut manifests).unwrap();
+        let b2 = campaign(root.str(), OWNERS[1], &manifests).unwrap();
         assert_ne!(id, b2.id);
         let path = root
             .0
@@ -4355,7 +4784,7 @@ mod n7s9 {
         assert_eq!(READS.lock().unwrap().get(&path), Some(&1));
         std::fs::write(&path, "[]").unwrap();
         assert_eq!(
-            campaign(root.str(), OWNERS[1], &mut manifests)
+            campaign(root.str(), OWNERS[1], &manifests)
                 .err()
                 .unwrap()
                 .1,
@@ -4364,7 +4793,7 @@ mod n7s9 {
         let file = File::create(path).unwrap();
         file.set_len(MANIFEST_CAP as u64 + 1).unwrap();
         assert_eq!(
-            campaign(root.str(), OWNERS[1], &mut manifests)
+            campaign(root.str(), OWNERS[1], &manifests)
                 .err()
                 .unwrap()
                 .0,
@@ -4411,8 +4840,8 @@ mod n7s9 {
         std::fs::write(root.0.join("candle-store/_update.json"), &bytes).unwrap();
         drop((checkpoint, bytes, manifest, tasks));
         let started = Instant::now();
-        let mut manifests = VecDeque::new();
-        let generations: Vec<_> = (0..4).map(|_| campaign(root.str(), OWNERS[1], &mut manifests).unwrap()).collect();
+        let manifests = ManifestCache::default();
+        let generations: Vec<_> = (0..4).map(|_| campaign(root.str(), OWNERS[1], &manifests).unwrap()).collect();
         for block in &generations {
             assert_eq!(block.rows.len(), count);
             assert_eq!(block.summary(None)["availability"], "available");
@@ -4436,11 +4865,11 @@ mod n7s9 {
         let root = std::env::var("QA_B_COPIED_ROOT").expect("copied fixture root required");
         let root = std::fs::canonicalize(root).unwrap();
         assert!(root.components().any(|part| part.as_os_str() == ".sol-logs"));
-        let mut manifests = VecDeque::new();
+        let manifests = ManifestCache::default();
         let mut blocks = Vec::new();
         for owner in &OWNERS[1..] {
             let started = Instant::now();
-            let block = campaign(root.to_str().unwrap(), owner, &mut manifests).unwrap();
+            let block = campaign(root.to_str().unwrap(), owner, &manifests).unwrap();
             println!("copied owner={owner} observation_ms={} rows={} retained_bytes={}", started.elapsed().as_millis(), block.rows.len(), block._charge.0);
             let started = Instant::now();
             let descriptors = crate::ingestion_coordinates::test_current_retry_descriptors(root.to_str().unwrap(), owner).unwrap();
@@ -4474,7 +4903,7 @@ mod n7s9 {
         checkpoint.resize(CHECKPOINT_CAP, b' ');
         std::fs::write(root.0.join("candle-store/_update.json"), checkpoint).unwrap();
         let at = Instant::now();
-        let block = campaign(root.str(), OWNERS[1], &mut VecDeque::new()).unwrap();
+        let block = campaign(root.str(), OWNERS[1], &ManifestCache::default()).unwrap();
         let cold = at.elapsed();
         println!("n7s9 max_input checkpoint_bytes={} manifest_bytes={} tasks={} cold_ms={} summary_bytes={} retained_bytes={}",CHECKPOINT_CAP,MANIFEST_CAP,ROW_CAP,cold.as_millis(),block.summary.len(),block._charge.0);
         assert!(block.summary.len() < SUMMARY_CAP);
@@ -4534,13 +4963,13 @@ mod n7s9 {
         }
         std::fs::copy(root.0.join("candle-store/_us_update.json"), root.0.join("candle-store/_us_period_update.json")).unwrap();
         let service = CandleIngestionService::open(root.str()).unwrap();
-        let mut manifests = VecDeque::new();
+        let manifests = ManifestCache::default();
         let started = Instant::now();
         let blocks = [
             ectl(&service).unwrap(),
-            campaign(root.str(), OWNERS[1], &mut manifests).unwrap(),
-            campaign(root.str(), OWNERS[2], &mut manifests).unwrap(),
-            campaign(root.str(), OWNERS[3], &mut manifests).unwrap(),
+            campaign(root.str(), OWNERS[1], &manifests).unwrap(),
+            campaign(root.str(), OWNERS[2], &manifests).unwrap(),
+            campaign(root.str(), OWNERS[3], &manifests).unwrap(),
         ];
         for owner in &OWNERS[1..] {
             crate::ingestion_coordinates::test_current_retry_descriptors(root.str(), owner)
@@ -4560,7 +4989,10 @@ mod n7s9 {
         let frozen = Instant::now();
         *cache.test_freshness_now.lock().unwrap() = Some(frozen);
         cache.warmup(state.clone()).await;
-        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), OWNERS.len());
+        for owner in OWNERS {
+            assert_eq!(cache.worker_starts(owner), 1);
+        }
         let summary = summary_handler(State(state)).await.unwrap().0;
         assert_eq!(summary["schema_version"], 3);
         assert_eq!(
@@ -4568,7 +5000,7 @@ mod n7s9 {
             "available"
         );
         // Subsequent summary hits warm cache without starting a second worker.
-        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), OWNERS.len());
     }
 
     // T-1a: populated=false 상태에서 current에 항목이 있어도 ensure()가 조기 Ok를 반환하지 않고
@@ -4579,8 +5011,11 @@ mod n7s9 {
         let state = engine(&root);
         let cache = state.candle_ingestion.observations.clone();
         cache.deadline_ms.store(50, Ordering::SeqCst);
-        // Hold refresh permit so no worker can start and set populated=true.
-        let _permit = cache.refresh.clone().lock_owned().await;
+        // Hold every owner permit so no worker can start and set populated=true.
+        let mut _permits = Vec::new();
+        for owner in OWNERS {
+            _permits.push(cache.owner_permit(owner).lock_owned().await);
+        }
         // Inject ectl-only partial state: current is non-empty, populated stays false.
         {
             let mut cs = cache.state.lock().unwrap();
@@ -4610,15 +5045,15 @@ mod n7s9 {
         let cache = state.candle_ingestion.observations.clone();
         // First full build.
         cache.ensure(state.clone()).await.unwrap();
-        drop(cache.refresh.lock().await);
+        cache.wait_all_owners_idle().await;
         assert!(
             cache.state.lock().unwrap().snapshots.is_empty(),
             "cold build leaked unread blocks to snapshots"
         );
         // Second full refresh replaces all 4 owners; none were pinned.
-        cache.state.lock().unwrap().refreshed = None;
+        cache.reset_owner_refreshed();
         cache.ensure(state.clone()).await.unwrap();
-        drop(cache.refresh.lock().await);
+        cache.wait_all_owners_idle().await;
         assert!(
             cache.state.lock().unwrap().snapshots.is_empty(),
             "refresh leaked unpinned superseded blocks to snapshots"
