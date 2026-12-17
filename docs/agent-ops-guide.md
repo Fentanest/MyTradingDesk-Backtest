@@ -23,7 +23,7 @@ python3 scripts/codex_direct.py doctor
 
 프로그램은 원문·해시·개수·검사 영수증·누적 상태를 기록한다. 정식 검수자가 전체 요구사항·소스·증거를 직접 대조한다. shell 문자열을 eval하지 않는다. 자동 Stop hook·daemon은 설치하지 않는다.
 
-총괄이 묶음을 맡긴 부총괄 Neon이 구현자를 지시하고 검수한다. 구현은 DeepSeek이 주력이고 병렬 작업에는 Sonnet도 참여한다. 어려운 작업과 같은 지적을 5회 고쳐도 해결되지 않은 작업은 Neon이 직접 수정하고 별도 Opus가 검수한다. 계획 기술 검토와 5회 규칙의 마지막 원인·설계 검토는 계획 검토 Neon이 맡는다. [PROJECT_RULES.md 「에이전트 배정·검수」](../PROJECT_RULES.md)
+총괄이 묶음을 맡긴 부총괄 Neon이 구현자를 지시하고 검수한다. 구현은 DeepSeek이 주력이고 병렬 작업에는 Sonnet도 참여한다. 어려운 작업과 같은 지적을 5회 고쳐도 해결되지 않은 작업은 Neon이 직접 수정하고 별도 Neon(`neon-review-<작업>`)이 검수한다(2026-12-16 사용자 지시로 Opus 검수 대리 금지). 계획 기술 검토와 5회 규칙의 마지막 원인·설계 검토는 계획 검토 Neon이 맡는다. [PROJECT_RULES.md 「에이전트 배정·검수」](../PROJECT_RULES.md)
 
 ## 1. 조사와 입력표
 
@@ -66,7 +66,7 @@ python3 scripts/agent_ops.py status
 
 ## 4. 후보 고정과 정식 검수
 
-구현 결과를 검수할 때는 보존용 커밋으로 후보를 고정하고 지시한 Neon에게 전달한다. Neon이 직접 수정한 후보는 별도 Paseo Opus 세션이 고정 후보의 별도 worktree에서 검수한다. 부총괄 Neon이 한도에 걸리면 총괄이 묶음의 Neon 몫을 이어받는다. 통합 직전에는 총괄이 직접 감사한다.
+구현 결과를 검수할 때는 보존용 커밋으로 후보를 고정하고 지시한 Neon에게 전달한다. Neon이 직접 수정한 후보는 별도 Paseo Neon 세션(`neon-review-<작업>`)이 고정 후보의 별도 worktree에서 검수한다(Opus 검수 대리 금지). Neon이 한도에 걸려도 Opus로 대리하지 않으며, 한도 동안 총괄이 직접 챙기고 Neon 복귀 즉시 Neon이 이어받는다. 통합 직전에는 총괄이 직접 감사한다.
 
 Paseo를 쓸 수 없을 때 `dispatch-review`·`check --dispatch`·`codex_direct.py`의 `review` 역할은 같은 `review_assignment`를 사용한다.
 
@@ -74,11 +74,11 @@ Paseo를 쓸 수 없을 때 `dispatch-review`·`check --dispatch`·`codex_direct
 |---|---|
 | `--review-kind plan` | Astra(`gpt-6.2-astra`)에 계획 기술 검토를 발주한다. |
 | `--review-kind result` (기본), 구현자 결과 | `NEON_REVIEW_BY_ORCHESTRATOR`를 반환한다. 지시한 Neon을 띄울 수 없으므로 총괄이 검수한다. |
-| `result`, Neon 직접 수정분 | `PASEO_OPUS_REVIEWER_REQUIRED`를 반환한다. 별도 Paseo Opus(`claude-opus-5-5`) 검수가 필요하다. |
-| `result`, 같은 지적을 구현자가 5회 이상 고쳐도 해결되지 않음 | `FIVE_FIX_RULE_NEON_DIRECT_FIX`를 반환한다. Neon 직접 수정과 별도 Opus 검수로 이어진다. |
-| `--review-kind design` | Neon 직접 수정과 별도 Opus 검수 후에도 미해결인 근거를 총괄에게 보고한 뒤 Astra에 원인·설계 검토를 발주한다. |
+| `result`, Neon 직접 수정분 | 옛 선택기 코드 `PASEO_OPUS_REVIEWER_REQUIRED`를 반환한다. 현행 정책상 Opus 대리 없이 별도 Neon(`neon-review-<작업>`) 검수가 필요하다. |
+| `result`, 같은 지적을 구현자가 5회 이상 고쳐도 해결되지 않음 | `FIVE_FIX_RULE_NEON_DIRECT_FIX`를 반환한다. Neon 직접 수정과 별도 Neon(`neon-review-<작업>`) 검수로 이어진다. |
+| `--review-kind design` | Neon 직접 수정과 별도 Neon 검수 후에도 미해결인 근거를 총괄에게 보고한 뒤 계획 검토 Neon(`neon-plan-<작업>`)에 원인·설계 검토를 맡긴다(옛 선택기 Astra 대응). |
 
-세 중단 경로는 새 발주를 예약하거나 companion을 호출하기 전에 종료 코드 2를 반환한다. `--same-blocker-fixes`(기본 0)는 같은 지적이 구현자 수정 뒤에도 남은 회차다. Neon이 직접 고친 결과는 회차를 함께 전달해도 Opus 경로를 따른다. 총괄이 마지막 단계에 도달했음을 확인하고 `design`을 명시한다. 직접 요청 JSON에는 `review_kind`, `same_blocker_fixes`, `implemented_by`(모델 문자열 또는 배열)를 쓴다. 구현자 표기의 설명 접미사를 허용하며 동일 모델의 자기 검토와 서로 다른 검수자가 필요한 혼합 묶음을 거부한다.
+세 중단 경로는 새 발주를 예약하거나 companion을 호출하기 전에 종료 코드 2를 반환한다. `--same-blocker-fixes`(기본 0)는 같은 지적이 구현자 수정 뒤에도 남은 회차다. Neon이 직접 고친 결과는 회차를 함께 전달해도 별도 Neon 검수 경로를 따른다. 총괄이 마지막 단계에 도달했음을 확인하고 `design`을 명시한다. 직접 요청 JSON에는 `review_kind`, `same_blocker_fixes`, `implemented_by`(모델 문자열 또는 배열)를 쓴다. 구현자 표기의 설명 접미사를 허용하며 동일 모델의 자기 검토와 서로 다른 검수자가 필요한 혼합 묶음을 거부한다.
 
 묶음의 계획·설계 검토를 발주할 때는 고정 후보의 별도 worktree를 준비한다. 다음 명령은 5회 규칙의 마지막 단계가 확인된 경우에 사용한다.
 
@@ -101,7 +101,7 @@ A+B 검수 중 C가 추가되면 A+B만 통과로 기록하고 C는 남긴다. �
 
 ## 5. 일반 Codex 구현·순수 조사 호출
 
-`docs/agent-ops-examples/dispatch.example.json`의 필드를 실제 승인 작업으로 채운다. 역할과 실행 유형을 따로 지정한다. `implementation`은 Sol(`gpt-6.2-sol`)에 발주하며 구현 허가와 linked worktree가 필요하다. `hard_implementation`은 `HARD_WORK_IS_NEON_DIRECT_FIX`로 종료하며 Neon 직접 수정과 별도 Opus 검수에 맡긴다. `verification`은 격리 검토 worktree가 필요하다. `research` 역할의 Terra는 `fallback_reason=gemini_quota_exceeded`(Hydrogen·3.8 Flash 모두 한도 초과)와 실제 실패 증거 참조가 있어야 한다.
+`docs/agent-ops-examples/dispatch.example.json`의 필드를 실제 승인 작업으로 채운다. 역할과 실행 유형을 따로 지정한다. `implementation`은 Sol(`gpt-6.2-sol`)에 발주하며 구현 허가와 linked worktree가 필요하다. `hard_implementation`은 `HARD_WORK_IS_NEON_DIRECT_FIX`로 종료하며 Neon 직접 수정과 별도 Neon(`neon-review-<작업>`) 검수에 맡긴다. `verification`은 격리 검토 worktree가 필요하다. `research` 역할의 Terra는 `fallback_reason=gemini_quota_exceeded`(Hydrogen·3.8 Flash 모두 한도 초과)와 실제 실패 증거 참조가 있어야 한다.
 
 ```bash
 python3 scripts/codex_direct.py --repo "$WORKTREE" dispatch --request "$REQUEST_JSON"
