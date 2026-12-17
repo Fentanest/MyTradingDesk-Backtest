@@ -3740,3 +3740,176 @@ fn bt69_concurrent_kr_us_new_coordinate_commits_complete_without_races() {
     // reported (not asserted) in the BT #69 report.
     assert!(p95 < std::time::Duration::from_secs(10), "p95 {p95:?}");
 }
+
+#[test]
+fn bt162_parse_lock_short_wait_absorbs_transient_hold_and_rejects_sustained_hold() {
+    let (_fixture, h, _root) = test_empty_physical_store();
+
+    let holder = h.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let _parse = holder.parse.lock().unwrap();
+        ready_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    });
+    ready_rx.recv().unwrap();
+    let before = h.parse_stats();
+    let guard = h
+        .acquire_parse()
+        .expect("a 20ms transient parser hold must be absorbed");
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    drop(guard);
+    thread.join().unwrap();
+    let after = h.parse_stats();
+    assert!(after.wait_hits > before.wait_hits, "{after:?}");
+    assert_eq!(after.busy_rejects, before.busy_rejects, "{after:?}");
+    assert!(after.hold_ns_total > before.hold_ns_total, "{after:?}");
+    assert!(after.wait_ns_total > before.wait_ns_total, "{after:?}");
+
+    let holder = h.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        let _parse = holder.parse.lock().unwrap();
+        ready_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+    });
+    ready_rx.recv().unwrap();
+    let before_reject = h.parse_stats();
+    let started = std::time::Instant::now();
+    let error = h
+        .acquire_parse()
+        .err()
+        .expect("a sustained parser hold must fail closed");
+    let elapsed = started.elapsed();
+    assert_eq!(error.kind, ErrorKind::GenerationBusy);
+    assert_eq!(error.detail, "parser occupied");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(80),
+        "short wait returned too early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "parser wait was not bounded: {elapsed:?}"
+    );
+    let rejected = h.parse_stats();
+    assert!(rejected.busy_rejects > before_reject.busy_rejects, "{rejected:?}");
+    release_tx.send(()).unwrap();
+    thread.join().unwrap();
+}
+
+#[test]
+fn bt162_open_for_write_warm_root_cache_avoids_parser_contention() {
+    let (_fixture, h, _root) = test_empty_physical_store();
+    // Warm the content-addressed root cache through a normal admission.
+    drop(h.try_new_write().unwrap());
+    let parse = h.parse.lock().unwrap();
+    // Write admission and select both reuse the verified root decode without
+    // taking the parser while it is held.
+    drop(h.try_new_write().unwrap());
+    assert_eq!(reader::select(&h).unwrap(), StoreSelection::New);
+    drop(parse);
+
+    *h.root_cache.lock().unwrap() = None;
+    let parse = h.parse.lock().unwrap();
+    let started = std::time::Instant::now();
+    let error = h
+        .try_new_write()
+        .err()
+        .expect("cold root cache plus held parser must fail closed");
+    assert_eq!(error.kind, ErrorKind::GenerationBusy);
+    assert_eq!(error.detail, "parser occupied");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    let error = reader::select(&h).err().expect("cold select must fail closed");
+    assert_eq!(error.kind, ErrorKind::GenerationBusy);
+    assert_eq!(error.detail, "parser occupied");
+    drop(parse);
+}
+
+#[test]
+fn bt162_full_scan_does_not_evict_hot_page_cache_entries() {
+    let data = Temp::new();
+    let h = owner(&data);
+    let l = logical();
+    let series_ref = l
+        .series
+        .iter()
+        .find(|s| s.market == "kr")
+        .map(|s| s.store_ref.clone())
+        .expect("kr fixture series");
+    materialize(&data, 1, &l);
+    let bucket = usize::from_str_radix(&sha(series_ref.as_bytes())[..2], 16).unwrap();
+    let hot_key = {
+        let view = h.try_read_view().unwrap();
+        let key = view.root().unwrap().pages[bucket].sha256.clone();
+        assert!(view.metadata_entry(&series_ref).unwrap().is_some());
+        drop(view);
+        assert!(reader::test_page_cache_contains(&h, &key));
+        key
+    };
+    let mut changed = l.clone();
+    for series in &mut changed.series {
+        if series.store_ref == series_ref {
+            series.eligibility.eligibility_start_proof = "bt162-scan-hot-marker".into();
+        }
+    }
+    materialize(&data, 2, &changed);
+    let view = h.try_read_view().unwrap();
+    assert_eq!(view.root().unwrap().metadata_generation, 2);
+    let listing = view.listing("kr").unwrap();
+    assert!(!listing.entries().is_empty());
+    assert!(
+        reader::test_page_cache_contains(&h, &hot_key),
+        "full listing scan evicted the hot decoded page from page_cache"
+    );
+}
+
+#[test]
+fn bt162_listing_retries_single_busy_page_without_rescanning_earlier_pages() {
+    let (_fixture, h, _root) = test_empty_physical_store();
+    let view = h.try_read_view().unwrap();
+    let page_paths: Vec<String> = view
+        .root()
+        .unwrap()
+        .pages
+        .iter()
+        .map(|page| page.path.clone())
+        .collect();
+    let page_reads = |path: &str| {
+        paths::READ_TRACE.with(|reads| {
+            reads
+                .borrow()
+                .iter()
+                .filter(|entry| entry.as_str() == path)
+                .count()
+        })
+    };
+
+    let _busy = reader::test_inject_page_busy(123, 2);
+    paths::READ_TRACE.with(|reads| reads.borrow_mut().clear());
+    let listing = view.listing("kr").unwrap();
+    assert!(listing.entries().is_empty());
+    assert_eq!(page_reads(&page_paths[0]), 1, "earlier page was rescanned");
+    assert_eq!(
+        page_reads(&page_paths[123]),
+        3,
+        "busy page must be read once plus two retries"
+    );
+    assert_eq!(page_reads(&page_paths[255]), 1);
+    drop(_busy);
+
+    let _sustained = reader::test_inject_page_busy(77, 10);
+    paths::READ_TRACE.with(|reads| reads.borrow_mut().clear());
+    let error = view.listing("kr").err().expect("sustained busy must fail closed");
+    assert_eq!(error.kind, ErrorKind::GenerationBusy);
+    assert_eq!(
+        page_reads(&page_paths[0]),
+        1,
+        "earlier page was rescanned by per-page retries"
+    );
+    assert_eq!(
+        page_reads(&page_paths[77]),
+        1 + reader::LISTING_PAGE_BUSY_BACKOFF_MS.len(),
+        "sustained busy page exhausted its finite retry budget"
+    );
+}

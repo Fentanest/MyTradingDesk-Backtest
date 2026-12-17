@@ -1190,7 +1190,9 @@ fn with_projection_input(
 ) -> anyhow::Result<HotCommit> {
     let _hot_projection = wait_hot_projection_slot(permit)?;
     let started = Instant::now();
-    let identity = retry_projection(|| permit.check_coordinate(Path::new(data_root), coordinate))?;
+    // `select_during_write` already owns a single bounded parser wait; do not
+    // multiply it by retry_projection inside the same merge admission.
+    let identity = permit.check_coordinate(Path::new(data_root), coordinate)?;
     let handle = permit.handle().clone();
     let lock = handle.coordinate_lock(coordinate)?;
     let _coordinate = lock.try_lock().map_err(|_| {

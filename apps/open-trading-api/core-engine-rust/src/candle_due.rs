@@ -260,9 +260,9 @@ pub fn listing_validity_hash(root: &str, market: &str) -> Result<String> {
 
 /// The parser holds the ledger generation briefly while it publishes. Only that
 /// transient `GenerationBusy` is retried; every other failure returns at once.
-const LISTING_BUSY_BACKOFF_MS: &[u64] = &[
-    25, 50, 50, 100, 100, 100, 100, 150, 150, 150, 150, 150, 150, 150, 150, 150,
-];
+/// `ReadView::listing` already retries a single busy page within its bounded
+/// per-page budget, so the outer loop stays short while remaining finite.
+const LISTING_BUSY_BACKOFF_MS: &[u64] = &[25, 50, 100, 100, 150];
 
 fn is_generation_busy(error: &anyhow::Error) -> bool {
     error
@@ -439,6 +439,18 @@ mod tests {
     fn listing_backoff_budget_is_bounded() {
         assert!(LISTING_BUSY_BACKOFF_MS.len() <= 20);
         assert!(LISTING_BUSY_BACKOFF_MS.iter().sum::<u64>() <= 2_000);
+        // Combined per-page + outer retry wall bound stays finite even when a
+        // page is sustained-busy and every outer attempt reaches its budget.
+        let page_attempts =
+            1 + crate::series_ledger_store::reader::LISTING_PAGE_BUSY_BACKOFF_MS.len() as u64;
+        let page_wait_ms = crate::series_ledger_store::owner::PARSE_WAIT_TIMEOUT.as_millis() as u64;
+        let page_backoff_ms = crate::series_ledger_store::reader::LISTING_PAGE_BUSY_BACKOFF_MS
+            .iter()
+            .sum::<u64>();
+        let outer_attempts = 1 + LISTING_BUSY_BACKOFF_MS.len() as u64;
+        let worst_ms = outer_attempts * (page_attempts * page_wait_ms + page_backoff_ms)
+            + LISTING_BUSY_BACKOFF_MS.iter().sum::<u64>();
+        assert!(worst_ms <= 5_000, "combined listing retry bound {worst_ms}ms");
     }
     use super::*;
 

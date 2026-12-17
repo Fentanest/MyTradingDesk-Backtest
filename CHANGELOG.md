@@ -1,3 +1,7 @@
+## 미출고 — BT #162 원장 파서 GenerationBusy 경합 자체 감소 (2026-12-17)
+
+- DeepSeek: 원장 파서 점유를 짧은 유한 대기로 흡수하도록 `StoreHandle::acquire_parse`·`acquire_parse_with_timeout`(기본 100ms, 5ms 절단 대기, 해제 condvar 통지)·RAII `ParseGuard`를 추가하고 모든 reader 파서 진입을 통일했다. `open_for_write`·`select`는 SHA-256 검증된 `root_cache` 히트 시 파서를 잡지 않고(미스만 `acquire_parse`로 디코드) 쓰기 커밋 경로의 명시적 파서 확인은 유지해 기존 fail-closed 외부 점유 시험을 보존한다. 전체 스캔(`with_page_scan`)은 공용 `page_cache` 히트를 재사용하되 미스는 캐시에 삽입/축출하지 않는 `decode_page_for_scan`으로 분리하고 `page_cache` 상한을 상한 계약 안에서 조정했다. `listing()`은 쪽 단위 `GenerationBusy`만 유한 백오프(20/50/100ms)로 재시도해 앞쪽 페이지를 다시 읽지 않고 지속 Busy는 fail-closed이며 `candle_due::listing_validity_hash` 바깥 재시도와의 합산 상한을 유지한다. 파서 획득/대기/점유 통계(`ParseStats`, `parse_stats`)와 50ms 초과 점유 경고 로그를 추가했다. r2 보완 — 쓰기 경로의 파서 대기를 단일 200ms 유한 대기로 정리하고 `retry_projection`·pre-commit·페이지 외곽 재시도의 중첩을 제거해 지속 `GenerationBusy`에서도 `genbusy` 8초 계약을 충족한다. r3 보완 — `bt159_busy_tests` 지속 점유 픽스처를 pre-check 유한 재시도 예산(4회×100ms+70ms≈470ms)을 넘는 1000ms로 맞춰 공유 `PARSE_WAIT_TIMEOUT` 합산 대기 아래에서도 Busy 보류 계약을 결정적으로 검증한다. `Fixes #162`.
+
 ## 미출고 — BT #159 후속 안전망: listing_validity GenerationBusy 보류 (2026-12-17)
 
 - DeepSeek: 미장 일일 갱신 진입부 `listing_validity_hash`의 `GenerationBusy`를 공용 일일계열 Busy 유한 백오프·24시간 상한으로 재예약해 `daily_family_pending`·`DAILY_UPDATE_PENDING` 재무장으로 재개하고, 상한 도달 시 `daily_family_busy_exhausted`로 fail-closed 종료한다. 비-Busy 조회 오류는 기존 `listing_validity_unavailable` 즉시 종료를 유지한다. 회귀 시험 3건 추가. `Refs #159`.

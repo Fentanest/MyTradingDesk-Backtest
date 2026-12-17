@@ -1026,8 +1026,12 @@ async fn commit_rows_inner(
         })
         .await;
         match result {
+            // `merge_runtime_with_precommit_retry` already owns the bounded
+            // pre-commit retry budget. Do not nest this outer page retry around
+            // an error that has exhausted that budget (product retry bound).
             Err(error) if delay.is_some()
-                && crate::candle_store::common_engine::is_generation_busy_error(&error) => {
+                && crate::candle_store::common_engine::is_generation_busy_error(&error)
+                && !crate::candle_wal::is_pre_commit_generation_busy(&error) => {
                 tokio::time::sleep(std::time::Duration::from_millis(
                     delay.unwrap_or_default(),
                 )).await;

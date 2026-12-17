@@ -14,13 +14,48 @@ use std::{
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, LazyLock, Mutex, Weak,
     },
+    time::{Duration, Instant},
 };
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 pub type IdentityResolver = Arc<dyn Fn(&str) -> Option<Identity> + Send + Sync>;
+
+/// Bounded wait for a short foreign parser decode before fail-closed
+/// `GenerationBusy`. A direct `Mutex` holder that never notifies is still
+/// detected through the 5 ms wait slices.
+pub(crate) const PARSE_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
+const PARSE_WAIT_SLICE: Duration = Duration::from_millis(5);
+const PARSE_SLOW_HOLD_WARN_NS: u64 = 50_000_000;
+
+#[allow(dead_code)] // Parser-contention diagnostics; exercised by regression tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParseStats {
+    pub(crate) acquisitions: u64,
+    pub(crate) wait_hits: u64,
+    pub(crate) busy_rejects: u64,
+    pub(crate) hold_ns_total: u64,
+    pub(crate) hold_ns_max: u64,
+    pub(crate) wait_ns_total: u64,
+    pub(crate) wait_ns_max: u64,
+}
+
+#[derive(Default)]
+struct ParseCounters {
+    acquisitions: AtomicU64,
+    wait_hits: AtomicU64,
+    busy_rejects: AtomicU64,
+    hold_ns_total: AtomicU64,
+    hold_ns_max: AtomicU64,
+    wait_ns_total: AtomicU64,
+    wait_ns_max: AtomicU64,
+}
+
+fn elapsed_ns(duration: Duration) -> u64 {
+    duration.as_nanos().min(u64::MAX as u128) as u64
+}
 type OwnerRegistry = BTreeMap<(u64, u64), Weak<StoreHandle>>;
 static REGISTRY: LazyLock<Mutex<OwnerRegistry>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
 pub(crate) struct Budget {
@@ -148,6 +183,8 @@ pub struct StoreHandle {
     pub(crate) metadata: Arc<Budget>,
     pub(crate) transient: Arc<Budget>,
     pub(crate) parse: Mutex<()>,
+    parse_notify: (Mutex<u64>, std::sync::Condvar),
+    parse_counters: ParseCounters,
     pub(crate) metadata_publication: Mutex<()>,
     coordinate_locks: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     hot_projection_count: AtomicUsize,
@@ -158,6 +195,100 @@ pub struct StoreHandle {
     _memory: Ticket,
 }
 impl StoreHandle {
+    /// Shared parser admission. Uncontended callers take the mutex directly;
+    /// a briefly held parser is waited for with immediate release notification,
+    /// and a sustained foreign hold fails closed with `GenerationBusy`.
+    pub(crate) fn acquire_parse(&self) -> Result<ParseGuard<'_>> {
+        self.acquire_parse_with_timeout(PARSE_WAIT_TIMEOUT)
+    }
+    pub(crate) fn acquire_parse_with_timeout(&self, timeout: Duration) -> Result<ParseGuard<'_>> {
+        let started = Instant::now();
+        match self.parse.try_lock() {
+            Ok(guard) => {
+                self.parse_counters.acquisitions.fetch_add(1, Ordering::Relaxed);
+                return Ok(ParseGuard {
+                    handle: self,
+                    guard: Some(guard),
+                    acquired_at: Instant::now(),
+                });
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                self.parse_counters.busy_rejects.fetch_add(1, Ordering::Relaxed);
+                return Err(StoreError::new(ErrorKind::GenerationBusy, "parser occupied"));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        self.parse_counters.wait_hits.fetch_add(1, Ordering::Relaxed);
+        let deadline = started + timeout;
+        loop {
+            // Read the notification sequence before retrying so a release
+            // between the failed try_lock and the wait cannot be missed.
+            let seen = self.parse_notify.seq();
+            match self.parse.try_lock() {
+                Ok(guard) => {
+                    let waited_ns = elapsed_ns(started.elapsed());
+                    self.record_parse_wait(waited_ns);
+                    self.parse_counters.acquisitions.fetch_add(1, Ordering::Relaxed);
+                    if waited_ns >= 1_000_000 {
+                        tracing::debug!(
+                            wait_ms = waited_ns as f64 / 1_000_000.0,
+                            "ledger parser waited for decode release"
+                        );
+                    }
+                    return Ok(ParseGuard {
+                        handle: self,
+                        guard: Some(guard),
+                        acquired_at: Instant::now(),
+                    });
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    self.record_parse_wait(elapsed_ns(started.elapsed()));
+                    self.parse_counters.busy_rejects.fetch_add(1, Ordering::Relaxed);
+                    return Err(StoreError::new(ErrorKind::GenerationBusy, "parser occupied"));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            self.parse_notify
+                .wait_changed(seen, remaining.min(PARSE_WAIT_SLICE));
+        }
+        let waited_ns = elapsed_ns(started.elapsed());
+        self.record_parse_wait(waited_ns);
+        self.parse_counters.busy_rejects.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            wait_ms = waited_ns as f64 / 1_000_000.0,
+            "ledger parser wait rejected as GenerationBusy"
+        );
+        Err(StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))
+    }
+    fn record_parse_wait(&self, nanos: u64) {
+        if nanos == 0 {
+            return;
+        }
+        self.parse_counters
+            .wait_ns_total
+            .fetch_add(nanos, Ordering::Relaxed);
+        self.parse_counters
+            .wait_ns_max
+            .fetch_max(nanos, Ordering::Relaxed);
+    }
+    #[allow(dead_code)] // Read-only parser-contention diagnostics snapshot.
+    pub(crate) fn parse_stats(&self) -> ParseStats {
+        ParseStats {
+            acquisitions: self.parse_counters.acquisitions.load(Ordering::Relaxed),
+            wait_hits: self.parse_counters.wait_hits.load(Ordering::Relaxed),
+            busy_rejects: self.parse_counters.busy_rejects.load(Ordering::Relaxed),
+            hold_ns_total: self.parse_counters.hold_ns_total.load(Ordering::Relaxed),
+            hold_ns_max: self.parse_counters.hold_ns_max.load(Ordering::Relaxed),
+            wait_ns_total: self.parse_counters.wait_ns_total.load(Ordering::Relaxed),
+            wait_ns_max: self.parse_counters.wait_ns_max.load(Ordering::Relaxed),
+        }
+    }
     pub(crate) fn hot_slot_notify(&self) -> &(Mutex<u64>, std::sync::Condvar) {
         &self.hot_slot_notify
     }
@@ -300,6 +431,8 @@ impl StoreHandle {
             metadata,
             transient: Budget::new(caps.max_hot_transient_bytes),
             parse: Mutex::new(()),
+            parse_notify: (Mutex::new(0), std::sync::Condvar::new()),
+            parse_counters: ParseCounters::default(),
             metadata_publication: Mutex::new(()),
             coordinate_locks: Mutex::new(BTreeMap::new()),
             hot_projection_count: AtomicUsize::new(0),
@@ -739,25 +872,48 @@ impl StoreHandle {
         Ok(())
     }
 }
-/// A writer already holds the generation permit, so a reader briefly occupying
-/// the parser while it decodes is contention, not a store fault. `select` only
-/// try-locks the parser; wait out that short occupancy (bounded) rather than
-/// failing a write that has already passed admission.
-fn select_during_write(handle: &StoreHandle) -> Result<reader::StoreSelection> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
-    let mut delay_ms = 1u64;
-    loop {
-        match reader::select(handle) {
-            Err(error)
-                if error.kind == ErrorKind::GenerationBusy
-                    && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                delay_ms = (delay_ms * 2).min(20);
-            }
-            result => return result,
+/// RAII parser occupancy guard. Releases the mutex before notifying waiters
+/// and records hold time plus structured slow-hold warning.
+pub(crate) struct ParseGuard<'a> {
+    handle: &'a StoreHandle,
+    guard: Option<std::sync::MutexGuard<'a, ()>>,
+    acquired_at: Instant,
+}
+impl Drop for ParseGuard<'_> {
+    fn drop(&mut self) {
+        let held_ns = elapsed_ns(self.acquired_at.elapsed());
+        // Release first: waiters must not wake while the mutex is still held.
+        drop(self.guard.take());
+        self.handle
+            .parse_counters
+            .hold_ns_total
+            .fetch_add(held_ns, Ordering::Relaxed);
+        self.handle
+            .parse_counters
+            .hold_ns_max
+            .fetch_max(held_ns, Ordering::Relaxed);
+        self.handle.parse_notify.bump();
+        if held_ns >= PARSE_SLOW_HOLD_WARN_NS {
+            tracing::warn!(
+                hold_ms = held_ns as f64 / 1_000_000.0,
+                "ledger parser held long"
+            );
         }
     }
+}
+/// Single bounded wait used by write admission checks. Callers already own
+/// bounded retry layers, so this must not add another unbounded/multiplied
+/// wait: a sustained parser hold fails closed here after at most 200 ms.
+const SELECT_DURING_WRITE_PARSE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// A writer already holds the generation permit, so a reader briefly occupying
+/// the parser while it decodes is contention, not a store fault. The write
+/// path still explicitly verifies parser availability (the legacy contract
+/// that a held parser fails closed) and absorbs a short occupancy once.
+fn select_during_write(handle: &StoreHandle) -> Result<reader::StoreSelection> {
+    let parse = handle.acquire_parse_with_timeout(SELECT_DURING_WRITE_PARSE_TIMEOUT)?;
+    drop(parse);
+    reader::select(handle)
 }
 pub(crate) struct ActiveCommitGuard {
     handle: Arc<StoreHandle>,

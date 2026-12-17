@@ -25,6 +25,46 @@ thread_local! {
     /// `ReadView::coordinate` JSON decodes on this thread.
     pub(crate) static TEST_READ_VIEW_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TEST_COORDINATE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PAGE_BUSY: RefCell<BTreeMap<usize, usize>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestPageBusyGuard(usize);
+#[cfg(test)]
+impl Drop for TestPageBusyGuard {
+    fn drop(&mut self) {
+        TEST_PAGE_BUSY.with(|busy| {
+            busy.borrow_mut().remove(&self.0);
+        });
+    }
+}
+/// Test-only deterministic `GenerationBusy` injection for one metadata page.
+#[cfg(test)]
+pub(crate) fn test_inject_page_busy(index: usize, times: usize) -> TestPageBusyGuard {
+    TEST_PAGE_BUSY.with(|busy| {
+        busy.borrow_mut().insert(index, times);
+    });
+    TestPageBusyGuard(index)
+}
+#[cfg(test)]
+fn test_take_page_busy(index: usize) -> bool {
+    TEST_PAGE_BUSY.with(|busy| {
+        let mut busy = busy.borrow_mut();
+        match busy.get_mut(&index) {
+            Some(remaining) if *remaining > 0 => {
+                *remaining -= 1;
+                true
+            }
+            _ => false,
+        }
+    })
+}
+#[cfg(test)]
+pub(crate) fn test_page_cache_contains(h: &StoreHandle, key: &str) -> bool {
+    h.page_cache
+        .lock()
+        .map(|cache| cache.entries.iter().any(|entry| entry.0 == key))
+        .unwrap_or(false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,10 +133,7 @@ fn decode_root_pair(
     if let Some(hit) = root_cache_hit(h, active_raw, root_raw) {
         return Ok(hit);
     }
-    let parse = h
-        .parse
-        .try_lock()
-        .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+    let parse = h.acquire_parse()?;
     let decoded = decode_root_pair_parse_held(h, active_raw, root_raw)?;
     drop(parse);
     Ok(decoded)
@@ -177,8 +214,9 @@ pub(crate) type CoordinateCache = DecodeCache<(CoordinateEnvelopeV2, usize)>;
 const PAGE_CACHE_ENTRIES: usize = 256;
 const COORDINATE_CACHE_ENTRIES: usize = 16;
 const COORDINATE_CACHE_BYTES_MAX: usize = 4 * 1024 * 1024;
+pub(crate) const LISTING_PAGE_BUSY_BACKOFF_MS: &[u64] = &[20, 50, 100];
 fn page_cache_byte_cap(h: &StoreHandle) -> usize {
-    (h.caps.max_metadata_lock_pin_cache_bytes / 4).max(1)
+    (h.caps.max_metadata_lock_pin_cache_bytes / 2).max(1)
 }
 fn coordinate_cache_byte_cap(h: &StoreHandle) -> usize {
     (h.caps.max_hot_transient_bytes / 4).min(COORDINATE_CACHE_BYTES_MAX)
@@ -194,15 +232,28 @@ fn decode_page_cached(
             return Ok(hit);
         }
     }
-    let parse = h
-        .parse
-        .try_lock()
-        .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+    let parse = h.acquire_parse()?;
     let decoded = std::sync::Arc::new(decode_page(&raw.bytes, &h.caps)?);
     drop(parse);
     if let Ok(mut cache) = h.page_cache.lock() {
         cache.insert(&raw.sha256, decoded.clone(), decoded.1, PAGE_CACHE_ENTRIES, page_cache_byte_cap(h));
     }
+    Ok(decoded)
+}
+/// Full-scan decode: reuse a hot cached page (promoting on hit) but never
+/// insert a miss into the shared page cache or evict its hot working set.
+fn decode_page_for_scan(
+    h: &StoreHandle,
+    raw: &paths::ReadFile,
+) -> Result<std::sync::Arc<(MetadataPageV2, usize)>> {
+    if let Ok(mut cache) = h.page_cache.lock() {
+        if let Some(hit) = cache.get(&raw.sha256) {
+            return Ok(hit);
+        }
+    }
+    let parse = h.acquire_parse()?;
+    let decoded = std::sync::Arc::new(decode_page(&raw.bytes, &h.caps)?);
+    drop(parse);
     Ok(decoded)
 }
 /// Decode (never validate) a coordinate envelope; same contract as pages.
@@ -215,10 +266,7 @@ fn decode_coordinate_cached(
             return Ok(hit);
         }
     }
-    let parse = h
-        .parse
-        .try_lock()
-        .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+    let parse = h.acquire_parse()?;
     let mut caps = h.caps.clone();
     caps.max_hot_transient_bytes = caps.max_hot_transient_bytes.min(h.transient.remaining());
     let decoded = std::sync::Arc::new(decode_coordinate(&raw.bytes, &caps)?);
@@ -236,14 +284,17 @@ fn decode_coordinate_cached(
 }
 pub(crate) fn select(h: &StoreHandle) -> Result<StoreSelection> {
     let pre = pre_read_active_and_root(h)?;
-    let _parse = h
-        .parse
-        .try_lock()
-        .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
     if let Some((active_raw, root_raw)) = pre {
+        // A content-addressed cache hit never takes `h.parse`; only a miss
+        // waits briefly and decodes under the parser.
+        if root_cache_hit(h, &active_raw, &root_raw).is_some() {
+            return Ok(StoreSelection::New);
+        }
+        let _parse = h.acquire_parse()?;
         decode_root_pair_parse_held(h, &active_raw, &root_raw)?;
         return Ok(StoreSelection::New);
     }
+    let _parse = h.acquire_parse()?;
     match h.root.regular(paths::LEGACY, h.uid, false) {
         Ok(_) => Ok(StoreSelection::Legacy),
         Err(e) if e.is_not_found() => {
@@ -799,14 +850,15 @@ impl ReadView {
     }
     /// Read admission: a root-cache hit never takes `h.parse`.
     pub(crate) fn open(lease: SharedLease) -> Result<Self> {
-        Self::open_inner(lease, false)
+        Self::open_inner(lease)
     }
-    /// Write admission: always checks the parser like `select`, so a held
-    /// parser fails fast here instead of spinning later in `select_during_write`.
+    /// Write admission: a warm root-cache hit reuses the verified decode
+    /// without touching `h.parse`; a miss waits briefly and decodes under it.
+    /// Commit-time `select_during_write` keeps the explicit parser check.
     pub(crate) fn open_for_write(lease: SharedLease) -> Result<Self> {
-        Self::open_inner(lease, true)
+        Self::open_inner(lease)
     }
-    fn open_inner(lease: SharedLease, require_parse: bool) -> Result<Self> {
+    fn open_inner(lease: SharedLease) -> Result<Self> {
         #[cfg(test)]
         TEST_READ_VIEW_OPENS.with(|c| c.set(c.get() + 1));
         let (selection, new) = {
@@ -817,18 +869,8 @@ impl ReadView {
             // holds that starved writers under continuous summary polling).
             let pre = pre_read_active_and_root(h)?;
             if let Some((active_raw, root_raw)) = pre {
-                let decoded = if require_parse {
-                    let parse = h
-                        .parse
-                        .try_lock()
-                        .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
-                    let decoded = decode_root_pair_parse_held(h, &active_raw, &root_raw)?;
-                    drop(parse);
-                    decoded
-                } else {
-                    // Cache hits take no parser; a miss takes and releases it inside.
-                    decode_root_pair(h, &active_raw, &root_raw)?
-                };
+                // Cache hits take no parser; a miss waits briefly and releases it inside.
+                let decoded = decode_root_pair(h, &active_raw, &root_raw)?;
                 let memory = h.metadata.reserve(
                     decoded.active_bytes + decoded.root_bytes + std::mem::size_of::<NewSnapshot>(),
                 )?;
@@ -842,10 +884,7 @@ impl ReadView {
                     }),
                 )
             } else {
-                let _parse = h
-                    .parse
-                    .try_lock()
-                    .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+                let _parse = h.acquire_parse()?;
                 let selection = match h.root.regular(paths::LEGACY, h.uid, false) {
                     Ok(_) => StoreSelection::Legacy,
                     Err(e) if e.is_not_found() => {
@@ -904,6 +943,12 @@ impl ReadView {
     /// Read, digest-check, decode and bind one metadata page of this snapshot.
     /// Callers own the memory accounting (pinned cache or scan-transient).
     fn load_page(&self, index: usize) -> Result<(MetadataPageV2, usize)> {
+        self.load_page_mode(index, false)
+    }
+    fn load_page_scan(&self, index: usize) -> Result<(MetadataPageV2, usize)> {
+        self.load_page_mode(index, true)
+    }
+    fn load_page_mode(&self, index: usize, scan: bool) -> Result<(MetadataPageV2, usize)> {
         let h = &self.lease.handle;
         let s = self
             .new
@@ -918,8 +963,16 @@ impl ReadView {
         if raw.sha256 != reference.sha256 {
             return Err(format::invalid("metadata page digest"));
         }
+        #[cfg(test)]
+        if test_take_page_busy(index) {
+            return Err(StoreError::new(ErrorKind::GenerationBusy, "parser occupied"));
+        }
         // Cache hits take no parser; identity validation re-runs on every load.
-        let decoded = decode_page_cached(h, &raw)?;
+        let decoded = if scan {
+            decode_page_for_scan(h, &raw)?
+        } else {
+            decode_page_cached(h, &raw)?
+        };
         let (page, n) = (decoded.0.clone(), decoded.1);
         validate_page(h, &s.active, reference, &page)?;
         Ok((page, n))
@@ -971,9 +1024,30 @@ impl ReadView {
                 return f(&page.value);
             }
         }
-        let (page, n) = self.load_page(index)?;
+        let (page, n) = self.load_page_scan(index)?;
         let _memory = h.metadata.reserve(n + std::mem::size_of::<Page>() + 256)?;
         f(&page)
+    }
+    /// Per-page bounded retry for full scans: only `GenerationBusy` retries
+    /// this page; already scanned earlier pages are never restarted.
+    fn with_page_scan_retry<T>(
+        &self,
+        index: usize,
+        mut f: impl FnMut(&MetadataPageV2) -> Result<T>,
+    ) -> Result<T> {
+        let mut retry = 0usize;
+        loop {
+            match self.with_page_scan(index, |page| f(page)) {
+                Err(error) if error.kind == ErrorKind::GenerationBusy => {
+                    let Some(ms) = LISTING_PAGE_BUSY_BACKOFF_MS.get(retry) else {
+                        return Err(error);
+                    };
+                    retry += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(*ms));
+                }
+                result => return result,
+            }
+        }
     }
     pub(crate) fn metadata_entry(&self, store_ref: &str) -> Result<Option<MetadataEntryV2>> {
         let hash = format::sha(store_ref.as_bytes());
@@ -1005,10 +1079,7 @@ impl ReadView {
         let h = &self.lease.handle;
         let mut memory = h.metadata.reserve(0)?;
         let mut entries = if self.selection == StoreSelection::Legacy {
-            let _parse = h
-                .parse
-                .try_lock()
-                .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+            let _parse = h.acquire_parse()?;
             // Preserve the existing streaming old reader. Buffering the 629MB
             // old document here would worsen the very cost M2 is replacing.
             let file = h.root.regular(paths::LEGACY, h.uid, false)?;
@@ -1060,7 +1131,7 @@ impl ReadView {
             let mut seen = BTreeSet::new();
             let mut total = 0;
             for i in 0..256 {
-                self.with_page_scan(i, |page| {
+                self.with_page_scan_retry(i, |page| {
                     for e in &page.entries {
                         total += 1;
                         if total > h.caps.max_series {
@@ -1168,10 +1239,7 @@ impl ReadView {
             return Ok(BTreeMap::new());
         }
         let h = &self.lease.handle;
-        let _parse = h
-            .parse
-            .try_lock()
-            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+        let _parse = h.acquire_parse()?;
         let file = h.root.regular(paths::LEGACY, h.uid, false)?;
         if file
             .metadata()
