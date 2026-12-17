@@ -3,20 +3,53 @@ use std::io::ErrorKind;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// Per-process random token so a fixture path cannot collide with a stale
+/// directory from a recycled PID or be matched by another job's broad `/tmp`
+/// label cleanup. The leading dot also keeps `/tmp/*` shell globs away.
+fn process_token() -> u64 {
+    static TOKEN: OnceLock<u64> = OnceLock::new();
+    *TOKEN.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        let read = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+        if read == bytes.len() as isize {
+            u64::from_ne_bytes(bytes)
+        } else {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos() as u64);
+            (u64::from(std::process::id()) << 32) ^ nanos
+        }
+    })
+}
+
+/// Shared isolated path for test data roots created outside `TestTempDir`.
+pub(crate) fn unique_path(label: &str) -> PathBuf {
+    assert_eq!(
+        Path::new(label).file_name(),
+        Some(std::ffi::OsStr::new(label))
+    );
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        ".mtd-{:016x}-{label}-{}-{id}",
+        process_token(),
+        std::process::id()
+    ))
+}
 
 pub(crate) struct TestTempDir(PathBuf);
 
 impl TestTempDir {
     pub(crate) fn new(label: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         assert_eq!(
             Path::new(label).file_name(),
             Some(std::ffi::OsStr::new(label))
         );
-        let base = std::env::temp_dir();
         loop {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = base.join(format!("{label}-{}-{id}", std::process::id()));
+            let path = unique_path(label);
             match fs::create_dir(&path) {
                 Ok(()) => return Self(path),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,

@@ -4,7 +4,7 @@
 
 ## 0. 기본 실행 표면 — Paseo (2026-11-09 사용자 지시로 herdr 에서 전환)
 
-사용자가 Paseo 앱에서 직접 지켜볼 수 있도록 **외부 에이전트는 모두 Paseo 에이전트(총괄의 하위 에이전트)로 띄운다.** 대상은 Neon(antigravity — 부총괄·화면 전용·운영 전용·대리 총괄), DeepSeek(OpenCode), 계획 검토 Neon(antigravity), Claude 작업자(Sonnet 구현, Opus 검수·디자인·대신 맡는 일, Fable 자문), Gemini 조사(antigravity — Hydrogen·Flash)이고, Muse(OpenCode)는 사용자가 요구할 때만이다. 2026-11-28 사용자 결정으로 구현·수리는 **총괄 → 부총괄 Neon → 구현자** 순서로 맡긴다(`PROJECT_RULES.md` 「에이전트 배정·검수」). 총괄과 Neon 은 Paseo 가 주입한 MCP 도구(`create_agent`·`send_agent_prompt` 등)로 발주한다. Neon(antigravity)도 이 도구로 하위 작업자를 띄울 수 있다(2026-11-27 safetyreport 실측). 헤드리스 companion `--background`·`codex exec`·`agy -p`·`nohup`, 총괄 세션의 Claude `Agent` 서브에이전트로 다른 모델 몫을 대신 돌리는 방식은 기본 경로가 아니다. Paseo 를 쓸 수 없을 때(Paseo MCP 도구 없음, daemon 장애)만 §2 CLI 대비 경로(`opencode run`·`claude -p`)·§3 `agy -p` 를 쓰고 그 이유를 기록한다(Codex companion·`codex_direct.py` 는 2026-12-05 Codex 해지로 폐지). **Muse 는 사용자가 호출을 요구하기 전에는 부르지 않는다**(2026-11-09 사용자 지시).
+사용자가 Paseo 앱에서 직접 지켜볼 수 있도록 **외부 에이전트는 모두 Paseo 에이전트(총괄의 하위 에이전트)로 띄운다.** 대상은 Neon(antigravity — 부총괄·직접 수정분 별도 검수·화면 전용·운영 전용·대리 총괄), DeepSeek(OpenCode), 계획 검토 Neon(antigravity), Claude 작업자(Sonnet 구현, Opus 디자인, Fable 자문), Gemini 조사(antigravity — Hydrogen·Flash)이고, Muse(OpenCode)는 사용자가 요구할 때만이다. 2026-11-28 사용자 결정으로 구현·수리는 **총괄 → 부총괄 Neon → 구현자** 순서로 맡긴다(`PROJECT_RULES.md` 「에이전트 배정·검수」). 총괄과 Neon 은 Paseo 가 주입한 MCP 도구(`create_agent`·`send_agent_prompt` 등)로 발주한다. Neon(antigravity)도 이 도구로 하위 작업자를 띄울 수 있다(2026-11-27 safetyreport 실측). 헤드리스 companion `--background`·`codex exec`·`agy -p`·`nohup`, 총괄 세션의 Claude `Agent` 서브에이전트로 다른 모델 몫을 대신 돌리는 방식은 기본 경로가 아니다. Paseo 를 쓸 수 없을 때(Paseo MCP 도구 없음, daemon 장애)만 §2 CLI 대비 경로(`opencode run`·`claude -p`)·§3 `agy -p` 를 쓰고 그 이유를 기록한다(Codex companion·`codex_direct.py` 는 2026-12-05 Codex 해지로 폐지). **Muse 는 사용자가 호출을 요구하기 전에는 부르지 않는다**(2026-11-09 사용자 지시).
 
 **권한 — 사용자 명시 승인(2026-10-26 「권한 차단당하지 말고」, 2026-10-28 「권한 빡빡할 필요 없다」).** 권한 질문·샌드박스 때문에 작업자가 멈추거나 빈 결과로 끝나지 않도록 아래 모드로 시작한다. 모델은 항상 명시한다.
 
@@ -12,11 +12,11 @@
 
 | 에이전트 | `provider`(provider/model) | `modeId` | `thinkingOptionId` | 이 프로젝트의 역할 |
 |---|---|---|---|---|
-| Neon | `antigravity/gemini-4-neon-high` | `full-access` | — | 부총괄(`neon-<작업>`): 묶음의 원인 찾기·구현자 지시·검수·총괄 보고, 어려운 작업은 직접 수정. 화면 전용(`neon-screen`): 실제 화면 재순회·버그 재현. 운영 전용(`neon-ops`): 서비스 기동·전환·Docker 이미지 배포·승인된 운영 명령. 대리(임시) 총괄(`neon-deputy`): Claude 총괄이 없을 때 |
+| Neon | `antigravity/gemini-4-neon-high` | `full-access` | — | 부총괄(`neon-<작업>`): 묶음의 원인 찾기·구현자 지시·검수·총괄 보고, 어려운 작업은 직접 수정. 별도 검수(`neon-review-<작업>`): Neon 직접 수정분·5회 규칙 수정분의 독립 검수. 화면 전용(`neon-screen`): 실제 화면 재순회·버그 재현. 운영 전용(`neon-ops`): 서비스 기동·전환·Docker 이미지 배포·승인된 운영 명령. 대리(임시) 총괄(`neon-deputy`): Claude 총괄이 없을 때 |
 | DeepSeek | `opencode/opencode-go/deepseek-v4.1-flash` | `build`(+`features.auto_accept=true`) | `high` | 구현 주력 (2026-12-05 Codex→OpenCode DeepSeek V4.1 Flash 유료) |
 | Neon 구현(OpenCode, ~2027-01-09) | `opencode/google-ai-plan/gemini-4-neon` | `build`(+`features.auto_accept=true`) | `high` | **구현자 추가**(2026-12-10 사용자: Google AI Ultra 플랜 1/9까지 — 「neon high 도 구현자에 추가해서 겁나게 써먹어」). DeepSeek 와 같은 구현자 자리: 어려운 구현·병렬 구현에 적극 사용. 2027-01-09 이후엔 이 줄 무효 |
 | Sonnet | `claude/claude-sonnet-5-5` | `bypassPermissions` | (기본) | 구현자(여러 일을 병렬로 할 때 DeepSeek 와 함께) |
-| Opus | `claude/claude-opus-5-5` | `bypassPermissions` | (기본) | Neon 이 직접 고친 것의 검수(`opus-review-<작업>`), 디자인, 화면·운영 전용 Neon 한도 시 그 일(`opus-screen`·`opus-ops`). 총괄(Fable 부재 시)은 사용자가 직접 띄운다 |
+| Opus | `claude/claude-opus-5-5` | `bypassPermissions` | (기본) | 디자인(Neon 한도 대리·검수 대리 금지, 2026-12-16 사용자 지시). 총괄(Fable 부재 시)은 사용자가 직접 띄운다 |
 | Neon(계획 검토) | `antigravity/gemini-4-neon-high` | `full-access` | — | 묶음 Neon 과 다른 별도 세션(`neon-plan-<작업>`)의 계획 검토(`!계획!`·`!계획만!`·큰 기능), 5회 규칙 끝 단계의 원인·설계 검토. 구현하지 않음 |
 | Hydrogen | `antigravity/gemini-4-hydrogen-high` | `full-access` | — | 조사·원문 수집·시각 검토(2026-11-28, argon 대체). 한도 초과 확인 시 Flash 로 재호출 |
 | Flash | `antigravity/gemini-3.8-flash-high` | `full-access` | — | Hydrogen 한도 초과 때의 조사 |
@@ -33,7 +33,7 @@
 **속도(2026-12-04 사용자 결정 — 2026-12-05 Codex 해지로 현재 적용 대상 없음; 여기 적힌 Sol·Astra·Terra 는 당시 Codex 역할 이름):** Codex 는 모두 `settings.features.service_tier`=`ultrafast`(Sol·Terra 등), **Astra 만 `priority`(Fast)** 로 띄운다. 이미 떠 있는 Codex 세션도 `update_agent` 로 같은 값을 적용하고, 실행 중이면 멈췄다가 다시 시작해 적용한다. (12/02 「울트라패스트 해제」를 대체.)
 
 - 모드 대응(§2 CLI 대비 경로): OpenCode `build`+auto_accept 는 `opencode run --auto`, Claude `bypassPermissions` 는 `--dangerously-skip-permissions`, antigravity `full-access` 는 agy `--dangerously-skip-permissions` 와 같은 취지다.
-- 에이전트 제목은 `<에이전트>-<작업>`(예: `neon-<작업>`, `neon-screen`, `neon-ops`, `neon-deputy`, `sol-<작업>`, `sonnet-<작업>`, `opus-review-<작업>`, `hydrogen-<작업>`, `astra-plan-<작업>`)으로 단다.
+- 에이전트 제목은 `<에이전트>-<작업>`(예: `neon-<작업>`, `neon-review-<작업>`, `neon-screen`, `neon-ops`, `neon-deputy`, `deepseek-<작업>`, `sonnet-<작업>`, `hydrogen-<작업>`, `neon-plan-<작업>`)으로 단다.
 - 총괄 자신은 사용자가 Paseo 앱에서 Fable(없으면 실제 확인한 Opus)로 띄운다. Claude 총괄이 없으면 대리(임시) 총괄은 표의 Neon 값으로 묶음 Neon과 다른 세션(`neon-deputy`)으로 띄우고, 첫 지시에 대리 총괄 역할과 `.team/HANDOFF.md` 경로를 적는다(2026-11-28 사용자 결정, Astra에서 변경). Claude 총괄이 돌아오면 `HANDOFF.md`로 인계받는다.
 
 **권한 범위 — 최대 허용(2026-10-31 사용자 지시 「권한은 최대한 허락하는 쪽으로 모두 맞추고」).** 위 모드로 띄운 작업자는 작업서의 일을 끝내는 데 필요한 명령을 질문 없이 실행한다.
@@ -53,7 +53,7 @@
 - 기동 확인: Claude·antigravity·OpenCode·Hermes 는 `get_agent_status` 의 provider·model·cwd 로 확인한다.
 - 대기 판정: idle·완료 알림은 입력 대기일 뿐이다. 결과 파일·diff·검사 출력으로 완료를 판정한다. 응답이 늦다고 같은 프롬프트를 바로 다시 보내지 말고 `get_agent_status`/`get_agent_activity` 부터 본다.
 - 질문·멈춤 감시: 권한 요청 알림이 오거나 상태가 입력 대기·질문에서 멈추면 `list_pending_permissions` 로 내용을 읽고, 작업서 범위 안이면 `respond_to_permission` 또는 `send_agent_prompt` 로 답하고, 밖이면 사용자에게 묻는다. 결과를 기다리는 동안 작업자의 질문·권한 대기를 방치하지 않는다.
-- 검수: 검수는 묶음 Neon 이 고정 후보에서 직접 한다. Neon 이 직접 고친 것만 Opus 검수 에이전트(`opus-review-<작업>`)에 고정 후보·검수 worktree(별도 작업 공간)·결과 경로를 지정해 한 번 발주하고 결과 파일을 회수한다. Paseo를 쓸 수 없을 때의 검수 발주는 §2 CLI 대비 경로(`claude -p` Opus)를 쓴다.
+- 검수: 검수는 묶음 Neon 이 고정 후보에서 직접 한다. Neon 이 직접 고친 것만 별도 Neon 검수 에이전트(`neon-review-<작업>`, 직접 고친 Neon 과 다른 세션)에 고정 후보·검수 worktree(별도 작업 공간)·결과 경로를 지정해 한 번 발주하고 결과 파일을 회수한다(Opus 검수 대리 금지). Paseo를 쓸 수 없을 때의 검수 발주는 §3 CLI 대비 경로(`agy -p` Neon)를 쓴다.
 - 정리: 결과를 회수해 보고한 뒤 **자기가 만든 에이전트만** 곧바로 `archive_agent` 로 정리한다(2026-11-09 사용자 지시). 이어서 그 일에 쓴 작업 공간을 `archive_workspace` 로 정리해 사이드바에서 뺀다(2026-11-28). 응답의 `archivedAgentIds` 가 정리한 에이전트뿐인지, `removedDirectory` 가 `false` 인지 본다. 작업 공간 정리는 폴더를 지우지 않으므로 worktree 는 합쳐졌고 남길 파일이 없음을 확인한 뒤 `git worktree remove` 로 따로 지운다. 아직 쓰는 에이전트가 있는 작업 공간·여러 세션이 함께 쓰는 홈 폴더 작업 공간·남이 만든 작업 공간은 정리하지 않는다. 결과 회수 전 같은 작업의 후속 프롬프트는 같은 에이전트로 보낸다. 다른 에이전트·Paseo daemon 은 건드리지 않는다.
 - 검사 실행 주의: `validate-all`처럼 rustc 를 크게 돌리는 검사는 좁은 터미널에서 진단 출력 ICE 가 관측됐다 — 터미널에 붙이지 않은 배경 실행(`setsid … </dev/null`)과 `COLUMNS=200 CARGO_TERM_WIDTH=200`로 돌린다.
 
@@ -73,13 +73,13 @@
 1. 수리면 원인을 코드·로그·명세·실측에서 찾고(파일:줄), 기능이면 고칠 곳의 코드를 파악한다. 브로커·세션·봉 영역은 `docs/project-contracts.md` 를 먼저 읽는다.
 2. 구현자마다 묶음 브랜치에서 worktree 를 만들고(`git worktree add -b neon/<작업>-<구현자> <경로> neon/<작업>`) 같은 `projectId` 로 등록한다. DeepSeek 을 주력으로, 여러 일을 병렬로 할 때 Sonnet 도 함께 띄운다. 띄울 때마다 `notifyOnFinish=true` 로 하고 agentId 를 바로 보고서에 적는다.
 3. 구현자 보고를 받으면 고정 커밋에서 검수한다(주문·금액·수량·원장·세션·자격증명 영역은 `trading-contract-review` 적용). 통과한 것을 묶음 브랜치에 합친다.
-4. 어려운 작업은 Neon 이 직접 고칠 수 있다. 이유를 보고서에 적고 `opus-review-<작업>`(`claude/claude-opus-5-5`, `bypassPermissions`)을 고정 커밋·별도 worktree 에서 띄워 검수받는다. 같은 지적을 구현자가 5회 고쳐도 안 되면 Neon 이 한 번 직접 고치고 Opus 가 검수한다. 그래도 안 되면 멈추고 총괄에게 보고한다(총괄이 계획 검토 Neon 에게 넘긴다).
+4. 어려운 작업은 Neon 이 직접 고칠 수 있다. 이유를 보고서에 적고 별도 Neon 세션 `neon-review-<작업>`(`antigravity/gemini-4-neon-high`, `full-access`)을 고정 커밋·별도 worktree 에서 띄워 검수받는다(Opus 검수 대리 금지). 같은 지적을 구현자가 5회 고쳐도 안 되면 Neon 이 한 번 직접 고치고 별도 Neon(`neon-review-<작업>`)이 검수한다. 그래도 안 되면 멈추고 총괄에게 보고한다(총괄이 계획 검토 Neon 에게 넘긴다).
 5. 화면 확인이 필요하면 `neon-screen` 에게(확인할 화면·시장·세션·테마·크기·재현 절차·통과 기준), 운영 조작이 필요하면 `neon-ops` 에게(대상 커밋·이미지·절차·점검할 부분·통과 기준·되돌리는 방법) 보낸다.
 6. 통합을 요청하기 전에 고정 커밋에서 최종 후보 필수 검사(`bash scripts/validate-all.sh --full` 등)를 직접 돌리고(위 「검사 실행 주의」) 명령·종료 코드·선택 건수·SHA 를 보고서에 적는다. 원격 push 는 하지 않는다.
 7. 하위 작업자를 archive 하고 그 작업 공간을 정리한 뒤 worktree 와 임시 파일을 지우고, 보고서를 마무리해 총괄에게 알린다.
 
 **화면 전용 Neon(`neon-screen`)·운영 전용 Neon(`neon-ops`)**
-- 총괄이 띄운다. 화면 재순회·버그 재현은 `neon-screen` 만, 서비스 기동·전환·Docker 이미지 배포·승인된 운영 명령은 `neon-ops` 만 한다. 받은 요청을 순서대로 하고 결과를 요청한 쪽과 총괄에게 보고한다. 실주문·주문 API 는 금지다. 한도에 걸리면 총괄이 `opus-screen`·`opus-ops`(Opus)를 띄워 같은 일을 맡긴다.
+- 총괄이 띄운다. 화면 재순회·버그 재현은 `neon-screen` 만, 서비스 기동·전환·Docker 이미지 배포·승인된 운영 명령은 `neon-ops` 만 한다. 받은 요청을 순서대로 하고 결과를 요청한 쪽과 총괄에게 보고한다. 실주문·주문 API 는 금지다. 한도에 걸려도 Opus로 대리하지 않는다(한도 동안 총괄이 직접 챙기고 Neon 복귀 즉시 `neon-screen`·`neon-ops`가 이어받는다).
 
 **대리(임시) 총괄 Neon(`neon-deputy`)**
 - Claude 총괄이 없을 때 띄운다. `.team/HANDOFF.md`·`ledger.md`·`decisions.md` 를 읽고 실제 상태와 대조한 뒤 위 「총괄」 순서를 그대로 한다. 자기가 검수한 묶음은 자기가 감사하지 않는다. Claude 총괄이 돌아오면 `HANDOFF.md` 로 인계한다.
@@ -88,7 +88,7 @@
 - Neon·Hydrogen·Flash 세션이 「Individual quota reached … Resets in …」로 멈추면 그 문구만 믿고 며칠 못 쓴다고 판단하지 않는다. 먼저 `cd /tmp && agy -p "/usage"` 로 실제 남은 양을 본다(모델 호출 없음, 쿼터를 쓰지 않는다).
 - 출력의 두 줄 `Gemini Models  Five Hour Limit Remaining  <%>  <재충전 UTC>` 와 `Gemini Models  Weekly Limit Remaining  <%>  <재충전 UTC>` 를 보고, 5시간 한도와 주간 한도를 나눠 장부·보고서에 적는다(재충전 시각은 UTC 다).
 - **둘 다 남았는데 세션만 쿼터 오류**면 그 세션이 잘못된 쿼터 오류에 갇힌 것이다(2026-11-29 실측: 5시간 88%·주간 21% 남음, 새 `agy -p` 호출은 정상인데 Paseo 세션 셋이 「Resets in 102h」). 그 세션을 정리하고 **같은 모델로** 새 세션을 띄워 보고서·진행 상황을 인계한다. 다른 모델로 바꾸지 않는다.
-- **실제 0%** 면 그 한도의 재충전 시각까지 기다린다(5시간 한도면 몇 시간, 주간 한도면 그 날짜). 그동안은 위 규칙의 Neon 대체(묶음 Neon 몫은 총괄, 화면·운영 전용 세션은 `opus-screen`·`opus-ops`)를 쓰고, 재충전 시각에 원래 세션을 다시 깨우는 예약을 건다. Hydrogen·Flash 는 아래 §3 의 다음 순서로 넘긴다.
+- **실제 0%** 면 그 한도의 재충전 시각까지 기다린다(5시간 한도면 몇 시간, 주간 한도면 그 날짜). **Neon 한도여도 Opus 로 대리하지 않는다**(2026-12-16 사용자 지시). 그동안은 총괄(또는 대리 총괄)이 직접 챙기고, 재충전 시각에 원래 Neon 세션을 다시 깨우는 예약을 걸어 복귀 즉시 Neon 이 맡는다. Hydrogen·Flash 는 아래 §3 의 다음 순서로 넘긴다.
 - 계정을 함께 쓰므로 Neon 을 여러 개 띄우기 전에 주간 잔량을 확인한다.
 
 **아직 이 저장소에서 확인하지 않은 것** — 첫 묶음에서 확인하고 이 칸을 고친다: Neon 이 하위 작업자의 완료 알림을 받는지, 묶음 Neon 이 `neon-screen`·`neon-ops` 에게 `send_agent_prompt` 로 직접 요청을 보내는지.
@@ -98,7 +98,7 @@
 | 유형 | 모델·용도 | 실제 권한 |
 |---|---|---|
 | 조사/순수 원문 대조 | Hydrogen(한도 초과 시 Flash), 순수 계획 판독 계획 검토 Neon | 원문 읽기·검색·허용 조사 스크립트. 제품 수정 없음 |
-| 격리 검수 재현 | 검수하는 Neon(Neon 직접 수정분은 Opus) | 검수 worktree의 임시 빌드·테스트·보고 쓰기. 제품 원본·커밋·push·배포 금지 |
+| 격리 검수 재현 | 검수하는 Neon(Neon 직접 수정분은 별도 Neon 세션) | 검수 worktree의 임시 빌드·테스트·보고 쓰기. 제품 원본·커밋·push·배포 금지 |
 | 구현 | DeepSeek 주력, 병렬 시 Sonnet. 어려운 작업은 Neon | 승인된 자기 구현 worktree의 제품 수정·국소 검사·보존 커밋 |
 
 쓰기 sandbox와 제품 구현 허가는 별개다. 검수에 필요한 쓰기를 막아 증거가 0개인 상태를 정상 검수로 만들지 않는다. 반대로 `--write`를 주고 ‘수정하지 마’라는 프롬프트만으로 운영·다른 worktree까지 보호됐다고 주장하지 않는다.
@@ -163,7 +163,7 @@ agy --add-dir "$WORKTREE" --model gemini-4-hydrogen-high \
 
 정식 검수자가 전체 요구사항·소스·검사 증거를 직접 대조한다. 도구 입력·예외 처리는 `docs/agent-ops-guide.md`를 따른다.
 
-`check`는 로컬 원문·검사 증거를 기록하고 누적·보충·검수 필요 상태를 반환한다. `boundary`는 영역 전환 또는 최종 단계에서 묶음을 닫는다. 결과는 지시한 Neon이 검수하고 Neon 직접 수정분은 별도 Paseo Opus가 검수한다. `dispatch-review`와 `check --dispatch --review-worktree ...`의 실제 발주는 Codex companion 을 부르므로 2026-12-05 Codex 해지 뒤에는 쓸 수 없다 — 아래 선택기 판정만 참고하고 발주는 Paseo(불가 시 §2 CLI)로 한다. 두 명령은 같은 선택기를 쓴다. `--review-kind result`(기본)는 `NEON_REVIEW_BY_ORCHESTRATOR`로 중단해 총괄에게 검수를 넘기고, Neon 직접 수정분은 `PASEO_OPUS_REVIEWER_REQUIRED`로 중단한다. 구현자의 같은 지적이 수정 5회 뒤에도 남아 있으면 `FIVE_FIX_RULE_NEON_DIRECT_FIX`로 중단해 Neon 직접 수정·별도 Opus 검수로 넘긴다. 세 경로 모두 발주 예약과 companion 호출 전에 멈춘다. `--same-blocker-fixes`는 동일 지적의 미해결 수정 회차다(기본 0, 기준 `review_assignment.neon_direct_fix_after_same_blocker_fixes` = 5). `--review-kind plan`은 (옛 Codex 실행기 기준) Astra에 계획 검토를 발주한다 — Codex 해지로 이 실행기 발주는 쓸 수 없고 계획 검토는 계획 검토 Neon 에게 Paseo 로 맡긴다. Neon 직접 수정·Opus 검수 뒤에도 미해결이면 총괄이 `--review-kind design`을 명시해 Astra(`review_assignment.design_review` = `gpt-6.2-astra`)에 원인·설계 검토를 발주한다. 직접 요청 JSON의 `review_kind`·`same_blocker_fixes`·`implemented_by`에도 같은 규칙을 적용한다. `finish-review`로 발주된 검토 결과를 회수한다.
+`check`는 로컬 원문·검사 증거를 기록하고 누적·보충·검수 필요 상태를 반환한다. `boundary`는 영역 전환 또는 최종 단계에서 묶음을 닫는다. 결과는 지시한 Neon이 검수하고 Neon 직접 수정분·5회 규칙 수정분도 별도 Neon 세션(`neon-review-<작업>`)이 검수한다(2026-12-16 사용자 지시로 Opus 검수 대리 금지). `dispatch-review`와 `check --dispatch --review-worktree ...`의 실제 발주는 Codex companion 을 부르므로 2026-12-05 Codex 해지 뒤에는 쓸 수 없다 — 아래 선택기 판정만 참고하고 발주는 Paseo(불가 시 §3 `agy -p`)로 한다. 두 명령은 같은 선택기를 쓴다. `--review-kind result`(기본)는 `NEON_REVIEW_BY_ORCHESTRATOR`로 중단해 총괄에게 검수를 넘기고, Neon 직접 수정분은 옛 선택기 코드(`PASEO_OPUS_REVIEWER_REQUIRED`)로 중단하나 현행 정책상 Opus 대리 없이 별도 Neon(`neon-review-<작업>`)이 검수한다. 구현자의 같은 지적이 수정 5회 뒤에도 남아 있으면 `FIVE_FIX_RULE_NEON_DIRECT_FIX`로 중단해 Neon 직접 수정·별도 Neon 검수로 넘긴다. 세 경로 모두 발주 예약과 companion 호출 전에 멈춘다. `--same-blocker-fixes`는 동일 지적의 미해결 수정 회차다(기본 0, 기준 `review_assignment.neon_direct_fix_after_same_blocker_fixes` = 5). `--review-kind plan`은 (옛 Codex 실행기 기준) Astra에 계획 검토를 발주한다 — Codex 해지로 이 실행기 발주는 쓸 수 없고 계획 검토는 계획 검토 Neon 에게 Paseo 로 맡긴다. Neon 직접 수정·별도 Neon 검수 뒤에도 미해결이면 총괄이 계획 검토 Neon(`neon-plan-<작업>`)에게 원인·설계 검토를 맡긴다(옛 선택기 `--review-kind design` 대응). 직접 요청 JSON의 `review_kind`·`same_blocker_fixes`·`implemented_by`에도 같은 규칙을 적용한다. `finish-review`로 발주된 검토 결과를 회수한다.
 
 이 코드 설치는 전역 Stop hook·MCP·새 daemon을 설치하지 않는다. 구현 종료/영역 전환 단계가 해당 명령을 실제 호출해야 작동한다. 기존 플러그인의 자동 review gate가 켜져 있으면 건별 중복 검수가 발생할 수 있으므로 현재 설정을 확인해 이번 묶음 정책과 충돌하는지 기록한다. 관련 설정을 조용히 바꾸거나 CI 필수 검사와 혼동하지 않는다.
 

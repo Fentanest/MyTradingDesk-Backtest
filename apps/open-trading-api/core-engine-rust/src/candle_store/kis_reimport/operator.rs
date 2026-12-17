@@ -575,30 +575,43 @@ pub(crate) async fn auto_apply(
 ) -> Result<String> {
     let root_path = Path::new(root).canonicalize()?;
     let root_str = root_path.to_str().context("root encoding")?;
+    if collection_gate::inside_maintenance(root_str) {
+        return auto_apply_in_scope(&root_path, root_str, run_id, spec, service).await;
+    }
     let maintenance = collection_gate::maintenance(root_str)?;
     maintenance
-        .scope(async {
-            let parent = parent(&root_path)?;
-            let run = parent.join(run_id);
-            let bytes = std::fs::read(run.join("manifest.json"))?;
-            let hash = sha(&bytes);
-            let (_, statuses) = apply_manifest(
-                &parent,
-                &root_path,
-                root_str,
-                run_id,
-                &hash,
-                service,
-                Some(spec),
-            )
-            .await?;
-            let status = statuses.first().cloned().unwrap_or_else(|| "not_applied".into());
-            match status.as_str() {
-                "applied" | "settled" => Ok(status),
-                other => anyhow::bail!("auto_reimport_settlement: {other}"),
-            }
-        })
+        .scope(auto_apply_in_scope(
+            &root_path, root_str, run_id, spec, service,
+        ))
         .await
+}
+
+async fn auto_apply_in_scope(
+    root_path: &Path,
+    root_str: &str,
+    run_id: &str,
+    spec: &RunSpec,
+    service: Option<&crate::candle_ingestion::CandleIngestionService>,
+) -> Result<String> {
+    let parent = parent(root_path)?;
+    let run = parent.join(run_id);
+    let bytes = std::fs::read(run.join("manifest.json"))?;
+    let hash = sha(&bytes);
+    let (_, statuses) = apply_manifest(
+        &parent,
+        root_path,
+        root_str,
+        run_id,
+        &hash,
+        service,
+        Some(spec),
+    )
+    .await?;
+    let status = statuses.first().cloned().unwrap_or_else(|| "not_applied".into());
+    match status.as_str() {
+        "applied" | "settled" => Ok(status),
+        other => anyhow::bail!("auto_reimport_settlement: {other}"),
+    }
 }
 
 // Called after EngineState WAL recovery and before starting any writer. Never

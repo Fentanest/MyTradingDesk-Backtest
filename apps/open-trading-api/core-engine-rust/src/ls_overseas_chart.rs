@@ -2225,7 +2225,7 @@ pub(crate) fn load_us_store_proven(
     };
     state
         .historical_candles
-        .load_required(
+        .load_required_http(
             &state.data_root,
             key.clone(),
             &format!("desk-us:{timeframe}"),
@@ -2233,7 +2233,7 @@ pub(crate) fn load_us_store_proven(
             required_end_ts,
             snapshot,
             || {
-                crate::historical_reader::read_required(
+                crate::historical_reader::read_required_http(
                     &state.data_root,
                     key,
                     None,

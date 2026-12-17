@@ -42,7 +42,17 @@ export type BasisChangeItem = {
 };
 export type BasisChangesValue = { schema_version: 1; total: number; truncated: boolean; items: BasisChangeItem[]; error?: string | null };
 export type DecodedBasisChanges = { status: "ok"; value: BasisChangesValue } | { status: "protocol_error" | "unavailable" };
-export type ObservationView = Record<ObservationOwner, DecodedBlock> & { servedAt?: string | null; basisChanges?: DecodedBasisChanges | null };
+export type AutoBasisReimportMaintenance = {
+  phase: "waiting" | "applying" | "deferred"; since: string; reason: "auto_basis_reimport";
+  targets: number; next_window_at: string | null;
+};
+export type DecodedAutoBasisReimportMaintenance =
+  | { status: "ok"; value: AutoBasisReimportMaintenance | null }
+  | { status: "protocol_error" };
+export type ObservationView = Record<ObservationOwner, DecodedBlock> & {
+  servedAt?: string | null; basisChanges?: DecodedBasisChanges | null;
+  autoBasisReimportMaintenance?: DecodedAutoBasisReimportMaintenance;
+};
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const nullableString = (v: unknown) => v === null || typeof v === "string";
 const nullableCount = (v: unknown) => v === null || typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -108,6 +118,20 @@ export function decodeBasisChanges(raw: unknown): DecodedBasisChanges {
   return { status: "ok", value: { schema_version: 1, total, truncated: raw.truncated, items, ...(typeof raw.error === "string" ? { error: raw.error } : {}) } };
 }
 
+export function decodeAutoBasisReimportMaintenance(raw: unknown): DecodedAutoBasisReimportMaintenance {
+  if (raw === null) return { status: "ok", value: null };
+  if (!object(raw)
+    || !["waiting", "applying", "deferred"].includes(String(raw.phase))
+    || typeof raw.since !== "string" || !timestamp(raw.since)
+    || raw.reason !== "auto_basis_reimport"
+    || typeof raw.targets !== "number" || !Number.isSafeInteger(raw.targets) || raw.targets < 0
+    || !("next_window_at" in raw)
+    || (raw.next_window_at !== null && (typeof raw.next_window_at !== "string" || !timestamp(raw.next_window_at)))) {
+    return { status: "protocol_error" };
+  }
+  return { status: "ok", value: raw as unknown as AutoBasisReimportMaintenance };
+}
+
 export function decodeIngestionObservability(payload: unknown, nested = false): ObservationView {
   const failed = (status: ObservationFailure): ObservationView => Object.fromEntries(OBSERVATION_OWNERS.map(owner => [owner, { status }])) as Record<ObservationOwner, DecodedBlock>;
   if (!object(payload)) return failed("protocol_error");
@@ -136,9 +160,22 @@ export function decodeIngestionObservability(payload: unknown, nested = false): 
   if (!nested && "basis_changes" in payload) {
     view.basisChanges = payload.basis_changes === undefined ? undefined : decodeBasisChanges(payload.basis_changes);
   }
+  if (!nested && "auto_basis_reimport_maintenance" in payload) {
+    view.autoBasisReimportMaintenance = decodeAutoBasisReimportMaintenance(payload.auto_basis_reimport_maintenance);
+  }
   return view;
 }
-export type ObservationFreshness = { receivedAtMs: number | null; readFailed: boolean };
+export type ObservationFreshness = {
+  receivedAtMs: number | null;
+  readFailed: boolean;
+  /** 실패 유예 안: 실패 시작 단조 시각으로 표시를 고정한다(이미 만료된 창은 되감지 않음). */
+  pendingFailure?: boolean;
+  failureSincePerfMs?: number | null;
+  /** 지속 실패 표시 중(transport 실패 또는 저하 응답 유예 초과). */
+  failureShown?: boolean;
+  /** 마지막 정상 수신의 절대 벽시계 시각(ms). */
+  lastSuccessAtMs?: number | null;
+};
 /** Gate for owner-detail requests. While the summary is still loading, or when
  * it already reports no checkpoint, the detail endpoints must not be called:
  * they are fail-closed 503 by design and would only paint console errors for a
@@ -226,6 +263,8 @@ const stoppedLabels: Record<string, string> = {
   journal_unavailable: "수집 기록 확인 불가", bad_target_date: "목표 거래일 확인 필요", target_already_complete: "목표 구간 처리 기록 있음",
   no_ls_credentials: "LS 연결 정보 확인 필요", collection_targets_unavailable: "수집 대상 확인 불가", superseded: "새 요청으로 대체",
   replacement_pending: "대체 요청 대기", campaign_manifest_unavailable: "수집 대상 기록 확인 불가", listing_validity_unavailable: "종목 유효기간 확인 불가",
+  daily_family_pending: "일봉 계열 처리 보류", period_lane_pending: "기간봉 처리 대기",
+  daily_family_busy_exhausted: "저장소 점유 지속으로 일봉 계열 처리 중단",
   update_failed: "수집 기록상 실패", unknown: "상태 미확인",
 };
 export const stoppedReasonLabel = (value: unknown) => typeof value === "string" && Object.hasOwn(stoppedLabels, value) ? stoppedLabels[value] : "상태 미확인";

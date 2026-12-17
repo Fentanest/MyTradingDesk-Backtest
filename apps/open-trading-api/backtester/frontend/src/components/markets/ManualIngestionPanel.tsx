@@ -2,6 +2,7 @@
 
 /** BT #70 B2 — 국장·미장 공용 수동 백필·증분 갱신·딥닝 패널. 토큰이 없으면 API 를 부르지 않는다. */
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
 import { formatOperatorError } from "@/lib/api/system-status";
@@ -12,6 +13,7 @@ import {
   triggerManualIngestion,
   type ManualAction,
   type ManualMarket,
+  type ManualRunKind,
   type ManualRunsStatus,
 } from "@/lib/api/manual-ingestion";
 
@@ -22,8 +24,9 @@ const ACTION_LABEL: Record<ManualAction, string> = {
   deepen: "미장 1분봉 심도 딥닝 시작",
 };
 
-function RunCard({ title, raw }: { title: string; raw: unknown }) {
-  const s = summarizeManualRun(raw);
+function RunCard({ title, raw, market, kind }: { title: string; raw: unknown; market: ManualMarket; kind: ManualRunKind }) {
+  const s = summarizeManualRun(raw, market, kind);
+  const retryVisible = s.retryPending || s.retryAttempts > 0 || s.retryNextAt !== "";
   return (
     <div className="ds-card" style={{ padding: 10, flex: "1 1 240px" }}>
       <strong>{title}</strong>: {s.running ? "실행 중" : "대기"}
@@ -34,6 +37,19 @@ function RunCard({ title, raw }: { title: string; raw: unknown }) {
       {s.updatedAt ? <div className="ds-muted">마지막 갱신: {s.updatedAt}</div> : null}
       {s.stoppedBecause ? <div className="ds-muted">중단 사유: {s.stoppedBecause}</div> : null}
       {s.deepen ? <div className="ds-muted">심도 딥닝: {s.deepen}</div> : null}
+      {s.lastError ? <div className="ds-negative" style={{ marginTop: 6 }}>실패 사유: {s.lastError}</div> : null}
+      {s.retryNotice ? <div className="ds-muted" style={{ marginTop: 4 }}>{s.retryNotice}</div> : null}
+      {retryVisible ? (
+        <div className="ds-negative" style={{ marginTop: 6 }}>
+          자동 재시도 상태: {s.retryPending ? "대기" : "대기 아님"} · 시도 {s.retryAttempts}회{s.retryNextAt ? ` · 다음 시각 ${s.retryNextAt}` : ""}
+        </div>
+      ) : null}
+      {s.needsReimport ? (
+        <div style={{ marginTop: 6 }}>
+          <span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal", marginRight: 6 }}>다시 받기 필요</span>
+          <Link className="ds-btn ds-btn--sm" href={s.reimportHref}>다시 받기</Link>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -80,7 +96,14 @@ export function ManualIngestionPanel({ token }: { token: string }) {
     try {
       const result = await triggerManualIngestion(market, action, token, { periods });
       const upstream = (result as { upstream?: { status?: string } } | null)?.upstream;
-      setNotice(upstream?.status === "already_running" ? "이미 실행 중입니다." : `${ACTION_LABEL[action]} 요청을 접수했습니다.`);
+      const status = typeof upstream?.status === "string" ? upstream.status : "";
+      setNotice(
+        status === "started" ? `${ACTION_LABEL[action]} 요청을 접수했습니다.`
+          : status === "already_running" ? "이미 실행 중입니다."
+            : status === "collectors_paused" ? "수집 일시 정지 또는 점검 중이라 시작하지 않았습니다. 수집기 상태를 확인한 뒤 다시 시도해 주세요."
+              : status === "shutting_down" ? "서버 종료 중이라 시작하지 않았습니다."
+                : `${ACTION_LABEL[action]} 요청 결과를 확인하지 못했습니다${status ? ` (${status})` : ""}.`,
+      );
       setTick(value => value + 1);
     } catch (cause) {
       setNotice(formatOperatorError(cause));
@@ -106,8 +129,8 @@ export function ManualIngestionPanel({ token }: { token: string }) {
       {statusError ? <p role="alert" className="ds-negative" style={{ margin: 0 }}>{statusError}</p> : null}
       {runs ? (
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <RunCard title="백필" raw={runs.backfill} />
-          <RunCard title="증분 갱신" raw={runs.update} />
+          <RunCard title="백필" raw={runs.backfill} market={market} kind="backfill" />
+          <RunCard title="증분 갱신" raw={runs.update} market={market} kind="update" />
         </div>
       ) : null}
       <fieldset style={{ border: 0, padding: 0, margin: 0 }} disabled={!token}>

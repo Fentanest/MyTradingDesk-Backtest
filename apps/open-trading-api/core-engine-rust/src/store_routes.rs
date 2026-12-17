@@ -155,61 +155,83 @@ pub(crate) async fn historical_candles_read(
     };
     // Keep the public error classes from the typed reader while binding a
     // successful response to the same physical generation as its cache proof.
+    #[cfg(test)]
+    let retry_limits = crate::historical_reader::retry_limits_for_blocking();
     let mut candles = tokio::task::spawn_blocking(move || {
-        key.store_path(&state.data_root)
-            .map_err(historical_read_error_response)?;
-        crate::candle_trash::require_visible(&state.data_root, key.asset.as_str(), &key.symbol)
-            .map_err(historical_not_collected)?;
-        let authority = crate::historical_reader::HistoricalAuthorityProof::capture(
-            &state.data_root,
-        )
-        .map_err(|message| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"code": "historical_read_failed", "message": message})),
+        let load = move || -> Result<Vec<crate::candle::Candle>, (StatusCode, Json<Value>)> {
+            key.store_path(&state.data_root)
+                .map_err(historical_read_error_response)?;
+            crate::candle_trash::require_visible(&state.data_root, key.asset.as_str(), &key.symbol)
+                .map_err(historical_not_collected)?;
+            let authority = crate::historical_reader::HistoricalAuthorityProof::capture(
+                &state.data_root,
             )
-        })?;
-        let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(authority);
-        let mut reader_error = None;
-        let loaded = state.historical_candles.load_required(
-            &state.data_root,
-            key.clone(),
-            "history-api:raw",
-            required_start_ts,
-            required_end_ts,
-            &snapshot,
-            || {
-                crate::historical_reader::read_required(
-                    &state.data_root,
-                    key,
-                    required_start_ts,
-                    required_end_ts,
-                    state.candle_ingestion.as_ref(),
-                )
-                .map_err(|error| {
-                    let message = error.to_string();
-                    reader_error = Some(error);
-                    message
-                })
-            },
-        );
-        match loaded {
-            Ok(candles) => Ok(candles.to_vec()),
-            Err(error) => {
-                // The cache rechecks visibility; deletion can race the entry check.
-                if let crate::historical_reader::HistoricalCacheLoadError::Source(reason) = &error {
-                    if matches!(reason.as_str(), "휴지통" | "휴지통 확인 불가") {
-                        return Err(historical_not_collected(reason));
-                    }
-                }
-                if let Some(reader_error) = reader_error {
-                    return Err(historical_read_error_response(reader_error));
-                }
-                Err((
+            .map_err(|message| {
+                (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"code": "historical_read_failed", "message": error.to_string()})),
-                ))
+                    Json(json!({"code": "historical_read_failed", "message": message})),
+                )
+            })?;
+            let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(authority);
+            let mut reader_error = None;
+            let loaded = state.historical_candles.load_required_http(
+                &state.data_root,
+                key.clone(),
+                "history-api:raw",
+                required_start_ts,
+                required_end_ts,
+                &snapshot,
+                || {
+                    crate::historical_reader::read_required_http(
+                        &state.data_root,
+                        key,
+                        required_start_ts,
+                        required_end_ts,
+                        state.candle_ingestion.as_ref(),
+                    )
+                    .map_err(|error| {
+                        let message = error.to_string();
+                        reader_error = Some(error);
+                        message
+                    })
+                },
+            );
+            match loaded {
+                Ok(candles) => Ok(candles.to_vec()),
+                Err(error) => {
+                    if let crate::historical_reader::HistoricalCacheLoadError::TransientBusy(
+                        reason,
+                    ) = &error
+                    {
+                        return Err(historical_transient_busy_response(reason.clone()));
+                    }
+                    // The cache rechecks visibility; deletion can race the entry check.
+                    if let crate::historical_reader::HistoricalCacheLoadError::Source(reason) =
+                        &error
+                    {
+                        if matches!(reason.as_str(), "휴지통" | "휴지통 확인 불가") {
+                            return Err(historical_not_collected(reason));
+                        }
+                    }
+                    if let Some(reader_error) = reader_error {
+                        return Err(historical_read_error_response(reader_error));
+                    }
+                    Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(
+                            json!({"code": "historical_read_failed", "message": error.to_string()}),
+                        ),
+                    ))
+                }
             }
+        };
+        #[cfg(test)]
+        {
+            retry_limits.apply(load)
+        }
+        #[cfg(not(test))]
+        {
+            load()
         }
     })
     .await
@@ -247,6 +269,17 @@ fn historical_not_collected(reason: impl AsRef<str>) -> (StatusCode, Json<Value>
     (StatusCode::CONFLICT, Json(json!({"status": "not_collected", "reason": reason.as_ref()})))
 }
 
+fn historical_transient_busy_response(reason: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "code": "storage_temporarily_busy",
+            "message": reason.into(),
+            "retryable": true,
+        })),
+    )
+}
+
 fn historical_read_error_response(
     error: crate::historical_reader::HistoricalReadError,
 ) -> (StatusCode, Json<Value>) {
@@ -272,14 +305,9 @@ fn historical_read_error_response(
         {
             historical_not_collected(reason)
         }
-        crate::historical_reader::HistoricalReadError::TransientBusy { reason, .. } => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "code": "storage_temporarily_busy",
-                "message": reason,
-                "retryable": true,
-            })),
-        ),
+        crate::historical_reader::HistoricalReadError::TransientBusy { reason, .. } => {
+            historical_transient_busy_response(reason)
+        }
         crate::historical_reader::HistoricalReadError::UnsafeComponent(value) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -414,15 +442,20 @@ pub(crate) async fn candle_backfill_start(
     if periods.is_empty() {
         return Json(json!({"status": "invalid_periods", "periods": periods}));
     }
-    let started = candle_store::spawn_backfill(
+    let outcome = candle_store::start_backfill_external_status(
         state.clone(),
         venues.clone(),
         periods.clone(),
         throttle,
         force,
     );
+    let status = match outcome {
+        crate::backfill_util::StartOutcome::Started => "started",
+        crate::backfill_util::StartOutcome::AlreadyRunning => "already_running",
+        crate::backfill_util::StartOutcome::GateRefused(reason) => reason,
+    };
     Json(json!({
-        "status": if started { "started" } else { "already_running" },
+        "status": status,
         "venues": venues,
         "periods": periods,
         "throttle_ms": throttle,
@@ -457,6 +490,11 @@ pub(crate) async fn candle_update_start(
 
 pub(crate) async fn candle_backfill_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
     let p = candle_store::current_progress(&state.data_root);
+    let last_error = crate::backfill_util::memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::KrBackfill,
+    )
+    .or_else(|| p.last_error.clone());
     Json(json!({
         "running": candle_store::is_running(),
         "total": p.total,
@@ -470,7 +508,10 @@ pub(crate) async fn candle_backfill_status(State(state): State<Arc<EngineState>>
         "updated_at": p.updated_at,
         "finished_at": p.finished_at,
         "paused_resume_pending": p.paused_resume_pending,
-        "last_error": p.last_error,
+        "startup_retry_pending": p.startup_retry_pending,
+        "startup_retry_attempts": p.startup_retry_attempts,
+        "startup_retry_next_at": p.startup_retry_next_at,
+        "last_error": last_error,
     }))
 }
 
@@ -478,6 +519,11 @@ pub(crate) async fn candle_backfill_status(State(state): State<Arc<EngineState>>
 /// two jobs intentionally run independently and persist different checkpoints.
 pub(crate) async fn candle_update_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
     let p = candle_store::current_update_progress(&state.data_root);
+    let last_error = crate::backfill_util::memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::KrUpdate,
+    )
+    .or_else(|| p.last_error.clone());
     Json(json!({
         "running": candle_store::update_is_running(),
         "checkpoint_running": p.running,
@@ -494,7 +540,11 @@ pub(crate) async fn candle_update_status(State(state): State<Arc<EngineState>>) 
         "updated_at": p.updated_at,
         "finished_at": p.finished_at,
         "retry_pending": p.retry_pending,
+        "breaker_retry_count": p.breaker_retry_count,
+        "breaker_next_retry_at": p.breaker_next_retry_at,
+        "requeued_provisional_count": p.requeued_provisional_count,
         "stopped_because": p.stopped_because,
+        "last_error": last_error,
         "failures": p.failures,
         "campaign_id": p.campaign_id,
         "execution_settled": p.execution_settled,
@@ -602,9 +652,13 @@ pub(crate) async fn us_candle_backfill_start(
     }
     let periods = us_candle_store::backfill_periods(&state.data_root, &opts.periods)
         .unwrap_or_else(|_| opts.periods.clone());
-    let started = us_candle_store::spawn_backfill(state.clone(), opts.clone());
+    let status = match us_candle_store::spawn_backfill_outcome(state.clone(), opts.clone()) {
+        crate::backfill_util::StartOutcome::Started => "started",
+        crate::backfill_util::StartOutcome::AlreadyRunning => "already_running",
+        crate::backfill_util::StartOutcome::GateRefused(reason) => reason,
+    };
     Json(json!({
-        "status": if started { "started" } else { "already_running" },
+        "status": status,
         "venue": us_candle_store::VENUE_DIR,
         "periods": periods,
         "minute_days": opts.minute_days,
@@ -620,6 +674,11 @@ pub(crate) async fn us_candle_backfill_status(
     State(state): State<Arc<EngineState>>,
 ) -> Json<Value> {
     let p = us_candle_store::current_progress(&state.data_root);
+    let last_error = crate::backfill_util::memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::UsBackfill,
+    )
+    .or_else(|| p.last_error.clone());
     Json(json!({
         "ticker_identity": crate::us_ticker_identity::summary(),
         "running": us_candle_store::is_running(),
@@ -636,6 +695,8 @@ pub(crate) async fn us_candle_backfill_status(
         "started_at": p.started_at,
         "updated_at": p.updated_at,
         "finished_at": p.finished_at,
+        "last_error": last_error,
+        "stopped_because": p.stopped_because,
         // **절단된 채 끝난 키**(완료로 찍지 않았으므로 다음 런이 다시 받는다).
         // 이 목록이 없으면 "errors=0 인데 스토어가 얕다"가 조용히 성립한다.
         "truncated": p.truncated,
@@ -699,7 +760,12 @@ pub(crate) async fn us_candle_update_start(
 /// GET /api/us-candles/update/status — 백필 상태와 섞지 않는 미장 증분 체크포인트.
 pub(crate) async fn us_candle_update_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
     let p = us_candle_store::current_update_state(&state.data_root);
-    Json(json!({
+    let last_error = crate::backfill_util::memory_startup_error(
+        &state.data_root,
+        crate::backfill_util::StartupTask::UsUpdate,
+    )
+    .or_else(|| p.last_error.clone());
+    let mut body = json!({
         "ticker_identity": crate::us_ticker_identity::summary(),
         "running": us_candle_store::update_is_running(),
         "checkpoint_running": p.running,
@@ -735,7 +801,15 @@ pub(crate) async fn us_candle_update_status(State(state): State<Arc<EngineState>
         "domestic_delay_seconds": p.domestic_delay_seconds,
         "cursor": p.cursor,
         "stopped_because": p.stopped_because,
-    }))
+    });
+    body["last_error"] = json!(last_error);
+    body["daily_family_busy_retry_count"] = json!(p.daily_family_busy_retry_count);
+    body["daily_family_busy_since"] = json!(p.daily_family_busy_since);
+    body["daily_family_busy_next_retry_at"] = json!(p.daily_family_busy_next_retry_at);
+    body["daily_busy_revival_done"] = json!(p.daily_busy_revival_done);
+    body["daily_busy_revived_count"] = json!(p.daily_busy_revived_count);
+    body["daily_busy_revived_at"] = json!(p.daily_busy_revived_at);
+    Json(body)
 }
 
 /// POST /api/us-candles/deepen — 1m 히스토리를 목표 깊이/source bottom까지 뒤로 판다.
@@ -751,10 +825,17 @@ pub(crate) async fn us_candle_deepen_start(
         .unwrap_or(us_candle_store::NO_CALL_GUARD);
     let reset_probe = query.reset_probe.unwrap_or(false);
     let probe_symbols = query.probe_symbols.map(|n| n.clamp(1, 25));
-    let started =
-        us_candle_store::spawn_deepen(state.clone(), max_calls, reset_probe, probe_symbols);
+    let outcome = us_candle_store::spawn_deepen_outcome(
+        state.clone(), max_calls, reset_probe, probe_symbols,
+    );
+    let status = match outcome {
+        crate::backfill_util::StartOutcome::Started => "started",
+        crate::backfill_util::StartOutcome::AlreadyRunning => "already_running",
+        crate::backfill_util::StartOutcome::GateRefused(reason) => reason,
+    };
+    let started = matches!(outcome, crate::backfill_util::StartOutcome::Started);
     Json(json!({
-        "status": if started { "started" } else { "already_running" },
+        "status": status,
         "mode": "deepen",
         "venue": us_candle_store::VENUE_DIR,
         "max_calls": call_guard_value(max_calls),
@@ -1744,7 +1825,7 @@ fn load_domestic_store_proven(
     let view = format!("desk:{venue}:{timeframe}:tail={tail_rows:?}");
     state
         .historical_candles
-        .load_required(
+        .load_required_http(
             &state.data_root,
             key.clone(),
             &view,
@@ -1752,7 +1833,7 @@ fn load_domestic_store_proven(
             required_end_ts,
             snapshot,
             || {
-                crate::historical_reader::read_required(
+                crate::historical_reader::read_required_http(
                     &state.data_root,
                     key,
                     None,
@@ -2079,6 +2160,56 @@ mod tests {
         assert!(body.get("retryable").is_none());
     }
 
+    #[test]
+    fn bt151_http_recovery_pending_timeout_returns_retryable_503() {
+        use crate::historical_reader::{AssetClass, HistoricalKey};
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        crate::collection_targets::test_admit(std::path::Path::new(&root), &["005930"], &[]);
+        let key = HistoricalKey {
+            asset: AssetClass::EquityKr,
+            market: "krx".into(),
+            symbol: "005930".into(),
+            timeframe: "D".into(),
+            physical_id: None,
+            identity_map_revision: None,
+        };
+        let path = key.store_path(&root).unwrap();
+        let c = crate::candle_wal::coordinate(&root, &path).unwrap();
+        owner.set_projection_pending(&c, Some("projection_incomplete"));
+        let guard = owner.begin_active_commit(&c);
+        let state = n7s9_2f_engine(std::path::Path::new(&root), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let response = crate::historical_reader::with_retry_limits(
+            Duration::from_millis(500),
+            Duration::from_millis(120),
+            || {
+                runtime.block_on(historical_candles_read(
+                    State(state),
+                    Path(("equity_kr".into(), "krx".into(), "005930".into())),
+                    Query(HistoricalCandlesQuery {
+                        timeframe: Some("D".into()),
+                        from: None,
+                        to: None,
+                        required_end: None,
+                        limit: Some(10),
+                    }),
+                ))
+            },
+        );
+        drop(guard);
+        owner.set_projection_pending(&c, None);
+        let error = match response {
+            Ok(_) => panic!("recovery pending timeout must return HTTP 503"),
+            Err(error) => error,
+        };
+        assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.1 .0["code"], "storage_temporarily_busy");
+        assert_eq!(error.1 .0["retryable"], true);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn bt124_r1b_legacy_missing_file_read_registers_off_tokio_runtime_thread() {
         let runtime_tid = std::thread::current().id();
@@ -2200,6 +2331,150 @@ mod tests {
         assert_eq!(std::fs::read(us_path).unwrap(), us_before);
         assert_eq!(std::fs::read(kr_path).unwrap(), kr_before);
         assert_eq!(std::fs::read(update_path).unwrap(), update_before);
+    }
+
+    #[tokio::test]
+    async fn bt164_memory_error_lanes_are_isolated_across_status_apis() {
+        let _serial = crate::test_update_gate::kr().await;
+        let _us_progress_serial = crate::us_candle_store::progress_test_guard();
+        crate::candle_store::reset_progress_cache_for_tests();
+        crate::us_candle_store::reset_progress_cache_for_tests();
+        let root_dir = crate::test_temp::TestTempDir::new("bt164-memory-lanes");
+        let root = root_dir.to_path_buf();
+        let root_s = root.to_str().unwrap();
+        std::fs::create_dir_all(root.join("candle-store")).unwrap();
+        let mut backfill = crate::candle_store::BackfillProgress::default();
+        backfill.last_error = Some("krx:005930:D: basis_mismatch: real backfill failure".into());
+        std::fs::write(
+            root.join("candle-store/_progress.json"),
+            serde_json::to_vec(&backfill).unwrap(),
+        )
+        .unwrap();
+        let state = n7s9_2f_engine(&root, None);
+        let maintenance = crate::candle_store::collection_gate::maintenance(root_s).unwrap();
+        let start = candle_update_start(
+            State(state.clone()),
+            Query(serde_json::from_value(json!({"periods": "D"})).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(start["status"], json!("started"), "{start}");
+        while crate::candle_store::update_is_running() {
+            tokio::task::yield_now().await;
+        }
+        drop(maintenance);
+
+        let kr_update = candle_update_status(State(state.clone())).await.0;
+        assert!(
+            kr_update["last_error"].as_str().is_some_and(|reason| reason.contains("collector:")),
+            "{kr_update}"
+        );
+        let kr_backfill = candle_backfill_status(State(state.clone())).await.0;
+        assert_eq!(
+            kr_backfill["last_error"],
+            json!("krx:005930:D: basis_mismatch: real backfill failure"),
+            "another lane's memory error must not mask the backfill file failure"
+        );
+        let us_backfill = us_candle_backfill_status(State(state.clone())).await.0;
+        assert!(us_backfill["last_error"].is_null(), "{us_backfill}");
+        let us_update = us_candle_update_status(State(state.clone())).await.0;
+        assert!(us_update["last_error"].is_null(), "{us_update}");
+
+        // KR backfill admission success clears only its own lane.
+        let _owner = crate::series_ledger_store::test_owner(root_s);
+        crate::backfill_util::record_memory_startup_error(
+            root_s,
+            crate::backfill_util::StartupTask::KrBackfill,
+            "collector: kr-backfill-denied",
+        );
+        crate::backfill_util::record_memory_startup_error(
+            root_s,
+            crate::backfill_util::StartupTask::UsUpdate,
+            "collector: us-update-denied",
+        );
+        assert!(crate::candle_store::spawn_backfill_external(
+            state.clone(),
+            vec!["krx".into()],
+            vec!["D".into()],
+            0,
+            false,
+        ));
+        while crate::candle_store::is_running() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            crate::backfill_util::memory_startup_error(
+                root_s,
+                crate::backfill_util::StartupTask::KrBackfill,
+            ),
+            None,
+            "KR backfill admitted clears its own memory reason"
+        );
+        assert!(crate::backfill_util::memory_startup_error(
+            root_s,
+            crate::backfill_util::StartupTask::KrUpdate,
+        )
+        .is_some(), "KR backfill admission must not clear KR update reason");
+        assert!(crate::backfill_util::memory_startup_error(
+            root_s,
+            crate::backfill_util::StartupTask::UsUpdate,
+        )
+        .is_some(), "KR backfill admission must not clear US update reason");
+        crate::candle_store::reset_progress_cache_for_tests();
+        crate::us_candle_store::reset_progress_cache_for_tests();
+    }
+
+    #[tokio::test]
+    async fn bt161_gate_refusal_status_is_distinct_for_kr_and_us() {
+        let root_dir = crate::test_temp::TestTempDir::new("bt161-gate-refusal");
+        let root = root_dir.to_path_buf();
+        let state = n7s9_2f_engine(&root, None);
+        let maintenance = crate::candle_store::collection_gate::maintenance(root.to_str().unwrap()).unwrap();
+        let query = json!({"periods": "D"});
+        let us = us_candle_backfill_start(
+            State(state.clone()),
+            Query(serde_json::from_value(query.clone()).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(us["status"], json!("collectors_paused"), "{us}");
+        let kr = candle_backfill_start(
+            State(state.clone()),
+            Query(serde_json::from_value(query.clone()).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(kr["status"], json!("collectors_paused"), "{kr}");
+        let deepen = us_candle_deepen_start(
+            State(state.clone()),
+            Query(serde_json::from_value(json!({})).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(deepen["status"], json!("collectors_paused"), "{deepen}");
+        drop(maintenance);
+        crate::candle_store::collection_gate::begin_shutdown(root.to_str().unwrap());
+        let us = us_candle_backfill_start(
+            State(state.clone()),
+            Query(serde_json::from_value(query.clone()).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(us["status"], json!("shutting_down"), "{us}");
+        let kr = candle_backfill_start(
+            State(state.clone()),
+            Query(serde_json::from_value(query).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(kr["status"], json!("shutting_down"), "{kr}");
+        let deepen = us_candle_deepen_start(
+            State(state.clone()),
+            Query(serde_json::from_value(json!({})).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(deepen["status"], json!("shutting_down"), "{deepen}");
     }
 
     #[tokio::test]

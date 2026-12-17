@@ -273,6 +273,9 @@ fn stopped_reason(raw: Option<&str>) -> Value {
         | "replacement_pending"
         | "campaign_manifest_unavailable"
         | "listing_validity_unavailable"
+        | "daily_family_pending"
+        | "period_lane_pending"
+        | "daily_family_busy_exhausted"
         | "update_failed" => code,
         "scope_blocked(universe_unavailable)" => "scope_blocked",
         _ => "unknown",
@@ -1651,6 +1654,27 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         Value::Null
     };
+    summary["breaker_retry_count"] = if kr {
+        match raw.get("breaker_retry_count") {
+            None | Some(Value::Null) => json!(0),
+            Some(v) => json!(v.as_u64().ok_or_else(invalid)?),
+        }
+    } else {
+        Value::Null
+    };
+    summary["breaker_next_retry_at"] = if kr {
+        optional_time(raw.get("breaker_next_retry_at"))?
+    } else {
+        Value::Null
+    };
+    summary["requeued_provisional_count"] = if kr {
+        match raw.get("requeued_provisional_count") {
+            None | Some(Value::Null) => json!(0),
+            Some(v) => json!(v.as_u64().ok_or_else(invalid)?),
+        }
+    } else {
+        Value::Null
+    };
     summary["stopped_reason"] = raw.get("stopped_reason").cloned().unwrap_or(Value::Null);
     summary["source_updated_at"] = updated;
     summary["campaign_id"] = json!(campaign_id);
@@ -2331,6 +2355,8 @@ pub async fn summary_handler(
     // Additive: schema_version and every ingestion_observability[owner] field
     // stay byte-for-byte compatible for existing Go/frontend consumers.
     summary["self_check"] = self_check(&engine.data_root, &summary);
+    summary["auto_basis_reimport_maintenance"] =
+        crate::candle_store::basis_reimport::maintenance_status(&engine.data_root);
     Ok(Json(summary))
 }
 
@@ -2799,6 +2825,32 @@ mod n7s9 {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn bt165_summary_exposes_auto_basis_reimport_maintenance_status() {
+        let root = Root::new();
+        let _kr = fixture(&root, true);
+        let root_str = root.0.to_str().unwrap().to_owned();
+        let request = crate::candle_store::collection_gate::request_auto_maintenance(
+            &root_str,
+            "2026-12-16T03:00:00Z".into(),
+            "auto_basis_reimport",
+            3,
+        )
+        .unwrap();
+        let state = engine(&root);
+        let Ok(Json(summary)) = summary_handler(State(state)).await else { panic!("summary unavailable") };
+        let exposed = &summary["auto_basis_reimport_maintenance"];
+        assert_eq!(exposed["phase"], "waiting");
+        assert_eq!(exposed["reason"], "auto_basis_reimport");
+        assert_eq!(exposed["targets"], 3);
+        assert_eq!(exposed["since"], "2026-12-16T03:00:00Z");
+        assert!(exposed["next_window_at"].is_null());
+        drop(request);
+        let state = engine(&root);
+        let Ok(Json(cleared)) = summary_handler(State(state)).await else { panic!("summary unavailable") };
+        assert!(cleared["auto_basis_reimport_maintenance"].is_null());
     }
 
     #[tokio::test]
@@ -3477,6 +3529,15 @@ mod n7s9 {
         assert_eq!(
             stopped_reason(Some("listing_validity_unavailable:appsecret=SECRET")),
             "listing_validity_unavailable"
+        );
+        assert_eq!(
+            stopped_reason(Some("daily_family_pending:GenerationBusy: parser occupied")),
+            "daily_family_pending"
+        );
+        assert_eq!(stopped_reason(Some("period_lane_pending")), "period_lane_pending");
+        assert_eq!(
+            stopped_reason(Some("daily_family_busy_exhausted:GenerationBusy")),
+            "daily_family_busy_exhausted"
         );
     }
 

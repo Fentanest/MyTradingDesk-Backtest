@@ -1,6 +1,5 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
-static NEXT: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn initialize(root:&str) {
     let (_,mut seed)=crate::candle_store::kis_reimport::initial_bad_row_seed().unwrap();
     let rows=seed["entries"].as_array().unwrap().iter().map(|e|e["raw_row"].clone()).collect::<Vec<_>>();
@@ -171,11 +170,7 @@ fn us_operational_policy_pin_rejects_revocation() {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "badrow-u1-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = crate::test_temp::unique_path("badrow-u1");
         std::fs::create_dir_all(&root).unwrap();
         let now = DateTime::parse_from_rfc3339("2026-11-02T02:00:00Z")
             .unwrap()

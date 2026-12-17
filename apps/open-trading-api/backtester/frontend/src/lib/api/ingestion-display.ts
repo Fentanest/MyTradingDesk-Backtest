@@ -49,10 +49,10 @@ export function indexName(asset: unknown, code: string): string {
 }
 
 /** Native campaign errors are distinct from historical U10 candidate failures. */
-export function nativeFailureReason(value: unknown): string {
-  const reasons: Record<string, string> = {
+const nativeFailureReasons: Record<string, string> = {
     basis_mismatch: "기존 봉과 새 공급자 봉의 가격 기준이 달라 저장을 보류했습니다.",
     generation_busy: "다른 저장 처리가 진행 중이어서 다음 시도를 기다립니다.",
+    storage_pending: "저장소가 점유 중이어서 받은 자료의 저장을 잠시 보류했습니다.",
     provider_transient: "공급자 응답을 받지 못해 다시 수집해야 합니다.",
     provider_response_invalid: "공급자가 필요한 봉 자료를 보내지 않았습니다.",
     provider_empty: "증권사 응답에 수집할 봉이 없었습니다.",
@@ -69,7 +69,17 @@ export function nativeFailureReason(value: unknown): string {
     target_removed: "현재 수집 대상에서 빠져 수집을 중단했습니다.",
     boundary_wait_calendar: "공식 거래일·기간 닫힘을 확인할 수 없어 기다립니다.",
     period_missing: "조회한 범위에 필요한 기간봉이 없습니다.",
-  };
+    collectors_paused_or_maintenance: "수집 일시 정지 또는 점검 중입니다.",
+    core_engine_shutting_down: "서버가 종료 중입니다.",
+};
+
+export function nativeFailureReason(value: unknown): string {
   if (value === null || value === "") return "기록된 수집 오류가 없습니다.";
-  return typeof value !== "string" ? "수집 오류 기록을 확인하지 못했습니다." : reasons[value] ?? "수집을 마치지 못했습니다. 상세 원인은 기록되지 않았습니다.";
+  return typeof value !== "string" ? "수집 오류 기록을 확인하지 못했습니다." : nativeFailureReasons[value] ?? "수집을 마치지 못했습니다. 상세 원인은 기록되지 않았습니다.";
+}
+
+/** BT #161: failed manual runs also use the #150 reimport link contract. */
+export function basisReimportHref(item: { venue: string; period: string; symbol: string }): string {
+  const query = new URLSearchParams({ venue: item.venue, period: item.period, code: item.symbol });
+  return `/markets/candle-reimport?${query.toString()}`;
 }

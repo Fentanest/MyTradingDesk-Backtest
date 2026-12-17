@@ -102,7 +102,30 @@ async fn kh1_page_failure_restart_matches_uninterrupted_and_budget_is_durable() 
         assert_eq!(seen.lock().unwrap().len(), before, "held completed traversal never buys the same page");
         recompute_update_totals(&mut resumed);
         assert_eq!(resumed.kis_range_counts.get("label_unverified"), Some(&1));
-        let intent = format!("kh1:{}", j.pages.last().unwrap().provider_document_id);
+        // BT #147 B: the leg's row-bearing pages (after-market-only pages have
+        // no retained rows) merge once under the batch commit intent.
+        let joined = j
+            .pages
+            .iter()
+            .filter(|page| {
+                let raw = std::fs::read_to_string(
+                    Path::new(&root).join(format!(
+                        "candle-ingestion/provider-raw/{}.json",
+                        page.response_hash
+                    )),
+                )
+                .unwrap();
+                let payload: Value = serde_json::from_str(&raw).unwrap();
+                payload["output2"].as_array().unwrap().iter().any(|row| {
+                    row["stck_cntg_hour"]
+                        .as_str()
+                        .is_some_and(|time| time >= "090000" && time <= "153000")
+                })
+            })
+            .map(|page| page.provider_document_id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let intent = format!("kh1:batch:{}", crate::candle_csv::sha(joined.as_bytes()));
         assert!(crate::candle_wal::collection_committed(&root, &csv_path(&root, "krx", "1m", "005930"), &intent).unwrap());
         let coordinate = resumed.coordinates.get_mut(&id).unwrap();
         coordinate.execution_state = UpdateExecutionState::KisInflight;
