@@ -3985,7 +3985,7 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
         }
         yield_to_regular_update(&state.data_root, "backfill").await;
         if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
-        if crate::candle_store::collection_gate::paused(&state.data_root) { progress.stopped_because="collectors_paused".into(); break 'outer; }
+        if crate::candle_store::collection_gate::automatic_collection_paused(&state.data_root) { progress.stopped_because="collectors_paused".into(); break 'outer; }
         // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지 않는다 —
         // 다시 추가하면 같은 키·재개 커서로 이어 받는다.
         if if minute {
@@ -4221,6 +4221,11 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
         progress.errors,
         removed_legs
     );
+    if progress.stopped_because == "collectors_paused"
+        && TARGET_CAMPAIGN_ACTIVE.load(Ordering::SeqCst)
+    {
+        TARGET_CAMPAIGN_PENDING.store(true, Ordering::SeqCst);
+    }
 }
 
 /// 백필 시작(백그라운드). 이미 도는 중이면 false.
@@ -6179,7 +6184,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                     &executor, &mut budget, &policy).await?;
             }
             if st.next_leg >= minute_start && st.stopped_because.is_empty()
-                && !shutdown_gate::paused(&state.data_root) && !shutdown_gate::is_shutting_down(&state.data_root)
+                && !shutdown_gate::automatic_collection_paused(&state.data_root) && !shutdown_gate::is_shutting_down(&state.data_root)
             {
                 period_completion::run_campaign(&state, max_calls).await?;
                 if checked_update_state(&state.data_root, true)?.resume_pending {
@@ -6197,7 +6202,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             st.execution_settled = false;
             st.resume_pending = true;
             save_update_state(&state.data_root, &st);
-            if st.stopped_because == "period_lane_pending" {
+            if matches!(st.stopped_because.as_str(), "period_lane_pending" | "collectors_paused") {
                 DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
             }
             return;
@@ -6226,11 +6231,14 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     .await
     {
         tracing::error!("us candle update stopped before losing durable progress: {error:#}");
-    } else if !has_minute_work {
+    } else if !has_minute_work && !shutdown_gate::automatic_collection_paused(&state.data_root) {
         run_period_after_daily(&state, max_calls).await;
     } else if st.resume_pending && st.stopped_because == "window_exceeded"
         && st.daily_retries.iter().any(|retry| retry_due_at(&retry.retry_at, Utc::now().timestamp()))
     {
+        DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+    }
+    if st.stopped_because == "collectors_paused" {
         DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
     }
 }
@@ -6573,7 +6581,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             if limited && available <= 0 {
                 break;
             }
-            if shutdown_gate::is_shutting_down(&state.data_root) || shutdown_gate::paused(&state.data_root) {
+            if shutdown_gate::is_shutting_down(&state.data_root) || shutdown_gate::automatic_collection_paused(&state.data_root) {
                 stop = true;
                 break;
             }
@@ -7449,7 +7457,7 @@ async fn run_deepen(
         }
         yield_to_regular_update(&state.data_root, "deepen").await;
         if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
-        if crate::candle_store::collection_gate::paused(&state.data_root) {
+        if crate::candle_store::collection_gate::automatic_collection_paused(&state.data_root) {
             progress.stopped_because = "collectors_paused".into();
             break 'outer;
         }
@@ -7564,6 +7572,9 @@ async fn run_deepen(
         budget.nominal_send_seconds(),
         progress.stopped_because,
     );
+    if automatic && progress.stopped_because == "collectors_paused" {
+        DEEPEN_PENDING.store(true, Ordering::SeqCst);
+    }
 }
 
 /// 딥닝 시작(백그라운드). `reset_probe` 면 P5 판정 래치와 바닥/절단 표식을 지우고
@@ -7875,7 +7886,7 @@ fn daily_retry_tick(
     // Paused is a durable admission latch. Do not read the large state files,
     // do not consume the pending request and do not start any worker. Unlike
     // maintenance, a paused collector must not be treated as a transient lock.
-    if shutdown_gate::paused(&state.data_root) {
+    if shutdown_gate::automatic_collection_paused(&state.data_root) {
         return !shutdown_gate::is_shutting_down(&state.data_root)
             && (update_enabled || DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
     }
@@ -9225,6 +9236,320 @@ mod tests {
         while RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
         assert!(!DEEPEN_PENDING.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// BT #165 B2: a readable listing snapshot so daily admission reaches the
+    /// collector instead of stopping at `listing_validity_unavailable`.
+    fn bt165_seed_us_listing(root: &str, symbols: &[&str]) {
+        let path = Path::new(root).join("candle-ingestion/series-date-ledger.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let series: Vec<_> = symbols
+            .iter()
+            .map(|symbol| {
+                serde_json::json!({
+                    "asset": "equity", "market": "us", "venue": "regular",
+                    "symbol": symbol, "timeframe": "D",
+                    "eligibility": {
+                        "listing_start_date": "20260101", "listing_start_proof": "fixture",
+                        "eligibility_start_date": "20260101", "eligibility_start_proof": "fixture",
+                        "listing_end_date": null, "listing_end_proof": "",
+                        "eligibility_end_date": null, "eligibility_end_proof": ""
+                    }
+                })
+            })
+            .collect();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"series": series})).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bt165_us_daily_auto_maintenance_stop_rearms_pending_and_resumes() {
+        use serde_json::{json, Value};
+        let _serial = progress_test_guard();
+        let _update_gate = crate::test_update_gate::us().await;
+        let _pending = flag_restore(&DAILY_UPDATE_PENDING);
+        let root_dir = tmp_root("bt165-us-daily-pause");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL", "MSFT"]);
+        crate::collection_targets::test_set_minute_default(
+            &root,
+            crate::collection_targets::Market::Us,
+            false,
+        );
+        bt165_seed_us_listing(&root, &["AAPL", "MSFT"]);
+        let held: Arc<std::sync::Mutex<Option<crate::candle_store::collection_gate::MaintenanceRequest>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let held_handler = held.clone();
+        let root_handler = root.clone();
+        let triggered = Arc::new(AtomicBool::new(false));
+        let triggered_handler = triggered.clone();
+        let app = axum::Router::new()
+            .route("/v2/capabilities", axum::routing::get(|| async {
+                axum::Json(json!({"key_pool":"v1","trs":{
+                    "g3204":{"healthy_keys":1,"unique_keys":1},
+                    "g3203":{"healthy_keys":1,"unique_keys":1}}}))
+            }))
+            .route("/v2/execute", axum::routing::post(
+                move |axum::Json(_request): axum::Json<Value>| {
+                    let held = held_handler.clone();
+                    let root = root_handler.clone();
+                    let triggered = triggered_handler.clone();
+                    async move {
+                        if !triggered.swap(true, Ordering::SeqCst) {
+                            *held.lock().unwrap() = Some(
+                                crate::candle_store::collection_gate::request_auto_maintenance(
+                                    &root,
+                                    "2026-12-16T03:00:00Z".into(),
+                                    "auto_basis_reimport",
+                                    1,
+                                )
+                                .unwrap(),
+                            );
+                        }
+                        let rows = [
+                            json!({"date":"20260904","open":100,"high":110,"low":90,"close":105,"volume":1}),
+                            json!({"date":"20260903","open":100,"high":110,"low":90,"close":105,"volume":1}),
+                        ];
+                        axum::Json(json!({
+                            "status":200,
+                            "headers":{"tr_cont":"N"},
+                            "payload":{"rsp_cd":"00000","g3204OutBlock":{},"g3204OutBlock1":rows},
+                            "attempts":1,"result":"success","outcome_unknown":false,
+                        }))
+                    }
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(&root).unwrap(),
+            ),
+            data_root: root.clone(),
+            gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let now: chrono::DateTime<Utc> = "2026-09-05T00:05:00Z".parse().unwrap();
+        DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+        run_daily_update(state.clone(), 20, now).await;
+        let saved = current_update_state(&root);
+        assert_eq!(saved.stopped_because, "collectors_paused", "{saved:?}");
+        assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst), "paused stop rearms pending");
+        assert!(held.lock().unwrap().is_some(), "auto maintenance request held");
+        let spy = crate::backfill_util::test_watch_worker_starts(&root);
+        assert!(daily_retry_tick(state.clone(), 20, true, now));
+        assert_eq!(spy.snapshot().get("us_update"), None, "pending window blocks resume");
+        let request = held.lock().unwrap().take().unwrap();
+        drop(request);
+        assert!(daily_retry_tick(state.clone(), 20, true, now));
+        assert_eq!(spy.snapshot().get("us_update"), Some(&1), "released window resumes update");
+        // The resumed occurrence may run long; shutting down after observing its
+        // start keeps the assertion focused on the rearm/resume contract.
+        shutdown_gate::begin_shutdown(&root);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while UPDATE_RUNNING.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bt165_us_backfill_auto_maintenance_stop_rearms_pending_and_resumes() {
+        use serde_json::{json, Value};
+        let _serial = progress_test_guard();
+        let _update_gate = crate::test_update_gate::us().await;
+        let _active = flag_restore(&TARGET_CAMPAIGN_ACTIVE);
+        let _pending = flag_restore(&TARGET_CAMPAIGN_PENDING);
+        let root_dir = tmp_root("bt165-us-backfill-pause");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+        crate::collection_targets::test_set_minute_default(
+            &root,
+            crate::collection_targets::Market::Us,
+            false,
+        );
+        let held: Arc<std::sync::Mutex<Option<crate::candle_store::collection_gate::MaintenanceRequest>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let held_handler = held.clone();
+        let root_handler = root.clone();
+        let triggered = Arc::new(AtomicBool::new(false));
+        let triggered_handler = triggered.clone();
+        let app = axum::Router::new()
+            .route("/v2/capabilities", axum::routing::get(|| async {
+                axum::Json(json!({"key_pool":"v1","trs":{
+                    "g3204":{"healthy_keys":1,"unique_keys":1},
+                    "g3203":{"healthy_keys":1,"unique_keys":1}}}))
+            }))
+            .route("/v2/execute", axum::routing::post(
+                move |axum::Json(_request): axum::Json<Value>| {
+                    let held = held_handler.clone();
+                    let root = root_handler.clone();
+                    let triggered = triggered_handler.clone();
+                    async move {
+                        if !triggered.swap(true, Ordering::SeqCst) {
+                            *held.lock().unwrap() = Some(
+                                crate::candle_store::collection_gate::request_auto_maintenance(
+                                    &root,
+                                    "2026-12-16T03:00:00Z".into(),
+                                    "auto_basis_reimport",
+                                    1,
+                                )
+                                .unwrap(),
+                            );
+                        }
+                        let rows = [
+                            json!({"date":"20260904","open":100,"high":110,"low":90,"close":105,"volume":1}),
+                        ];
+                        axum::Json(json!({
+                            "status":200,
+                            "headers":{"tr_cont":"N"},
+                            "payload":{"rsp_cd":"00000","g3204OutBlock":{},"g3204OutBlock1":rows},
+                            "attempts":1,"result":"success","outcome_unknown":false,
+                        }))
+                    }
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(&root).unwrap(),
+            ),
+            data_root: root.clone(),
+            gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let campaign = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+        TARGET_CAMPAIGN_ACTIVE.store(true, Ordering::SeqCst);
+        TARGET_CAMPAIGN_PENDING.store(false, Ordering::SeqCst);
+        run_backfill_admitted(state.clone(), BackfillOptions::default(), campaign).await;
+        assert_eq!(load_progress(&root).stopped_because, "collectors_paused");
+        assert!(
+            TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst),
+            "paused backfill rearms pending"
+        );
+        assert!(held.lock().unwrap().is_some(), "auto maintenance request held");
+        TARGET_CAMPAIGN_ACTIVE.store(false, Ordering::SeqCst);
+        let spy = crate::backfill_util::test_watch_worker_starts(&root);
+        let request = held.lock().unwrap().take().unwrap();
+        drop(request);
+        pending_collection_tick(&state);
+        assert_eq!(spy.snapshot().get("us_backfill"), Some(&1), "released window starts backfill");
+        assert!(!TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst));
+        shutdown_gate::begin_shutdown(&root);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while RUNNING.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bt165_us_deepen_auto_maintenance_stop_rearms_pending_and_resumes() {
+        use serde_json::{json, Value};
+        let _serial = progress_test_guard();
+        let _update_gate = crate::test_update_gate::us().await;
+        let _pending = flag_restore(&DEEPEN_PENDING);
+        let prior_calls = DEEPEN_PENDING_CALLS.load(Ordering::SeqCst);
+        let root_dir = tmp_root("bt165-us-deepen-pause");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL", "MSFT"]);
+        let ts = Utc::now().timestamp().div_euclid(60) * 60 - 86_400;
+        for symbol in ["AAPL", "MSFT"] {
+            merge_write(&root, "1m", symbol, &[Candle::new(ts, 100., 110., 90., 105., 1.)])
+                .await
+                .unwrap();
+        }
+        let held: Arc<std::sync::Mutex<Option<crate::candle_store::collection_gate::MaintenanceRequest>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let held_handler = held.clone();
+        let root_handler = root.clone();
+        let triggered = Arc::new(AtomicBool::new(false));
+        let triggered_handler = triggered.clone();
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(
+            move |axum::Json(_request): axum::Json<Value>| {
+                let held = held_handler.clone();
+                let root = root_handler.clone();
+                let triggered = triggered_handler.clone();
+                async move {
+                    if !triggered.swap(true, Ordering::SeqCst) {
+                        *held.lock().unwrap() = Some(
+                            crate::candle_store::collection_gate::request_auto_maintenance(
+                                &root,
+                                "2026-12-16T03:00:00Z".into(),
+                                "auto_basis_reimport",
+                                1,
+                            )
+                            .unwrap(),
+                        );
+                    }
+                    axum::Json(json!({
+                        "status":200,"headers":{},
+                        "payload":{"rsp_cd":"12345","rsp_msg":"fixture failure"},
+                        "attempts":1,"result":"success","outcome_unknown":false,
+                    }))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(&root).unwrap(),
+            ),
+            data_root: root.clone(),
+            gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let campaign = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+        DEEPEN_PENDING.store(false, Ordering::SeqCst);
+        run_deepen(state.clone(), 2, false, None, campaign, true).await;
+        assert_eq!(load_progress(&root).stopped_because, "collectors_paused");
+        assert!(DEEPEN_PENDING.load(Ordering::SeqCst), "paused deepen rearms pending");
+        assert!(held.lock().unwrap().is_some(), "auto maintenance request held");
+        let spy = crate::backfill_util::test_watch_worker_starts(&root);
+        let request = held.lock().unwrap().take().unwrap();
+        drop(request);
+        pending_collection_tick(&state);
+        assert_eq!(spy.snapshot().get("us_deepen"), Some(&1), "released window starts deepen");
+        assert!(!DEEPEN_PENDING.load(Ordering::SeqCst));
+        shutdown_gate::begin_shutdown(&root);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while RUNNING.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        DEEPEN_PENDING_CALLS.store(prior_calls, Ordering::SeqCst);
+        server.abort();
+        let _ = server.await;
     }
 
     /// NB1: 시드·딥닝 백필은 같은 루트의 미장 정기 갱신이 끝날 때까지 레그 경계에서

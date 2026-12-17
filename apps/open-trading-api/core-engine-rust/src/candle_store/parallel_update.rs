@@ -602,7 +602,7 @@ pub(super) async fn run<E: UpdateExecutor>(
         notified.as_mut().enable();
         if collection_gate::is_shutting_down(root) {
             stop = true;
-        } else if collection_gate::paused(root) {
+        } else if collection_gate::automatic_collection_paused(root) {
             stop = true;
             progress.stopped_because = "collectors_paused".into();
         } else if let Some(reason) = super::update_yield_reason(root) {
@@ -708,7 +708,7 @@ pub(super) async fn run<E: UpdateExecutor>(
                 stop = true;
                 break;
             }
-            if collection_gate::paused(root) {
+            if collection_gate::automatic_collection_paused(root) {
                 stop = true;
                 progress.stopped_because = "collectors_paused".into();
                 pending.push_front(task);

@@ -1648,7 +1648,7 @@ async fn backfill_symbol_period(
     .await
     .ok_or_else(|| anyhow!("collection_capacity_wait: collection window exceeded"))?;
     if !kr_minute_leg_admitted(&state.data_root, venue, code, period)
-        || collection_gate::paused(&state.data_root)
+        || collection_gate::automatic_collection_paused(&state.data_root)
     {
         return Err(MinuteCollectionUnavailable.into());
     }
@@ -2370,7 +2370,7 @@ async fn run_backfill_mode(
         for symbol in &symbols {
             for period in &periods {
                 if collection_gate::is_shutting_down(&state.data_root) { break 'collect; }
-                if collection_gate::paused(&state.data_root) { paused_break = true; break 'collect; }
+                if collection_gate::automatic_collection_paused(&state.data_root) { paused_break = true; break 'collect; }
                 let key = completed_key(venue, &symbol.code, period);
                 if !backfill_key_in_scope(&key, &legs) || progress.completed.contains(&key)
                     || !kr_minute_leg_admitted(&state.data_root, venue, &symbol.code, period)
@@ -2418,11 +2418,11 @@ async fn run_backfill_mode(
                         flush_backfill_progress(&state.data_root, &progress, &mut unsaved_legs, &mut last_flush, false).await;
                     }
                     if collection_gate::is_shutting_down(&state.data_root) { break 'collect; }
-                    if collection_gate::paused(&state.data_root) { paused_break = true; break 'collect; }
+                    if collection_gate::automatic_collection_paused(&state.data_root) { paused_break = true; break 'collect; }
                     crate::backfill_util::yield_to_regular_update("kr", &state.data_root, "backfill").await;
                 }
                 if collection_gate::is_shutting_down(&state.data_root) { break 'collect; }
-                if collection_gate::paused(&state.data_root) { paused_break = true; break 'collect; }
+                if collection_gate::automatic_collection_paused(&state.data_root) { paused_break = true; break 'collect; }
                 // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지
                 // 않는다 — 다시 추가하면 같은 키가 이어 받는다.
                 if kr_leg_removed(&state.data_root, &symbol.code).is_some() {
@@ -2461,7 +2461,7 @@ async fn run_backfill_mode(
     }
     progress.running = false;
     progress.current = String::new();
-    if paused_break || collection_gate::paused(&state.data_root) && progress.done < progress.total {
+    if paused_break || collection_gate::automatic_collection_paused(&state.data_root) && progress.done < progress.total {
         // BT #68: 일시정지는 끝이 아니다. finished_at 으로 영구 종결하지 않고
         // 재개 대기로 남겨 collection_gate 가 풀리면 감시 태스크가 이어 받는다.
         progress.finished_at = None;
@@ -5050,7 +5050,7 @@ async fn resume_retired_kr_minutes<E: UpdateExecutor>(
         .collect::<std::io::Result<Vec<_>>>()?;
     paths.sort();
     for path in paths.into_iter().filter(|path| path.extension().is_some_and(|ext| ext == "json")) {
-        if collection_gate::paused(root) || collection_gate::is_shutting_down(root) {
+        if collection_gate::automatic_collection_paused(root) || collection_gate::is_shutting_down(root) {
             break;
         }
         if let Some(reason) = update_yield_reason(root) {
@@ -5132,7 +5132,7 @@ async fn resume_retired_kr_minutes<E: UpdateExecutor>(
             continue;
         }
         if !progress.stopped_because.is_empty()
-            || collection_gate::paused(root)
+            || collection_gate::automatic_collection_paused(root)
             || collection_gate::is_shutting_down(root)
         {
             break;
@@ -5400,7 +5400,9 @@ async fn run_one_update_task<E: UpdateExecutor>(
         if collection_gate::is_shutting_down(data_root) {
             return Ok(TaskDisposition::WindowDeferred);
         }
-        if minute_ncnt(&task.period).is_some() && collection_gate::paused(data_root) {
+        if (minute_ncnt(&task.period).is_some() && collection_gate::paused(data_root))
+            || collection_gate::maintenance_requested(data_root)
+        {
             progress.stopped_because = "collectors_paused".into();
             return Ok(TaskDisposition::WindowDeferred);
         }
@@ -6709,7 +6711,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
             if collection_gate::is_shutting_down(data_root) {
                 break;
             }
-            if collection_gate::paused(data_root) {
+            if collection_gate::automatic_collection_paused(data_root) {
                 progress.stopped_because = "collectors_paused".into();
                 progress.retry_pending = true;
                 break;
@@ -7259,7 +7261,7 @@ fn prepare_interrupted_update_resume(
 }
 
 fn update_resume_blocked(data_root: &str) -> bool {
-    collection_gate::paused(data_root)
+    collection_gate::automatic_collection_paused(data_root)
         || collection_gate::is_shutting_down(data_root)
         || update_is_running()
 }
@@ -7417,7 +7419,7 @@ fn service_backfill_startup_retry(
                     attempt = firing.startup_retry_attempts,
                     "candle backfill: retrying transient startup failure"
                 );
-            } else if !collection_gate::paused(&state.data_root)
+            } else if !collection_gate::automatic_collection_paused(&state.data_root)
                 && !collection_gate::is_shutting_down(&state.data_root)
             {
                 // Lost the spawn race (another worker owns RUNNING): keep the
@@ -7449,7 +7451,7 @@ fn resume_paused_backfill_if_due_mode(
     include_running: bool,
     allow_paused_resume: bool,
 ) -> bool {
-    if collection_gate::paused(&state.data_root)
+    if collection_gate::automatic_collection_paused(&state.data_root)
         || collection_gate::is_shutting_down(&state.data_root)
         || is_running()
     {
@@ -7517,7 +7519,7 @@ where
             tokio::pin!(notified);
             notified.as_mut().enable();
             let mut check_interrupted = false;
-            if collection_gate::paused(&state.data_root) {
+            if collection_gate::automatic_collection_paused(&state.data_root) {
                 check_interrupted_on_unpaused = true;
                 allow_paused_resume_on_unpaused = true;
             } else if check_interrupted_on_unpaused {
@@ -7526,7 +7528,7 @@ where
                 if resume_interrupted_update_if_due_async(&state, kst_now()).await {
                     tracing::info!("candle daily update: collectors resumed; continuing the interrupted update");
                 }
-                if collection_gate::paused(&state.data_root) {
+                if collection_gate::automatic_collection_paused(&state.data_root) {
                     check_interrupted_on_unpaused = true;
                     allow_paused_resume_on_unpaused = true;
                 }
@@ -7537,7 +7539,7 @@ where
                 if progress.startup_retry_pending {
                     // BT #144: transient startup contention — bounded backoff,
                     // deterministic clock, no respawn until the deadline.
-                    if !collection_gate::paused(&state.data_root)
+                    if !collection_gate::automatic_collection_paused(&state.data_root)
                         && !collection_gate::is_shutting_down(&state.data_root)
                         && !is_running()
                     {
@@ -7841,7 +7843,7 @@ fn scheduled_fire_step(
         );
         return FireStep::Stop;
     }
-    if collection_gate::paused(root) {
+    if collection_gate::automatic_collection_paused(root) {
         crate::backfill_util::record_deferred_fire(
             UPDATE_LANE, root, venue, fire_date, "collectors_paused", &at,
         );

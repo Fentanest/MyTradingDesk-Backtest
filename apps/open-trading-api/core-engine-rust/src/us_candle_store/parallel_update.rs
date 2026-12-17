@@ -579,7 +579,7 @@ pub(super) async fn run<E: Executor>(
         let notified = changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if crate::candle_store::collection_gate::paused(root) {
+        if crate::candle_store::collection_gate::automatic_collection_paused(root) {
             shared.lock().unwrap().stopped_because = "collectors_paused".into();
         }
         let stopped = shutdown_gate::is_shutting_down(root) || !shared.lock().unwrap().stopped_because.is_empty()
