@@ -6494,10 +6494,16 @@ async fn run_update_admitted_with_origin<E: UpdateExecutor>(
     {
         if let Some(fire_date) = scheduled_fire_date {
             let scheduled = scheduled_periods();
-            if scheduled.iter().all(|period| periods.contains(period)) {
+            let fire_date_text = fire_date.format("%Y-%m-%d").to_string();
+            if scheduled.iter().all(|period| periods.contains(period))
+                && progress.target_date == fire_date_text
+                && venues
+                    .iter()
+                    .any(|v| normalize_venue(v) == normalize_venue(&requested_venue_primary))
+            {
                 progress.scheduled_fire = Some(ScheduledFireOrigin {
                     venue: normalize_venue(&requested_venue_primary).to_string(),
-                    fire_date: fire_date.format("%Y-%m-%d").to_string(),
+                    fire_date: fire_date_text,
                 });
             }
         }

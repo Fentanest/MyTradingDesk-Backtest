@@ -1657,3 +1657,65 @@ async fn scheduled_takeover_of_manual_d_only_campaign_keeps_no_origin_and_runs_s
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn krx_scheduled_resume_of_nxt_only_manual_campaign_does_not_claim_krx_origin() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt158-nxt-manual-krx-resume");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let target = kst_date();
+    let target_compact = compact(target);
+    let target_iso = iso(target);
+    write_master(&root, &["000001"]);
+    write_nxt_roster(&root, &target_compact, &["000001"]);
+
+    // Manual full-period campaign limited to NXT stops while still running.
+    let mut executor = FixtureExecutor::default();
+    let mut admitted = false;
+    let manual = run_update_admitted(
+        &root,
+        vec!["nxt".into()],
+        scheduled_periods(),
+        0,
+        Utc::now(),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(manual.venues, vec!["nxt"]);
+    assert_eq!(manual.periods, scheduled_periods());
+    assert_eq!(manual.scheduled_fire, None);
+    let mut running_manual = parallel_update::load(&root).unwrap();
+    running_manual.running = true;
+    running_manual.stopped_because.clear();
+    running_manual.finished_at = None;
+    save_update_progress(&root, &running_manual).unwrap();
+
+    // A KRX scheduled fire resumes the interrupted NXT-only campaign, but KRX
+    // is not one of the campaign's venues so it must not be attributed to it.
+    let mut executor = FixtureExecutor::default();
+    let mut admitted = false;
+    let resumed = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        scheduled_periods(),
+        0,
+        Utc::now(),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        Some(target),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.campaign_id, manual.campaign_id);
+    assert_eq!(resumed.target_date, target_iso);
+    assert_eq!(resumed.venues, vec!["nxt"]);
+    assert_eq!(resumed.scheduled_fire, None);
+    assert!(!scheduled_done(&root, "krx", target));
+    let _ = std::fs::remove_dir_all(root);
+}
