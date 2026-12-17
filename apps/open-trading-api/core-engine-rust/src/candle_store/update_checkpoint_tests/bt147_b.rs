@@ -178,6 +178,23 @@ impl<S: tracing::Subscriber> Layer<S> for EventLayer {
     }
 }
 
+fn capture_leg_timing<T>(f: impl FnOnce() -> T) -> (T, Vec<Map<String, Value>>) {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let new_subscriber = || {
+        tracing_subscriber::registry().with(EventLayer {
+            captured: captured.clone(),
+        })
+    };
+    // tracing-core caches callsite interest process-wide; keep a second live
+    // dispatch so concurrent tests hitting emit_leg_timing without a thread-local
+    // subscriber still evaluate the shared callsite as enabled.
+    let _interest_keeper = tracing::Dispatch::new(new_subscriber());
+    let subscriber = new_subscriber();
+    let result = tracing::subscriber::with_default(subscriber, f);
+    let events = captured.lock().unwrap().clone();
+    (result, events)
+}
+
 async fn prepare_w_root(root: &str) {
     crate::provider_bad_rows::tests::initialize(root);
     write_master(root, &["000001", "000002"]);
@@ -211,29 +228,17 @@ fn bt147_b_multipage_regular_leg_merges_once_and_emits_timing() {
         (mock, state, task, progress, id)
     });
     crate::candle_wal::test_merge_runtime_reset();
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let new_subscriber = || {
-        tracing_subscriber::registry().with(EventLayer {
-            captured: captured.clone(),
-        })
-    };
-    // tracing-core caches callsite interest process-wide; keep a second live
-    // dispatch so concurrent tests hitting emit_leg_timing without a thread-local
-    // subscriber still evaluate the shared callsite as enabled.
-    let _interest_keeper = tracing::Dispatch::new(new_subscriber());
-    let subscriber = new_subscriber();
-    tracing::subscriber::with_default(subscriber, || {
-        runtime
-            .block_on(kis_pages::collect(
-                &state,
-                &task,
-                "2026-09-04",
-                fixture_now(),
-                &mut progress,
-                true,
-            ))
-            .unwrap();
+    let (result, captured) = capture_leg_timing(|| {
+        runtime.block_on(kis_pages::collect(
+            &state,
+            &task,
+            "2026-09-04",
+            fixture_now(),
+            &mut progress,
+            true,
+        ))
     });
+    result.unwrap();
     let queries = mock.queries.lock().unwrap().len();
     assert!(queries > 1, "W full history must span multiple pages: {queries}");
     assert_eq!(crate::candle_wal::test_merge_runtime_count(), 1, "one end-of-leg merge");
@@ -243,7 +248,6 @@ fn bt147_b_multipage_regular_leg_merges_once_and_emits_timing() {
     let stored = read_candles(&root, "krx", "W", "000002");
     assert_eq!(stored.len(), 6, "multiple non-empty pages merged into one leg");
     assert!(stored.iter().any(|row| row.ts == day_candle("2026-09-04").ts));
-    let captured = captured.lock().unwrap().clone();
     assert_eq!(captured.len(), 1, "one timing event per leg: {captured:#?}");
     let event = &captured[0];
     assert_eq!(event["mode"], "update");
@@ -283,10 +287,8 @@ fn bt147_b_leg_timing_marks_backfill_mode() {
             .insert(id, UpdateCoordinateState::default());
         (mock, state, task, progress)
     });
-    install_capture();
-    let _ = take_captured();
-    runtime
-        .block_on(kis_pages::collect(
+    let (result, captured) = capture_leg_timing(|| {
+        runtime.block_on(kis_pages::collect(
             &state,
             &task,
             "2026-09-04",
@@ -294,8 +296,8 @@ fn bt147_b_leg_timing_marks_backfill_mode() {
             &mut progress,
             false,
         ))
-        .unwrap();
-    let captured = take_captured();
+    });
+    result.unwrap();
     assert_eq!(captured.len(), 1, "backfill emits one timing event: {captured:#?}");
     assert_eq!(captured[0]["mode"], "backfill");
     assert_eq!(captured[0]["coordinate"], "krx:000002:W");
