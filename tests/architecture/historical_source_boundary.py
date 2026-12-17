@@ -396,6 +396,11 @@ EXACT_NON_RUNTIME_EXCLUSIONS = {
         "BT #15 resume scheduler regression owner (Neon)",
         "cfg(test)-only loopback mock coordinator fixture (g3203/g3204 envelope); no real broker transport",
     ),
+    "apps/open-trading-api/core-engine-rust/src/us_candle_store/bt159_busy_tests.rs": (
+        "test_fixture",
+        "BT #159 US GenerationBusy deferral regression owner (Neon)",
+        "cfg(test)-only synthetic LS g3204 payload fixtures; no real broker transport",
+    ),
     "apps/open-trading-api/core-engine-rust/src/us_candle_update/c0_tests.rs": (
         "test_fixture",
         "N16-C0 US update regression owner (Codx)",
@@ -692,6 +697,13 @@ def test_bt15_resume_scheduler_fixture_exception_is_exact_and_test_only() -> Non
     assert '#[cfg(test)]\n#[path = "us_candle_store/resume_scheduler_tests.rs"]\nmod resume_scheduler_tests;' in owner
     assert _file_classification(relative) == "test_fixture"
     assert _file_classification(relative.with_name("other_resume_scheduler_tests.rs")) is None
+
+def test_bt159_busy_fixture_exception_is_exact_and_test_only() -> None:
+    relative = Path("apps/open-trading-api/core-engine-rust/src/us_candle_store/bt159_busy_tests.rs")
+    owner = (ROOT / "apps/open-trading-api/core-engine-rust/src/us_candle_store.rs").read_text(encoding="utf-8")
+    assert '#[cfg(test)]\n#[path = "us_candle_store/bt159_busy_tests.rs"]\nmod bt159_busy_tests;' in owner
+    assert _file_classification(relative) == "test_fixture"
+    assert _file_classification(relative.with_name("other_bt159_busy_tests.rs")) is None
 
 def test_ax_display_producer_has_no_persistable_conversion_or_writer():
     """Keep AX's source-to-display exception out of historical storage."""
