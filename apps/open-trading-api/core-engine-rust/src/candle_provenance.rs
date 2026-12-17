@@ -20,9 +20,86 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     cell::RefCell,
+    collections::HashSet,
     future::Future,
+    io::{Read, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
 };
+
+const DURABLE_IMMUTABLE_CAP: usize = 65_536;
+/// Process-local proof that an immutable inode was already fsynced with its
+/// parent directory. Keyed by path + inode identity so deleting/recreating the
+/// same path can never produce a stale hit.
+type DurableImmutableKey = (PathBuf, u64, u64, u64);
+
+static DURABLE_IMMUTABLE: LazyLock<Mutex<HashSet<DurableImmutableKey>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PROVENANCE_FSYNC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn reset_provenance_fsync_count() {
+    PROVENANCE_FSYNC_COUNT.with(|count| count.set(0));
+}
+#[cfg(test)]
+pub(crate) fn provenance_fsync_count() -> usize {
+    PROVENANCE_FSYNC_COUNT.with(|count| count.get())
+}
+fn count_provenance_fsync() {
+    #[cfg(test)]
+    PROVENANCE_FSYNC_COUNT.with(|count| count.set(count.get() + 1));
+}
+fn fsync_file(file: &std::fs::File) -> std::io::Result<()> {
+    count_provenance_fsync();
+    file.sync_all()
+}
+fn sync_parent(path: &Path) -> Result<()> {
+    count_provenance_fsync();
+    crate::backfill_util::sync_parent(path)
+}
+fn durable_key(path: &Path, metadata: &std::fs::Metadata) -> DurableImmutableKey {
+    (
+        path.to_path_buf(),
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+    )
+}
+fn is_durable_immutable(key: &DurableImmutableKey) -> bool {
+    DURABLE_IMMUTABLE
+        .lock()
+        .is_ok_and(|keys| keys.contains(key))
+}
+fn mark_key_durable(key: DurableImmutableKey) {
+    if let Ok(mut keys) = DURABLE_IMMUTABLE.lock() {
+        if keys.len() >= DURABLE_IMMUTABLE_CAP {
+            keys.clear();
+        }
+        keys.insert(key);
+    }
+}
+/// Register an immutable file only after a successful durable write (temp
+/// fsync + link/rename + parent fsync). Failures simply leave it unmarked so
+/// the next access falls back to fail-closed syncing.
+pub(crate) fn mark_durable_immutable(path: &Path) {
+    if let Ok(metadata) = std::fs::metadata(path) {
+        mark_key_durable(durable_key(path, &metadata));
+    }
+}
+fn ensure_durable_immutable(file: &std::fs::File, path: &Path) -> Result<()> {
+    let key = durable_key(path, &file.metadata()?);
+    if is_durable_immutable(&key) {
+        return Ok(());
+    }
+    fsync_file(file)?;
+    sync_parent(path)?;
+    mark_key_durable(key);
+    Ok(())
+}
 
 tokio::task_local! { static CAPTURE: RefCell<Vec<ProviderProof>>; }
 
@@ -133,26 +210,62 @@ pub fn immutable(path: &Path, bytes: &str) -> Result<()> {
 }
 pub fn immutable_with(path: &Path, bytes: &str, private: bool) -> Result<()> {
     if path.exists() {
-        if std::fs::read(path)? != bytes.as_bytes() {
+        let mut file = std::fs::File::open(path)?;
+        let mut existing = Vec::new();
+        file.read_to_end(&mut existing)?;
+        if existing != bytes.as_bytes() {
             bail!("immutable evidence collision: {}", path.display());
         }
-        std::fs::File::open(path)?.sync_all()?;
-        return crate::backfill_util::sync_parent(path);
+        let key = durable_key(path, &file.metadata()?);
+        if is_durable_immutable(&key) {
+            return Ok(());
+        }
+        fsync_file(&file)?;
+        sync_parent(path)?;
+        mark_key_durable(key);
+        return Ok(());
     }
     crate::candle_wal::create_parent(path)?;
     let tmp = path.with_extension(format!("{}.tmp", crate::candle_wal::tx_id()));
-    crate::candle_wal::write_synced_with(&tmp, bytes.as_bytes(), private)?;
-    match std::fs::hard_link(&tmp, path) {
-        Ok(()) => {}
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    struct TempCleanup(PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = TempCleanup(tmp.clone());
+    file.write_all(bytes.as_bytes())?;
+    // POSIX durability only needs the inode synced before link and the parent
+    // directory synced once after link. The unpublished temp never needs a
+    // directory fsync of its own.
+    fsync_file(&file)?;
+    drop(file);
+    let created = match std::fs::hard_link(&tmp, path) {
+        Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             if std::fs::read(path)? != bytes.as_bytes() {
                 bail!("immutable evidence collision");
             }
+            false
         }
         Err(e) => return Err(e.into()),
+    };
+    std::fs::remove_file(&tmp)?;
+    sync_parent(path)?;
+    if created {
+        if let Ok(metadata) = std::fs::metadata(path) {
+            mark_key_durable(durable_key(path, &metadata));
+        }
     }
-    std::fs::remove_file(tmp)?;
-    crate::backfill_util::sync_parent(path)
+    Ok(())
 }
 
 pub fn attribute(
@@ -228,10 +341,10 @@ pub(crate) fn attribute_with_calendar(
     for proof in &mut pages {
         crate::candle_ingestion::persist_provider_proof(root, "wal", proof)?;
         // Existing N1 raw files predate fsync too; make the referenced inode
-        // durable without changing their content-addressed storage contract.
+        // durable once, then trust only the exact synced inode identity.
         let raw = Path::new(root).join(&proof.raw_response_ref);
-        std::fs::File::open(&raw)?.sync_all()?;
-        crate::backfill_util::sync_parent(&raw)?;
+        let file = std::fs::File::open(&raw)?;
+        ensure_durable_immutable(&file, &raw)?;
     }
     let mut rows: Vec<Row> = candles
         .iter()

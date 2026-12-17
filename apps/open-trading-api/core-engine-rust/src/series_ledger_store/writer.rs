@@ -889,8 +889,10 @@ impl PreparedProjection {
         // Files are fsynced once each (inside the atomic write); every
         // directory on their chains is then synced once, before ACTIVE.json.
         let mut written: Vec<&str> = vec![self.payload_ref.as_str()];
-        if self.replace_payload {
-            handle.namespace.atomic_write_deferred_dirs(
+        // The canonical payload replaces an existing file at the same path;
+        // only the file inode and its immediate parent need fsync.
+        if self.replace_payload && self.publication.is_none() {
+            handle.namespace.atomic_write(
                 &self.payload_ref,
                 &self.payload_bytes,
                 handle.uid,
@@ -898,15 +900,25 @@ impl PreparedProjection {
                 false,
             )?;
         } else {
-            write_immutable_deferred(
-                handle,
-                &self.payload_ref,
-                &self.payload_bytes,
-                handle.caps.max_coordinate_bytes,
-            )?;
-        }
-        if self.publication.is_none() {
-            handle.namespace.sync_dirs_of(&written)?;
+            if self.replace_payload {
+                handle.namespace.atomic_write_deferred_dirs(
+                    &self.payload_ref,
+                    &self.payload_bytes,
+                    handle.uid,
+                    AtomicMode::Replace,
+                    false,
+                )?;
+            } else {
+                write_immutable_deferred(
+                    handle,
+                    &self.payload_ref,
+                    &self.payload_bytes,
+                    handle.caps.max_coordinate_bytes,
+                )?;
+            }
+            if self.publication.is_none() {
+                handle.namespace.sync_dirs_of(&written)?;
+            }
         }
         let mut commit = self.commit.clone();
         commit.metrics.coordinate_payload_writes += 1;

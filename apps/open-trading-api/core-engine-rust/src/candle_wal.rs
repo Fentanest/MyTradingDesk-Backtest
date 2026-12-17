@@ -664,6 +664,31 @@ pub fn tx_id() -> String {
 
 pub use crate::backfill_util::create_parent;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WAL_FSYNC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn reset_wal_fsync_count() {
+    WAL_FSYNC_COUNT.with(|count| count.set(0));
+}
+#[cfg(test)]
+pub(crate) fn wal_fsync_count() -> usize {
+    WAL_FSYNC_COUNT.with(|count| count.get())
+}
+fn count_wal_fsync() {
+    #[cfg(test)]
+    WAL_FSYNC_COUNT.with(|count| count.set(count.get() + 1));
+}
+fn sync_file(file: &fs::File) -> std::io::Result<()> {
+    count_wal_fsync();
+    file.sync_all()
+}
+fn sync_parent(path: &Path) -> Result<()> {
+    count_wal_fsync();
+    crate::backfill_util::sync_parent(path)
+}
+
 pub fn write_synced_with(path: &Path, body: &[u8], private: bool) -> Result<()> {
     create_parent(path)?;
     let mut options = OpenOptions::new();
@@ -674,8 +699,8 @@ pub fn write_synced_with(path: &Path, body: &[u8], private: bool) -> Result<()> 
     }
     let mut file = options.open(path)?;
     file.write_all(body)?;
-    file.sync_all()?;
-    crate::backfill_util::sync_parent(path)
+    sync_file(&file)?;
+    sync_parent(path)
 }
 fn directory(root: &str) -> PathBuf {
     Path::new(root).join("candle-ingestion/wal")
@@ -1188,8 +1213,10 @@ fn append(path: &Path, record: &Record) -> Result<()> {
             anyhow::ensure!(file.metadata()?.len() >= HEADER as u64, "WAL has no valid frame");
             file.write_all(MAGIC)?;
             write_tail(&mut file)?;
-            file.sync_all()?;
-            crate::backfill_util::sync_parent(path)
+            sync_file(&mut file)?;
+            // Appending to an existing WAL does not change directory entries;
+            // file.sync_all persists the appended frame and inode size.
+            Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             anyhow::ensure!(matches!(record, Record::Prepare { .. }), "WAL must begin with PREPARE");
@@ -1247,8 +1274,8 @@ fn records(path: &Path, _permit: &LegacyWritePermit) -> Result<Vec<Record>> {
     if valid != bytes.len() {
         let file = OpenOptions::new().write(true).open(path)?;
         file.set_len(valid as u64)?;
-        file.sync_all()?;
-        crate::backfill_util::sync_parent(path)?;
+        sync_file(&file)?;
+        sync_parent(path)?;
     }
     Ok(out)
 }
@@ -1529,6 +1556,33 @@ fn commit_new_after_recovery<'a>(
     path: &Path,
     rows: impl Into<WriteInput<'a, Row>>,
 ) -> Result<usize> {
+    commit_new_after_recovery_prepared(permit, root, path, rows, None, None)
+}
+
+fn verify_staged_csv_rows(
+    checked: &mut crate::candle_authority::Rows<'_>,
+    rows: &[Row],
+) -> Result<()> {
+    let checked_rows = checked.visit(|row, i| {
+        anyhow::ensure!(
+            rows.get(i)
+                .is_some_and(|input| input.encode() == row.encode()),
+            "staged row differs from input"
+        );
+        Ok(())
+    })?;
+    anyhow::ensure!(checked_rows == rows.len(), "staged row count mismatch");
+    Ok(())
+}
+
+fn commit_new_after_recovery_prepared<'a>(
+    permit: &NewWritePermit,
+    root: &str,
+    path: &Path,
+    rows: impl Into<WriteInput<'a, Row>>,
+    precomputed_old_sha: Option<Option<String>>,
+    preverified: Option<&BTreeMap<i64, Row>>,
+) -> Result<usize> {
     // Must precede even the immutable coordinate descriptor, not only CSV temp.
     let input = rows.into();
     let rows = input.admit()?;
@@ -1538,7 +1592,28 @@ fn commit_new_after_recovery<'a>(
     // before publication. Avoid an extra redundant `select` / `h.parse` lock.
     let c = coordinate(root, path)?;
     tag_pre_commit_busy(check_commit_readable_new(permit, root, &c))?;
-    crate::candle_authority::verify_received(root, &c, &mut crate::candle_authority::Rows::Slice(rows), None)?;
+    if let Some(preverified) = preverified {
+        let reverify: Vec<Row> = rows
+            .iter()
+            .filter(|row| preverified.get(&row.candle.ts) != Some(*row))
+            .cloned()
+            .collect();
+        if !reverify.is_empty() {
+            crate::candle_authority::verify_received(
+                root,
+                &c,
+                &mut crate::candle_authority::Rows::Slice(&reverify),
+                None,
+            )?;
+        }
+    } else {
+        crate::candle_authority::verify_received(
+            root,
+            &c,
+            &mut crate::candle_authority::Rows::Slice(rows),
+            None,
+        )?;
+    }
     let gate = crate::us_ticker_identity::CoordinateGate::prepare(root, &c)?;
     anyhow::ensure!(
         !gate.any_excluded(rows.iter().map(|r| &r.candle))?,
@@ -1576,17 +1651,18 @@ fn commit_new_after_recovery<'a>(
             let mut staged = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             staged.write_all(body.as_bytes())?;
             let mut checked = crate::candle_authority::Rows::open(root, &tmp, &new_sha)?;
-            let checked_rows = crate::candle_authority::verify_received_checked(root, &c, &mut checked, None, |row, i| {
-                anyhow::ensure!(rows.get(i).is_some_and(|input| input.encode() == row.encode()), "staged row differs from input"); Ok(())
-            })?;
-            anyhow::ensure!(checked_rows == rows.len(), "staged row count mismatch");
+            verify_staged_csv_rows(&mut checked, rows)?;
             crate::candle_integrity::validate_rows_or_quarantine(root, &c, rows)?;
-            if file_sha(&tmp)?.as_deref() != Some(new_sha.as_str()) {
-                bail!("temporary CSV hash mismatch");
-            }
-            staged.sync_all()?;
-            crate::backfill_util::sync_parent(&tmp)?;
-            let old_sha = file_sha(path)?;
+            anyhow::ensure!(
+                checked.actual_sha() == Some(new_sha.as_str()),
+                "temporary CSV hash mismatch"
+            );
+            sync_file(&staged)?;
+            sync_parent(&tmp)?;
+            let old_sha = match precomputed_old_sha {
+                Some(old_sha) => old_sha,
+                None => file_sha(path)?,
+            };
             let proof_ids = rows
                 .iter()
                 .filter(|row| !row.proof_id.is_empty())
@@ -1615,7 +1691,7 @@ fn commit_new_after_recovery<'a>(
             identity_cleanup::before_rename()?;
             fs::rename(&tmp, path)?;
             publish_commit(path);
-            crate::backfill_util::sync_parent(path)?;
+            sync_parent(path)?;
             append(&wal, &Record::Commit { tx_id: tx.clone() })?;
             #[cfg(test)]
             after_commit_fault(&wal)?;
@@ -1712,16 +1788,55 @@ pub(crate) fn publication_not_prepared(
     Ok(frames.complete)
 }
 
+struct DeferredWalCheck {
+    new_sha: String,
+    proof_ids: Vec<String>,
+}
+
 fn ensure_new_wal_ready(permit: &NewWritePermit, root: &str, coordinate: &str) -> Result<()> {
+    ensure_new_wal_ready_inner(permit, root, coordinate, false).map(|_| ())
+}
+
+/// `merge_runtime` reads and verifies the canonical CSV immediately under the
+/// same CSV lock before any mutation. Defer only the applied-canonical
+/// read/hash/proof pass to that single `merged_rows_inner` verification so it
+/// is not repeated three times; non-applied recovery still verifies here.
+fn ensure_new_wal_ready_for_merge(
+    permit: &NewWritePermit,
+    root: &str,
+    coordinate: &str,
+) -> Result<Option<DeferredWalCheck>> {
+    ensure_new_wal_ready_inner(permit, root, coordinate, true)
+}
+
+fn ensure_new_wal_ready_inner(
+    permit: &NewWritePermit,
+    root: &str,
+    coordinate: &str,
+    defer_applied: bool,
+) -> Result<Option<DeferredWalCheck>> {
     let wal = wal_path(root, coordinate);
     crate::candle_store::period_reset::check_ready(root, coordinate)?;
     if !wal.try_exists()? && !permit.handle().projection_pending(coordinate) {
         let current = current_recovery_view(permit)?;
-        return check_transaction_data(root, coordinate, current.as_ref().unwrap_or(permit.view()));
+        check_transaction_data(root, coordinate, current.as_ref().unwrap_or(permit.view()))?;
+        return Ok(None);
     }
-    let projection = recover_new_coordinate(root, coordinate, permit, &wal, false)?;
+    let mut deferred = None;
+    let projection = recover_new_coordinate_inner(
+        root,
+        coordinate,
+        permit,
+        &wal,
+        false,
+        if defer_applied {
+            Some(&mut deferred)
+        } else {
+            None
+        },
+    )?;
     match projection {
-        ProjectionCheck::Satisfied => Ok(()),
+        ProjectionCheck::Satisfied => Ok(deferred),
         status => bail!(
             "physical-v2 projection pending for {coordinate}: {status:?}; new PREPARE refused"
         ),
@@ -1773,8 +1888,8 @@ fn commit_steps<'a>(
     if file_sha(&tmp)?.as_deref() != Some(sha(body.as_bytes()).as_str()) {
         bail!("temporary CSV hash mismatch");
     }
-    staged.sync_all()?;
-    crate::backfill_util::sync_parent(&tmp)?;
+    sync_file(&staged)?;
+    sync_parent(&tmp)?;
     checkpoint(2)?;
     let old_sha = file_sha(path)?;
     let new_sha = sha(body.as_bytes());
@@ -1805,7 +1920,7 @@ fn commit_steps<'a>(
     // Rename is the canonical commit point. Publish it before any evaluation
     // may reuse a history snapshot taken against the preceding generation.
     publish_commit(path);
-    crate::backfill_util::sync_parent(path)?;
+    sync_parent(path)?;
     checkpoint(4)?;
     append(&wal, &Record::Commit { tx_id: tx.clone() })?;
     checkpoint(5)?;
@@ -1999,7 +2114,7 @@ fn recover_file(root: &str, wal: &Path, c: &str, permit: &LegacyWritePermit) -> 
         }
         append(wal, &Record::Abort { tx_id })?;
         fs::remove_file(tmp)?;
-        crate::backfill_util::sync_parent(&path)?;
+        sync_parent(&path)?;
     } else {
         bail!("canonical SHA matches neither recoverable old nor new image");
     }
@@ -2394,16 +2509,45 @@ pub fn merge_runtime<'a>(
                     .check_coordinate(Path::new(root), &c)
                     .map_err(Into::into),
             )?;
-            tag_pre_commit_busy(ensure_new_wal_ready(new_permit, root, &c))?;
-            // `ensure_new_wal_ready` already verified WAL/ledger readability under
-            // the caller's CSV lock; read the CSV directly without opening a
-            // duplicate `ReadView` or re-locking `h.parse`.
-            let rows = merged_rows_inner(root, path, input.take_rows()?, period, mode, true)?;
-            let mut image = input.with_rows(rows)?;
+            let deferred = tag_pre_commit_busy(ensure_new_wal_ready_for_merge(
+                new_permit,
+                root,
+                &c,
+            ))?;
+            // `ensure_new_wal_ready` already checked WAL/ledger readability under
+            // the caller's CSV lock; read the CSV once and verify its proofs here
+            // instead of repeating the same read/hash/proof pass three times.
+            let deferred_handle = deferred
+                .as_ref()
+                .map(|_| new_permit.handle().as_ref());
+            let merged = merged_rows_inner(
+                root,
+                path,
+                input.take_rows()?,
+                period,
+                mode,
+                true,
+                deferred.as_ref(),
+                deferred_handle,
+            )?;
+            let mut image = input.with_rows(merged.rows)?;
             image.replace_image &= matches!(mode, MergeMode::Replace);
-            commit_new_after_recovery(new_permit, root, path, image)
+            commit_new_after_recovery_prepared(
+                new_permit,
+                root,
+                path,
+                image,
+                merged.old_sha,
+                Some(&merged.verified_old),
+            )
         }
     }
+}
+
+struct MergedRows {
+    rows: Vec<Row>,
+    old_sha: Option<Option<String>>,
+    verified_old: BTreeMap<i64, Row>,
 }
 
 fn merged_rows(
@@ -2413,7 +2557,7 @@ fn merged_rows(
     period: &str,
     mode: MergeMode,
 ) -> Result<Vec<Row>> {
-    merged_rows_inner(root, path, new, period, mode, false)
+    merged_rows_inner(root, path, new, period, mode, false, None, None).map(|merged| merged.rows)
 }
 
 /// BT #154 / D548: US LS g3204 price display precision (spec Object 15.8,
@@ -2554,6 +2698,19 @@ fn us_daily_row_settled(
     us_row_settled(root, row, "D", cache)
 }
 
+fn latch_deferred_existing_failure(handle: &StoreHandle, c: &str, error: &anyhow::Error) {
+    let reason = if is_storage_error(error) && !is_generation_busy(error) {
+        "projection_unavailable"
+    } else {
+        "evidence_conflict"
+    };
+    crate::boot_recovery_metrics::reason(reason);
+    if crate::boot_recovery_metrics::detail_warning() {
+        tracing::warn!(coordinate = c, reason, error = %format!("{error:#}"), "M2 delayed evidence verification failed");
+    }
+    handle.set_projection_pending(c, Some(reason));
+}
+
 fn merged_rows_inner(
     root: &str,
     path: &Path,
@@ -2561,23 +2718,69 @@ fn merged_rows_inner(
     period: &str,
     mode: MergeMode,
     readability_already_checked: bool,
-) -> Result<Vec<Row>> {
+    deferred: Option<&DeferredWalCheck>,
+    deferred_handle: Option<&StoreHandle>,
+) -> Result<MergedRows> {
     let c = coordinate(root, path)?;
     let overlap_rule = overlap_price_rule(&c, period);
     let mut overlap_proof_response_at: BTreeMap<String, Option<i64>> = BTreeMap::new();
-    let old = if readability_already_checked {
-        match fs::read_to_string(path) {
-            Ok(body) => body.lines().map(Row::parse).collect::<Result<Vec<_>>>()?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e.into()),
+    // Only the deferred existing-CSV read/hash/parse/proof verification stage
+    // preserves the old ensure_new_wal_ready projection_pending latch. Later
+    // merge-stage errors (replace guard, gate, new rows) must never latch.
+    let existing = (|| -> Result<(Vec<Row>, Option<Option<String>>)> {
+        let (old, old_sha) = if readability_already_checked {
+            match fs::read_to_string(path) {
+                Ok(body) => {
+                    let old_sha = sha(body.as_bytes());
+                    if let Some(expected) = deferred {
+                        if old_sha != expected.new_sha {
+                            bail!("recovery_conflict: WAL/CSV checksum mismatch for {c}");
+                        }
+                    }
+                    let rows = body.lines().map(Row::parse).collect::<Result<Vec<_>>>()?;
+                    (rows, Some(Some(old_sha)))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if deferred.is_some() {
+                        bail!("recovery_conflict: WAL/CSV checksum mismatch for {c}");
+                    }
+                    (Vec::new(), Some(None))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            (crate::candle_csv::read(path)?, None)
+        };
+        crate::candle_authority::verify_received(
+            root,
+            &c,
+            &mut crate::candle_authority::Rows::Slice(&old),
+            deferred.map(|expected| expected.proof_ids.as_slice()),
+        )?;
+        Ok((old, old_sha))
+    })();
+    let (old, old_sha) = match existing {
+        Ok(existing) => existing,
+        Err(error) => {
+            if let (Some(_), Some(handle)) = (deferred, deferred_handle) {
+                latch_deferred_existing_failure(handle, &c, &error);
+            }
+            return Err(error);
         }
-    } else {
-        crate::candle_csv::read(path)?
     };
-    crate::candle_authority::verify_received(root, &c, &mut crate::candle_authority::Rows::Slice(&old), None)?;
     let mut map: BTreeMap<i64, Row> = BTreeMap::new();
+    let mut verified_old: BTreeMap<i64, Row> = BTreeMap::new();
     for mut row in old {
+        let original = readability_already_checked.then(|| row.clone());
         normalize(&mut row, period)?;
+        if let Some(original) = original {
+            if row == original {
+                verified_old.insert(row.candle.ts, row.clone());
+            } else {
+                verified_old.remove(&original.candle.ts);
+                verified_old.remove(&row.candle.ts);
+            }
+        }
         map.insert(row.candle.ts, row);
     }
     let gate = crate::us_ticker_identity::CoordinateGate::prepare(root, &c)?;
@@ -2855,7 +3058,11 @@ fn merged_rows_inner(
         };
         buckets.insert(key, row);
     }
-    Ok(buckets.into_values().collect())
+    Ok(MergedRows {
+        rows: buckets.into_values().collect(),
+        old_sha,
+        verified_old,
+    })
 }
 fn normalize(row: &mut Row, period: &str) -> Result<()> {
     if crate::candle_store::minute_ncnt(period).is_none() {
@@ -5834,6 +6041,338 @@ mod tests {
         assert!(!is_transient_read_contention(&error), "{error:#}");
         fs::write(&wal, original_wal).unwrap();
     }
+
+    fn bt168_provider_proof(raw: &str, tag: &str) -> ProviderProof {
+        ProviderProof {
+            provider: "ls".into(),
+            endpoint_tr: "t8451".into(),
+            request_date_start: "20260901".into(),
+            request_date_end: "20260905".into(),
+            request_hash: sha(format!("bt168:{tag}").as_bytes()),
+            raw_response: raw.into(),
+            response_hash: sha(raw.as_bytes()),
+            response_at: "2026-09-06T00:00:00Z".into(),
+            end_proof: Some(EndProof::TrContN),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bt168_existing_coordinate_commit_fsync_budget() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = series(&root);
+        let c = coordinate(&root, &path).unwrap();
+        let initial = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &initial).unwrap();
+        }
+        // Next page: raw provider bytes are pre-saved (typical KIS raw_save),
+        // existing .coordinate descriptor and WAL already exist.
+        let raw = r#"{"rsp_cd":"00000","fixture":"bt168-budget-2","pad":"0123456789012345678901234567890123456789"}"#;
+        let page = bt168_provider_proof(raw, "budget-2");
+        crate::candle_ingestion::persist_provider_raw(&root, &page, false).unwrap();
+        crate::series_ledger_store::paths::FSYNC_COUNT.with(|count| count.set(0));
+        crate::candle_provenance::reset_provenance_fsync_count();
+        reset_wal_fsync_count();
+        let rows = crate::candle_provenance::attribute_with(
+            &root,
+            &c,
+            &[candle(DAY + 86_400, 101.0)],
+            "D",
+            vec![page],
+        )
+        .unwrap();
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                rows.as_slice(),
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap();
+        }
+        let provenance = crate::candle_provenance::provenance_fsync_count();
+        let wal = wal_fsync_count();
+        let paths = crate::series_ledger_store::paths::FSYNC_COUNT.with(|count| count.get());
+        let total = provenance + wal + paths;
+        eprintln!(
+            "BT168_EXISTING_COORDINATE_FSYNC total={total} provenance={provenance} wal={wal} paths={paths}"
+        );
+        assert!(
+            total <= 14,
+            "existing-coordinate commit fsync budget exceeded: total={total} provenance={provenance} wal={wal} paths={paths}"
+        );
+
+        // (c) Existing-coordinate ledger payload replace must fsync exactly the
+        // file and its immediate parent series/{h2} directory (2 fsyncs total).
+        let stored = crate::candle_csv::read(&path).unwrap();
+        let body: String = stored.iter().map(Row::encode).collect();
+        crate::series_ledger_store::paths::FSYNC_COUNT.with(|count| count.set(0));
+        let permit = owner.try_new_write().unwrap();
+        crate::series_ledger_store::writer::apply_wal_rows(
+            &root,
+            &c,
+            &stored,
+            None,
+            "bt168-writer-fsync",
+            &sha(body.as_bytes()),
+            &permit,
+        )
+        .unwrap();
+        drop(permit);
+        let writer_fsyncs = crate::series_ledger_store::paths::FSYNC_COUNT.with(|count| count.get());
+        assert_eq!(
+            writer_fsyncs, 2,
+            "existing coordinate replace must fsync file + leaf parent only"
+        );
+
+        // (a) Tampered immutable file must fail closed regardless of a cache
+        // hit (same length/inode keeps the cache key unchanged).
+        let durable_root = crate::test_temp::TestTempDir::new("bt168-durable");
+        let immutable_path = durable_root.join("immutable.json");
+        crate::candle_provenance::reset_provenance_fsync_count();
+        crate::candle_provenance::immutable_with(&immutable_path, "abc", true).unwrap();
+        assert_eq!(crate::candle_provenance::provenance_fsync_count(), 2);
+        crate::candle_provenance::immutable_with(&immutable_path, "abc", true).unwrap();
+        assert_eq!(
+            crate::candle_provenance::provenance_fsync_count(),
+            2,
+            "same verified inode must skip repeat fsync"
+        );
+        std::fs::write(&immutable_path, "abd").unwrap();
+        let collision = crate::candle_provenance::immutable_with(&immutable_path, "abc", true)
+            .unwrap_err();
+        assert!(
+            collision.to_string().contains("immutable evidence collision"),
+            "{collision:#}"
+        );
+
+        // (b) Same path deleted and recreated as a new inode must not hit the
+        // stale cache entry; sync must run again.
+        use std::os::unix::fs::MetadataExt;
+        let old_handle = std::fs::File::open(&immutable_path).unwrap();
+        let old_inode = old_handle.metadata().unwrap().ino();
+        std::fs::remove_file(&immutable_path).unwrap();
+        std::fs::write(&immutable_path, "abc").unwrap();
+        let new_inode = std::fs::metadata(&immutable_path).unwrap().ino();
+        assert_ne!(old_inode, new_inode, "fixture must allocate a new inode");
+        crate::candle_provenance::reset_provenance_fsync_count();
+        crate::candle_provenance::immutable_with(&immutable_path, "abc", false).unwrap();
+        assert_eq!(
+            crate::candle_provenance::provenance_fsync_count(),
+            2,
+            "new inode must be fsynced again"
+        );
+        drop(old_handle);
+    }
+
+    #[test]
+    fn bt168_merge_runtime_tags_busy_from_deferred_ready_check() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY + 86_400, 101.0)]);
+        BT122_BUSY_ONCE.with(|slot| slot.set(true));
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            let error = merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                rows.as_slice(),
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap_err();
+            assert!(
+                is_pre_commit_generation_busy(&error),
+                "deferred ready-check busy must be tagged pre-commit: {error:#}"
+            );
+        }
+        assert!(!BT122_BUSY_ONCE.with(|slot| slot.get()));
+        assert_eq!(bt122_pending_reason(&owner, &c), None);
+    }
+
+    #[test]
+    fn bt168_existing_coordinate_merge_verifies_proofs_once() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = series(&root);
+        let c = coordinate(&root, &path).unwrap();
+        let raw1 = r#"{"rsp_cd":"00000","fixture":"bt168-p1"}"#;
+        let p1 = bt168_provider_proof(raw1, "p1");
+        let rows1 = crate::candle_provenance::attribute_with(
+            &root,
+            &c,
+            &[candle(DAY, 100.0)],
+            "D",
+            vec![p1],
+        )
+        .unwrap();
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows1).unwrap();
+        }
+        let raw2 = format!(
+            "{{\"rsp_cd\":\"00000\",\"fixture\":\"bt168-p2\",\"pad\":\"{}\"}}",
+            "x".repeat(73)
+        );
+        let p2 = bt168_provider_proof(&raw2, "p2");
+        let rows2 = crate::candle_provenance::attribute_with(
+            &root,
+            &c,
+            &[candle(DAY + 86_400, 101.0)],
+            "D",
+            vec![p2],
+        )
+        .unwrap();
+        let proof1 = crate::candle_provenance::path(&root, &rows1[0].proof_id);
+        let proof2 = crate::candle_provenance::path(&root, &rows2[0].proof_id);
+        let raw1_path = Path::new(&root)
+            .join("candle-ingestion/provider-raw")
+            .join(format!("{}.json", sha(raw1.as_bytes())));
+        let raw2_path = Path::new(&root)
+            .join("candle-ingestion/provider-raw")
+            .join(format!("{}.json", sha(raw2.as_bytes())));
+        let proof_bytes = |path: &Path| fs::metadata(path).unwrap().len();
+        let l1 = proof_bytes(&proof1);
+        let l2 = proof_bytes(&proof2);
+        let r1 = proof_bytes(&raw1_path);
+        let r2 = proof_bytes(&raw2_path);
+
+        let capture = crate::boot_recovery_metrics::Capture::start(false);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                rows2.as_slice(),
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap();
+        }
+        let counts = capture.counts();
+        drop(capture);
+        let proof_read = counts.bytes[crate::boot_recovery_metrics::Source::Proof as usize];
+        let raw_read = counts.bytes[crate::boot_recovery_metrics::Source::Raw as usize];
+        eprintln!(
+            "BT168_PROOF_VERIFY_READS proof={proof_read} expected={} raw={raw_read} expected={}",
+            2 * (l1 + l2),
+            r1 + r2
+        );
+        // Each verify_proof reads the proof twice (hash pass + parse pass) and
+        // its raw page once. P1 was verified only in the existing CSV scan and
+        // P2 only in the incremental new-row verification.
+        assert_eq!(proof_read, 2 * (l1 + l2));
+        assert_eq!(raw_read, r1 + r2);
+        let _ = &proof2;
+
+        // Existing CSV damage must still fail closed for Upsert and Replace:
+        // old-row verification stays mandatory before any replacement.
+        let original_csv = fs::read(&path).unwrap();
+        let mut corrupt_csv = original_csv.clone();
+        corrupt_csv.extend_from_slice(b"1,2,3\n");
+        fs::write(&path, &corrupt_csv).unwrap();
+        for mode in [MergeMode::Upsert, MergeMode::Replace] {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            let error = merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                rows2.as_slice(),
+                "D",
+                mode,
+            )
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+            assert_eq!(
+                bt122_pending_reason(&owner, &c).as_deref(),
+                Some("evidence_conflict"),
+                "deferred CSV failure must preserve the M2 evidence latch"
+            );
+            owner.set_projection_pending(&c, None);
+        }
+        owner.set_projection_pending(&c, None);
+        fs::write(&path, &original_csv).unwrap();
+
+        // Corrupted referenced proof on the existing CSV must also fail closed
+        // under Replace (the retained merged_rows_inner old verification).
+        let original_proof1 = fs::read(&proof1).unwrap();
+        fs::write(&proof1, [original_proof1.as_slice(), b" "].concat()).unwrap();
+        for mode in [MergeMode::Upsert, MergeMode::Replace] {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            let error = merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                rows2.as_slice(),
+                "D",
+                mode,
+            )
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("proof_id mismatch"), "{error:#}");
+            assert_eq!(
+                bt122_pending_reason(&owner, &c).as_deref(),
+                Some("evidence_conflict"),
+                "deferred proof failure must preserve the M2 evidence latch"
+            );
+            owner.set_projection_pending(&c, None);
+        }
+        owner.set_projection_pending(&c, None);
+        fs::write(&proof1, &original_proof1).unwrap();
+
+        // Staged .tmp row mismatch and hash mismatch remain fail-closed.
+        let staged_root = crate::test_temp::TestTempDir::new("bt168-staged");
+        let staged_path = staged_root.join("staged.tmp");
+        let mut changed = rows2.clone();
+        changed[0].candle.volume += 1.0;
+        changed[0].seal();
+        let changed_body: String = changed.iter().map(Row::encode).collect();
+        fs::write(&staged_path, &changed_body).unwrap();
+        let mut checked = crate::candle_authority::Rows::open(
+            staged_root.as_str(),
+            &staged_path,
+            &sha(changed_body.as_bytes()),
+        )
+        .unwrap();
+        let error = verify_staged_csv_rows(&mut checked, &rows2).unwrap_err();
+        assert!(
+            error.to_string().contains("staged row differs from input"),
+            "{error:#}"
+        );
+        let original_body: String = rows2.iter().map(Row::encode).collect();
+        let crlf_body = original_body.replace('\n', "\r\n");
+        fs::write(&staged_path, &crlf_body).unwrap();
+        let mut checked = crate::candle_authority::Rows::open(
+            staged_root.as_str(),
+            &staged_path,
+            &sha(original_body.as_bytes()),
+        )
+        .unwrap();
+        let error = verify_staged_csv_rows(&mut checked, &rows2).unwrap_err();
+        assert!(
+            error.to_string().contains("canonical CSV hash mismatch"),
+            "{error:#}"
+        );
+    }
 }
 
 /// Distinguish IO/admission failures from actual framing/CSV/proof conflicts.
@@ -6186,6 +6725,17 @@ fn recover_new_coordinate(
     wal: &Path,
     latch_busy_pending: bool,
 ) -> Result<ProjectionCheck> {
+    recover_new_coordinate_inner(root, c, permit, wal, latch_busy_pending, None)
+}
+
+fn recover_new_coordinate_inner(
+    root: &str,
+    c: &str,
+    permit: &NewWritePermit,
+    wal: &Path,
+    latch_busy_pending: bool,
+    mut deferred: Option<&mut Option<DeferredWalCheck>>,
+) -> Result<ProjectionCheck> {
     crate::candle_store::period_reset::check_ready(root, c)?;
     validate_recovery_scope(root, c, permit, wal)?;
     let result = current_recovery_view(permit).and_then(|current| {
@@ -6194,7 +6744,8 @@ fn recover_new_coordinate(
             return Err(StoreError::new(ErrorKind::GenerationBusy, "parser occupied").into());
         }
         let fresh = current.as_ref().unwrap_or(permit.view());
-        new_projection_from_wal(root, c, fresh, wal, Some(permit))
+        let slot = deferred.as_mut().map(|slot| &mut **slot);
+        new_projection_from_wal_inner(root, c, fresh, wal, Some(permit), slot)
     });
     // A redo may have revoked global admission (ACTIVE durability, owner, etc.).
     // Never downgrade that failure to a coordinate-local projection failure.
@@ -6249,7 +6800,10 @@ fn recover_new_coordinate(
             tracing::warn!(coordinate = c, reason, "M2 coordinate recovery pending");
         }
     }
-    permit.handle().set_projection_pending(c, reason);
+    let deferred_filled = deferred.as_ref().is_some_and(|slot| slot.is_some());
+    if !deferred_filled {
+        permit.handle().set_projection_pending(c, reason);
+    }
     Ok(status)
 }
 
@@ -6262,7 +6816,7 @@ pub(crate) fn new_projection(root: &str, c: &str, view: &ReadView) -> Result<Pro
     if view.handle().projection_pending(c) {
         return Ok(ProjectionCheck::MissingOrStaleReceipt);
     }
-    new_projection_from_wal(root, c, view, &wal_path(root, c), None)
+    new_projection_from_wal_inner(root, c, view, &wal_path(root, c), None, None)
 }
 fn new_projection_from_wal(
     root: &str,
@@ -6270,6 +6824,16 @@ fn new_projection_from_wal(
     view: &ReadView,
     observed: &Path,
     redo: Option<&NewWritePermit>,
+) -> Result<ProjectionCheck> {
+    new_projection_from_wal_inner(root, c, view, observed, redo, None)
+}
+fn new_projection_from_wal_inner(
+    root: &str,
+    c: &str,
+    view: &ReadView,
+    observed: &Path,
+    redo: Option<&NewWritePermit>,
+    mut deferred: Option<&mut Option<DeferredWalCheck>>,
 ) -> Result<ProjectionCheck> {
     let _measurement = crate::boot_recovery_metrics::Validation::start();
     crate::boot_recovery_metrics::full_attempted();
@@ -6345,32 +6909,44 @@ fn new_projection_from_wal(
         crate::candle_authority::verify(root, c, &mut staged, None)?;
         append(observed, &Record::Abort { tx_id })?;
         fs::remove_file(temp)?;
-        crate::backfill_util::sync_parent(&path)?;
+        sync_parent(&path)?;
         return Ok(ProjectionCheck::Satisfied);
     }
     if actual_sha != new_sha {
         return Ok(ProjectionCheck::EvidenceConflict);
     }
-    let mut source = match crate::candle_authority::Rows::open(root, &path, &new_sha) {
-        Ok(source) => source,
-        Err(error) if crate::candle_authority::is_not_found(&error) => return Ok(ProjectionCheck::EvidenceConflict),
-        Err(error) => return Err(error),
-    };
-    let verification = if applied {
-        crate::candle_authority::verify_received(root, c, &mut source, Some(&proof_ids))
+    let defer_verify = committed
+        && applied
+        && deferred.is_some()
+        && !view.handle().projection_pending(c);
+    let mut source = if defer_verify {
+        None
     } else {
-        crate::candle_authority::verify(root, c, &mut source, Some(&proof_ids))
+        Some(match crate::candle_authority::Rows::open(root, &path, &new_sha) {
+            Ok(source) => source,
+            Err(error) if crate::candle_authority::is_not_found(&error) => return Ok(ProjectionCheck::EvidenceConflict),
+            Err(error) => return Err(error),
+        })
     };
-    let row_count = match verification {
-        Ok(count) => count,
-        Err(error) if crate::candle_authority::is_not_found(&error) => return Ok(ProjectionCheck::EvidenceConflict),
-        Err(error) if is_storage_error(&error) => return Err(error).context("row provenance authority"),
-        Err(_) => return Ok(ProjectionCheck::EvidenceConflict),
+    let row_count = if let Some(source) = source.as_mut() {
+        let verification = if applied {
+            crate::candle_authority::verify_received(root, c, source, Some(&proof_ids))
+        } else {
+            crate::candle_authority::verify(root, c, source, Some(&proof_ids))
+        };
+        match verification {
+            Ok(count) => count,
+            Err(error) if crate::candle_authority::is_not_found(&error) => return Ok(ProjectionCheck::EvidenceConflict),
+            Err(error) if is_storage_error(&error) => return Err(error).context("row provenance authority"),
+            Err(_) => return Ok(ProjectionCheck::EvidenceConflict),
+        }
+    } else {
+        0
     };
     if !committed {
         // The verified new canonical image proves rename crossed the commit
         // point. COMMIT/redo use the ordinary v2 publication path below.
-        crate::backfill_util::sync_parent(&path)?;
+        sync_parent(&path)?;
         append(
             observed,
             &Record::Commit {
@@ -6406,11 +6982,20 @@ fn new_projection_from_wal(
         },
     )?;
     let Some(permit) = redo.filter(|_| !applied) else {
-        return Ok(if !applied || (status == ProjectionCheck::Satisfied && !same_terminal_transaction(observed, view, &tx_id, &new_sha)?) {
+        let result = if !applied || (status == ProjectionCheck::Satisfied && !same_terminal_transaction(observed, view, &tx_id, &new_sha)?) {
             ProjectionCheck::MissingOrStaleReceipt
         } else {
             status
-        });
+        };
+        if defer_verify && result == ProjectionCheck::Satisfied {
+            if let Some(slot) = deferred.as_mut() {
+                **slot = Some(DeferredWalCheck {
+                    new_sha: new_sha.clone(),
+                    proof_ids: proof_ids.clone(),
+                });
+            }
+        }
+        return Ok(result);
     };
     // A previous tx's intact receipt is expected after a failed projection.
     // A foreign epoch or damaged digest is not evidence of such a failure.
@@ -6422,7 +7007,10 @@ fn new_projection_from_wal(
     permit.check_coordinate(Path::new(root), c)?;
     // Evidence rows have been released. Summarize the same open inode before
     // reserving only date/payload publication work; no row-count charge.
-    let summary = crate::data_integrity_ledger::summarize_wal_rows(root, c, &mut source)?;
+    let source = source
+        .as_mut()
+        .context("verified canonical rows missing for redo")?;
+    let summary = crate::data_integrity_ledger::summarize_wal_rows(root, c, source)?;
     let _projection_memory = coordinate.reserve_redo(view, &summary)?;
     #[cfg(test)]
     TEST_REDO_RESERVED_BYTES.with(|v| v.set(permit.handle().memory_usage().1));

@@ -5669,6 +5669,7 @@ pub(crate) fn persist_provider_raw(
         }
     } else {
         crate::backfill_util::write_atomic_with(&raw_path, &proof.raw_response, private)?;
+        crate::candle_provenance::mark_durable_immutable(&raw_path);
     }
     Ok(raw_relative)
 }
