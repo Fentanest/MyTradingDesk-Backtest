@@ -104,22 +104,22 @@ async fn generation_busy_pending_releases_without_refetch_and_replays_committed_
     let task = task("krx:005930:D");
     let mut progress = pending_progress(&[task.clone()]);
     let id = coordinate_id(&progress, &task);
-    let observe_pending = async {
+    let observe_staged = async {
         for _ in 0..100 {
             let saved = current_update_progress(&root);
-            if let Some(pending) = saved
+            if let Some(staged) = saved
                 .coordinates
                 .get(&id)
                 .and_then(|c| c.kis_pages.as_ref())
-                .and_then(|j| j.pending.clone())
+                .and_then(|j| j.staged.first().cloned())
             {
-                return pending;
+                return staged;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        panic!("received response must be durably pending while the parser is held");
+        panic!("received response must be durably staged while the parser is held");
     };
-    let (result, pending) = tokio::join!(
+    let (result, staged) = tokio::join!(
         kis_pages::collect(
             &state,
             &task,
@@ -128,25 +128,31 @@ async fn generation_busy_pending_releases_without_refetch_and_replays_committed_
             &mut progress,
             true
         ),
-        observe_pending,
+        observe_staged,
     );
     gateway.release_parser();
     result.expect("received-page storage must outlive temporary parser contention");
     assert_eq!(gateway.calls.load(Ordering::SeqCst), 1);
     let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
-    assert_eq!((journal.calls, journal.pages.len()), (1, 1));
+    assert_eq!((journal.calls, journal.pages.len(), journal.staged.len()), (1, 1, 0));
     assert_eq!(progress.coordinates[&id].kis_physical_calls, 1);
     assert!(journal.pending.is_none());
     assert_eq!(
         journal.cursor.termination,
         Some(kis_pages::Termination::RangeComplete)
     );
+    assert_eq!(
+        crate::candle_csv::sha(
+            &std::fs::read(Path::new(&root).join(&staged.provider.raw_response_ref)).unwrap()
+        ),
+        staged.page.response_hash
+    );
     let path = csv_path(&root, "krx", "D", "005930");
     let before = std::fs::read(&path).unwrap();
-    let intent = format!("kh1:{}", pending.page.provider_document_id);
+    let intent = format!("kh1:{}", staged.page.provider_document_id);
     assert!(crate::candle_wal::collection_committed(&root, &path, &intent).unwrap());
 
-    // Simulate merge success followed by a crash before the page checkpoint.
+    // Simulate merge success followed by a crash before the staged cleanup.
     let journal = progress
         .coordinates
         .get_mut(&id)
@@ -154,9 +160,10 @@ async fn generation_busy_pending_releases_without_refetch_and_replays_committed_
         .kis_pages
         .as_mut()
         .unwrap();
-    journal.cursor = pending.page.cursor_before.clone();
+    journal.cursor = staged.page.cursor_after.clone();
     journal.pages.clear();
-    journal.pending = Some(pending);
+    journal.staged = vec![staged.clone()];
+    journal.pending = None;
     save_update_progress(&root, &progress).unwrap();
     let mut resumed = parallel_update::load(&root).unwrap();
     kis_pages::collect(
@@ -173,6 +180,8 @@ async fn generation_busy_pending_releases_without_refetch_and_replays_committed_
     assert!(crate::candle_wal::collection_committed(&root, &path, &intent).unwrap());
     assert_eq!(gateway.calls.load(Ordering::SeqCst), 1);
     assert_eq!(resumed.coordinates[&id].kis_physical_calls, 1);
+    let journal = resumed.coordinates[&id].kis_pages.as_ref().unwrap();
+    assert!(journal.staged.is_empty() && journal.pages.len() == 1 && journal.pending.is_none());
     gateway.server.abort();
 }
 
@@ -221,16 +230,18 @@ async fn generation_busy_pending_exhausts_without_cursor_or_budget_change_and_ot
     assert_eq!(journal.calls, 1);
     assert_eq!(progress.coordinates[&id].kis_physical_calls, 1);
     assert!(journal.pages.is_empty());
-    let pending = journal.pending.as_ref().unwrap();
+    assert!(journal.pending.is_none());
+    assert_eq!(journal.staged.len(), 1);
+    let staged = &journal.staged[0];
     assert_eq!(
         serde_json::to_value(&journal.cursor).unwrap(),
-        serde_json::to_value(&pending.page.cursor_before).unwrap()
+        serde_json::to_value(&staged.page.cursor_after).unwrap()
     );
     assert_eq!(
         crate::candle_csv::sha(
-            &std::fs::read(Path::new(&root).join(&pending.provider.raw_response_ref)).unwrap()
+            &std::fs::read(Path::new(&root).join(&staged.provider.raw_response_ref)).unwrap()
         ),
-        pending.page.response_hash
+        staged.page.response_hash
     );
     assert_eq!(gateway.calls.load(Ordering::SeqCst), 1);
 
@@ -260,6 +271,37 @@ async fn generation_busy_pending_exhausts_without_cursor_or_budget_change_and_ot
         progress.coordinates[&coordinate_id(&progress, &next)].kis_physical_calls,
         1
     );
+    assert_eq!(gateway.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        progress.coordinates[&id]
+            .kis_pages
+            .as_ref()
+            .unwrap()
+            .staged
+            .len(),
+        1
+    );
+
+    // Retrying the isolated coordinate replays staged data without refetching.
+    run_one_update_task(
+        &root,
+        &mut progress,
+        &first,
+        &mut executor,
+        &fixture_timing(),
+        std::time::Instant::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        progress.coordinates[&id].coverage_state,
+        UpdateCoverageState::CompleteKis
+    );
+    let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
+    assert_eq!(journal.calls, 1);
+    assert_eq!(journal.pages.len(), 1);
+    assert!(journal.staged.is_empty() && journal.pending.is_none());
+    assert_eq!(progress.coordinates[&id].kis_physical_calls, 1);
     assert_eq!(gateway.calls.load(Ordering::SeqCst), 2);
     gateway.server.abort();
 }

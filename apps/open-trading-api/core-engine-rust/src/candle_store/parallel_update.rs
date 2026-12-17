@@ -572,6 +572,11 @@ pub(super) async fn run<E: UpdateExecutor>(
     let mut exhausted = 0;
     let mut carry_resumed = false;
     let mut status_refresh = std::time::Instant::now();
+    // BT #153(3): contended D/1m legs keep priority only for a bounded window;
+    // after that, peers of other ranks may be scheduled instead of starving.
+    const LOCK_CONTENTION_PRIORITY_WINDOW: std::time::Duration =
+        std::time::Duration::from_secs(1);
+    let mut lock_contended_since: HashMap<String, std::time::Instant> = HashMap::new();
     // BT #68: coordinates waiting for a persisted retry time hold neither their
     // coordinate lock nor a collection slot; peers overtake them meanwhile.
     let mut retry_wait: Vec<(DateTime<Utc>, UpdateTask)> = Vec::new();
@@ -687,9 +692,29 @@ pub(super) async fn run<E: UpdateExecutor>(
             let lock =
                 collection_gate::coordinate_lock(root, &task.venue, &task.period, &task.code);
             let Ok(coordinate) = lock.try_lock_owned() else {
-                pending.push_back(task);
+                let now = std::time::Instant::now();
+                let contended_since = *lock_contended_since
+                    .entry(task.key.clone())
+                    .or_insert(now);
+                if now.duration_since(contended_since) >= LOCK_CONTENTION_PRIORITY_WINDOW {
+                    // Waiting cap: do not let one held coordinate block every
+                    // other rank indefinitely; retry it after peers.
+                    pending.push_back(task);
+                } else {
+                    // A contended D/1m leg must retry before any W/M/Y leg.
+                    let rank = update_period_rank(&task.period);
+                    if let Some(position) = pending
+                        .iter()
+                        .position(|later| update_period_rank(&later.period) > rank)
+                    {
+                        pending.insert(position, task);
+                    } else {
+                        pending.push_back(task);
+                    }
+                }
                 continue;
             };
+            lock_contended_since.remove(&task.key);
             // No coordinate is dispatched until it owns shared capacity. Backfill
             // and manual retry use the same registry through enter().
             let healthy = if executor.collection_state().is_some() {

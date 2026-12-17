@@ -332,6 +332,11 @@ EXACT_NON_RUNTIME_EXCLUSIONS = {
         "HALT-1 repair regression owner (Codx)",
         "cfg(test)-only loopback health/status and synthetic candle fixtures; retire with these regressions",
     ),
+    "apps/open-trading-api/core-engine-rust/src/candle_store/update_checkpoint_tests/bt147_b.rs": (
+        "test_fixture",
+        "BT #147 B update cursor and leg timing regression owner (Codx)",
+        "cfg(test)-only synthetic LS period proofs and loopback KIS gateway fixtures; no production transport; retire with these regressions",
+    ),
     "apps/open-trading-api/core-engine-rust/src/candle_store/update_checkpoint_tests/mk2/fix1.rs": (
         "test_fixture",
         "MK-2 repair regression owner (Codx)",
@@ -685,6 +690,14 @@ def test_halt1_fixture_exception_is_exact_and_test_only() -> None:
     assert "    mod halt1;" in owner
     assert _file_classification(relative) == "test_fixture"
     assert _file_classification(relative.with_name("other_halt1.rs")) is None
+
+def test_bt147_b_fixture_exception_is_exact_and_test_only() -> None:
+    relative = Path("apps/open-trading-api/core-engine-rust/src/candle_store/update_checkpoint_tests/bt147_b.rs")
+    owner = (ROOT / "apps/open-trading-api/core-engine-rust/src/candle_store.rs").read_text()
+    assert "#[cfg(test)]\nmod update_checkpoint_tests {" in owner
+    assert "    mod bt147_b;" in owner
+    assert _file_classification(relative) == "test_fixture"
+    assert _file_classification(relative.with_name("other_bt147_b.rs")) is None
 
 def test_bt15_resume_scheduler_fixture_exception_is_exact_and_test_only() -> None:
     relative = Path("apps/open-trading-api/core-engine-rust/src/us_candle_store/resume_scheduler_tests.rs")
