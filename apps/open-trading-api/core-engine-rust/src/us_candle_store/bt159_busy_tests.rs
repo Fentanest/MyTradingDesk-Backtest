@@ -35,8 +35,14 @@ fn hold_parser(root: &str) -> ParserHold {
     }
 }
 
-/// Holds the parser only long enough for the pre-check Busy retries to expire,
-/// then releases it so ordinary legs can finish in the same run.
+/// `open_read_view_with_retry` budget: 4 attempts x 100ms
+/// `PARSE_WAIT_TIMEOUT` + [10, 20, 40]ms backoff = ~470ms. Hold for 1000ms
+/// (>2x the budget) so the pre-check deterministically expires as Busy while
+/// ordinary legs still finish after release.
+const BT159_PRECHECK_BUSY_HOLD_MS: u64 = 1000;
+
+/// Holds the parser past the pre-check Busy retry budget, then releases it so
+/// ordinary legs can finish in the same run.
 fn hold_parser_for(root: &str, duration_ms: u64) -> std::thread::JoinHandle<()> {
     let owner =
         crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(root)).unwrap();
@@ -144,7 +150,7 @@ async fn bt159_busy_precheck_skips_one_leg_without_stopping_the_campaign() {
     let legs = [busy_leg, normal_leg];
     let mut budget = RunBudget::new(0);
     let policy = incremental::Policy::unbounded();
-    let parser = hold_parser_for(&root, 400);
+    let parser = hold_parser_for(&root, BT159_PRECHECK_BUSY_HOLD_MS);
     tokio::time::timeout(
         std::time::Duration::from_secs(15),
         parallel_update::run(&root, &mut st, &legs, &[], &mut executor, &mut budget, &policy),
@@ -429,7 +435,7 @@ async fn bt159_busy_precheck_leg_isolated_period_lane_runs_and_rearms_resume() {
         gateway_internal_url: url,
         backtest_jobs: crate::backtester::JobStore::new(),
     });
-    let parser = hold_parser_for(&root, 400);
+    let parser = hold_parser_for(&root, BT159_PRECHECK_BUSY_HOLD_MS);
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
         run_daily_update(state.clone(), 17, now),
