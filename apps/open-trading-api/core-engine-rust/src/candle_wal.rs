@@ -2509,10 +2509,17 @@ pub fn merge_runtime<'a>(
                     .check_coordinate(Path::new(root), &c)
                     .map_err(Into::into),
             )?;
-            let deferred = ensure_new_wal_ready_for_merge(new_permit, root, &c)?;
+            let deferred = tag_pre_commit_busy(ensure_new_wal_ready_for_merge(
+                new_permit,
+                root,
+                &c,
+            ))?;
             // `ensure_new_wal_ready` already checked WAL/ledger readability under
             // the caller's CSV lock; read the CSV once and verify its proofs here
             // instead of repeating the same read/hash/proof pass three times.
+            let deferred_handle = deferred
+                .as_ref()
+                .map(|_| new_permit.handle().as_ref());
             let merged = merged_rows_inner(
                 root,
                 path,
@@ -2521,6 +2528,7 @@ pub fn merge_runtime<'a>(
                 mode,
                 true,
                 deferred.as_ref(),
+                deferred_handle,
             )?;
             let mut image = input.with_rows(merged.rows)?;
             image.replace_image &= matches!(mode, MergeMode::Replace);
@@ -2549,7 +2557,7 @@ fn merged_rows(
     period: &str,
     mode: MergeMode,
 ) -> Result<Vec<Row>> {
-    merged_rows_inner(root, path, new, period, mode, false, None).map(|merged| merged.rows)
+    merged_rows_inner(root, path, new, period, mode, false, None, None).map(|merged| merged.rows)
 }
 
 /// BT #154 / D548: US LS g3204 price display precision (spec Object 15.8,
@@ -2690,6 +2698,19 @@ fn us_daily_row_settled(
     us_row_settled(root, row, "D", cache)
 }
 
+fn latch_deferred_existing_failure(handle: &StoreHandle, c: &str, error: &anyhow::Error) {
+    let reason = if is_storage_error(error) && !is_generation_busy(error) {
+        "projection_unavailable"
+    } else {
+        "evidence_conflict"
+    };
+    crate::boot_recovery_metrics::reason(reason);
+    if crate::boot_recovery_metrics::detail_warning() {
+        tracing::warn!(coordinate = c, reason, error = %format!("{error:#}"), "M2 delayed evidence verification failed");
+    }
+    handle.set_projection_pending(c, Some(reason));
+}
+
 fn merged_rows_inner(
     root: &str,
     path: &Path,
@@ -2698,39 +2719,55 @@ fn merged_rows_inner(
     mode: MergeMode,
     readability_already_checked: bool,
     deferred: Option<&DeferredWalCheck>,
+    deferred_handle: Option<&StoreHandle>,
 ) -> Result<MergedRows> {
     let c = coordinate(root, path)?;
     let overlap_rule = overlap_price_rule(&c, period);
     let mut overlap_proof_response_at: BTreeMap<String, Option<i64>> = BTreeMap::new();
-    let (old, old_sha) = if readability_already_checked {
-        match fs::read_to_string(path) {
-            Ok(body) => {
-                let old_sha = sha(body.as_bytes());
-                if let Some(expected) = deferred {
-                    if old_sha != expected.new_sha {
+    // Only the deferred existing-CSV read/hash/parse/proof verification stage
+    // preserves the old ensure_new_wal_ready projection_pending latch. Later
+    // merge-stage errors (replace guard, gate, new rows) must never latch.
+    let existing = (|| -> Result<(Vec<Row>, Option<Option<String>>)> {
+        let (old, old_sha) = if readability_already_checked {
+            match fs::read_to_string(path) {
+                Ok(body) => {
+                    let old_sha = sha(body.as_bytes());
+                    if let Some(expected) = deferred {
+                        if old_sha != expected.new_sha {
+                            bail!("recovery_conflict: WAL/CSV checksum mismatch for {c}");
+                        }
+                    }
+                    let rows = body.lines().map(Row::parse).collect::<Result<Vec<_>>>()?;
+                    (rows, Some(Some(old_sha)))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if deferred.is_some() {
                         bail!("recovery_conflict: WAL/CSV checksum mismatch for {c}");
                     }
+                    (Vec::new(), Some(None))
                 }
-                let rows = body.lines().map(Row::parse).collect::<Result<Vec<_>>>()?;
-                (rows, Some(Some(old_sha)))
+                Err(e) => return Err(e.into()),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if deferred.is_some() {
-                    bail!("recovery_conflict: WAL/CSV checksum mismatch for {c}");
-                }
-                (Vec::new(), Some(None))
+        } else {
+            (crate::candle_csv::read(path)?, None)
+        };
+        crate::candle_authority::verify_received(
+            root,
+            &c,
+            &mut crate::candle_authority::Rows::Slice(&old),
+            deferred.map(|expected| expected.proof_ids.as_slice()),
+        )?;
+        Ok((old, old_sha))
+    })();
+    let (old, old_sha) = match existing {
+        Ok(existing) => existing,
+        Err(error) => {
+            if let (Some(_), Some(handle)) = (deferred, deferred_handle) {
+                latch_deferred_existing_failure(handle, &c, &error);
             }
-            Err(e) => return Err(e.into()),
+            return Err(error);
         }
-    } else {
-        (crate::candle_csv::read(path)?, None)
     };
-    crate::candle_authority::verify_received(
-        root,
-        &c,
-        &mut crate::candle_authority::Rows::Slice(&old),
-        deferred.map(|expected| expected.proof_ids.as_slice()),
-    )?;
     let mut map: BTreeMap<i64, Row> = BTreeMap::new();
     let mut verified_old: BTreeMap<i64, Row> = BTreeMap::new();
     for mut row in old {
@@ -6138,6 +6175,34 @@ mod tests {
     }
 
     #[test]
+    fn bt168_merge_runtime_tags_busy_from_deferred_ready_check() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY + 86_400, 101.0)]);
+        BT122_BUSY_ONCE.with(|slot| slot.set(true));
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            let error = merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                rows.as_slice(),
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap_err();
+            assert!(
+                is_pre_commit_generation_busy(&error),
+                "deferred ready-check busy must be tagged pre-commit: {error:#}"
+            );
+        }
+        assert!(!BT122_BUSY_ONCE.with(|slot| slot.get()));
+        assert_eq!(bt122_pending_reason(&owner, &c), None);
+    }
+
+    #[test]
     fn bt168_existing_coordinate_merge_verifies_proofs_once() {
         let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
         let path = series(&root);
@@ -6236,7 +6301,14 @@ mod tests {
             )
             .unwrap_err();
             assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+            assert_eq!(
+                bt122_pending_reason(&owner, &c).as_deref(),
+                Some("evidence_conflict"),
+                "deferred CSV failure must preserve the M2 evidence latch"
+            );
+            owner.set_projection_pending(&c, None);
         }
+        owner.set_projection_pending(&c, None);
         fs::write(&path, &original_csv).unwrap();
 
         // Corrupted referenced proof on the existing CSV must also fail closed
@@ -6257,7 +6329,14 @@ mod tests {
             )
             .unwrap_err();
             assert!(format!("{error:#}").contains("proof_id mismatch"), "{error:#}");
+            assert_eq!(
+                bt122_pending_reason(&owner, &c).as_deref(),
+                Some("evidence_conflict"),
+                "deferred proof failure must preserve the M2 evidence latch"
+            );
+            owner.set_projection_pending(&c, None);
         }
+        owner.set_projection_pending(&c, None);
         fs::write(&proof1, &original_proof1).unwrap();
 
         // Staged .tmp row mismatch and hash mismatch remain fail-closed.
@@ -6655,7 +6734,7 @@ fn recover_new_coordinate_inner(
     permit: &NewWritePermit,
     wal: &Path,
     latch_busy_pending: bool,
-    deferred: Option<&mut Option<DeferredWalCheck>>,
+    mut deferred: Option<&mut Option<DeferredWalCheck>>,
 ) -> Result<ProjectionCheck> {
     crate::candle_store::period_reset::check_ready(root, c)?;
     validate_recovery_scope(root, c, permit, wal)?;
@@ -6665,7 +6744,8 @@ fn recover_new_coordinate_inner(
             return Err(StoreError::new(ErrorKind::GenerationBusy, "parser occupied").into());
         }
         let fresh = current.as_ref().unwrap_or(permit.view());
-        new_projection_from_wal_inner(root, c, fresh, wal, Some(permit), deferred)
+        let slot = deferred.as_mut().map(|slot| &mut **slot);
+        new_projection_from_wal_inner(root, c, fresh, wal, Some(permit), slot)
     });
     // A redo may have revoked global admission (ACTIVE durability, owner, etc.).
     // Never downgrade that failure to a coordinate-local projection failure.
@@ -6720,7 +6800,10 @@ fn recover_new_coordinate_inner(
             tracing::warn!(coordinate = c, reason, "M2 coordinate recovery pending");
         }
     }
-    permit.handle().set_projection_pending(c, reason);
+    let deferred_filled = deferred.as_ref().is_some_and(|slot| slot.is_some());
+    if !deferred_filled {
+        permit.handle().set_projection_pending(c, reason);
+    }
     Ok(status)
 }
 
@@ -6832,15 +6915,10 @@ fn new_projection_from_wal_inner(
     if actual_sha != new_sha {
         return Ok(ProjectionCheck::EvidenceConflict);
     }
-    let defer_verify = applied && deferred.is_some();
-    if defer_verify {
-        if let Some(slot) = deferred.as_mut() {
-            **slot = Some(DeferredWalCheck {
-                new_sha: new_sha.clone(),
-                proof_ids: proof_ids.clone(),
-            });
-        }
-    }
+    let defer_verify = committed
+        && applied
+        && deferred.is_some()
+        && !view.handle().projection_pending(c);
     let mut source = if defer_verify {
         None
     } else {
@@ -6904,11 +6982,20 @@ fn new_projection_from_wal_inner(
         },
     )?;
     let Some(permit) = redo.filter(|_| !applied) else {
-        return Ok(if !applied || (status == ProjectionCheck::Satisfied && !same_terminal_transaction(observed, view, &tx_id, &new_sha)?) {
+        let result = if !applied || (status == ProjectionCheck::Satisfied && !same_terminal_transaction(observed, view, &tx_id, &new_sha)?) {
             ProjectionCheck::MissingOrStaleReceipt
         } else {
             status
-        });
+        };
+        if defer_verify && result == ProjectionCheck::Satisfied {
+            if let Some(slot) = deferred.as_mut() {
+                **slot = Some(DeferredWalCheck {
+                    new_sha: new_sha.clone(),
+                    proof_ids: proof_ids.clone(),
+                });
+            }
+        }
+        return Ok(result);
     };
     // A previous tx's intact receipt is expected after a failed projection.
     // A foreign epoch or damaged digest is not evidence of such a failure.
