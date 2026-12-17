@@ -136,3 +136,304 @@ fn observations_and_evidence_backed_aliases_keep_the_issued_key() {
     assert_eq!((record.valid_from, record.valid_to), (None, None));
     assert_eq!(record.grade, AttributionGrade::ProvisionalUnverified);
 }
+
+#[test]
+fn bt155_stage2_b2_blocks_cross_exchange_symbol_claims_and_keeps_resolution_unambiguous() {
+    let root = TempRoot::new();
+    let store = IdentityMapStore::new(&root.0);
+    store.initialize_from_registry().unwrap();
+    store
+        .register(
+            IdentityRecord::new("ZZXYZ", "NAS", Some("0009500001"), None, None, 1).unwrap(),
+        )
+        .unwrap();
+    // An existing alias claim on another exchange must also block reuse.
+    store
+        .register(
+            IdentityRecord::new("ZZBAS", "NAS", Some("0009500002"), None, None, 1).unwrap(),
+        )
+        .unwrap();
+    let base_key = store
+        .load()
+        .unwrap()
+        .records()
+        .iter()
+        .find(|record| record.symbol == "ZZBAS")
+        .unwrap()
+        .security_key()
+        .clone();
+    store
+        .merge_alias(
+            &base_key,
+            ProvenAlias {
+                symbol: "ZZALI".into(),
+                exchange: "NYS".into(),
+                valid_from: Some(NaiveDate::from_ymd_opt(2010, 1, 1).unwrap()),
+                valid_to: None,
+                evidence: AliasEvidence::SecFilingProven {
+                    form: FilingForm::EightK,
+                    url: "https://example.invalid/alias".into(),
+                },
+            },
+        )
+        .unwrap();
+    let before = store.load().unwrap();
+    let valid_to = NaiveDate::from_ymd_opt(2015, 6, 20).unwrap();
+    let summary = store
+        .apply_sec_filings_and_historical(
+            &[],
+            &[
+                HistoricalDelistingEvidence {
+                    cik: "0009500011".into(),
+                    symbol: "ZZXYZ".into(),
+                    exchange: "NYS".into(),
+                    valid_to,
+                    form: FilingForm::TwentyFiveNse,
+                    evidence_url: "https://example.invalid/zzxyz-25.xml".into(),
+                },
+                HistoricalDelistingEvidence {
+                    cik: "0009500012".into(),
+                    symbol: "ZZALI".into(),
+                    exchange: "NAS".into(),
+                    valid_to,
+                    form: FilingForm::TwentyFive,
+                    evidence_url: "https://example.invalid/zzali-25.xml".into(),
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(summary.historical_added, 0);
+    assert_eq!(summary.historical_skipped_overlap, 2);
+    assert_eq!(summary.revision, before.revision());
+    assert!(!summary.changed);
+    let after = store.load().unwrap();
+    let claims: Vec<_> = after
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "ZZXYZ")
+        .collect();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].exchange, "NAS");
+    assert_eq!(claims[0].valid_from, None);
+    assert_eq!(claims[0].valid_to, None);
+    assert_eq!(claims[0].cik.as_deref(), Some("0009500001"));
+    assert!(!after
+        .records()
+        .iter()
+        .any(|record| record.symbol == "ZZALI"));
+
+    // Exchange-hint-less resolution of the surviving current record must not
+    // hit `same_symbol_exchange_ambiguous`.
+    let resolved = crate::us_ticker_identity::coords::resolve_in_map(
+        &after,
+        "ZZXYZ",
+        None,
+        NaiveDate::from_ymd_opt(2010, 1, 1).unwrap(),
+        NaiveDate::from_ymd_opt(2015, 6, 30).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resolved.record.exchange, "NAS");
+    assert_eq!(resolved.record.symbol, "ZZXYZ");
+    assert_eq!(resolved.record.valid_to, None);
+}
+
+#[test]
+fn bt155_stage2_b2_same_batch_duplicate_historical_symbol_registers_only_first() {
+    let root = TempRoot::new();
+    let store = IdentityMapStore::new(&root.0);
+    store.initialize_from_registry().unwrap();
+    let first_to = NaiveDate::from_ymd_opt(2014, 5, 11).unwrap();
+    let second_to = NaiveDate::from_ymd_opt(2016, 5, 11).unwrap();
+    let summary = store
+        .apply_sec_filings_and_historical(
+            &[],
+            &[
+                HistoricalDelistingEvidence {
+                    cik: "0009600001".into(),
+                    symbol: "ZZDUP".into(),
+                    exchange: "NAS".into(),
+                    valid_to: first_to,
+                    form: FilingForm::TwentyFiveNse,
+                    evidence_url: "https://example.invalid/first-25.xml".into(),
+                },
+                HistoricalDelistingEvidence {
+                    cik: "0009600002".into(),
+                    symbol: "ZZDUP".into(),
+                    exchange: "NYS".into(),
+                    valid_to: second_to,
+                    form: FilingForm::TwentyFiveNse,
+                    evidence_url: "https://example.invalid/second-25.xml".into(),
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(summary.historical_added, 1);
+    assert_eq!(summary.historical_skipped_overlap, 1);
+    let map = store.load().unwrap();
+    map.validate().unwrap();
+    let rows: Vec<_> = map
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "ZZDUP")
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cik.as_deref(), Some("0009600001"));
+    assert_eq!(rows[0].exchange, "NAS");
+    assert_eq!(rows[0].valid_from, None);
+    assert_eq!(rows[0].valid_to, Some(first_to));
+    assert_eq!(rows[0].valid_to_basis, Some(ValidToBasis::Form25Rule10d));
+    assert_eq!(rows[0].validity_basis, ValidityBasis::SecFilingProven);
+    assert_eq!(rows[0].grade, AttributionGrade::FinalProven);
+}
+
+#[test]
+#[ignore = "manual scale benchmark; run with --ignored --nocapture"]
+fn identity_map_historical_scale_and_startup_benchmark() {
+    use std::time::Instant;
+    const BASELINE: usize = 13_500;
+    for extra in [0usize, 5_000, 15_000, 30_000] {
+        let root = TempRoot::new();
+        fs::create_dir_all(&root.0).unwrap();
+        let store = IdentityMapStore::new(&root.0);
+        let mut records = Vec::with_capacity(BASELINE);
+        for i in 0..BASELINE {
+            let symbol = format!("C{i:05}");
+            let cik = format!("{:010}", 10_000_000 + i as u64);
+            records.push(
+                IdentityRecord::new(&symbol, "NAS", Some(&cik), None, None, 1).unwrap(),
+            );
+        }
+        let map = IdentityMap {
+            schema_version: 1,
+            revision: 1,
+            registry_revision: "bench-registry".into(),
+            records,
+        };
+        let started = Instant::now();
+        store.publish(&map).unwrap();
+        let baseline_publish_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let historical: Vec<HistoricalDelistingEvidence> = (0..extra)
+            .map(|j| {
+                let symbol = format!("H{j:05}");
+                let cik = format!("{:010}", 20_000_000 + j as u64);
+                HistoricalDelistingEvidence {
+                    cik,
+                    symbol,
+                    exchange: "NAS".into(),
+                    valid_to: NaiveDate::from_ymd_opt(2020, 1, 11).unwrap(),
+                    form: FilingForm::TwentyFiveNse,
+                    evidence_url: format!("https://example.invalid/bench-{j}.xml"),
+                }
+            })
+            .collect();
+        let started = Instant::now();
+        let summary = store
+            .apply_sec_filings_and_historical(&[], &historical)
+            .unwrap();
+        let apply_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(summary.historical_added, extra);
+
+        let size_bytes = fs::metadata(&store.path).unwrap().len();
+        let size_mb = size_bytes as f64 / (1024.0 * 1024.0);
+        if let Ok(mut cache) = MAP_CACHE.lock() {
+            cache.clear();
+        }
+        let started = Instant::now();
+        let loaded = store.load().unwrap();
+        let cold_load_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(loaded.records().len(), BASELINE + extra);
+        drop(loaded);
+
+        let started = Instant::now();
+        let iterations = 1_000u32;
+        for _ in 0..iterations {
+            let shared = store.load_shared().unwrap();
+            std::hint::black_box(shared.revision());
+        }
+        let cache_hit_us = started.elapsed().as_secs_f64() * 1_000_000.0 / iterations as f64;
+        let started = Instant::now();
+        let cloned = store.load().unwrap();
+        let cached_load_clone_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(cloned.records().len(), BASELINE + extra);
+        drop(cloned);
+        if let Ok(mut cache) = MAP_CACHE.lock() {
+            cache.clear();
+        }
+        println!(
+            "BT155_SCALE baseline={BASELINE} added={extra} total={} json_bytes={size_bytes} json_mb={size_mb:.3} apply_publish_ms={apply_ms:.2} baseline_publish_ms={baseline_publish_ms:.2} cold_load_validate_ms={cold_load_ms:.2} cache_hit_us={cache_hit_us:.2} cached_load_clone_ms={cached_load_clone_ms:.2}",
+            BASELINE + extra
+        );
+    }
+}
+
+#[test]
+fn bt155_r5_alias_only_prior_claim_uses_alias_valid_to_for_prior_floor() {
+    use crate::us_ticker_identity::tests::TempRoot;
+
+    let root = TempRoot::new();
+    let data_root = root.0.to_str().unwrap();
+    crate::us_ticker_identity::coords::initialize_by_id_layout(data_root, "generation-1").unwrap();
+    let store = IdentityMapStore::new(&crate::us_ticker_identity::coords::identity_dir(data_root));
+    let mut prior = IdentityRecord::new(
+        "OLD",
+        "NAS",
+        Some("0005000041"),
+        None,
+        None,
+        1,
+    )
+    .unwrap();
+    prior.valid_from = None;
+    prior.valid_to = Some(NaiveDate::from_ymd_opt(2024, 1, 10).unwrap());
+    prior.valid_to_basis = Some(ValidToBasis::Form25Rule10d);
+    prior.validity_basis = ValidityBasis::SecFilingProven;
+    prior.grade = AttributionGrade::FinalProven;
+    prior.evidence_urls = vec!["https://example.test/form25".into()];
+    let prior_key = prior.security_key().clone();
+    store.register(prior).unwrap();
+    store
+        .merge_alias(
+            &prior_key,
+            ProvenAlias {
+                symbol: "XREU".into(),
+                exchange: "NAS".into(),
+                valid_from: Some(NaiveDate::from_ymd_opt(2010, 1, 1).unwrap()),
+                valid_to: Some(NaiveDate::from_ymd_opt(2010, 12, 31).unwrap()),
+                evidence: AliasEvidence::SecFilingProven {
+                    form: FilingForm::EightK,
+                    url: "https://example.test/8-K".into(),
+                },
+            },
+        )
+        .unwrap();
+    let observed: DateTime<Utc> = "2025-12-01T15:00:00Z".parse().unwrap();
+    store
+        .reconcile_sec(
+            &[SecObservation {
+                symbol: "XREU".into(),
+                exchange: "NAS".into(),
+                cik: "0005000042".into(),
+                series_id: None,
+                class_id: None,
+            }],
+            observed,
+        )
+        .unwrap();
+    let map = store.load().unwrap();
+    let successor = map
+        .records()
+        .iter()
+        .find(|record| record.cik.as_deref() == Some("0005000042"))
+        .unwrap();
+    assert_eq!(successor.conflict_state, ConflictState::None);
+    assert_eq!(
+        successor.prior_delisted_through,
+        Some(NaiveDate::from_ymd_opt(2010, 12, 31).unwrap()),
+        "alias-only claim must use the alias valid_to, not the primary 2024 delisting"
+    );
+    assert_eq!(
+        successor.effective_lower_bound(),
+        Some(NaiveDate::from_ymd_opt(2011, 1, 1).unwrap())
+    );
+}

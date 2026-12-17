@@ -6,7 +6,9 @@
 //! host URLs. All outbound transport and URL construction live exclusively in
 //! `sec_sync.rs`.
 
-use super::identity_map::{FilingForm, SecFilingLifecycleEvidence};
+use super::identity_map::{
+    FilingForm, HistoricalDelistingEvidence, SecFilingLifecycleEvidence,
+};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{Days, NaiveDate};
 use flate2::read::DeflateDecoder;
@@ -61,6 +63,10 @@ pub(crate) struct CikSubmissionsSummary {
     pub latest_listing_filing_date: Option<NaiveDate>,
     #[serde(default)]
     pub candidates: Vec<SubmissionFilingCandidate>,
+    #[serde(default)]
+    pub tickers: Vec<String>,
+    #[serde(default)]
+    pub exchanges: Vec<Option<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +86,7 @@ pub(crate) enum Form25EvaluationReject {
     MultiClassEquityUnmatched,
     SupersededByExchangeTransfer,
     CurrentlyListedOnExchange,
+    HistoricalTickerUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,12 +128,43 @@ pub(crate) fn is_pdf_document(primary_document: &str, bytes: &[u8]) -> bool {
         || bytes.starts_with(b"%PDF")
 }
 
+/// Extract the 10-digit EDGAR submitter CIK prefix from a standard accession
+/// number (`CCCCCCCCCC-YY-NNNNNN`).
+pub(crate) fn accession_submitter_cik(accession_number: &str) -> Option<&str> {
+    let prefix = accession_number.trim().split('-').next()?;
+    (prefix.len() == 10 && prefix.bytes().all(|b| b.is_ascii_digit())).then_some(prefix)
+}
+
+/// SEC EDGAR indexes exchange-filed Form `25-NSE` under BOTH the issuer's CIK
+/// and the submitting exchange's own CIK. In the exchange's own submissions
+/// feed, the 10-digit accession submitter prefix equals the feed's CIK.
+/// Skipping `form == "25-NSE"` entries whose submitter prefix equals `cand.cik`
+/// drops exchange self-indexed copies locally while leaving issuer-filed Form
+/// `25` untouched. Structurally, the only edge case this skips is a rare
+/// filing where submitter CIK == issuer CIK on `25-NSE`, which fails closed
+/// (omits `valid_to`, never produces a false delisting).
+pub(crate) fn is_exchange_self_indexed_25_nse(cand: &SubmissionFilingCandidate) -> bool {
+    cand.form == "25-NSE" && accession_submitter_cik(&cand.accession_number) == Some(cand.cik.as_str())
+}
+
+/// Form `25` / `25-NSE` XML parsing (`parse_form25_xml`) requires an XML
+/// primary document (`<notificationOfRemoval>`). Legacy `.htm`, `.paper`, and
+/// `.txt` Form 25 filings always fail `InvalidXml` and are skipped locally
+/// before spending HTTP document budget.
+pub(crate) fn is_form25_xml_document(primary_document: &str) -> bool {
+    primary_document.trim().to_ascii_lowercase().ends_with(".xml")
+}
+
 /// Map official Form 25-NSE / 8-A12B exchange strings to canonical identity-map
-/// exchanges (`NAS` / `NYS` / `AMS`). Unrecognized venues and NYSE Arca stay
-/// `None` (never guessed, matching `sec_sync::mapped_exchange`).
+/// exchanges (`NAS` / `NYS` / `AMS`). NYSE Arca maps to `AMS` to match the
+/// identity-map's existing convention for NYSE Arca ETFs; Cboe BZX / BATS and
+/// other unrecognized venues stay `None` (never guessed).
 pub(crate) fn map_filing_exchange(raw: &str) -> Option<&'static str> {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("nasdaq texas") || lower.contains("cboe") || lower.contains("bats") {
         return None;
     }
     if lower.contains("nasdaq") {
@@ -134,18 +172,54 @@ pub(crate) fn map_filing_exchange(raw: &str) -> Option<&'static str> {
     }
     if lower.contains("nyse american")
         || lower.contains("nyse mkt")
+        || lower.contains("nyse amex")
+        || lower.contains("nyse alternext")
+        || lower.contains("nyse arca")
+        || contains_ascii_word(&lower, "arca")
         || lower.contains("american stock exchange")
         || lower == "amex"
     {
         return Some("AMS");
     }
-    if lower.contains("arca") || lower.contains("cboe") || lower.contains("bats") {
-        return None;
-    }
     if lower == "nyse" || lower.contains("new york stock exchange") {
         return Some("NYS");
     }
     None
+}
+
+/// Extract normalized tickers and their parallel current exchange labels from
+/// a submissions JSON payload. Indexes stay aligned so an OTC-only ticker can
+/// never be adopted as a past exchange listing.
+fn extract_payload_tickers_and_exchanges(
+    obj: &serde_json::Map<String, Value>,
+) -> (Vec<String>, Vec<Option<String>>) {
+    let mut tickers = Vec::new();
+    let mut exchanges = Vec::new();
+    let Some(items) = obj.get("tickers").and_then(Value::as_array) else {
+        return (tickers, exchanges);
+    };
+    let exchange_items = obj.get("exchanges").and_then(Value::as_array);
+    for (index, item) in items.iter().enumerate() {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let upper = raw.trim().to_ascii_uppercase();
+        let Some(symbol) = crate::us_candle_store::normalize_symbol(&upper) else {
+            continue;
+        };
+        if symbol != upper {
+            continue;
+        }
+        let exchange = exchange_items
+            .and_then(|items| items.get(index))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_owned);
+        tickers.push(symbol);
+        exchanges.push(exchange);
+    }
+    (tickers, exchanges)
 }
 
 /// Extract candidate Form 25 / 25-NSE / CERT / 8-A12B filings from a single
@@ -161,11 +235,14 @@ pub(crate) fn extract_submission_candidates(
         .get("entityType")
         .and_then(Value::as_str)
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("investment"));
+    let (tickers, exchanges) = extract_payload_tickers_and_exchanges(obj);
     let mut summary = CikSubmissionsSummary {
         cik: expected_cik.to_owned(),
         is_investment_company,
         latest_listing_filing_date: None,
         candidates: Vec::new(),
+        tickers,
+        exchanges,
     };
     let table = obj
         .get("filings")
@@ -276,49 +353,284 @@ fn append_candidates_from_columnar(
     });
 }
 
-/// Extract target CIK submissions summaries from a bulk `submissions.zip` file
-/// by reading the ZIP Central Directory and inflating only entries whose CIK is
-/// in `target_ciks` (or all CIK entries if `target_ciks` is empty).
+/// Result of scanning a bulk `submissions.zip`: current identity-map target
+/// CIKs plus historical non-current delisted CIKs carrying Form 25 evidence.
+pub(crate) struct BulkSubmissionsScan {
+    pub targets: BTreeMap<String, CikSubmissionsSummary>,
+    pub historical: BTreeMap<String, CikSubmissionsSummary>,
+    pub historical_entries_skipped_error: usize,
+}
+
+/// Fast streaming byte pre-check before any `serde_json` parse of a non-current
+/// CIK submissions entry. Skips historical CIK JSON payloads that never contain
+/// a Form `25` / `25-NSE` filing.
+pub(crate) fn contains_form25_marker(bytes: &[u8]) -> bool {
+    contains_subslice(bytes, b"\"25-NSE\"") || contains_subslice(bytes, b"\"25\"")
+}
+
+/// Fast byte pre-check for a non-current submissions payload that references
+/// paginated `CIK...-submissions-NNN.json` files even when the main file's
+/// `recent` table carries no Form 25 marker (Minor 1 false-negative fix).
+pub(crate) fn contains_paginated_files_marker(bytes: &[u8]) -> bool {
+    contains_subslice(bytes, b"\"files\"") && contains_subslice(bytes, b"-submissions-")
+}
+
+/// Fast byte pre-check for a paginated non-current submissions file carrying
+/// CERT / 8-A12B candidates (needed to update `latest_listing_filing_date`
+/// even when the page has no Form 25 marker; Minor 2).
+fn contains_listing_filing_marker(bytes: &[u8]) -> bool {
+    contains_subslice(bytes, b"\"CERT\"") || contains_subslice(bytes, b"\"8-A12B\"")
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].iter().position(|&b| b == first) {
+        let pos = offset + rel;
+        if pos + needle.len() > haystack.len() {
+            return false;
+        }
+        if &haystack[pos..pos + needle.len()] == needle {
+            return true;
+        }
+        offset = pos + 1;
+    }
+    false
+}
+
+fn filter_historical_superseded_candidates(summary: &mut CikSubmissionsSummary) {
+    let latest_listing = summary.latest_listing_filing_date;
+    summary.candidates.retain(|candidate| {
+        !within_exchange_transfer_guard(candidate.filing_date, latest_listing)
+    });
+}
+
+/// Test-only target-only bulk scan wrapper (kept out of production build so
+/// no dead-code warning is emitted now that production uses the historical
+/// scan entry point).
+#[cfg(test)]
 pub(crate) fn scan_submissions_zip(
     zip_path: &Path,
     target_ciks: &HashSet<String>,
 ) -> Result<BTreeMap<String, CikSubmissionsSummary>> {
+    Ok(scan_submissions_zip_internal(zip_path, target_ciks, None, None)?.targets)
+}
+
+/// Extract target CIK submissions summaries plus historical non-current CIKs
+/// that filed Form `25` / `25-NSE`. Non-target non-active CIK entries are
+/// inflated and byte-prechecked (`contains_form25_marker` /
+/// `contains_paginated_files_marker`) before any JSON parse; only Form 25
+/// candidates and their ticker/listing metadata are kept. Malformed or
+/// oversized non-target entries are counted and skipped without aborting the
+/// bulk scan (M2); target entry errors still propagate.
+pub(crate) fn scan_submissions_zip_with_historical(
+    zip_path: &Path,
+    target_ciks: &HashSet<String>,
+    active_ciks: &HashSet<String>,
+    historical_since: Option<NaiveDate>,
+) -> Result<BulkSubmissionsScan> {
+    scan_submissions_zip_internal(
+        zip_path,
+        target_ciks,
+        Some(active_ciks),
+        historical_since,
+    )
+}
+
+fn scan_submissions_zip_internal(
+    zip_path: &Path,
+    target_ciks: &HashSet<String>,
+    active_ciks: Option<&HashSet<String>>,
+    historical_since: Option<NaiveDate>,
+) -> Result<BulkSubmissionsScan> {
     let mut file = File::open(zip_path)
         .with_context(|| format!("open bulk submissions archive {}", zip_path.display()))?;
     let file_len = file.metadata()?.len();
     let entries = read_zip_central_directory(&mut file, file_len)?;
+    let historical_mode = active_ciks.is_some();
     let mut summaries: BTreeMap<String, CikSubmissionsSummary> = BTreeMap::new();
+    let mut historical_work: BTreeMap<String, CikSubmissionsSummary> = BTreeMap::new();
+    let mut historical_interest: HashSet<String> = HashSet::new();
+    let mut historical_entries_skipped_error = 0usize;
     let mut paginated: Vec<(String, ZipEntryMeta)> = Vec::new();
 
     for entry in entries {
         let Some((cik, is_paginated)) = classify_submission_entry_name(&entry.name) else {
             continue;
         };
-        if !target_ciks.is_empty() && !target_ciks.contains(&cik) {
-            continue;
-        }
+        let is_target = target_ciks.is_empty() || target_ciks.contains(&cik);
         if is_paginated {
-            paginated.push((cik, entry));
+            if is_target || historical_mode {
+                paginated.push((cik, entry));
+            }
             continue;
         }
-        let bytes = read_zip_entry_bytes(&mut file, file_len, &entry)?;
-        let value: Value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse {} in bulk submissions archive", entry.name))?;
-        let summary = extract_submission_candidates(&cik, &value)?;
-        summaries.insert(cik, summary);
+        if is_target {
+            let bytes = read_zip_entry_bytes(&mut file, file_len, &entry)?;
+            let value: Value = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse {} in bulk submissions archive", entry.name))?;
+            let summary = extract_submission_candidates(&cik, &value)?;
+            summaries.insert(cik, summary);
+            continue;
+        }
+        if !historical_mode {
+            continue;
+        }
+        if active_ciks.is_some_and(|set| set.contains(&cik)) {
+            continue;
+        }
+        let bytes = match read_zip_entry_bytes(&mut file, file_len, &entry) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                historical_entries_skipped_error += 1;
+                tracing::debug!("skipping malformed historical bulk entry {}: {error:#}", entry.name);
+                continue;
+            }
+        };
+        let has_form25_marker = contains_form25_marker(&bytes);
+        let has_paginated_files = contains_paginated_files_marker(&bytes);
+        if !has_form25_marker && !has_paginated_files {
+            continue;
+        }
+        let value: Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(error) => {
+                historical_entries_skipped_error += 1;
+                tracing::debug!("skipping malformed historical bulk entry {}: {error:#}", entry.name);
+                continue;
+            }
+        };
+        let mut summary = match extract_submission_candidates(&cik, &value) {
+            Ok(summary) => summary,
+            Err(error) => {
+                historical_entries_skipped_error += 1;
+                tracing::debug!("skipping malformed historical bulk entry {}: {error:#}", entry.name);
+                continue;
+            }
+        };
+        let recent_len = value
+            .get("filings")
+            .and_then(|filings| filings.get("recent"))
+            .and_then(|recent| recent.get("form"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let had_form25 = summary.candidates.iter().any(|candidate| {
+            matches!(candidate.form.as_str(), "25" | "25-NSE")
+                && !is_exchange_self_indexed_25_nse(candidate)
+                && is_form25_xml_document(&candidate.primary_document)
+        });
+        if had_form25 || recent_len >= 1000 || has_paginated_files {
+            historical_interest.insert(cik.clone());
+        }
+        summary.candidates.retain(|candidate| {
+            matches!(candidate.form.as_str(), "25" | "25-NSE")
+                && !is_exchange_self_indexed_25_nse(candidate)
+                && is_form25_xml_document(&candidate.primary_document)
+                && historical_since.is_none_or(|since| candidate.filing_date >= since)
+        });
+        filter_historical_superseded_candidates(&mut summary);
+        historical_work.insert(cik, summary);
     }
 
     for (cik, entry) in paginated {
-        let Some(summary) = summaries.get_mut(&cik) else {
+        let is_target = target_ciks.is_empty() || target_ciks.contains(&cik);
+        if is_target {
+            let Some(summary) = summaries.get_mut(&cik) else {
+                continue;
+            };
+            let bytes = read_zip_entry_bytes(&mut file, file_len, &entry)?;
+            let value: Value = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse {} in bulk submissions archive", entry.name))?;
+            merge_paginated_submissions(summary, &value)?;
+            continue;
+        }
+        if !historical_mode || !historical_interest.contains(&cik) {
+            continue;
+        }
+        if !historical_work.contains_key(&cik) {
+            continue;
+        }
+        let bytes = match read_zip_entry_bytes(&mut file, file_len, &entry) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                historical_entries_skipped_error += 1;
+                tracing::debug!("skipping malformed historical bulk entry {}: {error:#}", entry.name);
+                continue;
+            }
+        };
+        if !contains_form25_marker(&bytes) && !contains_listing_filing_marker(&bytes) {
+            continue;
+        }
+        let value: Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(error) => {
+                historical_entries_skipped_error += 1;
+                tracing::debug!("skipping malformed historical bulk entry {}: {error:#}", entry.name);
+                continue;
+            }
+        };
+        let page_summary = match extract_submission_candidates(&cik, &value) {
+            Ok(summary) => summary,
+            Err(error) => {
+                historical_entries_skipped_error += 1;
+                tracing::debug!("skipping malformed historical bulk entry {}: {error:#}", entry.name);
+                continue;
+            }
+        };
+        let Some(summary) = historical_work.get_mut(&cik) else {
             continue;
         };
-        let bytes = read_zip_entry_bytes(&mut file, file_len, &entry)?;
-        let value: Value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse {} in bulk submissions archive", entry.name))?;
-        merge_paginated_submissions(summary, &value)?;
+        let mut seen: HashSet<String> = summary
+            .candidates
+            .iter()
+            .map(|candidate| candidate.accession_number.clone())
+            .collect();
+        for candidate in page_summary.candidates {
+            if !matches!(candidate.form.as_str(), "25" | "25-NSE") {
+                continue;
+            }
+            if is_exchange_self_indexed_25_nse(&candidate)
+                || !is_form25_xml_document(&candidate.primary_document)
+            {
+                continue;
+            }
+            if historical_since.is_some_and(|since| candidate.filing_date < since) {
+                continue;
+            }
+            if seen.insert(candidate.accession_number.clone()) {
+                summary.candidates.push(candidate);
+            }
+        }
+        if let Some(latest) = page_summary.latest_listing_filing_date {
+            summary.latest_listing_filing_date = Some(
+                summary
+                    .latest_listing_filing_date
+                    .map_or(latest, |prev| prev.max(latest)),
+            );
+        }
+        summary.candidates.sort_by(|a, b| {
+            b.filing_date
+                .cmp(&a.filing_date)
+                .then_with(|| a.accession_number.cmp(&b.accession_number))
+        });
+        filter_historical_superseded_candidates(summary);
     }
 
-    Ok(summaries)
+    let mut historical = BTreeMap::new();
+    for (cik, mut summary) in historical_work {
+        filter_historical_superseded_candidates(&mut summary);
+        if !summary.candidates.is_empty() {
+            historical.insert(cik, summary);
+        }
+    }
+    Ok(BulkSubmissionsScan {
+        targets: summaries,
+        historical,
+        historical_entries_skipped_error,
+    })
 }
 
 fn classify_submission_entry_name(name: &str) -> Option<(String, bool)> {
@@ -342,6 +654,7 @@ fn classify_submission_entry_name(name: &str) -> Option<(String, bool)> {
 struct ZipEntryMeta {
     name: String,
     compression_method: u16,
+    crc32: u32,
     compressed_size: u64,
     uncompressed_size: u64,
     local_header_offset: u64,
@@ -419,6 +732,7 @@ fn read_zip_central_directory(file: &mut File, file_len: u64) -> Result<Vec<ZipE
             "invalid ZIP central directory entry header"
         );
         let method = u16::from_le_bytes([cd[cursor + 10], cd[cursor + 11]]);
+        let crc32 = u32::from_le_bytes(cd[cursor + 16..cursor + 20].try_into().unwrap());
         let mut comp_size =
             u32::from_le_bytes(cd[cursor + 20..cursor + 24].try_into().unwrap()) as u64;
         let mut uncomp_size =
@@ -450,6 +764,7 @@ fn read_zip_central_directory(file: &mut File, file_len: u64) -> Result<Vec<ZipE
         entries.push(ZipEntryMeta {
             name,
             compression_method: method,
+            crc32,
             compressed_size: comp_size,
             uncompressed_size: uncomp_size,
             local_header_offset: local_offset,
@@ -539,8 +854,8 @@ fn read_zip_entry_bytes(file: &mut File, file_len: u64, entry: &ZipEntryMeta) ->
     let mut compressed = vec![0u8; entry.compressed_size as usize];
     file.read_exact(&mut compressed)?;
 
-    match entry.compression_method {
-        0 => Ok(compressed),
+    let out = match entry.compression_method {
+        0 => compressed,
         8 => {
             let mut decoder = DeflateDecoder::new(&compressed[..]);
             let mut out = Vec::with_capacity(entry.uncompressed_size.min(4 * 1024 * 1024) as usize);
@@ -551,13 +866,23 @@ fn read_zip_entry_bytes(file: &mut File, file_len: u64, entry: &ZipEntryMeta) ->
                 "decompressed ZIP entry {} exceeds size limit",
                 entry.name
             );
-            Ok(out)
+            out
         }
         other => bail!(
             "unsupported ZIP compression method {other} for {}",
             entry.name
         ),
-    }
+    };
+    let mut crc = flate2::Crc::new();
+    crc.update(&out);
+    ensure!(
+        crc.sum() == entry.crc32,
+        "ZIP entry {} CRC32 mismatch (computed {:08x}, expected {:08x})",
+        entry.name,
+        crc.sum(),
+        entry.crc32
+    );
+    Ok(out)
 }
 
 /// Parse a raw Form 25 / 25-NSE `<notificationOfRemoval>` XML payload.
@@ -683,6 +1008,280 @@ pub(crate) fn evaluate_form25_delisting(
         form,
         evidence_url,
     })
+}
+
+/// Exchange labels belonging to OTC / Pink Sheets venues are never proof of a
+/// national-exchange historical listing.
+fn is_otc_exchange_label(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains("otc")
+        || lower.contains("pink")
+        || lower.contains("grey")
+        || lower.contains("gray")
+        || lower.contains("over-the-counter")
+}
+
+const EXPLICIT_TICKER_LABEL_BLACKLIST: &[&str] = &[
+    "NA",
+    "NONE",
+    "NULL",
+    "TBD",
+    "TBA",
+    "NYSE",
+    "NASDAQ",
+    "AMEX",
+    "ARCA",
+    "CBOE",
+    "TXSE",
+    "IEX",
+    "MEMX",
+    "OTC",
+    "OTCQB",
+    "OTCQX",
+    "PINK",
+    "LLC",
+    "INC",
+    "CORP",
+    "LTD",
+    "USD",
+    "USA",
+    "ETF",
+    "ADR",
+    "ADS",
+    "CLASS",
+    "STOCK",
+    "SHARE",
+    "SHARES",
+    "COMMON",
+    "PREFERRED",
+    "UNIT",
+    "UNITS",
+    "NOTE",
+    "NOTES",
+    "WARRANT",
+    "WARRANTS",
+    "UNKNOWN",
+    "PENDING",
+    "CUSIP",
+    "ISIN",
+    "SEDOL",
+    "FIGI",
+    "CIK",
+    "EXCHANGE",
+    "SYMBOL",
+    "TICKER",
+    "NOT",
+    "TO",
+    "UNLISTED",
+    "DELISTED",
+    "EXPIRED",
+    "MATURED",
+    "REDEEMED",
+    "UNASSIGNED",
+    "NIL",
+    "BLANK",
+    "EMPTY",
+    "OMITTED",
+    "VARIOUS",
+    "MULTIPLE",
+    "SEE",
+    "BELOW",
+    "ABOVE",
+];
+
+fn is_blacklisted_ticker_token(token: &str) -> bool {
+    if EXPLICIT_TICKER_LABEL_BLACKLIST.contains(&token) {
+        return true;
+    }
+    let compact: String = token
+        .chars()
+        .filter(|ch| *ch != '.' && *ch != '-')
+        .collect();
+    if EXPLICIT_TICKER_LABEL_BLACKLIST.contains(&compact.as_str()) {
+        return true;
+    }
+    let parts: Vec<&str> = token.split(['.', '-']).collect();
+    if parts.iter().any(|piece| piece.is_empty() || piece.len() > 5) {
+        return true;
+    }
+    parts
+        .iter()
+        .any(|piece| piece.len() >= 2 && EXPLICIT_TICKER_LABEL_BLACKLIST.contains(&piece))
+}
+
+/// Parse an explicit `Ticker: XYZ` / `Trading Symbol: XYZ` / `Symbol: XYZ`
+/// label from Form 25 `<descriptionClassSecurity>`. Returns exactly one valid
+/// US symbol or fails closed (`None`).
+///
+/// Strictness (S2-B1 / S2-B1-R):
+/// - tokens must be on the same line as the label and start with ASCII `A..=Z`,
+/// - lowercase prose and digit-leading tokens are never promoted,
+/// - the token must terminate the field (after optional horizontal spaces):
+///   only line end, EOF, `)`, `]`, `,`, `;` or a sentence-final `.` are allowed,
+///   so multi-word placeholders (`NOT APPLICABLE`, `N A`) are rejected,
+/// - placeholders/exchanges/generic words are rejected by exact token,
+///   dot/hyphen-stripped token (`N.A` -> `NA`) and >=2-char segment checks
+///   (`NYSE-ABC` -> `NYSE`), while a one-letter class (`BRK.B`) remains valid.
+fn extract_explicit_labeled_ticker(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    for label in ["trading symbol:", "ticker:", "symbol:"] {
+        let mut start = 0usize;
+        while let Some(rel) = lower[start..].find(label) {
+            let after_label = start + rel + label.len();
+            start = after_label;
+            let tail = &text[after_label..];
+            let bytes = tail.as_bytes();
+            let mut skip = 0usize;
+            while skip < bytes.len() && matches!(bytes[skip], b' ' | b'\t') {
+                skip += 1;
+            }
+            // Same-line only: a line break right after the label is rejected.
+            if skip >= bytes.len() || matches!(bytes[skip], b'\r' | b'\n') {
+                continue;
+            }
+            let tail = &tail[skip..];
+            let bytes = tail.as_bytes();
+            if !bytes.first().is_some_and(|byte| byte.is_ascii_uppercase()) {
+                continue;
+            }
+            let mut token_len = 0usize;
+            while token_len < bytes.len() {
+                let byte = bytes[token_len];
+                if byte.is_ascii_uppercase() || byte.is_ascii_digit() {
+                    token_len += 1;
+                } else if (byte == b'.' || byte == b'-')
+                    && token_len > 0
+                    && bytes.get(token_len + 1).is_some_and(|next| {
+                        next.is_ascii_uppercase() || next.is_ascii_digit()
+                    })
+                {
+                    token_len += 1;
+                } else {
+                    break;
+                }
+            }
+            if token_len == 0 {
+                continue;
+            }
+            // After the token, skip horizontal spaces only; the field must end
+            // at EOF/newline or a closing punctuation mark, never another word.
+            let mut cursor = token_len;
+            while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+                cursor += 1;
+            }
+            let boundary_ok = match bytes.get(cursor).copied() {
+                None | Some(b'\r' | b'\n' | b')' | b']' | b',' | b';') => true,
+                Some(b'.') => matches!(
+                    bytes.get(cursor + 1).copied(),
+                    None | Some(b'\r' | b'\n' | b')' | b']' | b',' | b';')
+                ),
+                _ => false,
+            };
+            if !boundary_ok {
+                continue;
+            }
+            let token = &tail[..token_len];
+            if !token
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_uppercase())
+            {
+                continue;
+            }
+            if is_blacklisted_ticker_token(token) {
+                continue;
+            }
+            if let Some(normalized) = crate::us_candle_store::normalize_symbol(token) {
+                if normalized == token {
+                    found.insert(normalized);
+                }
+            }
+        }
+    }
+    if found.len() == 1 {
+        found.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// Evaluate whether a Form `25` / `25-NSE` XML proves a historical delisting
+/// for a non-current CIK. Never guesses tickers from `submissions.json`'s
+/// current ticker list alone: a ticker is adopted ONLY when
+/// (1) the Form 25 `<descriptionClassSecurity>` carries an explicit
+///     `Ticker:` / `Trading Symbol:` / `Symbol:` label, OR
+/// (2) a submissions `(ticker, exchange)` pair is non-OTC, its exchange maps to
+///     the Form 25 canonical exchange, AND that ticker appears explicitly in
+///     the Form 25 `<descriptionClassSecurity>` text.
+/// Anything else fails closed with `HistoricalTickerUnavailable`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_historical_form25_delisting(
+    candidate: &SubmissionFilingCandidate,
+    xml: &str,
+    tickers: &[String],
+    exchanges: &[Option<String>],
+    latest_listing_filing_date: Option<NaiveDate>,
+    evidence_url: String,
+) -> std::result::Result<Vec<HistoricalDelistingEvidence>, Form25EvaluationReject> {
+    let parsed = parse_form25_xml(xml).ok_or(Form25EvaluationReject::InvalidXml)?;
+    if parsed.issuer_cik != candidate.cik {
+        return Err(Form25EvaluationReject::CikMismatch);
+    }
+    let exchange = parsed
+        .canonical_exchange
+        .ok_or(Form25EvaluationReject::UnmappedExchange)?;
+    if within_exchange_transfer_guard(candidate.filing_date, latest_listing_filing_date) {
+        return Err(Form25EvaluationReject::SupersededByExchangeTransfer);
+    }
+    if !is_primary_equity_class(&parsed.description_class_security) {
+        return Err(Form25EvaluationReject::NonEquityClass);
+    }
+    let resolved_tickers: Vec<String> =
+        if let Some(symbol) = extract_explicit_labeled_ticker(&parsed.description_class_security) {
+            vec![symbol]
+        } else {
+            let matched: Vec<String> = tickers
+                .iter()
+                .enumerate()
+                .filter_map(|(index, ticker)| {
+                    let label = exchanges.get(index).and_then(|exchange| exchange.as_deref())?;
+                    if is_otc_exchange_label(label) {
+                        return None;
+                    }
+                    if map_filing_exchange(label) != Some(exchange) {
+                        return None;
+                    }
+                    matches_explicit_ticker_in_text(&parsed.description_class_security, ticker)
+                        .then(|| ticker.clone())
+                })
+                .collect();
+            if matched.is_empty() {
+                return Err(Form25EvaluationReject::HistoricalTickerUnavailable);
+            }
+            matched
+        };
+    let effective_delist = candidate
+        .filing_date
+        .checked_add_days(Days::new(FORM25_STATUTORY_EFFECTIVE_DAYS))
+        .ok_or(Form25EvaluationReject::InvalidXml)?;
+    let form = if candidate.form == "25-NSE" {
+        FilingForm::TwentyFiveNse
+    } else {
+        FilingForm::TwentyFive
+    };
+    Ok(resolved_tickers
+        .into_iter()
+        .map(|symbol| HistoricalDelistingEvidence {
+            cik: candidate.cik.clone(),
+            symbol,
+            exchange: exchange.to_owned(),
+            valid_to: effective_delist,
+            form: form.clone(),
+            evidence_url: evidence_url.clone(),
+        })
+        .collect())
 }
 
 /// Case-insensitive whole-word / whole-phrase ASCII boundary check so short
@@ -842,15 +1441,114 @@ fn is_primary_equity_cover(cover: &str) -> bool {
     PRIMARY_EQUITY_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// Collect every distinct canonical exchange (`NAS` / `AMS` / `NYS`) explicitly
+/// referenced in a free-text sentence. Unlike `map_filing_exchange` (which
+/// classifies a single exchange entity name), this detects mixed-exchange
+/// transfer sentences (e.g., `"cease on Nasdaq and commence on NYSE Arca"`) so
+/// `extract_explicit_first_trading_date` fails closed instead of attributing a
+/// transfer date to the first matching venue.
+fn mapped_exchanges_in_text(text: &str) -> BTreeSet<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let mut found = BTreeSet::new();
+    if lower.is_empty() {
+        return found;
+    }
+    let nasdaq_scrubbed = if lower.contains("nasdaq texas") {
+        lower.replace("nasdaq texas", " ")
+    } else {
+        lower.clone()
+    };
+    if nasdaq_scrubbed.contains("nasdaq") {
+        found.insert("NAS");
+    }
+    if lower.contains("nyse american")
+        || lower.contains("nyse mkt")
+        || lower.contains("nyse amex")
+        || lower.contains("nyse alternext")
+        || lower.contains("nyse arca")
+        || contains_ascii_word(&lower, "arca")
+        || lower.contains("american stock exchange")
+        || contains_ascii_word(&lower, "amex")
+    {
+        found.insert("AMS");
+    }
+    // Strip compound "nyse <other>" venue names before checking standalone
+    // "nyse" so "NYSE Arca" / "NYSE American" / "NYSE Amex" / "NYSE Texas"
+    // never also match NYS.
+    let mut nyse_scrubbed = lower;
+    for compound in [
+        "nyse american",
+        "nyse mkt",
+        "nyse amex",
+        "nyse alternext",
+        "nyse arca",
+        "nyse chicago",
+        "nyse texas",
+        "nyse national",
+    ] {
+        if nyse_scrubbed.contains(compound) {
+            nyse_scrubbed = nyse_scrubbed.replace(compound, " ");
+        }
+    }
+    if contains_ascii_word(&nyse_scrubbed, "nyse")
+        || nyse_scrubbed.contains("new york stock exchange")
+    {
+        found.insert("NYS");
+    }
+    found
+}
+
 fn mentions_unmapped_exchange(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("nyse arca")
-        || contains_ascii_word(&lower, "arca")
-        || contains_ascii_word(&lower, "cboe")
+    if contains_ascii_word(&lower, "cboe")
         || contains_ascii_word(&lower, "bats")
         || contains_ascii_word(&lower, "iex")
+        || contains_ascii_word(&lower, "txse")
+        || contains_ascii_word(&lower, "memx")
+        || contains_ascii_word(&lower, "miax")
+        || contains_ascii_word(&lower, "ltse")
+        || lower.contains("nyse chicago")
+        || lower.contains("nyse texas")
+        || lower.contains("nyse national")
+        || lower.contains("nasdaq texas")
         || contains_ascii_word(&lower, "otc")
         || lower.contains("over-the-counter")
+    {
+        return true;
+    }
+    // General fail-closed guard: after scrubbing all known mapped exchanges
+    // and standard SEC statute phrases, any remaining "exchange" or
+    // "stock market" reference indicates an unmapped venue (e.g., Texas Stock
+    // Exchange, Investors Exchange, Long-Term Stock Exchange, Chicago Stock
+    // Exchange) and must fail closed instead of inheriting `expected_exchange`.
+    let mut scrubbed = lower;
+    for allowed in [
+        "securities and exchange commission",
+        "securities exchange act",
+        "exchange act",
+        "nasdaq global select market",
+        "nasdaq global market",
+        "nasdaq capital market",
+        "nasdaq stock market",
+        "new york stock exchange",
+        "american stock exchange",
+        "nyse american exchange",
+        "nyse mkt exchange",
+        "nyse amex exchange",
+        "nyse alternext exchange",
+        "nyse arca equities exchange",
+        "nyse arca exchange",
+        "nyse american",
+        "nyse mkt",
+        "nyse amex",
+        "nyse alternext",
+        "nyse arca",
+    ] {
+        if scrubbed.contains(allowed) {
+            scrubbed = scrubbed.replace(allowed, " ");
+        }
+    }
+    contains_ascii_word(&scrubbed, "exchange") || scrubbed.contains("stock market")
 }
 
 /// Case-sensitive explicit ticker match requiring symbol/ticker context or
@@ -961,10 +1659,12 @@ pub(crate) fn extract_explicit_first_trading_date(
             if mentions_unmapped_exchange(sentence) {
                 return Err(FirstTradingDateSkip::ExchangeMismatch);
             }
-            found.insert(date);
-            if let Some(ex) = map_filing_exchange(sentence) {
-                matched_exchanges.insert(ex);
+            let sentence_exchanges = mapped_exchanges_in_text(sentence);
+            if sentence_exchanges.len() > 1 {
+                return Err(FirstTradingDateSkip::ExchangeMismatch);
             }
+            found.insert(date);
+            matched_exchanges.extend(sentence_exchanges);
         }
     }
 
@@ -984,11 +1684,10 @@ pub(crate) fn extract_explicit_first_trading_date(
     if date < min_date || date > max_date {
         return Err(FirstTradingDateSkip::OutOfFilingWindow);
     }
-    let detected_exchange = if matched_exchanges.len() == 1 {
-        matched_exchanges.into_iter().next()
-    } else {
-        None
-    };
+    if matched_exchanges.len() > 1 {
+        return Err(FirstTradingDateSkip::ExchangeMismatch);
+    }
+    let detected_exchange = matched_exchanges.into_iter().next();
     if let (Some(exp), Some(det)) = (expected_exchange, detected_exchange) {
         if exp != det {
             return Err(FirstTradingDateSkip::ExchangeMismatch);
@@ -1138,12 +1837,15 @@ mod tests {
             let uncomp_len = data.len() as u32;
             let name_bytes = name.as_bytes();
             let name_len = name_bytes.len() as u16;
+            let mut crc = flate2::Crc::new();
+            crc.update(data);
+            let crc = crc.sum();
             out.extend_from_slice(b"PK\x03\x04");
             out.extend_from_slice(&20u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(&method.to_le_bytes());
             out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
             out.extend_from_slice(&comp_len.to_le_bytes());
             out.extend_from_slice(&uncomp_len.to_le_bytes());
             out.extend_from_slice(&name_len.to_le_bytes());
@@ -1156,7 +1858,7 @@ mod tests {
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&method.to_le_bytes());
             cd.extend_from_slice(&0u32.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
             cd.extend_from_slice(&comp_len.to_le_bytes());
             cd.extend_from_slice(&uncomp_len.to_le_bytes());
             cd.extend_from_slice(&name_len.to_le_bytes());
@@ -1647,5 +2349,774 @@ mod tests {
         let bad_path = dir.join("bad.zip");
         std::fs::write(&bad_path, corrupt).unwrap();
         assert!(scan_submissions_zip(&bad_path, &targets).is_err());
+
+        // Minor 1: CRC32 mismatch must be rejected.
+        let mut bad_crc = build_zip(&[("CIK0001738177.json", b"{}", true)]);
+        let cd_pos = bad_crc.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        bad_crc[cd_pos + 16..cd_pos + 20].copy_from_slice(&0u32.to_le_bytes());
+        let crc_path = dir.join("bad-crc.zip");
+        std::fs::write(&crc_path, bad_crc).unwrap();
+        let crc_err = scan_submissions_zip(&crc_path, &targets).unwrap_err();
+        assert!(format!("{crc_err:#}").contains("CRC32"), "{crc_err:#}");
+    }
+
+    #[test]
+    fn bt155_stage2_minor1_paginated_non_target_form25_is_discovered_via_files_marker() {
+        let empty_recent = || {
+            serde_json::json!({
+                "form": [],
+                "filingDate": [],
+                "accessionNumber": [],
+                "primaryDocument": [],
+                "primaryDocDescription": []
+            })
+        };
+        let main_with_files = serde_json::json!({
+            "entityType": "operating",
+            "tickers": ["PAGX"],
+            "exchanges": ["NASDAQ"],
+            "filings": {
+                "recent": empty_recent(),
+                "files": [{
+                    "name": "CIK0009300001-submissions-001.json",
+                    "filingCount": 1,
+                    "filingFrom": "2001-01-01",
+                    "filingTo": "2020-01-01"
+                }]
+            }
+        });
+        let main_without_files = serde_json::json!({
+            "entityType": "operating",
+            "tickers": ["NOPG"],
+            "exchanges": ["NASDAQ"],
+            "filings": {"recent": empty_recent()}
+        });
+        let page_json = serde_json::json!({
+            "form": ["25-NSE"],
+            "filingDate": ["2019-03-01"],
+            "accessionNumber": ["0001354457-19-000001"],
+            "primaryDocument": ["xslF25X02/primary_doc.xml"],
+            "primaryDocDescription": [""]
+        });
+        let nointerest_page = serde_json::json!({
+            "form": ["25-NSE"],
+            "filingDate": ["2019-03-01"],
+            "accessionNumber": ["0001354457-19-000002"],
+            "primaryDocument": ["xslF25X02/primary_doc.xml"],
+            "primaryDocDescription": [""]
+        });
+        let zip_bytes = build_zip(&[
+            (
+                "CIK0009300001.json",
+                &serde_json::to_vec(&main_with_files).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009300001-submissions-001.json",
+                &serde_json::to_vec(&page_json).unwrap(),
+                true,
+            ),
+            (
+                "CIK0009300002.json",
+                &serde_json::to_vec(&main_without_files).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009300002-submissions-001.json",
+                &serde_json::to_vec(&nointerest_page).unwrap(),
+                true,
+            ),
+        ]);
+        let dir = crate::test_temp::TestTempDir::new("bt155-minor1-zip");
+        let zip_path = dir.join("submissions.zip");
+        std::fs::write(&zip_path, zip_bytes).unwrap();
+        let targets = HashSet::from(["0009999999".to_owned()]);
+        let active = HashSet::new();
+        let scan =
+            scan_submissions_zip_with_historical(&zip_path, &targets, &active, None).unwrap();
+        assert!(scan.targets.is_empty());
+        let found = scan
+            .historical
+            .get("0009300001")
+            .expect("paginated non-target Form 25 must be discovered via filings.files reference");
+        assert_eq!(found.candidates.len(), 1);
+        assert_eq!(found.candidates[0].form, "25-NSE");
+        assert_eq!(found.candidates[0].filing_date, NaiveDate::from_ymd_opt(2019, 3, 1).unwrap());
+        assert_eq!(found.exchanges, vec![Some("NASDAQ".to_owned())]);
+        assert_eq!(scan.historical_entries_skipped_error, 0);
+        assert!(
+            !scan.historical.contains_key("0009300002"),
+            "main file without any paginated files reference stays out of historical scan"
+        );
+    }
+
+    #[test]
+    fn bt155_stage2_s2b1_explicit_label_parser_rejects_placeholders_and_accepts_clean_symbols() {
+        let cand = SubmissionFilingCandidate {
+            cik: "0001738177".into(),
+            form: "25-NSE".into(),
+            filing_date: NaiveDate::from_ymd_opt(2024, 5, 1).unwrap(),
+            accession_number: "0001354457-24-000111".into(),
+            primary_document: "primary_doc.xml".into(),
+            primary_doc_description: String::new(),
+        };
+        for desc in [
+            "Common Stock; Ticker: N/A",
+            "Common Stock (Symbol: none)",
+            "Common Stock (Ticker: TBD)",
+            "Common Stock (Trading Symbol: NYSE: ABC)",
+            "Common Stock, Symbol:\n   Class A",
+            "Common Stock (Symbol: LLC)",
+            "Common Stock (Ticker: OTC)",
+            "Common Stock (Ticker: -)",
+            "Common Stock (Ticker: abc)",
+            "Common Stock (Trading Symbol: NOT APPLICABLE)",
+            "Common Stock (Ticker: TO BE DETERMINED)",
+            "Common Stock (Ticker: N A)",
+            "Common Stock (Ticker: N.A.)",
+            "Common Stock (Ticker: N.A)",
+            "Common Stock (Ticker: UNKNOWN)",
+            "Common Stock (Ticker: PENDING)",
+            "Common Stock (Symbol: 1234)",
+            "Common Stock (Ticker: NYSE-ABC)",
+            "Common Stock (Ticker: NASDAQ-GS)",
+            "Common Stock (Symbol: CUSIP 123)",
+            "Common Stock (Ticker: NOTAPPLICABLE)",
+            "Common Stock (Ticker: NYSEARCA)",
+        ] {
+            let xml = sample_form25_xml("0001738177", "Nasdaq Stock Market LLC", desc);
+            let err = evaluate_historical_form25_delisting(
+                &cand,
+                &xml,
+                &[],
+                &[],
+                None,
+                "https://example.invalid/hist-25.xml".into(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                Form25EvaluationReject::HistoricalTickerUnavailable,
+                "desc={desc}"
+            );
+        }
+        assert_eq!(extract_explicit_labeled_ticker("Ticker: BBBY").as_deref(), Some("BBBY"));
+        assert_eq!(
+            extract_explicit_labeled_ticker("Ticker: BRK.B").as_deref(),
+            Some("BRK.B")
+        );
+        assert_eq!(
+            extract_explicit_labeled_ticker("Ticker: \t BBBY").as_deref(),
+            Some("BBBY")
+        );
+        for (desc, expected) in [
+            ("Common Stock (Ticker: BBBY)", "BBBY"),
+            ("Common Stock, Trading Symbol: SIVB, par value $0.001", "SIVB"),
+            ("Common Stock (Ticker: BRK.B)", "BRK.B"),
+            ("Common Stock (Ticker: \t BBBY)", "BBBY"),
+        ] {
+            let xml = sample_form25_xml("0001738177", "Nasdaq Stock Market LLC", desc);
+            let found = evaluate_historical_form25_delisting(
+                &cand,
+                &xml,
+                &[],
+                &[],
+                None,
+                "https://example.invalid/hist-25.xml".into(),
+            )
+            .unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].symbol, expected);
+            assert_eq!(found[0].exchange, "NAS");
+            assert_eq!(
+                found[0].valid_to,
+                NaiveDate::from_ymd_opt(2024, 5, 11).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn bt155_stage2_minor5_mismatched_ticker_exchange_arrays_fail_closed_at_missing_index() {
+        let cand = SubmissionFilingCandidate {
+            cik: "0001738177".into(),
+            form: "25-NSE".into(),
+            filing_date: NaiveDate::from_ymd_opt(2024, 5, 1).unwrap(),
+            accession_number: "0001354457-24-000221".into(),
+            primary_document: "primary_doc.xml".into(),
+            primary_doc_description: String::new(),
+        };
+        let payload = |tickers: Value, exchanges: Value| {
+            serde_json::json!({
+                "entityType": "operating",
+                "tickers": tickers,
+                "exchanges": exchanges,
+                "filings": {"recent": {
+                    "form": [],
+                    "filingDate": [],
+                    "accessionNumber": [],
+                    "primaryDocument": []
+                }}
+            })
+        };
+        let longer = extract_submission_candidates(
+            "0001738177",
+            &payload(serde_json::json!(["AAA", "BBB"]), serde_json::json!(["NASDAQ"])),
+        )
+        .unwrap();
+        assert_eq!(longer.tickers, vec!["AAA".to_owned(), "BBB".to_owned()]);
+        assert_eq!(longer.exchanges, vec![Some("NASDAQ".to_owned()), None]);
+        let xml_bbb = sample_form25_xml(
+            "0001738177",
+            "Nasdaq Stock Market LLC",
+            "Common Stock (BBB)",
+        );
+        assert_eq!(
+            evaluate_historical_form25_delisting(
+                &cand,
+                &xml_bbb,
+                &longer.tickers,
+                &longer.exchanges,
+                None,
+                "https://example.invalid/mismatch-len.xml".into(),
+            )
+            .unwrap_err(),
+            Form25EvaluationReject::HistoricalTickerUnavailable
+        );
+        let xml_aaa = sample_form25_xml(
+            "0001738177",
+            "Nasdaq Stock Market LLC",
+            "Common Stock (AAA)",
+        );
+        let found = evaluate_historical_form25_delisting(
+            &cand,
+            &xml_aaa,
+            &longer.tickers,
+            &longer.exchanges,
+            None,
+            "https://example.invalid/mismatch-len.xml".into(),
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].symbol, "AAA");
+
+        let shorter = extract_submission_candidates(
+            "0001738177",
+            &payload(serde_json::json!(["CCC"]), serde_json::json!(["NASDAQ", "NYSE"])),
+        )
+        .unwrap();
+        assert_eq!(shorter.tickers, vec!["CCC".to_owned()]);
+        assert_eq!(shorter.exchanges, vec![Some("NASDAQ".to_owned())]);
+        let xml_ccc = sample_form25_xml(
+            "0001738177",
+            "Nasdaq Stock Market LLC",
+            "Common Stock (CCC)",
+        );
+        let found = evaluate_historical_form25_delisting(
+            &cand,
+            &xml_ccc,
+            &shorter.tickers,
+            &shorter.exchanges,
+            None,
+            "https://example.invalid/mismatch-len.xml".into(),
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].symbol, "CCC");
+    }
+
+    #[test]
+    fn bt155_stage2_minor2_paginated_listing_date_updates_historical_guard() {
+        let main = serde_json::json!({
+            "entityType": "operating",
+            "tickers": ["LSTD"],
+            "exchanges": ["NASDAQ"],
+            "filings": {
+                "recent": {
+                    "form": ["25-NSE"],
+                    "filingDate": ["2024-05-01"],
+                    "accessionNumber": ["0001354457-24-000003"],
+                    "primaryDocument": ["xslF25X02/primary_doc.xml"],
+                    "primaryDocDescription": [""]
+                },
+                "files": [{"name": "CIK0009300003-submissions-001.json"}]
+            }
+        });
+        let page = serde_json::json!({
+            "form": ["8-A12B"],
+            "filingDate": ["2024-03-01"],
+            "accessionNumber": ["0009300003-24-000004"],
+            "primaryDocument": ["8a.htm"],
+            "primaryDocDescription": [""]
+        });
+        let guarded_main = serde_json::json!({
+            "entityType": "operating",
+            "tickers": ["GRDX"],
+            "exchanges": ["NASDAQ"],
+            "filings": {
+                "recent": {
+                    "form": ["25-NSE"],
+                    "filingDate": ["2024-05-01"],
+                    "accessionNumber": ["0001354457-24-000005"],
+                    "primaryDocument": ["xslF25X02/primary_doc.xml"],
+                    "primaryDocDescription": [""]
+                },
+                "files": [{"name": "CIK0009300004-submissions-001.json"}]
+            }
+        });
+        let guarded_page = serde_json::json!({
+            "form": ["CERT"],
+            "filingDate": ["2024-04-20"],
+            "accessionNumber": ["0009300004-24-000006"],
+            "primaryDocument": ["cert.htm"],
+            "primaryDocDescription": [""]
+        });
+        let zip_bytes = build_zip(&[
+            ("CIK0009300003.json", &serde_json::to_vec(&main).unwrap(), false),
+            (
+                "CIK0009300003-submissions-001.json",
+                &serde_json::to_vec(&page).unwrap(),
+                true,
+            ),
+            (
+                "CIK0009300004.json",
+                &serde_json::to_vec(&guarded_main).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009300004-submissions-001.json",
+                &serde_json::to_vec(&guarded_page).unwrap(),
+                true,
+            ),
+        ]);
+        let dir = crate::test_temp::TestTempDir::new("bt155-minor2-zip");
+        let zip_path = dir.join("submissions.zip");
+        std::fs::write(&zip_path, zip_bytes).unwrap();
+        let targets = HashSet::from(["0009999999".to_owned()]);
+        let active = HashSet::new();
+        let scan =
+            scan_submissions_zip_with_historical(&zip_path, &targets, &active, None).unwrap();
+        let found = scan.historical.get("0009300003").unwrap();
+        assert_eq!(
+            found.latest_listing_filing_date,
+            Some(NaiveDate::from_ymd_opt(2024, 3, 1).unwrap())
+        );
+        assert_eq!(found.candidates.len(), 1);
+        assert!(
+            !scan.historical.contains_key("0009300004"),
+            "paginated CERT within the 30-day transfer guard supersedes the Form 25"
+        );
+    }
+
+    #[test]
+    fn bt167_exchange_self_indexed_25_nse_and_non_xml_filters_have_zero_false_positives() {
+        let mk = |cik: &str, form: &str, acc: &str, doc: &str| SubmissionFilingCandidate {
+            cik: cik.into(),
+            form: form.into(),
+            filing_date: NaiveDate::from_ymd_opt(2024, 5, 1).unwrap(),
+            accession_number: acc.into(),
+            primary_document: doc.into(),
+            primary_doc_description: String::new(),
+        };
+        // Representative SEC exchange CIKs self-indexed on 25-NSE -> true.
+        for exch_cik in [
+            "0000876661",
+            "0001354457",
+            "0001143362",
+            "0001143313",
+            "0001417835",
+            "0001296945",
+            "0000876882",
+            "0000876798",
+        ] {
+            let acc = format!("{exch_cik}-24-000001");
+            assert!(
+                is_exchange_self_indexed_25_nse(&mk(exch_cik, "25-NSE", &acc, "primary_doc.xml")),
+                "exchange CIK {exch_cik} self-indexed 25-NSE must be excluded"
+            );
+        }
+        // Real issuer 25-NSE (submitter CIK != issuer CIK) -> false (0 false positives).
+        assert!(!is_exchange_self_indexed_25_nse(&mk(
+            "0001738177",
+            "25-NSE",
+            "0001354457-24-000111",
+            "primary_doc.xml"
+        )));
+        // Issuer-filed voluntary Form 25 (submitter CIK == issuer CIK, form == "25") -> false.
+        assert!(!is_exchange_self_indexed_25_nse(&mk(
+            "0001738177",
+            "25",
+            "0001738177-24-000111",
+            "primary_doc.xml"
+        )));
+        // Malformed accession prefix never panics or false-matches.
+        assert!(!is_exchange_self_indexed_25_nse(&mk(
+            "0001738177",
+            "25-NSE",
+            "bad-acc",
+            "primary_doc.xml"
+        )));
+
+        // Non-XML extension check (case-insensitive).
+        assert!(is_form25_xml_document("primary_doc.xml"));
+        assert!(is_form25_xml_document("PRIMARY_DOC.XML"));
+        assert!(!is_form25_xml_document("form25.htm"));
+        assert!(!is_form25_xml_document("9999999997-05-026330.paper"));
+        assert!(!is_form25_xml_document("miacform_25.txt"));
+        assert!(!is_form25_xml_document(""));
+
+        // Bulk historical scan excludes exchange self-indexed 25-NSEs (main + paginated)
+        // and non-XML Form 25s, while keeping real issuer 25-NSEs and XML Form 25s.
+        let exchange_main = serde_json::json!({
+            "entityType": "other",
+            "filings": {
+                "recent": {
+                    "form": ["25-NSE"],
+                    "filingDate": ["2024-05-01"],
+                    "accessionNumber": ["0000876661-24-000001"],
+                    "primaryDocument": ["xslF25X02/primary_doc.xml"],
+                    "primaryDocDescription": [""]
+                },
+                "files": [{"name": "CIK0000876661-submissions-001.json"}]
+            }
+        });
+        let exchange_page = serde_json::json!({
+            "form": ["25-NSE"],
+            "filingDate": ["2023-05-01"],
+            "accessionNumber": ["0000876661-23-000002"],
+            "primaryDocument": ["xslF25X02/primary_doc.xml"],
+            "primaryDocDescription": [""]
+        });
+        let real_issuer_25nse = serde_json::json!({
+            "entityType": "operating",
+            "filings": {
+                "recent": {
+                    "form": ["25-NSE", "25", "25"],
+                    "filingDate": ["2024-05-01", "2024-04-01", "2024-03-01"],
+                    "accessionNumber": [
+                        "0000876661-24-000001",
+                        "0009500001-24-000010",
+                        "0009500001-24-000011"
+                    ],
+                    "primaryDocument": [
+                        "xslF25X02/primary_doc.xml",
+                        "form25.htm",
+                        "9999999997-24-000011.paper"
+                    ],
+                    "primaryDocDescription": ["", "", ""]
+                }
+            }
+        });
+        let real_issuer_xml_25 = serde_json::json!({
+            "entityType": "operating",
+            "filings": {
+                "recent": {
+                    "form": ["25"],
+                    "filingDate": ["2024-05-02"],
+                    "accessionNumber": ["0009500002-24-000020"],
+                    "primaryDocument": ["xslF25X02/primary_doc.xml"],
+                    "primaryDocDescription": [""]
+                }
+            }
+        });
+        let non_xml_only_issuer = serde_json::json!({
+            "entityType": "operating",
+            "filings": {
+                "recent": {
+                    "form": ["25", "25"],
+                    "filingDate": ["2024-05-03", "2024-05-04"],
+                    "accessionNumber": ["0009500003-24-000030", "0009500003-24-000031"],
+                    "primaryDocument": ["form25.htm", "legacy.txt"],
+                    "primaryDocDescription": ["", ""]
+                }
+            }
+        });
+        let zip_bytes = build_zip(&[
+            ("CIK0000876661.json", &serde_json::to_vec(&exchange_main).unwrap(), false),
+            (
+                "CIK0000876661-submissions-001.json",
+                &serde_json::to_vec(&exchange_page).unwrap(),
+                true,
+            ),
+            (
+                "CIK0009500001.json",
+                &serde_json::to_vec(&real_issuer_25nse).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009500002.json",
+                &serde_json::to_vec(&real_issuer_xml_25).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009500003.json",
+                &serde_json::to_vec(&non_xml_only_issuer).unwrap(),
+                false,
+            ),
+        ]);
+        let dir = crate::test_temp::TestTempDir::new("bt167-bulk-filter");
+        let zip_path = dir.join("submissions.zip");
+        std::fs::write(&zip_path, zip_bytes).unwrap();
+        let targets = HashSet::from(["0009999999".to_owned()]);
+        let active = HashSet::new();
+        let scan =
+            scan_submissions_zip_with_historical(&zip_path, &targets, &active, None).unwrap();
+        assert!(
+            !scan.historical.contains_key("0000876661"),
+            "exchange CIK with only self-indexed 25-NSEs must be excluded from historical scan"
+        );
+        assert!(
+            !scan.historical.contains_key("0009500003"),
+            "issuer with only non-XML Form 25s must be excluded from historical scan"
+        );
+        let issuer1 = scan
+            .historical
+            .get("0009500001")
+            .expect("real issuer 25-NSE must survive bulk scan");
+        assert_eq!(issuer1.candidates.len(), 1);
+        assert_eq!(issuer1.candidates[0].accession_number, "0000876661-24-000001");
+        let issuer2 = scan
+            .historical
+            .get("0009500002")
+            .expect("issuer-filed XML Form 25 must survive bulk scan");
+        assert_eq!(issuer2.candidates.len(), 1);
+        assert_eq!(issuer2.candidates[0].form, "25");
+    }
+
+    #[test]
+    fn bt167_nyse_arca_maps_to_ams_while_cboe_stays_none_and_active_listings_stay_protected() {
+        assert_eq!(map_filing_exchange("NYSE Arca, Inc."), Some("AMS"));
+        assert_eq!(map_filing_exchange("NYSE ARCA"), Some("AMS"));
+        assert_eq!(map_filing_exchange("Arca"), Some("AMS"));
+        assert_eq!(map_filing_exchange("NYSE American LLC"), Some("AMS"));
+        assert_eq!(map_filing_exchange("NYSE Amex LLC"), Some("AMS"));
+        assert_eq!(map_filing_exchange("NYSE Alternext US LLC"), Some("AMS"));
+        assert_eq!(map_filing_exchange("New York Stock Exchange LLC"), Some("NYS"));
+        assert_eq!(map_filing_exchange("Nasdaq Stock Market LLC"), Some("NAS"));
+        assert_eq!(map_filing_exchange("Cboe BZX Exchange, Inc."), None);
+        assert_eq!(map_filing_exchange("BATS BZX Exchange"), None);
+        assert_eq!(map_filing_exchange("Nasdaq Texas"), None);
+        assert_eq!(map_filing_exchange("NYSE Texas"), None);
+
+        let cand = SubmissionFilingCandidate {
+            cik: "0001742912".into(),
+            form: "25-NSE".into(),
+            filing_date: NaiveDate::from_ymd_opt(2025, 7, 17).unwrap(),
+            accession_number: "0001143362-25-000100".into(),
+            primary_document: "primary_doc.xml".into(),
+            primary_doc_description: String::new(),
+        };
+        let arca_xml = sample_form25_xml(
+            "0001742912",
+            "NYSE Arca, Inc.",
+            "Tidal Trust I - Delisted Arca ETF (DELA)",
+        );
+        // Active NYSE Arca ETF sibling stays protected despite Arca -> AMS mapping.
+        assert_eq!(
+            evaluate_form25_delisting(
+                &cand,
+                &arca_xml,
+                "DELA",
+                Some("S000099001"),
+                true,
+                0,
+                None,
+                &BTreeSet::from(["AMS".to_owned()]),
+                true,
+                "https://example.invalid/arca-25.xml".into(),
+            )
+            .unwrap_err(),
+            Form25EvaluationReject::CurrentlyListedOnExchange
+        );
+        // Active NYSE Arca operating equity stays protected despite Arca -> AMS mapping.
+        let arca_eq_xml =
+            sample_form25_xml("0001742912", "NYSE Arca, Inc.", "Common Stock (ACTA)");
+        assert_eq!(
+            evaluate_form25_delisting(
+                &cand,
+                &arca_eq_xml,
+                "ACTA",
+                None,
+                false,
+                1,
+                None,
+                &BTreeSet::from(["AMS".to_owned()]),
+                false,
+                "https://example.invalid/arca-eq.xml".into(),
+            )
+            .unwrap_err(),
+            Form25EvaluationReject::CurrentlyListedOnExchange
+        );
+        // Inactive matched NYSE Arca ETF delists cleanly as AMS.
+        let ev = evaluate_form25_delisting(
+            &cand,
+            &arca_xml,
+            "DELA",
+            Some("S000099001"),
+            true,
+            0,
+            None,
+            &BTreeSet::new(),
+            false,
+            "https://example.invalid/arca-25.xml".into(),
+        )
+        .expect("inactive matched NYSE Arca ETF must verify as AMS");
+        assert_eq!(ev.exchange.as_deref(), Some("AMS"));
+        assert_eq!(
+            ev.valid_to,
+            Some(NaiveDate::from_ymd_opt(2025, 7, 27).unwrap())
+        );
+        // Cboe BZX stays unmapped (None -> UnmappedExchange).
+        let cboe_xml = sample_form25_xml(
+            "0001742912",
+            "Cboe BZX Exchange, Inc.",
+            "Tidal Trust I - Cboe ETF (DELA)",
+        );
+        assert_eq!(
+            evaluate_form25_delisting(
+                &cand,
+                &cboe_xml,
+                "DELA",
+                Some("S000099001"),
+                true,
+                0,
+                None,
+                &BTreeSet::new(),
+                false,
+                "https://example.invalid/cboe-25.xml".into(),
+            )
+            .unwrap_err(),
+            Form25EvaluationReject::UnmappedExchange
+        );
+
+        // First-trading-date extraction accepts NYSE Arca for AMS, rejects for NAS,
+        // and still rejects Cboe BZX even for AMS.
+        let filing = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        let arca_html = b"<html><body>Common Stock (ARCAX) will commence trading on NYSE Arca on June 12, 2026.</body></html>";
+        let ok = extract_explicit_first_trading_date(
+            "arca-8a12b.htm",
+            arca_html,
+            filing,
+            Some("ARCAX"),
+            Some("AMS"),
+            true,
+        )
+        .expect("NYSE Arca first trading date must map to AMS");
+        assert_eq!(ok.exchange, Some("AMS"));
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "arca-8a12b.htm",
+                arca_html,
+                filing,
+                Some("ARCAX"),
+                Some("NAS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        let cboe_html = b"<html><body>Common Stock (CBOEX) will commence trading on Cboe BZX Exchange on June 12, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "cboe-8a12b.htm",
+                cboe_html,
+                filing,
+                Some("CBOEX"),
+                Some("AMS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        // Audit M1 counterexample: mixed-exchange transfer sentence mentioning BOTH
+        // Nasdaq and NYSE Arca must fail closed for BOTH expected_exchange=NAS and AMS
+        // so an Arca listing start date is never attributed to a prior Nasdaq record.
+        let mixed_nas_arca = b"<html><body>Common Stock (XFER) trading on The Nasdaq Stock Market will cease and trading will commence on NYSE Arca on June 12, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "mixed-nas-arca-8a12b.htm",
+                mixed_nas_arca,
+                filing,
+                Some("XFER"),
+                Some("NAS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "mixed-nas-arca-8a12b.htm",
+                mixed_nas_arca,
+                filing,
+                Some("XFER"),
+                Some("AMS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        let mixed_nyse_nas = b"<html><body>Common Stock (XFER) will commence trading on The Nasdaq Stock Market after transferring from the New York Stock Exchange on June 12, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "mixed-nyse-nas-8a12b.htm",
+                mixed_nyse_nas,
+                filing,
+                Some("XFER"),
+                Some("NAS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        let nyse_texas_html = b"<html><body>Common Stock (TXFX) will commence trading on NYSE Texas on June 12, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "texas-8a12b.htm",
+                nyse_texas_html,
+                filing,
+                Some("TXFX"),
+                Some("NYS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        // Audit M-R2-1: full-name unmapped exchanges (Texas Stock Exchange, Investors
+        // Exchange, MIAX, Long-Term Stock Exchange, Chicago Stock Exchange) fail closed
+        // via the general scrubbed-text guard instead of inheriting expected_exchange.
+        for (venue, expected_exch) in [
+            ("the Texas Stock Exchange", "NYS"),
+            ("Investors Exchange LLC", "NAS"),
+            ("MIAX Pearl Equities", "NAS"),
+            ("the Long-Term Stock Exchange", "NYS"),
+            ("the Chicago Stock Exchange", "NYS"),
+            ("Nasdaq Texas", "NAS"),
+        ] {
+            let html = format!(
+                "<html><body>Common Stock (UNMP) will commence trading on {venue} on June 12, 2026.</body></html>"
+            );
+            assert_eq!(
+                extract_explicit_first_trading_date(
+                    "unmapped-8a12b.htm",
+                    html.as_bytes(),
+                    filing,
+                    Some("UNMP"),
+                    Some(expected_exch),
+                    true,
+                ),
+                Err(FirstTradingDateSkip::ExchangeMismatch),
+                "unmapped venue {venue} must fail closed"
+            );
+        }
+        // Audit m-R2-1: historical NYSE Amex / NYSE Alternext map cleanly to AMS.
+        for venue in ["NYSE Amex", "NYSE Alternext US"] {
+            let html = format!(
+                "<html><body>Common Stock (AMEXX) will commence trading on {venue} on June 12, 2026.</body></html>"
+            );
+            let ok = extract_explicit_first_trading_date(
+                "amex-8a12b.htm",
+                html.as_bytes(),
+                filing,
+                Some("AMEXX"),
+                Some("AMS"),
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{venue} must map to AMS: {e:?}"));
+            assert_eq!(ok.exchange, Some("AMS"));
+        }
     }
 }

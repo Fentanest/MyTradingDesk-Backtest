@@ -337,7 +337,48 @@ async fn bt136_delayed_prior_day_fire_after_midnight_does_not_skip_trading_day()
     )
     .await
     .unwrap();
-    assert_eq!(progress.target_date, "2026-09-05");
+    assert_eq!(progress.target_date, "2026-09-04");
+    assert!(
+        matches!(
+            progress.boundary_plans["krx"].decisions.get("D"),
+            Some(crate::candle_due::Decision::Due { .. })
+        ),
+        "{:?}",
+        progress.boundary_plans["krx"].decisions.get("D")
+    );
+    assert!(progress.skipped_closed_days.is_empty());
+    assert!(executor.calls.iter().any(|call| call.contains(":D:")), "{:?}", executor.calls);
+    assert!(executor.calls.iter().any(|call| call.contains(":1m:")), "{:?}", executor.calls);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn bt136_delayed_prior_day_fire_after_midnight_on_confirmed_closed_day_skips() {
+    let root_dir = temp_data_root("bt136-delayed-closed");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    set_calendar_state(&root, "20260907", "confirmed_closed");
+    let now = at("2026-09-07T15:10:00Z"); // Tuesday 2026-09-08 00:10 KST
+    assert_eq!(fire_of(now).to_string(), "2026-09-08");
+    let fire = NaiveDate::from_ymd_opt(2026, 9, 7).unwrap();
+    let periods = vec!["D".to_string(), "1m".to_string()];
+    let mut executor = FixtureExecutor::default();
+    let mut admitted = false;
+    let progress = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        periods,
+        0,
+        now,
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        Some(fire),
+    )
+    .await
+    .unwrap();
+    assert_eq!(progress.target_date, "2026-09-07");
     assert!(
         matches!(
             progress.boundary_plans["krx"].decisions.get("D"),
@@ -346,9 +387,14 @@ async fn bt136_delayed_prior_day_fire_after_midnight_does_not_skip_trading_day()
         "{:?}",
         progress.boundary_plans["krx"].decisions.get("D")
     );
-    assert!(progress.skipped_closed_days.is_empty());
-    assert!(executor.calls.iter().any(|call| call.contains(":D:")), "{:?}", executor.calls);
-    assert!(executor.calls.iter().any(|call| call.contains(":1m:")), "{:?}", executor.calls);
+    assert!(executor.calls.is_empty(), "{:?}", executor.calls);
+    assert_eq!(progress.stopped_because, "scheduled_confirmed_closed_day");
+    assert_eq!(progress.skipped_closed_days.len(), 1);
+    let skip = &progress.skipped_closed_days[0];
+    assert_eq!(skip.venue, "krx");
+    assert_eq!(skip.date, "2026-09-07");
+    assert_eq!(skip.periods, ["D", "1m"]);
+    assert_eq!(skip.reason, "scheduled_confirmed_closed_day");
     let _ = std::fs::remove_dir_all(root);
 }
 

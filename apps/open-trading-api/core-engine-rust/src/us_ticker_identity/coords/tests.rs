@@ -1,7 +1,7 @@
 use super::*;
 use crate::us_ticker_identity::identity_map::{
     AliasEvidence, AttributionGrade, ConflictState, FilingForm, IdentityMap, ProvenAlias,
-    ValidityBasis,
+    SecFilingLifecycleEvidence, SecObservation, ValidityBasis, ValidToBasis,
 };
 use crate::us_ticker_identity::Rule;
 use chrono::NaiveDate;
@@ -956,4 +956,324 @@ fn bt60_n4_index_scale_12407_symbols_over_12305_records() {
     assert_eq!(indexed, scanned);
     assert_eq!(indexed.iter().filter(|ok| **ok).count(), 12_305);
     println!("BT60_N4 symbols=12407 records=12305 index_ms={index_ms} scan_ms={scan_ms}");
+}
+
+fn form25_delisted(symbol: &str, exchange: &str, cik: &str, valid_to: &str) -> IdentityRecord {
+    let mut record = IdentityRecord::new(symbol, exchange, Some(cik), None, None, 1).unwrap();
+    record.valid_from = None;
+    record.valid_to = Some(d(valid_to));
+    record.valid_to_basis = Some(ValidToBasis::Form25Rule10d);
+    record.validity_basis = ValidityBasis::SecFilingProven;
+    record.grade = AttributionGrade::FinalProven;
+    record.evidence_urls = vec!["https://example.test/form25".into()];
+    record
+}
+
+#[test]
+fn bt155_stage2_r3_s2m1_same_exchange_reuse_has_no_conflict_quarantines_prior_bars_and_cert_promotes()
+{
+    use crate::us_ticker_identity::tests::TempRoot;
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    initialize_by_id_layout(root, "generation-1").unwrap();
+    let store = IdentityMapStore::new(&identity_dir(root));
+    let prior = form25_delisted("REUSE", "NAS", "0005000001", "2025-06-10");
+    let prior_key = prior.security_key().clone();
+    store.register(prior).unwrap();
+    let observed: chrono::DateTime<chrono::Utc> =
+        "2025-12-01T15:00:00Z".parse().unwrap();
+    let outcome = store
+        .reconcile_sec(
+            &[SecObservation {
+                symbol: "REUSE".into(),
+                exchange: "NAS".into(),
+                cik: "0005000002".into(),
+                series_id: None,
+                class_id: None,
+            }],
+            observed,
+        )
+        .unwrap();
+    assert_eq!(outcome.summary.added, 1);
+    assert_eq!(outcome.summary.conflicted, 0);
+
+    let map = store.load().unwrap();
+    let rows: Vec<_> = map
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "REUSE")
+        .collect();
+    assert_eq!(rows.len(), 2);
+    let a = map.record(&prior_key).unwrap();
+    assert_eq!(a.conflict_state, ConflictState::None);
+    let b = rows
+        .iter()
+        .find(|record| record.cik.as_deref() == Some("0005000002"))
+        .unwrap();
+    assert_eq!(b.conflict_state, ConflictState::None);
+    assert_eq!(b.valid_from, None);
+    assert_eq!(b.prior_delisted_through, Some(d("2025-06-10")));
+    assert_eq!(b.grade, AttributionGrade::ProvisionalUnverified);
+
+    assert_eq!(
+        classify_row_for_record("", b, "D", &candle("2025-06-10", 100., true)).unwrap(),
+        RowAttribution::Quarantine(QuarantineReason::PriorLifecycleUnregisteredQuarantined)
+    );
+    assert_eq!(
+        classify_row_for_record("", b, "D", &candle("2025-12-01", 100., true)).unwrap(),
+        RowAttribution::Keep
+    );
+    assert_eq!(
+        classify_row_for_record("", b, "W", &candle("2025-06-09", 100., true)).unwrap(),
+        RowAttribution::Quarantine(QuarantineReason::BoundaryStraddlingPeriodBar)
+    );
+
+    // Past A / current B / spanning clipped interval.
+    let past = resolve_in_map(&map, "REUSE", None, d("2025-05-01"), d("2025-06-10")).unwrap();
+    assert_eq!(past.security_key(), &prior_key);
+    assert_eq!(
+        past.warnings,
+        vec![ResolveWarning::HistoricalLifecycleSelected]
+    );
+    let current = resolve_in_map(&map, "REUSE", None, d("2025-11-01"), d("2025-12-15")).unwrap();
+    assert_eq!(current.security_key(), b.security_key());
+    assert_eq!(
+        (current.effective_start, current.effective_end),
+        (d("2025-11-01"), d("2025-12-15"))
+    );
+    assert_eq!(current.warnings, vec![ResolveWarning::ProvisionalUnverified]);
+    assert!(!current.prior_lifecycle_registered);
+    let clipped = resolve_in_map(&map, "REUSE", None, d("2025-05-01"), d("2025-12-15")).unwrap();
+    assert_eq!(clipped.security_key(), b.security_key());
+    assert_eq!(
+        (clipped.effective_start, clipped.effective_end),
+        (d("2025-06-11"), d("2025-12-15"))
+    );
+    assert_eq!(
+        clipped.warnings,
+        vec![
+            ResolveWarning::LifecycleClipped,
+            ResolveWarning::ProvisionalUnverified
+        ]
+    );
+    assert!(clipped.prior_lifecycle_registered);
+
+    // Subsequent CERT proves valid_from after the prior delisting floor.
+    let apply = store
+        .apply_sec_filings(&[SecFilingLifecycleEvidence {
+            cik: "0005000002".into(),
+            symbol: Some("REUSE".into()),
+            series_id: None,
+            exchange: Some("NAS".into()),
+            valid_from: Some(d("2025-11-15")),
+            valid_to: None,
+            form: FilingForm::Cert,
+            evidence_url: "https://example.test/cert".into(),
+        }])
+        .unwrap();
+    assert_eq!(apply.promoted, 1);
+    let map = store.load().unwrap();
+    let b = map
+        .records()
+        .iter()
+        .find(|record| record.cik.as_deref() == Some("0005000002"))
+        .unwrap();
+    assert_eq!(b.valid_from, Some(d("2025-11-15")));
+    assert_eq!(b.prior_delisted_through, Some(d("2025-06-10")));
+    assert_eq!(b.validity_basis, ValidityBasis::SecFilingProven);
+    assert_eq!(b.grade, AttributionGrade::FinalProven);
+    assert_eq!(b.conflict_state, ConflictState::None);
+    assert_eq!(
+        classify_row_for_record("", b, "D", &candle("2025-06-10", 100., true)).unwrap(),
+        RowAttribution::Quarantine(QuarantineReason::PriorLifecycleUnregisteredQuarantined)
+    );
+    assert_eq!(
+        classify_row_for_record("", b, "D", &candle("2025-12-01", 100., true)).unwrap(),
+        RowAttribution::Keep
+    );
+}
+
+#[test]
+fn bt155_stage2_r3_s2m1_cross_exchange_reuse_resolves_without_exchange_hint() {
+    use crate::us_ticker_identity::tests::TempRoot;
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    initialize_by_id_layout(root, "generation-1").unwrap();
+    let store = IdentityMapStore::new(&identity_dir(root));
+    let prior = form25_delisted("XREU", "NYS", "0005000011", "2025-06-10");
+    let prior_key = prior.security_key().clone();
+    store.register(prior).unwrap();
+    let observed: chrono::DateTime<chrono::Utc> =
+        "2025-12-01T15:00:00Z".parse().unwrap();
+    let outcome = store
+        .reconcile_sec(
+            &[SecObservation {
+                symbol: "XREU".into(),
+                exchange: "NAS".into(),
+                cik: "0005000012".into(),
+                series_id: None,
+                class_id: None,
+            }],
+            observed,
+        )
+        .unwrap();
+    assert_eq!(outcome.summary.conflicted, 0);
+    let map = store.load().unwrap();
+    assert_eq!(
+        map.record(&prior_key).unwrap().conflict_state,
+        ConflictState::None
+    );
+    let b = map
+        .records()
+        .iter()
+        .find(|record| record.cik.as_deref() == Some("0005000012"))
+        .unwrap();
+    assert_eq!(b.conflict_state, ConflictState::None);
+    assert_eq!(b.valid_from, None);
+    assert_eq!(b.prior_delisted_through, Some(d("2025-06-10")));
+
+    let resolved = resolve_us_coordinate(
+        root,
+        "XREU",
+        None,
+        d("2025-12-01"),
+        d("2025-12-20"),
+    )
+    .unwrap();
+    assert_eq!(resolved.record.exchange, "NAS");
+    assert_eq!(resolved.security_key(), b.security_key());
+    assert_eq!(resolved.warnings, vec![ResolveWarning::ProvisionalUnverified]);
+}
+
+#[test]
+fn bt155_stage2_r3_s2m1_real_overlap_isolates_and_cert_before_floor_is_rejected() {
+    use crate::us_ticker_identity::tests::TempRoot;
+
+    let observed: chrono::DateTime<chrono::Utc> = "2025-12-01T15:00:00Z".parse().unwrap();
+    let observation = [SecObservation {
+        symbol: "REUSE".into(),
+        exchange: "NAS".into(),
+        cik: "0005000022".into(),
+        series_id: None,
+        class_id: None,
+    }];
+    // ① Same day and earlier than valid_to must isolate both records.
+    for observed_str in ["2025-06-10T15:00:00Z", "2025-06-05T15:00:00Z"] {
+        let temp = TempRoot::new();
+        let root = temp.0.to_str().unwrap();
+        initialize_by_id_layout(root, "generation-1").unwrap();
+        let store = IdentityMapStore::new(&identity_dir(root));
+        let prior = form25_delisted("REUSE", "NAS", "0005000021", "2025-06-10");
+        let prior_key = prior.security_key().clone();
+        store.register(prior).unwrap();
+        let same_or_before: chrono::DateTime<chrono::Utc> = observed_str.parse().unwrap();
+        store
+            .reconcile_sec(&observation, same_or_before)
+            .unwrap();
+        let map = store.load().unwrap();
+        let a = map.record(&prior_key).unwrap();
+        let b = map
+            .records()
+            .iter()
+            .find(|record| record.cik.as_deref() == Some("0005000022"))
+            .unwrap();
+        assert_eq!(a.conflict_state, ConflictState::OverlappingAliasConflict);
+        assert_eq!(b.conflict_state, ConflictState::OverlappingAliasConflict);
+        assert_eq!(b.prior_delisted_through, None);
+    }
+    // ② valid_to == None isolates.
+    {
+        let temp = TempRoot::new();
+        let root = temp.0.to_str().unwrap();
+        initialize_by_id_layout(root, "generation-1").unwrap();
+        let store = IdentityMapStore::new(&identity_dir(root));
+        let mut prior = IdentityRecord::new("REUSE", "NAS", Some("0005000021"), None, None, 1).unwrap();
+        prior.valid_from = None;
+        prior.valid_to = None;
+        prior.validity_basis = ValidityBasis::SecFilingProven;
+        prior.grade = AttributionGrade::FinalProven;
+        prior.evidence_urls = vec!["https://example.test/form25".into()];
+        let prior_key = prior.security_key().clone();
+        store.register(prior).unwrap();
+        store.reconcile_sec(&observation, observed).unwrap();
+        let map = store.load().unwrap();
+        assert_eq!(
+            map.record(&prior_key).unwrap().conflict_state,
+            ConflictState::OverlappingAliasConflict
+        );
+        let b = map
+            .records()
+            .iter()
+            .find(|record| record.cik.as_deref() == Some("0005000022"))
+            .unwrap();
+        assert_eq!(b.conflict_state, ConflictState::OverlappingAliasConflict);
+        assert_eq!(b.prior_delisted_through, None);
+    }
+    // ③ valid_to_basis == None isolates.
+    {
+        let temp = TempRoot::new();
+        let root = temp.0.to_str().unwrap();
+        initialize_by_id_layout(root, "generation-1").unwrap();
+        let store = IdentityMapStore::new(&identity_dir(root));
+        let mut prior = IdentityRecord::new("REUSE", "NAS", Some("0005000021"), None, None, 1).unwrap();
+        prior.valid_from = None;
+        prior.valid_to = Some(d("2025-06-10"));
+        prior.valid_to_basis = None;
+        prior.validity_basis = ValidityBasis::SecFilingProven;
+        prior.grade = AttributionGrade::FinalProven;
+        prior.evidence_urls = vec!["https://example.test/form25".into()];
+        let prior_key = prior.security_key().clone();
+        store.register(prior).unwrap();
+        store.reconcile_sec(&observation, observed).unwrap();
+        let map = store.load().unwrap();
+        assert_eq!(
+            map.record(&prior_key).unwrap().conflict_state,
+            ConflictState::OverlappingAliasConflict
+        );
+        let b = map
+            .records()
+            .iter()
+            .find(|record| record.cik.as_deref() == Some("0005000022"))
+            .unwrap();
+        assert_eq!(b.conflict_state, ConflictState::OverlappingAliasConflict);
+        assert_eq!(b.prior_delisted_through, None);
+    }
+    // ④ Subsequent CERT with valid_from <= prior_delisted_through is rejected.
+    {
+        let temp = TempRoot::new();
+        let root = temp.0.to_str().unwrap();
+        initialize_by_id_layout(root, "generation-1").unwrap();
+        let store = IdentityMapStore::new(&identity_dir(root));
+        store
+            .register(form25_delisted("REUSE", "NAS", "0005000021", "2025-06-10"))
+            .unwrap();
+        store.reconcile_sec(&observation, observed).unwrap();
+        for vf in ["2025-06-10", "2025-06-05"] {
+            let apply = store
+                .apply_sec_filings(&[SecFilingLifecycleEvidence {
+                    cik: "0005000022".into(),
+                    symbol: Some("REUSE".into()),
+                    series_id: None,
+                    exchange: Some("NAS".into()),
+                    valid_from: Some(d(vf)),
+                    valid_to: None,
+                    form: FilingForm::Cert,
+                    evidence_url: "https://example.test/cert".into(),
+                }])
+                .unwrap();
+            assert_eq!(apply.rejected, 1, "valid_from {vf} must be rejected");
+            let map = store.load().unwrap();
+            let b = map
+                .records()
+                .iter()
+                .find(|record| record.cik.as_deref() == Some("0005000022"))
+                .unwrap();
+            assert_eq!(b.valid_from, None);
+            assert_eq!(b.grade, AttributionGrade::ProvisionalUnverified);
+            assert_eq!(b.validity_basis, ValidityBasis::SecListedUncontested);
+            assert_eq!(b.prior_delisted_through, Some(d("2025-06-10")));
+        }
+    }
 }

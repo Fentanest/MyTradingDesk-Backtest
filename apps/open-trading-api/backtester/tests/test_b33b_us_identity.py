@@ -18,9 +18,11 @@ from lean_backend.us_identity import (
     LAYOUT_CORRUPT,
     MAP_UNAVAILABLE,
     QUARANTINE_BOUNDARY_STRADDLING_PERIOD_BAR,
+    QUARANTINE_PRIOR_LIFECYCLE_UNREGISTERED,
     QUARANTINE_SYNTHETIC_FLAT_ZERO_VOLUME,
     QUARANTINE_SYNTHETIC_NON_TRADING_PERIOD_LABEL,
     WARNING_DELISTED_BEFORE_END_DATE,
+    WARNING_HISTORICAL_LIFECYCLE_SELECTED,
     WARNING_LIFECYCLE_CLIPPED,
     WARNING_PROVISIONAL_UNVERIFIED,
     ResolveError,
@@ -53,8 +55,10 @@ def _life(
     cik=None,
     series_id=None,
     class_id=None,
+    valid_to_basis=None,
+    prior_delisted_through=None,
 ):
-    return {
+    record = {
         "security_key": UsSecurityKey.issue(
             symbol, exchange, cik, series_id, class_id, generation
         ).as_str(),
@@ -78,6 +82,15 @@ def _life(
         "evidence_urls": list(evidence),
         "aliases": list(aliases),
     }
+    if valid_to_basis is not None:
+        record["valid_to_basis"] = valid_to_basis
+    if prior_delisted_through is not None:
+        record["prior_delisted_through"] = (
+            prior_delisted_through.isoformat()
+            if isinstance(prior_delisted_through, date)
+            else prior_delisted_through
+        )
+    return record
 
 
 def _alias(symbol, exchange, valid_from, valid_to):
@@ -868,6 +881,27 @@ def _rust_record_fields(source: str) -> set[str]:
     return fields
 
 
+def _rust_optional_record_fields(source: str) -> set[str]:
+    fields = set()
+    pending_attributes: list[str] = []
+    for line in _rust_block(source, "struct IdentityRecord {").splitlines():
+        stripped = line.split("//", 1)[0].strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#["):
+            pending_attributes.append(stripped)
+            continue
+        match = re.match(
+            r"^(?:pub(?:\([^)]*\))?\s+)?([a-z_][a-z0-9_]*)\s*:", stripped
+        )
+        if match:
+            attribute_text = " ".join(pending_attributes)
+            if 'skip_serializing_if = "Option::is_none"' in attribute_text:
+                fields.add(match.group(1))
+            pending_attributes = []
+    return fields
+
+
 def _rust_enum_serde_values(source: str, enum_name: str) -> set[str]:
     marker = f"enum {enum_name} {{"
     marker_index = source.index(marker)
@@ -916,7 +950,199 @@ def test_rust_python_identity_schema_matches_exactly() -> None:
     rust_fields = _rust_record_fields(source)
     python_fields = us_identity._RECORD_FIELDS | us_identity._OPTIONAL_RECORD_FIELDS
     assert rust_fields == python_fields
-    assert "valid_to_basis" in us_identity._OPTIONAL_RECORD_FIELDS
+    rust_optional = _rust_optional_record_fields(source)
+    assert rust_optional == us_identity._OPTIONAL_RECORD_FIELDS
+    assert rust_optional == {"valid_to_basis", "prior_delisted_through"}
     assert not (us_identity._RECORD_FIELDS & us_identity._OPTIONAL_RECORD_FIELDS)
     assert _rust_enum_serde_values(source, "ValidToBasis") == us_identity.VALID_VALID_TO_BASES
     assert _rust_enum_serde_values(source, "FilingForm") == us_identity.VALID_FILING_FORMS
+
+
+def _prior_delisted_pair(
+    symbol: str = "REUS",
+    prior_exchange: str = "NAS",
+    new_exchange: str = "NAS",
+):
+    prior = _life(
+        symbol,
+        prior_exchange,
+        1,
+        valid_to=date(2025, 6, 10),
+        basis="sec_filing_proven",
+        cik="0005000031",
+        valid_to_basis="form25_rule_10d",
+    )
+    successor = _life(
+        symbol,
+        new_exchange,
+        1,
+        basis="sec_listed_uncontested",
+        status=None,
+        evidence=(),
+        cik="0005000032",
+        prior_delisted_through=date(2025, 6, 10),
+    )
+    return prior, successor
+
+
+def test_prior_delisted_through_parses_validates_and_rejects_true_overlap(
+    tmp_path: Path,
+) -> None:
+    prior, successor = _prior_delisted_pair()
+    _write_map(tmp_path, [prior, successor])
+    loaded = load_identity_map(tmp_path)
+    by_cik = {record.cik: record for record in loaded.records}
+    restored = by_cik["0005000032"]
+    assert restored.prior_delisted_through == date(2025, 6, 10)
+    assert restored.valid_from is None
+    assert restored.effective_lower_bound() == date(2025, 6, 11)
+
+    true_overlap = dict(
+        successor,
+        prior_delisted_through="2025-06-09",
+    )
+    _write_map(tmp_path, [prior, true_overlap])
+    with pytest.raises(CandleStoreDataError) as overlap:
+        load_identity_map(tmp_path)
+    assert "overlapping US ticker aliases" in str(overlap.value)
+
+    early_valid_from = _life(
+        "REUS",
+        "NAS",
+        1,
+        valid_from=date(2025, 6, 10),
+        basis="sec_filing_proven",
+        cik="0005000033",
+        prior_delisted_through=date(2025, 6, 10),
+    )
+    _write_map(tmp_path, [prior, early_valid_from])
+    with pytest.raises(CandleStoreDataError) as bad_from:
+        load_identity_map(tmp_path)
+    assert "valid_from must be after prior_delisted_through" in str(bad_from.value)
+
+    reversed_floor = _life(
+        "REUS",
+        "NAS",
+        1,
+        valid_to=date(2025, 6, 10),
+        basis="sec_filing_proven",
+        cik="0005000034",
+        prior_delisted_through=date(2025, 6, 10),
+    )
+    _write_map(tmp_path, [reversed_floor])
+    with pytest.raises(CandleStoreDataError) as reversed_range:
+        load_identity_map(tmp_path)
+    assert "reversed prior_delisted_through range" in str(reversed_range.value)
+
+
+def test_prior_delisted_through_resolver_and_row_classification_parity(
+    tmp_path: Path,
+) -> None:
+    prior, successor = _prior_delisted_pair()
+    _write_marker(tmp_path)
+    _write_map(tmp_path, [prior, successor])
+
+    past = resolve_us_coordinate(
+        tmp_path, "REUS", None, date(2025, 5, 1), date(2025, 6, 10)
+    )
+    assert past.security_key.as_str() == prior["security_key"]
+    assert past.warnings == (WARNING_HISTORICAL_LIFECYCLE_SELECTED,)
+
+    current = resolve_us_coordinate(
+        tmp_path, "REUS", None, date(2025, 11, 1), date(2025, 12, 15)
+    )
+    assert current.security_key.as_str() == successor["security_key"]
+    assert (current.effective_start, current.effective_end) == (
+        date(2025, 11, 1),
+        date(2025, 12, 15),
+    )
+    assert current.warnings == (WARNING_PROVISIONAL_UNVERIFIED,)
+    assert current.prior_lifecycle_registered is False
+
+    clipped = resolve_us_coordinate(
+        tmp_path, "REUS", None, date(2025, 5, 1), date(2025, 12, 15)
+    )
+    assert clipped.security_key.as_str() == successor["security_key"]
+    assert (clipped.effective_start, clipped.effective_end) == (
+        date(2025, 6, 11),
+        date(2025, 12, 15),
+    )
+    assert clipped.warnings == (
+        WARNING_LIFECYCLE_CLIPPED,
+        WARNING_PROVISIONAL_UNVERIFIED,
+    )
+    assert clipped.prior_lifecycle_registered is True
+
+    cross_root = tmp_path / "cross"
+    prior_cross, successor_cross = _prior_delisted_pair("XREU", "NYS", "NAS")
+    _write_map(cross_root, [prior_cross, successor_cross])
+    resolved_cross = resolve_us_coordinate(
+        cross_root, "XREU", None, date(2025, 12, 1), date(2025, 12, 20)
+    )
+    assert resolved_cross.security_key.as_str() == successor_cross["security_key"]
+    assert resolved_cross.record.exchange == "NAS"
+    assert resolved_cross.warnings == (WARNING_PROVISIONAL_UNVERIFIED,)
+    assert resolved_cross.prior_lifecycle_registered is False
+
+    record = next(
+        item
+        for item in load_identity_map(tmp_path).records
+        if item.cik == "0005000032"
+    )
+    bar = lambda moment, volume=100.0: SimpleNamespace(  # noqa: E731
+        time=moment, open=10.0, high=11.0, low=9.0, close=10.5, volume=volume
+    )
+    assert (
+        classify_row_for_record(tmp_path, record, "D", bar(datetime(2025, 6, 10)))
+        == QUARANTINE_PRIOR_LIFECYCLE_UNREGISTERED
+    )
+    assert (
+        classify_row_for_record(tmp_path, record, "D", bar(datetime(2025, 6, 11)))
+        is None
+    )
+    assert (
+        classify_row_for_record(
+            tmp_path,
+            record,
+            "1m",
+            bar(datetime(2025, 6, 10, 9, 30, tzinfo=ET)),
+        )
+        == QUARANTINE_PRIOR_LIFECYCLE_UNREGISTERED
+    )
+    assert (
+        classify_row_for_record(tmp_path, record, "W", bar(datetime(2025, 6, 9)))
+        == QUARANTINE_BOUNDARY_STRADDLING_PERIOD_BAR
+    )
+    assert (
+        classify_row_for_record(tmp_path, record, "W", bar(datetime(2025, 6, 16)))
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_prior_delisted_through_fetch_excludes_prior_company_bars(
+    tmp_path: Path,
+) -> None:
+    prior, successor = _prior_delisted_pair()
+    _write_marker(tmp_path)
+    _write_map(tmp_path, [prior, successor])
+    _write_rows(
+        tmp_path,
+        "D",
+        successor["security_key"],
+        _daily_rows(
+            [date(2025, 6, 10), date(2025, 6, 11), date(2025, 12, 1)]
+        ),
+    )
+    store = _store(tmp_path)
+    bars = await store.fetch_equity(
+        market="us",
+        symbol="REUS",
+        timeframe="D",
+        start_date=date(2025, 5, 1),
+        end_date=date(2025, 12, 5),
+    )
+    assert [bar.time.date() for bar in bars] == [
+        date(2025, 6, 11),
+        date(2025, 12, 1),
+    ]

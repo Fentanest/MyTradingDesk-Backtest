@@ -93,6 +93,47 @@ const INGESTION_EXCLUDED_SYMBOLS: [&str; 1] = ["008500"];
 /// has data since 2025-03 so its pagination naturally stops early (empty responses).
 const FLOOR_DATE: &str = "19850101";
 
+/// Backfill walk floor. Production always walks to `FLOOR_DATE`; tests may shorten
+/// the walk per data root so a leg ends after a page or two (BT #143).
+#[cfg(not(test))]
+fn backfill_floor_date(_data_root: &str) -> std::borrow::Cow<'static, str> {
+    std::borrow::Cow::Borrowed(FLOOR_DATE)
+}
+#[cfg(test)]
+static TEST_BACKFILL_FLOOR_DATES: std::sync::OnceLock<Mutex<HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+#[cfg(test)]
+fn backfill_floor_date(data_root: &str) -> std::borrow::Cow<'static, str> {
+    let overridden = TEST_BACKFILL_FLOOR_DATES
+        .get()
+        .and_then(|m| m.lock().unwrap().get(data_root).cloned());
+    match overridden {
+        Some(date) => std::borrow::Cow::Owned(date),
+        None => std::borrow::Cow::Borrowed(FLOOR_DATE),
+    }
+}
+#[cfg(test)]
+struct TestBackfillFloorGuard(String);
+#[cfg(test)]
+impl TestBackfillFloorGuard {
+    fn set(data_root: &str, floor: String) -> Self {
+        TEST_BACKFILL_FLOOR_DATES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(data_root.to_owned(), floor);
+        Self(data_root.to_owned())
+    }
+}
+#[cfg(test)]
+impl Drop for TestBackfillFloorGuard {
+    fn drop(&mut self) {
+        if let Some(m) = TEST_BACKFILL_FLOOR_DATES.get() {
+            m.lock().unwrap().remove(&self.0);
+        }
+    }
+}
+
 /// BACKFILL-vs-BACKFILL mutual exclusion ONLY. The daily updater no longer
 /// consults or holds this lock (it used to share it, so a hung multi-week
 /// backfill starved the updater into a frozen store — the 2026-07-10 incident);
@@ -100,6 +141,10 @@ const FLOOR_DATE: &str = "19850101";
 /// per-file locks in `merge_write` (see `FILE_LOCKS`).
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static PROGRESS: Mutex<Option<BackfillProgress>> = Mutex::new(None);
+#[cfg(test)]
+pub(crate) fn reset_progress_cache_for_tests() {
+    *PROGRESS.lock().unwrap() = None;
+}
 /// Incremental-update-vs-incremental-update mutual exclusion. This stays separate
 /// from [`RUNNING`]: a deep backfill must never starve the daily updater again,
 /// while two daily/manual update runs must not race one resume cursor.
@@ -454,6 +499,17 @@ pub struct BackfillProgress {
     /// finished. The scheduler resumes it once collection is allowed again.
     #[serde(default)]
     pub paused_resume_pending: bool,
+    /// BT #144: a transient startup failure (GenerationBusy/parser occupied) is
+    /// waiting for a bounded resumer retry. Stays true while a retry run is in
+    /// flight; cleared on successful startup, non-transient failure, or cap.
+    #[serde(default)]
+    pub startup_retry_pending: bool,
+    /// BT #144: retries already scheduled for the current startup failure window.
+    #[serde(default)]
+    pub startup_retry_attempts: u32,
+    /// BT #144: KST RFC3339 time of the next scheduled startup retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_retry_next_at: Option<String>,
     /// BT #121: the newest failed leg ("coordinate: reason"), visible through the
     /// API and `_progress.json` instead of only a bare `errors` counter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -490,6 +546,15 @@ pub(crate) fn resumed_backfill_throttle_ms(saved: u64) -> u64 {
 /// coordinate may settle with incomplete coverage, so `done`/`next_key` are never
 /// interpreted as data completeness. A crash can repeat one idempotent merge; it
 /// cannot skip an unwritten task.
+/// BT #158 r4: origin of a campaign started by a scheduled fire. Manual and
+/// legacy campaigns leave this absent so a breaker auto-resume never completes
+/// a scheduled fire on their behalf.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScheduledFireOrigin {
+    pub venue: String,
+    pub fire_date: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateProgress {
@@ -510,7 +575,21 @@ pub struct UpdateProgress {
     /// future safe campaign. Only `running=true` resumes the same crash-interrupted
     /// campaign; this flag never pins a settled campaign to one failed key.
     pub retry_pending: bool,
+    /// BT #158: finite breaker backoff state, exposed in the status API.
+    #[serde(default)]
+    pub breaker_retry_count: u32,
+    #[serde(default)]
+    pub breaker_next_retry_at: Option<String>,
+    /// BT #158: settled provisional coordinates requeued in this campaign.
+    #[serde(default)]
+    pub requeued_provisional_count: usize,
+    /// BT #158 r4: scheduled venue/fire date that created this campaign.
+    #[serde(default)]
+    pub scheduled_fire: Option<ScheduledFireOrigin>,
     pub stopped_because: String,
+    /// BT #164: start-stage failure reason visible through the update status API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     pub failures: BTreeMap<String, UpdateFailure>,
     /// Stable identity for one scheduled/manual campaign. A process restart keeps
     /// it; the next scheduled run creates a fresh alert-dedup scope.
@@ -686,6 +765,196 @@ fn stored_target_row(data_root: &str, task: &UpdateTask, target: &str) -> bool {
             .any(|c| day(c) == Some(target));
     }
     false
+}
+
+/// BT #158: read only the recent canonical rows with their provenance.
+fn read_row_tail(path: &Path, max_rows: usize) -> Vec<crate::candle_csv::Row> {
+    use std::io::{Read, Seek, SeekFrom};
+    if max_rows == 0 || !crate::candle_wal::readable(path) {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return Vec::new();
+    };
+    if len == 0 {
+        return Vec::new();
+    }
+    let span = (max_rows as u64)
+        .saturating_mul(256)
+        .max(8 * 1024)
+        .min(len);
+    let start = len.saturating_sub(span);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let body = if start > 0 {
+        match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        &text[..]
+    };
+    let mut rows: Vec<_> = body
+        .lines()
+        .filter_map(|line| crate::candle_csv::Row::parse(line).ok())
+        .collect();
+    if rows.len() > max_rows {
+        rows.drain(..rows.len() - max_rows);
+    }
+    rows
+}
+
+/// BT #158: a canonical KRX row is requeue-eligible when its proof says
+/// `krx_finality == Some(false)` for that exact row content and the row was
+/// observed before this fire's venue settlement time. This uses the existing
+/// settlement floor, never a calendar decision.
+fn canonical_bucket_row_provisional(
+    root: &str,
+    task: &UpdateTask,
+    bucket: &str,
+    settlement_at: chrono::DateTime<Utc>,
+) -> bool {
+    if !matches!(task.period.as_str(), "D" | "W" | "M" | "Y") || task.catch_up.is_some() {
+        return false;
+    }
+    let path = csv_path(root, &task.venue, &task.period, &task.code);
+    let rows = read_row_tail(&path, 64);
+    let Some(row) = rows.iter().rev().find(|row| {
+        let date = chrono::DateTime::from_timestamp(normalize_daily_ts(row.candle.ts), 0)
+            .map(|at| at.date_naive());
+        date.is_some_and(|date| {
+            update_bucket_id(&date.format("%Y-%m-%d").to_string(), &task.period) == bucket
+        })
+    }) else {
+        return false;
+    };
+    if row.source != "kis" || !crate::candle_csv::is_hash(&row.proof_id) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(crate::candle_provenance::path(root, &row.proof_id)) else {
+        return false;
+    };
+    if crate::candle_csv::sha(&bytes) != row.proof_id {
+        return false;
+    }
+    let Ok(proof) = serde_json::from_slice::<crate::candle_provenance::Proof>(&bytes) else {
+        return false;
+    };
+    if proof
+        .krx_finality
+        .as_ref()
+        .and_then(|values| values.get(&row.content_hash()))
+        .copied()
+        != Some(false)
+    {
+        return false;
+    }
+    let Some(observed_at) = proof
+        .provider_proofs
+        .iter()
+        .map(|page| {
+            chrono::DateTime::parse_from_rfc3339(&page.response_at)
+                .ok()
+                .map(|at| at.with_timezone(&Utc))
+        })
+        .collect::<Option<Vec<_>>>()
+        .and_then(|times| times.into_iter().min())
+    else {
+        return false;
+    };
+    observed_at < settlement_at
+}
+
+/// BT #158: after the D settlement boundary, a scheduled fire (or its breaker
+/// auto-resume) that resumes or extends the same target campaign revisits only
+/// previously settled coordinates whose canonical row was observed before the
+/// fire's venue settlement time and is still provisional. The frozen manifest,
+/// denominator and coordinate ids stay untouched. No calendar decision gates it.
+fn requeue_provisional_settled_coords(
+    root: &str,
+    progress: &mut UpdateProgress,
+    tasks: &[UpdateTask],
+    now: chrono::DateTime<Utc>,
+    scheduled_fire_date: Option<NaiveDate>,
+    resuming: bool,
+    same_day_merge: bool,
+) -> Result<usize> {
+    let Some(fire_date) = scheduled_fire_date else {
+        return Ok(0);
+    };
+    if !(resuming || same_day_merge) {
+        return Ok(0);
+    }
+    let mut requeued = 0usize;
+    for task in tasks {
+        if task.catch_up.is_some()
+            || !matches!(task.period.as_str(), "D" | "W" | "M" | "Y")
+        {
+            continue;
+        }
+        let id = coordinate_id(progress, task);
+        let eligible = progress.coordinates.get(&id).is_some_and(|state| {
+            state.execution_state == UpdateExecutionState::Settled
+                && state.coverage_state.is_complete()
+        });
+        if !eligible {
+            continue;
+        }
+        let Some(date) = parse_target_date(task_target_date(progress, task)) else {
+            continue;
+        };
+        if date != fire_date {
+            continue;
+        }
+        let (hh, mm) = venue_settle_hhmm(&task.venue);
+        let Some(settlement_at) = fire_date
+            .and_hms_opt(hh, mm, 0)
+            .map(|naive| naive.and_utc() - Duration::hours(9))
+        else {
+            continue;
+        };
+        if now < settlement_at {
+            continue;
+        }
+        let bucket = task_bucket_id(progress, task);
+        if !canonical_bucket_row_provisional(root, task, &bucket, settlement_at) {
+            continue;
+        }
+        let state = progress
+            .coordinates
+            .get_mut(&id)
+            .expect("eligible settled coordinate");
+        state.execution_state = UpdateExecutionState::Queued;
+        state.coverage_state = UpdateCoverageState::MissingRetryable;
+        state.next_retry_at = None;
+        state.last_error_class.clear();
+        state.last_error.clear();
+        state.proof_ids.clear();
+        state.resolved_at = None;
+        state.was_isolated = false;
+        state.source.clear();
+        state.kis_pages = None;
+        state.commit_intent = None;
+        state.kis_attempts = 0;
+        state.ls_attempts = 0;
+        requeued += 1;
+    }
+    if requeued > 0 {
+        progress.requeued_provisional_count = progress
+            .requeued_provisional_count
+            .saturating_add(requeued);
+        parallel_update::project(progress, tasks);
+    }
+    Ok(requeued)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1386,7 +1655,7 @@ async fn backfill_symbol_period(
     .await
     .ok_or_else(|| anyhow!("collection_capacity_wait: collection window exceeded"))?;
     if !kr_minute_leg_admitted(&state.data_root, venue, code, period)
-        || collection_gate::paused(&state.data_root)
+        || collection_gate::automatic_collection_paused(&state.data_root)
     {
         return Err(MinuteCollectionUnavailable.into());
     }
@@ -1403,10 +1672,11 @@ async fn backfill_symbol_period(
         target_date: target.clone(),
         ..Default::default()
     };
+    let floor = backfill_floor_date(&state.data_root);
     let coordinate = UpdateCoordinateState {
         kis_pages: Some(kis_pages::Journal::new(
             period,
-            FLOOR_DATE,
+            &floor,
             &target.replace('-', ""),
         )?),
         ..Default::default()
@@ -1656,15 +1926,111 @@ fn save_progress(data_root: &str, progress: &BackfillProgress) {
     *PROGRESS.lock().unwrap() = Some(progress.clone());
 }
 
-/// BT #141: record an immediate startup failure in the checkpoint without
-/// touching the resume contract fields (`paused_resume_pending`, `running`,
-/// `completed`, `venues`, `periods`).
-fn record_backfill_startup_error(data_root: &str, reason: &str) {
-    let mut progress = load_progress(data_root);
-    progress.last_error = Some(reason.to_string());
-    progress.updated_at = Utc::now().to_rfc3339();
-    save_progress(data_root, &progress);
+/// BT #144: bounded retry schedule for transient startup contention.
+/// Attempt 1 waits 5s, then 15s, 45s, ... up to six retries.
+const BACKFILL_STARTUP_RETRY_BACKOFF_SECS: [u64; 6] = [5, 15, 45, 135, 405, 1215];
+
+/// BT #141/#144: record an immediate startup failure in the checkpoint without
+/// touching the resume contract fields (`completed`, `venues`, `periods`).
+///
+/// `auto_retry` is true only for checkpoint resumes driven by the resumer
+/// (boot/#139, paused/#68/#141, and their retries). Manual API starts and the
+/// 30-second reseed tick keep their externally supplied request scope: they
+/// record `last_error` but never re-interpret the request as the older
+/// checkpoint scope, and never fabricate `paused_resume_pending` on a finished
+/// checkpoint or disturb an already armed resume slot.
+impl crate::backfill_util::StartupFailureProgress for BackfillProgress {
+    fn apply_startup_failure(&mut self, reason: &str, transient: bool, auto_retry: bool) -> bool {
+        let before = (
+            self.last_error.as_deref() == Some(reason),
+            self.startup_retry_pending,
+            self.startup_retry_attempts,
+            self.startup_retry_next_at.clone(),
+            self.paused_resume_pending,
+        );
+        self.last_error = Some(reason.to_string());
+        if auto_retry {
+            // BT #144 B1: a failure outside an armed retry starts a fresh window.
+            // Otherwise a cap reached in an earlier window leaves attempts=6 and the
+            // next boot / pause->resume gets zero retries.
+            if !self.startup_retry_pending {
+                self.startup_retry_attempts = 0;
+            }
+            if transient
+                && self.startup_retry_attempts < BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
+            {
+                self.startup_retry_pending = true;
+                self.startup_retry_next_at = None;
+                // Only a checkpoint resume reaches here, so reviving the consumed
+                // marker is safe and preserves the #141 pause contract.
+                self.paused_resume_pending = true;
+            } else {
+                self.startup_retry_pending = false;
+                self.startup_retry_next_at = None;
+                if !transient {
+                    // A durable failure ends this retry window; the next fresh
+                    // resume attempt gets the full budget again.
+                    self.startup_retry_attempts = 0;
+                }
+            }
+        } else if !self.startup_retry_pending {
+            // A finished checkpoint's manual/reload failure must not leave a stale
+            // retry count behind, but an armed resume slot stays untouched.
+            self.startup_retry_attempts = 0;
+        }
+        let after = (
+            self.last_error.as_deref() == Some(reason),
+            self.startup_retry_pending,
+            self.startup_retry_attempts,
+            self.startup_retry_next_at.clone(),
+            self.paused_resume_pending,
+        );
+        before != after
+    }
+
+    fn stamp_updated_at(&mut self) {
+        self.updated_at = Utc::now().to_rfc3339();
+    }
 }
+
+impl crate::backfill_util::StartupFailureProgress for UpdateProgress {
+    fn apply_startup_failure(&mut self, reason: &str, _transient: bool, _auto_retry: bool) -> bool {
+        if self.last_error.as_deref() == Some(reason) {
+            return false;
+        }
+        self.last_error = Some(reason.to_string());
+        true
+    }
+
+    fn stamp_updated_at(&mut self) {
+        self.updated_at = Utc::now().to_rfc3339();
+    }
+}
+
+
+fn record_backfill_startup_error(
+    data_root: &str,
+    reason: &str,
+    transient: bool,
+    auto_retry: bool,
+) {
+    crate::backfill_util::record_startup_failure(
+        data_root,
+        reason,
+        transient,
+        auto_retry,
+        |root| Some(load_progress(root)),
+        save_progress,
+    );
+    if auto_retry && transient {
+        // Wake the resumer immediately so it arms the next backoff slot (or
+        // observes the cap) instead of waiting for the 30s poll tick.
+        collection_gate::changed(data_root).notify_waiters();
+    }
+}
+
+/// BT #161/#164: collector-gate refusals use the shared memory-only status
+/// reason so `_progress.json` stays byte-identical under maintenance/pause.
 
 /// Current backfill progress (in-memory, falls back to the on-disk checkpoint).
 pub fn current_progress(data_root: &str) -> BackfillProgress {
@@ -1859,6 +2225,7 @@ fn reseed_finished_for_scope(reseed: &BTreeSet<String>, venues: &[String], perio
         && parse_periods_arg(None).iter().all(|p| periods.contains(p)) { reseed.clone() } else { BTreeSet::new() }
 }
 
+#[cfg(test)]
 async fn run_backfill(
     state: Arc<EngineState>,
     venues: Vec<String>,
@@ -1866,24 +2233,76 @@ async fn run_backfill(
     throttle_ms: u64,
     force: bool,
 ) {
-    let Ok(_maintenance_writer) = collection_gate::collector(&state.data_root) else {
-        return;
+    run_backfill_mode(state, venues, periods, throttle_ms, force, true).await
+}
+
+/// `auto_retry_startup`: checkpoint resumes (#139/#68/#141 and their resumer
+/// retries) may re-arm a bounded retry. Manual API starts and reseed ticks pass
+/// false: their request scope/force is external, so a checkpoint-scoped retry
+/// would silently change what the caller asked for. They still record
+/// `last_error` for the status API and the operator/reseed tick to act on.
+async fn run_backfill_mode(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+    auto_retry_startup: bool,
+) {
+    let _maintenance_writer = match collection_gate::collector(&state.data_root) {
+        Ok(writer) => {
+            crate::backfill_util::clear_memory_startup_error(
+                &state.data_root,
+                crate::backfill_util::StartupTask::KrBackfill,
+            );
+            writer
+        }
+        Err(error) => {
+            // No collector admission means maintenance/pause/shutdown owns the
+            // checkpoint contract right now. Do not touch _progress.json; leave
+            // any armed resumer slot exactly as it was. Expose the refusal via
+            // status-only last_error (#161/#164).
+            let reason = format!("collector: {error:#}");
+            crate::backfill_util::record_memory_startup_error(
+                &state.data_root,
+                crate::backfill_util::StartupTask::KrBackfill,
+                &reason,
+            );
+            tracing::warn!("candle backfill: collector admission deferred: {error:#}");
+            return;
+        }
     };
     let _ledger_permit = match crate::series_ledger_store::runtime_write(&state.data_root) {
         Ok(permit) => permit,
         Err(error) => {
+            // Type-based only: an unregistered root (OwnerMismatch) or any other
+            // durable store error must stop at once, never enter the retry loop.
+            let transient = error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy;
+            let error = anyhow::Error::new(error);
             let reason = format!("runtime_write: {error:#}");
             tracing::warn!("candle writer admission pending: {error}");
-            record_backfill_startup_error(&state.data_root, &reason);
+            record_backfill_startup_error(
+                &state.data_root,
+                &reason,
+                transient,
+                auto_retry_startup,
+            );
             return;
         }
     };
     let symbols: Vec<Symbol> = match load_target_symbols(&state.data_root) {
         Ok(loaded) => loaded.symbols,
         Err(error) => {
+            let transient = crate::candle_wal::is_transient_read_contention(&error)
+                || common_engine::is_generation_busy_error(&error);
             let reason = format!("load_target_symbols: {error:#}");
             tracing::warn!("candle backfill: collection targets unavailable; skipping this run: {error:#}");
-            record_backfill_startup_error(&state.data_root, &reason);
+            record_backfill_startup_error(
+                &state.data_root,
+                &reason,
+                transient,
+                auto_retry_startup,
+            );
             return;
         }
     };
@@ -1904,9 +2323,16 @@ async fn run_backfill(
                     &reseed_finished_for_scope(&reseed, &venues, &periods))
             })();
             if let Err(error) = outcome {
+                let transient = crate::candle_wal::is_transient_read_contention(&error)
+                    || common_engine::is_generation_busy_error(&error);
                 let reason = format!("reseed: {error:#}");
                 tracing::warn!("candle backfill: reseed finish pending: {error:#}");
-                record_backfill_startup_error(&state.data_root, &reason);
+                record_backfill_startup_error(
+                    &state.data_root,
+                    &reason,
+                    transient,
+                    auto_retry_startup,
+                );
                 return;
             }
             tracing::info!("candle backfill: reseeding {} newly targeted symbols", reseed.len());
@@ -1986,6 +2412,9 @@ async fn run_backfill(
     }
     progress.running = true;
     progress.paused_resume_pending = false;
+    progress.startup_retry_pending = false;
+    progress.startup_retry_attempts = 0;
+    progress.startup_retry_next_at = None;
     progress.last_error = None;
     progress.periods = periods.clone();
     progress.venues = venues.clone();
@@ -2008,7 +2437,7 @@ async fn run_backfill(
         for symbol in &symbols {
             for period in &periods {
                 if collection_gate::is_shutting_down(&state.data_root) { break 'collect; }
-                if collection_gate::paused(&state.data_root) { paused_break = true; break 'collect; }
+                if collection_gate::automatic_collection_paused(&state.data_root) { paused_break = true; break 'collect; }
                 let key = completed_key(venue, &symbol.code, period);
                 if !backfill_key_in_scope(&key, &legs) || progress.completed.contains(&key)
                     || !kr_minute_leg_admitted(&state.data_root, venue, &symbol.code, period)
@@ -2056,11 +2485,11 @@ async fn run_backfill(
                         flush_backfill_progress(&state.data_root, &progress, &mut unsaved_legs, &mut last_flush, false).await;
                     }
                     if collection_gate::is_shutting_down(&state.data_root) { break 'collect; }
-                    if collection_gate::paused(&state.data_root) { paused_break = true; break 'collect; }
+                    if collection_gate::automatic_collection_paused(&state.data_root) { paused_break = true; break 'collect; }
                     crate::backfill_util::yield_to_regular_update("kr", &state.data_root, "backfill").await;
                 }
                 if collection_gate::is_shutting_down(&state.data_root) { break 'collect; }
-                if collection_gate::paused(&state.data_root) { paused_break = true; break 'collect; }
+                if collection_gate::automatic_collection_paused(&state.data_root) { paused_break = true; break 'collect; }
                 // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지
                 // 않는다 — 다시 추가하면 같은 키가 이어 받는다.
                 if kr_leg_removed(&state.data_root, &symbol.code).is_some() {
@@ -2099,7 +2528,7 @@ async fn run_backfill(
     }
     progress.running = false;
     progress.current = String::new();
-    if paused_break || collection_gate::paused(&state.data_root) && progress.done < progress.total {
+    if paused_break || collection_gate::automatic_collection_paused(&state.data_root) && progress.done < progress.total {
         // BT #68: 일시정지는 끝이 아니다. finished_at 으로 영구 종결하지 않고
         // 재개 대기로 남겨 collection_gate 가 풀리면 감시 태스크가 이어 받는다.
         progress.finished_at = None;
@@ -2182,11 +2611,62 @@ pub fn spawn_backfill(
     throttle_ms: u64,
     force: bool,
 ) -> bool {
+    spawn_backfill_mode(state, venues, periods, throttle_ms, force, true)
+}
+
+/// Manual API/re-seed start: the request's venues/periods/throttle/force stay
+/// authoritative. A transient startup failure is recorded in `last_error` but is
+/// not replayed from the older checkpoint scope; the caller (HTTP response or
+/// the 30-second reseed tick) remains the retry owner.
+pub(crate) fn spawn_backfill_external(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+) -> bool {
+    spawn_backfill_mode(state, venues, periods, throttle_ms, force, false)
+}
+
+/// BT #161: HTTP start outcome that distinguishes a running lock from a
+/// paused/maintenance gate refusal before spawning the worker.
+pub(crate) fn start_backfill_external_status(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+) -> crate::backfill_util::StartOutcome {
+    if let Some(reason) = collection_gate::gate_refusal(&state.data_root) {
+        return crate::backfill_util::StartOutcome::GateRefused(reason);
+    }
+    if spawn_backfill_mode(state, venues, periods, throttle_ms, force, false) {
+        crate::backfill_util::StartOutcome::Started
+    } else {
+        crate::backfill_util::StartOutcome::AlreadyRunning
+    }
+}
+
+fn spawn_backfill_mode(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+    auto_retry_startup: bool,
+) -> bool {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "kr_backfill");
     crate::backfill_util::spawn_exclusive(
         &RUNNING,
-        run_backfill(state, venues, periods, throttle_ms, force),
+        run_backfill_mode(
+            state,
+            venues,
+            periods,
+            throttle_ms,
+            force,
+            auto_retry_startup,
+        ),
     )
 }
 
@@ -2194,7 +2674,7 @@ pub fn spawn_backfill(
 /// (전 거래소·전 주기, 기동 재개와 같은 기본값). 이미 돌고 있으면 false — 재적재 30초 틱이
 /// 잠금이 빌 때 다시 부른다.
 pub(crate) fn start_reseed_backfill(state: Arc<EngineState>) -> bool {
-    spawn_backfill(state, parse_venues("krx,nxt"), parse_periods_arg(None), 0, false)
+    spawn_backfill_external(state, parse_venues("krx,nxt"), parse_periods_arg(None), 0, false)
 }
 
 /// True while a BACKFILL run is in flight. The daily updater no longer holds
@@ -4151,6 +4631,251 @@ enum PersistedRetry {
     Wait,
 }
 
+/// BT #158: bounded exponential breaker backoff (seconds). A real provider-wide
+/// outage retries without human action; each retry count/time is durable.
+const PROVIDER_BREAKER_BACKOFF_SECS: [u64; 5] = [60, 300, 900, 1800, 3600];
+
+fn provider_breaker_backoff(attempt: u32) -> chrono::Duration {
+    let index = (attempt.saturating_sub(1) as usize).min(PROVIDER_BREAKER_BACKOFF_SECS.len() - 1);
+    chrono::Duration::seconds(PROVIDER_BREAKER_BACKOFF_SECS[index] as i64)
+}
+
+pub(super) fn open_provider_breaker(progress: &mut UpdateProgress, now: chrono::DateTime<Utc>) {
+    progress.stopped_because = "provider_breaker".to_string();
+    progress.retry_pending = true;
+    progress.breaker_retry_count = progress.breaker_retry_count.saturating_add(1);
+    let due = now + provider_breaker_backoff(progress.breaker_retry_count);
+    progress.breaker_next_retry_at = Some(due.to_rfc3339());
+}
+
+fn breaker_retry_due_at(progress: &UpdateProgress) -> Option<chrono::DateTime<Utc>> {
+    progress
+        .breaker_next_retry_at
+        .as_deref()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|at| at.with_timezone(&Utc))
+}
+
+fn breaker_next_fire_passed(progress: &UpdateProgress, now: chrono::DateTime<Utc>) -> bool {
+    let Some(target) = parse_target_date(&progress.target_date) else {
+        return false;
+    };
+    let venues = if progress.venues.is_empty() {
+        default_update_venues()
+    } else {
+        progress.venues.clone()
+    };
+    let now_kst = now.with_timezone(&crate::util::kst_offset()).naive_local();
+    venues
+        .iter()
+        .map(|venue| {
+            next_fire_after(target, parse_hhmm(&venue_update_time(venue)))
+        })
+        .min()
+        .is_some_and(|next| now_kst >= next)
+}
+
+fn load_breaker_retry_update(
+    data_root: &str,
+    now: chrono::DateTime<Utc>,
+) -> Option<(Vec<String>, Vec<String>, u64, NaiveDate, Option<ScheduledFireOrigin>)> {
+    let progress = parallel_update::load(data_root).ok()?;
+    if progress.stopped_because != "provider_breaker" || !progress.retry_pending {
+        return None;
+    }
+    if breaker_next_fire_passed(&progress, now) {
+        return None;
+    }
+    if now < breaker_retry_due_at(&progress)? {
+        return None;
+    }
+    let fire_date = parse_target_date(&progress.target_date)?;
+    let venues = if progress.venues.is_empty() {
+        default_update_venues()
+    } else {
+        progress.venues.clone()
+    };
+    let periods = if progress.periods.is_empty() {
+        parse_periods_arg(None)
+    } else {
+        progress.periods.clone()
+    };
+    let throttle_ms = if progress.throttle_ms == 0 {
+        250
+    } else {
+        progress.throttle_ms
+    };
+    Some((venues, periods, throttle_ms, fire_date, progress.scheduled_fire))
+}
+
+#[cfg(test)]
+fn resume_breaker_update_if_due_at(
+    state: &Arc<EngineState>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    if update_resume_blocked(&state.data_root) {
+        return false;
+    }
+    match load_breaker_retry_update(&state.data_root, now) {
+        Some((venues, periods, throttle_ms, fire_date, scheduled_fire)) => {
+            spawn_breaker_retry_update(
+                state.clone(),
+                venues,
+                periods,
+                throttle_ms,
+                fire_date,
+                scheduled_fire,
+            )
+        }
+        None => false,
+    }
+}
+
+static BREAKER_TIMERS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(test)]
+fn breaker_timer_count_for(root: &str) -> usize {
+    let prefix = format!("{root}|");
+    BREAKER_TIMERS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|key| key.starts_with(&prefix))
+        .count()
+}
+
+fn schedule_breaker_retry_if_needed(state: &Arc<EngineState>, progress: &UpdateProgress) {
+    if progress.stopped_because != "provider_breaker" || !progress.retry_pending {
+        return;
+    }
+    if breaker_next_fire_passed(progress, Utc::now()) {
+        return;
+    }
+    let Some(due) = breaker_retry_due_at(progress) else {
+        return;
+    };
+    schedule_breaker_retry_timer(state.clone(), due);
+}
+
+fn breaker_admission_blocked(root: &str) -> bool {
+    collection_gate::paused(root)
+        || collection_gate::admission_blocked(root)
+        || update_is_running()
+}
+
+async fn wait_until_breaker_admission(root: &str) {
+    let wake = collection_gate::changed(root);
+    let notified = wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if !breaker_admission_blocked(root) || collection_gate::is_shutting_down(root) {
+        return;
+    }
+    tokio::select! {
+        _ = &mut notified => {}
+        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+    }
+}
+
+async fn wait_for_breaker_signal(root: &str, timeout: std::time::Duration) {
+    let wake = collection_gate::changed(root);
+    let notified = wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    tokio::select! {
+        _ = &mut notified => {}
+        _ = tokio::time::sleep(timeout) => {}
+    }
+}
+
+fn schedule_breaker_retry_timer(state: Arc<EngineState>, due: chrono::DateTime<Utc>) {
+    let root = state.data_root.clone();
+    let key = format!("{root}|{}", due.to_rfc3339());
+    {
+        let mut timers = BREAKER_TIMERS.lock().unwrap();
+        if !timers.insert(key.clone()) {
+            return;
+        }
+    }
+    tokio::spawn(async move {
+        'timer: loop {
+            if collection_gate::is_shutting_down(&root) {
+                break;
+            }
+            if breaker_admission_blocked(&root) {
+                wait_until_breaker_admission(&root).await;
+                continue;
+            }
+            let now = Utc::now();
+            if now < due {
+                wait_for_breaker_signal(&root, (due - now).to_std().unwrap_or_default()).await;
+                continue;
+            }
+            let Some((venues, periods, throttle_ms, fire_date, scheduled_fire)) =
+                load_breaker_retry_update(&root, now)
+            else {
+                match parallel_update::load(&root) {
+                    Ok(progress) => {
+                        if breaker_next_fire_passed(&progress, Utc::now()) {
+                            break;
+                        }
+                        let same = progress.stopped_because == "provider_breaker"
+                            && progress.retry_pending
+                            && breaker_retry_due_at(&progress) == Some(due);
+                        if !same {
+                            break;
+                        }
+                    }
+                    Err(_) => {}
+                }
+                wait_for_breaker_signal(&root, std::time::Duration::from_secs(30)).await;
+                continue;
+            };
+            if breaker_admission_blocked(&root) {
+                continue;
+            }
+            if !spawn_breaker_retry_update(
+                state.clone(),
+                venues,
+                periods,
+                throttle_ms,
+                fire_date,
+                scheduled_fire,
+            ) {
+                wait_for_breaker_signal(&root, std::time::Duration::from_secs(30)).await;
+                continue;
+            }
+            // The attempt only counts when admission actually starts the
+            // campaign and its checkpoint leaves this breaker state. Failed
+            // admission keeps this timer slot and retries on release/backoff.
+            loop {
+                if collection_gate::is_shutting_down(&root) {
+                    break 'timer;
+                }
+                if let Ok(progress) = parallel_update::load(&root) {
+                    let same = progress.stopped_because == "provider_breaker"
+                        && progress.retry_pending
+                        && breaker_retry_due_at(&progress) == Some(due);
+                    if !same {
+                        break 'timer;
+                    }
+                }
+                if !update_is_running() {
+                    if breaker_admission_blocked(&root) {
+                        wait_until_breaker_admission(&root).await;
+                    } else {
+                        wait_for_breaker_signal(&root, std::time::Duration::from_secs(30)).await;
+                    }
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+        BREAKER_TIMERS.lock().unwrap().remove(&key);
+    });
+}
+
 fn retry_delay(
     timing: &UpdateTiming,
     kind: UpdateErrorKind,
@@ -4411,7 +5136,7 @@ async fn resume_retired_kr_minutes<E: UpdateExecutor>(
         .collect::<std::io::Result<Vec<_>>>()?;
     paths.sort();
     for path in paths.into_iter().filter(|path| path.extension().is_some_and(|ext| ext == "json")) {
-        if collection_gate::paused(root) || collection_gate::is_shutting_down(root) {
+        if collection_gate::automatic_collection_paused(root) || collection_gate::is_shutting_down(root) {
             break;
         }
         if let Some(reason) = update_yield_reason(root) {
@@ -4453,6 +5178,7 @@ async fn resume_retired_kr_minutes<E: UpdateExecutor>(
                     let bucket = task_bucket_id(&checkpoint, &task);
                     let proofs = checkpoint.coordinates.get(&id)
                         .map(|state| state.proof_ids.clone()).unwrap_or_default();
+                    let now = Utc::now();
                     record_alert(
                         progress,
                         &id,
@@ -4461,9 +5187,9 @@ async fn resume_retired_kr_minutes<E: UpdateExecutor>(
                         "critical",
                         None,
                         &proofs,
-                        &Utc::now().to_rfc3339(),
+                        &now.to_rfc3339(),
                     );
-                    progress.stopped_because = "provider_breaker".into();
+                    open_provider_breaker(progress, now);
                 }
                 if !checkpoint.stopped_because.is_empty() {
                     progress.stopped_because = checkpoint.stopped_because.clone();
@@ -4492,7 +5218,7 @@ async fn resume_retired_kr_minutes<E: UpdateExecutor>(
             continue;
         }
         if !progress.stopped_because.is_empty()
-            || collection_gate::paused(root)
+            || collection_gate::automatic_collection_paused(root)
             || collection_gate::is_shutting_down(root)
         {
             break;
@@ -4706,51 +5432,63 @@ async fn run_one_update_task<E: UpdateExecutor>(
         ) && attempts >= kis_attempt_limit(persisted.kind)
         {
             let now = Utc::now().to_rfc3339();
-            let severity = if persisted.kind == UpdateErrorKind::Global {
-                "critical"
+            if persisted.kind == UpdateErrorKind::Global {
+                // BT #158: a provider breaker retry starts the blocked coordinate
+                // fresh instead of treating the breaker itself as an attempt.
+                let state = progress.coordinates.get_mut(&id).expect("coordinate");
+                state.execution_state = UpdateExecutionState::KisQueued;
+                state.kis_attempts = 0;
+                state.next_retry_at = None;
+                attempts = 0;
             } else {
-                "error"
-            };
-            record_alert(
-                progress,
-                &id,
-                &task_bucket_id(progress, task),
-                &persisted.error_class,
-                severity,
-                None,
-                &persisted.proof_ids,
-                &now,
-            );
-            if matches!(
-                persisted.kind,
-                UpdateErrorKind::Transient | UpdateErrorKind::Global
-            ) {
-                progress.stopped_because = "provider_breaker".to_string();
-                progress.retry_pending = true;
-                progress.next_key = task.key.clone();
-                save_update_progress(data_root, progress)?;
-                return Ok(TaskDisposition::Breaker);
+                let severity = "error";
+                record_alert(
+                    progress,
+                    &id,
+                    &task_bucket_id(progress, task),
+                    &persisted.error_class,
+                    severity,
+                    None,
+                    &persisted.proof_ids,
+                    &now,
+                );
+                if persisted.kind == UpdateErrorKind::Transient {
+                    // A single transient error is coordinate-local, never a
+                    // global provider breaker.
+                    settle_task(
+                        progress,
+                        task,
+                        UpdateCoverageState::MissingRetryable,
+                        "kis",
+                        &persisted.proof_ids,
+                        &now,
+                    );
+                    progress.retry_pending = true;
+                    return Ok(TaskDisposition::Settled);
+                }
+                settle_task(
+                    progress,
+                    task,
+                    UpdateCoverageState::MissingTerminal,
+                    "kis",
+                    &persisted.proof_ids,
+                    &now,
+                );
+                *progress
+                    .fallback_counts
+                    .entry("kis_failed".to_string())
+                    .or_default() += 1;
+                return Ok(TaskDisposition::Settled);
             }
-            settle_task(
-                progress,
-                task,
-                UpdateCoverageState::MissingTerminal,
-                "kis",
-                &persisted.proof_ids,
-                &now,
-            );
-            *progress
-                .fallback_counts
-                .entry("kis_failed".to_string())
-                .or_default() += 1;
-            return Ok(TaskDisposition::Settled);
         }
     }
     loop {
         if collection_gate::is_shutting_down(data_root) {
             return Ok(TaskDisposition::WindowDeferred);
         }
-        if minute_ncnt(&task.period).is_some() && collection_gate::paused(data_root) {
+        if (minute_ncnt(&task.period).is_some() && collection_gate::paused(data_root))
+            || collection_gate::maintenance_requested(data_root)
+        {
             progress.stopped_because = "collectors_paused".into();
             return Ok(TaskDisposition::WindowDeferred);
         }
@@ -4962,8 +5700,13 @@ async fn run_one_update_task<E: UpdateExecutor>(
                         &error.proof_ids,
                         &now,
                     );
-                    progress.stopped_because = "provider_breaker".to_string();
-                    progress.retry_pending = true;
+                    if let Some(state) = progress.coordinates.get_mut(&coord) {
+                        state.execution_state = UpdateExecutionState::KisQueued;
+                        state.kis_attempts = 0;
+                        state.next_retry_at = None;
+                        state.coverage_state = UpdateCoverageState::MissingRetryable;
+                    }
+                    open_provider_breaker(progress, now_dt);
                     progress.next_key = task.key.clone();
                     save_update_progress(data_root, progress)?;
                     return Ok(TaskDisposition::Breaker);
@@ -5012,11 +5755,20 @@ async fn run_one_update_task<E: UpdateExecutor>(
                         &error.proof_ids,
                         &now,
                     );
-                    progress.stopped_because = "provider_breaker".to_string();
+                    if let Some(state) = progress.coordinates.get_mut(&coord) {
+                        state.next_retry_at = None;
+                    }
+                    settle_task(
+                        progress,
+                        task,
+                        UpdateCoverageState::MissingRetryable,
+                        "kis",
+                        &error.proof_ids,
+                        &now,
+                    );
                     progress.retry_pending = true;
-                    progress.next_key = task.key.clone();
                     save_update_progress(data_root, progress)?;
-                    return Ok(TaskDisposition::Breaker);
+                    return Ok(TaskDisposition::Settled);
                 }
                 record_alert(
                     progress,
@@ -5525,30 +6277,59 @@ async fn run_update_admitted<E: UpdateExecutor>(
     admitted: &mut bool,
     scheduled_fire_date: Option<NaiveDate>,
 ) -> Result<UpdateProgress> {
-    let _maintenance_writer = collection_gate::collector(data_root)?;
+    let _maintenance_writer = match collection_gate::collector(data_root) {
+        Ok(writer) => writer,
+        Err(error) => {
+            crate::backfill_util::record_memory_startup_error(
+                data_root,
+                crate::backfill_util::StartupTask::KrUpdate,
+                &format!("collector: {error:#}"),
+            );
+            return Err(error.into());
+        }
+    };
     let _ledger_permit = match runtime_write_after_contention(data_root).await {
         Ok(permit) => permit,
         Err(error) if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy => {
             // No coordinate has been selected or modified. Keep an interrupted
             // campaign's checkpoint as-is so the next trigger can resume it.
+            crate::backfill_util::record_memory_startup_error(
+                data_root,
+                crate::backfill_util::StartupTask::KrUpdate,
+                &format!("runtime_write: {error:#}"),
+            );
             tracing::warn!("candle daily update admission deferred: {error}");
             return Ok(current_update_progress(data_root));
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            crate::backfill_util::record_memory_startup_error(
+                data_root,
+                crate::backfill_util::StartupTask::KrUpdate,
+                &format!("runtime_write: {error:#}"),
+            );
+            return Err(error.into());
+        }
     };
     *admitted = true;
+    crate::backfill_util::clear_memory_startup_error(
+        data_root,
+        crate::backfill_util::StartupTask::KrUpdate,
+    );
     let previous = parallel_update::load(data_root)?;
     let previous_daily_coverage = previous.daily_coverage.clone();
     let previous_period_exhausted = previous.period_exhausted.clone();
     let previous_basis_markers = carried_basis_markers(&previous);
     let kst = crate::util::kst_offset();
     let today = now.with_timezone(&kst).format("%Y-%m-%d").to_string();
+    let fire_target = scheduled_fire_date
+        .map(|fire| fire.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| today.clone());
     // Only a process-interrupted running campaign resumes. A settled campaign with
     // coverage gaps starts a fresh campaign so one bad key never pins the universe.
     // A drained fire also survives midnight until its next scheduled fire.
     // Keep its frozen target, membership and provider attempt journal. Other stops (window_exceeded,
     // provider_breaker, ...) keep starting fresh.
-    let policy_resume = previous.venues == requested_venues && previous.target_date == today
+    let policy_resume = previous.venues == requested_venues && previous.target_date == fire_target
         && previous.coordinates.values().any(|state| state.minute_policy_execution.is_some()
             && kr_minute_leg_admitted(data_root, &state.venue, &state.symbol, &state.timeframe));
     // BT #131: a scheduled fire never resumes a crashed campaign of an older
@@ -5566,6 +6347,12 @@ async fn run_update_admitted<E: UpdateExecutor>(
         requested_at: now.to_rfc3339(),
         completed_at: Some(now.to_rfc3339()),
     };
+    let breaker_resume = previous.stopped_because == "provider_breaker"
+        && previous.retry_pending
+        && previous.target_date == fire_target
+        && requested_venues
+            .iter()
+            .all(|venue| previous.venues.contains(venue));
     let resuming = !stale_running && previous.running || policy_resume
         || (previous.stopped_because == "collectors_paused"
             && (previous.target_date == today
@@ -5575,7 +6362,8 @@ async fn run_update_admitted<E: UpdateExecutor>(
                         parse_hhmm(&venue_update_time(venue)),
                     ))
                 }))
-            && requested_venues.iter().all(|venue| previous.venues.contains(venue)));
+            && requested_venues.iter().all(|venue| previous.venues.contains(venue)))
+        || breaker_resume;
     // BT #68: a later venue's fire on the SAME trading day (KRX 20:10, then NXT
     // 20:30) must extend the day's campaign instead of replacing it. Replacing it
     // discarded the first venue's coordinates, failures and alerts from
@@ -5587,13 +6375,14 @@ async fn run_update_admitted<E: UpdateExecutor>(
         .collect();
     let same_day_merge = !resuming
         && previous.coordinate_checkpoint
-        && previous.target_date == today
+        && previous.target_date == fire_target
         && !previous.campaign_id.is_empty()
         && previous.denominator.is_some()
         && !previous.frozen_work_ref.is_empty()
         && !previous.venues.is_empty()
         && !added_venues.is_empty()
         && requested_periods.iter().all(|period| previous.periods.contains(period));
+    let requested_venue_primary = requested_venues.first().cloned().unwrap_or_default();
     let venues = if resuming && !previous.venues.is_empty() {
         previous.venues.clone()
     } else if same_day_merge {
@@ -5615,10 +6404,13 @@ async fn run_update_admitted<E: UpdateExecutor>(
     } else {
         requested_throttle_ms
     };
-    let target_date = if resuming && !previous.target_date.is_empty() {
+    let target_date = if (resuming || same_day_merge) && !previous.target_date.is_empty() {
         previous.target_date.clone()
     } else {
-        today
+        // A scheduled catch-up (e.g. boot at 04:20 KST for the previous 20:10
+        // fire) belongs to its fire date, not to the wall-clock day that has not
+        // reached its settlement boundary yet.
+        fire_target
     };
     if !resuming && !same_day_merge {
         preserve_retired_kr_minutes(data_root, &previous)?;
@@ -5632,6 +6424,13 @@ async fn run_update_admitted<E: UpdateExecutor>(
         progress.daily_coverage = previous_daily_coverage;
         progress.period_exhausted = previous_period_exhausted;
         progress.basis_markers = previous_basis_markers;
+        progress.breaker_retry_count = 0;
+        progress.breaker_next_retry_at = None;
+        progress.requeued_provisional_count = 0;
+        progress.scheduled_fire = scheduled_fire_date.map(|fire_date| ScheduledFireOrigin {
+            venue: normalize_venue(&requested_venue_primary).to_string(),
+            fire_date: fire_date.format("%Y-%m-%d").to_string(),
+        });
         progress.campaign_id = format!("kr-equity-{}-{}", target_date, now.timestamp_millis());
         progress.started_at = now.to_rfc3339();
         progress.errors = 0;
@@ -5647,6 +6446,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
     progress.execution_settled = false;
     progress.coverage_complete = false;
     progress.retry_pending = false;
+    progress.breaker_next_retry_at = None;
     progress.stopped_because.clear();
     progress.calendar_wait.clear();
     progress.scope_blocks.retain(|_, block| !block.reason.starts_with("boundary_wait_calendar"));
@@ -5709,6 +6509,12 @@ async fn run_update_admitted<E: UpdateExecutor>(
                 progress.coverage_complete = false;
                 progress.retry_pending = true;
                 progress.stopped_because = "scope_blocked(universe_unavailable)".to_string();
+                crate::backfill_util::apply_startup_failure(
+                    &mut progress,
+                    &format!("load_target_symbols: {message}"),
+                    false,
+                    false,
+                );
                 progress.total = 0;
                 progress.done = 0;
                 progress.updated_at = now.to_rfc3339();
@@ -5895,6 +6701,15 @@ async fn run_update_admitted<E: UpdateExecutor>(
             crate::candle_due::freeze_work(data_root, &progress.frozen_tasks)?;
     }
     let tasks = progress.frozen_tasks.clone();
+    requeue_provisional_settled_coords(
+        data_root,
+        &mut progress,
+        &tasks,
+        now,
+        scheduled_fire_date,
+        resuming,
+        same_day_merge,
+    )?;
     // BT #139: settle the denominator-consistent totals BEFORE the halt refresh
     // saves an intermediate checkpoint, so an interruption there never persists
     // `denominator.coordinates_count != total` (503 inconsistent_checkpoint).
@@ -5932,6 +6747,11 @@ async fn run_update_admitted<E: UpdateExecutor>(
     {
         halt::refresh_selection(data_root, &mut progress, executor).await?;
     }
+    progress.last_error = None;
+    crate::backfill_util::clear_memory_startup_error(
+        data_root,
+        crate::backfill_util::StartupTask::KrUpdate,
+    );
     save_update_progress(data_root, &progress)?;
 
     if resuming {
@@ -6014,7 +6834,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
             if collection_gate::is_shutting_down(data_root) {
                 break;
             }
-            if collection_gate::paused(data_root) {
+            if collection_gate::automatic_collection_paused(data_root) {
                 progress.stopped_because = "collectors_paused".into();
                 progress.retry_pending = true;
                 break;
@@ -6041,6 +6861,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
                         progress.coordinates.get(&coordinate).is_some_and(|state| {
                             state.execution_state == UpdateExecutionState::Settled
                                 && state.source == "kis"
+                                && !state.coverage_state.is_complete()
                                 && state.last_error_class == "provider_transient"
                         });
                     if transient_supplement {
@@ -6049,7 +6870,8 @@ async fn run_update_admitted<E: UpdateExecutor>(
                         consecutive_ls_exhausted = 0;
                     }
                     if consecutive_ls_exhausted >= 3 && progress.done < progress.total {
-                        let now = Utc::now().to_rfc3339();
+                        let now_dt = Utc::now();
+                        let now = now_dt.to_rfc3339();
                         let bucket_id = task_bucket_id(&progress, task);
                         let proof_ids = progress
                             .coordinates
@@ -6067,8 +6889,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
                             &now,
                         );
                         progress.running = false;
-                        progress.retry_pending = true;
-                        progress.stopped_because = "provider_breaker".to_string();
+                        open_provider_breaker(&mut progress, now_dt);
                         progress.current.clear();
                         progress.updated_at = now;
                         progress.finished_at = Some(progress.updated_at.clone());
@@ -6196,6 +7017,7 @@ async fn run_update(
     requested_venues: Vec<String>,
     requested_periods: Vec<String>,
     requested_throttle_ms: u64,
+    scheduled_fire_date: Option<NaiveDate>,
 ) {
     let mut admitted = false;
     run_update_tracked(
@@ -6204,7 +7026,7 @@ async fn run_update(
         requested_periods,
         requested_throttle_ms,
         &mut admitted,
-        None,
+        scheduled_fire_date,
     )
     .await;
 }
@@ -6239,7 +7061,10 @@ async fn run_update_tracked(
     )
     .await
     {
-        Ok(progress) => Some(progress),
+        Ok(progress) => {
+            schedule_breaker_retry_if_needed(state, &progress);
+            Some(progress)
+        }
         Err(error) => {
             tracing::error!(
                 "candle daily update aborted because durable state could not be preserved: {error:#}"
@@ -6264,10 +7089,85 @@ pub fn spawn_update(
     periods: Vec<String>,
     throttle_ms: u64,
 ) -> bool {
+    spawn_update_with_fire(state, venues, periods, throttle_ms, None)
+}
+
+/// BT #158: breaker auto-resume keeps the campaign's frozen fire date so the
+/// same target campaign can resume even after midnight; manual runs call
+/// `spawn_update` with `None` and only resume a same-day target.
+fn spawn_breaker_retry_update(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    fire_date: NaiveDate,
+    scheduled_fire: Option<ScheduledFireOrigin>,
+) -> bool {
+    #[cfg(test)]
+    crate::backfill_util::test_record_worker_start(&state.data_root, "kr_update");
+    let started = crate::backfill_util::spawn_exclusive(&UPDATE_RUNNING, async move {
+        let mut admitted = false;
+        let result = run_update_tracked(
+            &state,
+            venues,
+            periods,
+            throttle_ms,
+            &mut admitted,
+            Some(fire_date),
+        )
+        .await;
+        let Some(origin) = scheduled_fire else {
+            return;
+        };
+        let scheduled = scheduled_periods();
+        let finished = admitted
+            && result.as_ref().is_some_and(|progress| {
+                !progress.venues.is_empty()
+                    && progress.venues.iter().all(|venue| {
+                        scheduled_run_finished(admitted, Some(progress), venue, &scheduled)
+                    })
+            });
+        if !finished {
+            return;
+        }
+        let Some(origin_date) = parse_target_date(&origin.fire_date) else {
+            return;
+        };
+        let Some(progress) = result.as_ref() else {
+            return;
+        };
+        if origin.venue.is_empty() {
+            for venue in &progress.venues {
+                mark_scheduled_done(&state.data_root, venue, origin_date);
+            }
+        } else {
+            mark_campaign_venues_done(&state.data_root, &origin.venue, progress, origin_date);
+        }
+    });
+    if !started {
+        tracing::warn!("candle daily update: previous incremental run is still active");
+    }
+    started
+}
+
+fn spawn_update_with_fire(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    scheduled_fire_date: Option<NaiveDate>,
+) -> bool {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "kr_update");
     let started = crate::backfill_util::spawn_exclusive(
-        &UPDATE_RUNNING, run_update(state, venues, periods, throttle_ms),
+        &UPDATE_RUNNING,
+        run_update(
+            state,
+            venues,
+            periods,
+            throttle_ms,
+            scheduled_fire_date,
+        ),
     );
     if !started {
         tracing::warn!("candle daily update: previous incremental run is still active");
@@ -6484,7 +7384,7 @@ fn prepare_interrupted_update_resume(
 }
 
 fn update_resume_blocked(data_root: &str) -> bool {
-    collection_gate::paused(data_root)
+    collection_gate::automatic_collection_paused(data_root)
         || collection_gate::is_shutting_down(data_root)
         || update_is_running()
 }
@@ -6530,8 +7430,134 @@ static BT139_BACKFILL_RESUME_SPAWNS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
+static BT144_BACKFILL_STARTUP_RETRY_SPAWNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
 fn resume_paused_backfill_if_due(state: &Arc<EngineState>) -> bool {
     resume_paused_backfill_if_due_mode(state, true, true)
+}
+
+/// BT #144: render the retry deadline from the resumer's deterministic KST clock.
+fn startup_retry_next_at_string(
+    now: chrono::NaiveDateTime,
+    delay_secs: u64,
+) -> String {
+    let next = now + Duration::seconds(delay_secs as i64);
+    format!("{}+09:00", next.format("%Y-%m-%dT%H:%M:%S"))
+}
+
+/// BT #144: parse the persisted retry deadline back to the resumer's KST clock.
+fn startup_retry_next_at_naive(value: &str) -> Option<chrono::NaiveDateTime> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|at| at.with_timezone(&crate::util::kst_offset()).naive_local())
+}
+
+fn spawn_backfill_startup_retry(
+    state: &Arc<EngineState>,
+    progress: &BackfillProgress,
+) -> bool {
+    let (venues, periods) = if progress.venues.is_empty() || progress.periods.is_empty() {
+        (parse_venues("krx,nxt"), parse_periods_arg(None))
+    } else {
+        (progress.venues.clone(), progress.periods.clone())
+    };
+    let started = spawn_backfill(
+        state.clone(),
+        venues,
+        periods,
+        resumed_backfill_throttle_ms(progress.throttle_ms),
+        false,
+    );
+    #[cfg(test)]
+    if started {
+        BT144_BACKFILL_STARTUP_RETRY_SPAWNS.fetch_add(1, Ordering::SeqCst);
+    }
+    started
+}
+
+/// BT #144 B2/B3: every resumer edit/fire of the retry slot happens under the
+/// shared collection writer admission. If maintenance/retirement/shutdown holds
+/// the root, the slot is left untouched; `Maintenance::drop` and `Writer::drop`
+/// notify `changed`, waking the resumer to service the same slot afterwards.
+fn service_backfill_startup_retry(
+    state: &Arc<EngineState>,
+    now: chrono::NaiveDateTime,
+) -> Option<std::time::Duration> {
+    let Ok(_writer) = collection_gate::writer(&state.data_root) else {
+        return None;
+    };
+    let progress = current_progress(&state.data_root);
+    if !progress.startup_retry_pending {
+        return None;
+    }
+    let next_at = progress
+        .startup_retry_next_at
+        .as_deref()
+        .and_then(startup_retry_next_at_naive);
+    match next_at {
+        None => {
+            if progress.startup_retry_attempts
+                >= BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
+            {
+                let mut exhausted = load_progress(&state.data_root);
+                exhausted.startup_retry_pending = false;
+                exhausted.startup_retry_next_at = None;
+                exhausted.updated_at = Utc::now().to_rfc3339();
+                save_progress(&state.data_root, &exhausted);
+                tracing::warn!(
+                    attempts = progress.startup_retry_attempts,
+                    "candle backfill: startup retry cap reached; stopping"
+                );
+                None
+            } else {
+                let attempt = progress.startup_retry_attempts + 1;
+                let delay_secs =
+                    BACKFILL_STARTUP_RETRY_BACKOFF_SECS[(attempt - 1) as usize];
+                let mut scheduled = load_progress(&state.data_root);
+                scheduled.startup_retry_pending = true;
+                scheduled.startup_retry_attempts = attempt;
+                scheduled.startup_retry_next_at =
+                    Some(startup_retry_next_at_string(now, delay_secs));
+                scheduled.updated_at = Utc::now().to_rfc3339();
+                save_progress(&state.data_root, &scheduled);
+                tracing::warn!(
+                    attempt,
+                    delay_secs,
+                    "candle backfill: transient startup failure; retry scheduled"
+                );
+                Some(std::time::Duration::from_secs(
+                    delay_secs.min(PAUSED_BACKFILL_POLL_SECS),
+                ))
+            }
+        }
+        Some(at) if at <= now => {
+            let mut firing = load_progress(&state.data_root);
+            firing.startup_retry_next_at = None;
+            firing.updated_at = Utc::now().to_rfc3339();
+            save_progress(&state.data_root, &firing);
+            if spawn_backfill_startup_retry(state, &firing) {
+                tracing::info!(
+                    attempt = firing.startup_retry_attempts,
+                    "candle backfill: retrying transient startup failure"
+                );
+            } else if !collection_gate::automatic_collection_paused(&state.data_root)
+                && !collection_gate::is_shutting_down(&state.data_root)
+            {
+                // Lost the spawn race (another worker owns RUNNING): keep the
+                // same retry slot armed, still under writer admission.
+                let mut restore = load_progress(&state.data_root);
+                restore.startup_retry_next_at = Some(startup_retry_next_at_string(now, 0));
+                restore.updated_at = Utc::now().to_rfc3339();
+                save_progress(&state.data_root, &restore);
+            }
+            None
+        }
+        Some(at) => (at - now).to_std().ok().map(|wait| {
+            wait.min(std::time::Duration::from_secs(PAUSED_BACKFILL_POLL_SECS))
+        }),
+    }
 }
 
 /// `include_running`: also continue a checkpoint that merely says `running` (a run a
@@ -6548,13 +7574,18 @@ fn resume_paused_backfill_if_due_mode(
     include_running: bool,
     allow_paused_resume: bool,
 ) -> bool {
-    if collection_gate::paused(&state.data_root)
+    if collection_gate::automatic_collection_paused(&state.data_root)
         || collection_gate::is_shutting_down(&state.data_root)
         || is_running()
     {
         return false;
     }
     let progress = current_progress(&state.data_root);
+    // BT #144: while a transient startup retry is scheduled/in flight, the
+    // resumer's retry state machine owns the next spawn (and its due time).
+    if progress.startup_retry_pending {
+        return false;
+    }
     let resume_running = include_running && progress.running;
     let resume_paused = allow_paused_resume && progress.paused_resume_pending;
     if !(resume_paused || resume_running) {
@@ -6611,7 +7642,7 @@ where
             tokio::pin!(notified);
             notified.as_mut().enable();
             let mut check_interrupted = false;
-            if collection_gate::paused(&state.data_root) {
+            if collection_gate::automatic_collection_paused(&state.data_root) {
                 check_interrupted_on_unpaused = true;
                 allow_paused_resume_on_unpaused = true;
             } else if check_interrupted_on_unpaused {
@@ -6620,29 +7651,73 @@ where
                 if resume_interrupted_update_if_due_async(&state, kst_now()).await {
                     tracing::info!("candle daily update: collectors resumed; continuing the interrupted update");
                 }
-                if collection_gate::paused(&state.data_root) {
+                if collection_gate::automatic_collection_paused(&state.data_root) {
                     check_interrupted_on_unpaused = true;
                     allow_paused_resume_on_unpaused = true;
                 }
             }
-            let started = resume_paused_backfill_if_due_mode(
-                &state,
-                check_interrupted,
-                allow_paused_resume_on_unpaused,
-            );
-            if started {
-                allow_paused_resume_on_unpaused = false;
-                tracing::info!("candle backfill: collectors resumed; continuing the paused backfill");
+            let mut retry_wait = None;
+            let retry_controls = {
+                let progress = current_progress(&state.data_root);
+                if progress.startup_retry_pending {
+                    // BT #144: transient startup contention — bounded backoff,
+                    // deterministic clock, no respawn until the deadline.
+                    if !collection_gate::automatic_collection_paused(&state.data_root)
+                        && !collection_gate::is_shutting_down(&state.data_root)
+                        && !is_running()
+                    {
+                        let now = kst_now();
+                        let next_at = progress
+                            .startup_retry_next_at
+                            .as_deref()
+                            .and_then(startup_retry_next_at_naive);
+                        match next_at {
+                            // A future deadline is read-only; do not take the
+                            // writer admission (its drop notifies changed and
+                            // would self-wake the wait loop).
+                            Some(at) if at > now => {
+                                retry_wait = (at - now).to_std().ok().map(|wait| {
+                                    wait.min(std::time::Duration::from_secs(
+                                        PAUSED_BACKFILL_POLL_SECS,
+                                    ))
+                                });
+                            }
+                            _ => {
+                                retry_wait = service_backfill_startup_retry(&state, now);
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !retry_controls {
+                let started = resume_paused_backfill_if_due_mode(
+                    &state,
+                    check_interrupted,
+                    allow_paused_resume_on_unpaused,
+                );
+                if started {
+                    allow_paused_resume_on_unpaused = false;
+                    tracing::info!("candle backfill: collectors resumed; continuing the paused backfill");
+                }
             }
             if !is_running() {
                 let progress = current_progress(&state.data_root);
-                if !progress.paused_resume_pending && !progress.running {
+                if !progress.startup_retry_pending
+                    && !progress.paused_resume_pending
+                    && !progress.running
+                {
                     allow_paused_resume_on_unpaused = true;
                 }
             }
+            let sleep_for = retry_wait.unwrap_or(std::time::Duration::from_secs(
+                PAUSED_BACKFILL_POLL_SECS,
+            ));
             tokio::select! {
                 _ = &mut notified => {}
-                _ = tokio::time::sleep(std::time::Duration::from_secs(PAUSED_BACKFILL_POLL_SECS)) => {}
+                _ = tokio::time::sleep(sleep_for) => {}
             }
         }
     });
@@ -6686,7 +7761,10 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
             // A read error must not turn an interrupted fire into a day's sleep.
             let mut boot_fire = loop {
                 match parallel_update::load(&state.data_root) {
-                    Ok(progress) => break scheduled_boot_fire(&progress, &venue, now_kst(), (hh, mm)),
+                    Ok(progress) => {
+                        schedule_breaker_retry_if_needed(&state, &progress);
+                        break scheduled_boot_fire(&progress, &venue, now_kst(), (hh, mm));
+                    }
                     Err(error) => {
                         tracing::warn!("candle daily startup checkpoint unavailable: {error:#}");
                         tokio::time::sleep(std::time::Duration::from_secs(SCHEDULED_RETRY_POLL_SECS)).await;
@@ -6703,7 +7781,7 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
                 // KR-FIRE-LOSS: a task start is not completion. Until this venue's
                 // next fire time, each poll starts the scheduled run unless it
                 // already finished for this fire date or collectors are drained;
-                // a start after midnight computes its target at run time (catch-up),
+                // a start after midnight keeps its missed fire date as the target (catch-up),
                 // and a long run of the other venue only delays it (07-10 lesson).
                 // spawn_update no longer consults the backfill RUNNING lock, so a
                 // backfill does not block it (per-file locks inside merge_write).
@@ -6888,10 +7966,21 @@ fn scheduled_fire_step(
         );
         return FireStep::Stop;
     }
-    if collection_gate::paused(root) {
+    if collection_gate::automatic_collection_paused(root) {
         crate::backfill_util::record_deferred_fire(
             UPDATE_LANE, root, venue, fire_date, "collectors_paused", &at,
         );
+        return FireStep::Poll;
+    }
+    // BT #158 r3/r4: a breaker campaign belongs to the breaker retry timer. A
+    // scheduled poll waits only when the breaker campaign is for this fire date;
+    // an older target keeps yielding to the next scheduled fire (#131).
+    if matches!(
+        parallel_update::load(root),
+        Ok(progress) if progress.stopped_because == "provider_breaker"
+            && progress.retry_pending
+            && parse_target_date(&progress.target_date) == Some(fire_date)
+    ) {
         return FireStep::Poll;
     }
     // Only a run of an OLDER target date yields; a same-day run keeps the gate.
@@ -6955,8 +8044,8 @@ fn spawn_scheduled_update(
 }
 
 /// A scheduled run finishes its fire only when admitted, not drained
-/// (`collectors_paused`) or superseded by a later fire, and it covers this venue
-/// and the scheduled periods.
+/// (`collectors_paused`), not stopped by the provider breaker, or superseded by
+/// a later fire, and it covers this venue and the scheduled periods.
 fn scheduled_run_finished(
     admitted: bool,
     result: Option<&UpdateProgress>,
@@ -6966,6 +8055,7 @@ fn scheduled_run_finished(
     admitted
         && result.is_some_and(|progress| {
             progress.stopped_because != "collectors_paused"
+                && progress.stopped_because != "provider_breaker"
                 && !progress.stopped_because.starts_with("superseded")
                 && progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(venue))
                 && periods.iter().all(|period| progress.periods.contains(period))
@@ -7037,6 +8127,9 @@ mod update_checkpoint_tests {
     mod bt68_throughput;
     mod bt131_takeover_boundary;
     mod bt139_boot_paused_resume;
+    mod bt144_backfill_start_retry;
+    mod bt148_forming_daily;
+    mod bt158_breaker_provisional;
     mod cal0c_target;
     mod cal0h_periods;
     mod fire_loss;
@@ -7128,8 +8221,20 @@ mod update_checkpoint_tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, serde_json::to_vec(&list).unwrap()).unwrap();
 
+        // Each leg walks one short page instead of ~168 (BT #143): the parked legs must
+        // stay far from the 30 s HTTP timeout of kis_pages.
+        let short_floor = (crate::util::today_kst_date() - Duration::days(3)).format("%Y%m%d").to_string();
+        let _floor = TestBackfillFloorGuard::set(&root, short_floor);
+
+        struct Parked(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Parked {
+            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+        }
         let (first_gate, first_wait) = tokio::sync::watch::channel(false);
         let (rest_gate, rest_wait) = tokio::sync::watch::channel(false);
+        let (seen_tx, mut seen_rx) = tokio::sync::watch::channel(0usize);
+        let parked_rest = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let parked_by_handler = parked_rest.clone();
         let seen = Arc::new(Mutex::new(HashSet::<String>::new()));
         let seen_by_handler = seen.clone();
         let app = axum::Router::new().route(
@@ -7138,8 +8243,22 @@ mod update_checkpoint_tests {
                 move |axum::extract::Path(code): axum::extract::Path<String>,
                       axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
                     let (seen, mut first, mut rest) = (seen_by_handler.clone(), first_wait.clone(), rest_wait.clone());
+                    let (seen_tx, parked) = (seen_tx.clone(), parked_by_handler.clone());
                     async move {
-                        seen.lock().unwrap().insert(code.clone());
+                        // Count a parked leg before announcing it, and keep the guard alive
+                        // until the leg is released.
+                        let _parked = if matches!(code.as_str(), "000002" | "000003" | "000004") {
+                            parked.fetch_add(1, Ordering::SeqCst);
+                            Some(Parked(parked.clone()))
+                        } else {
+                            None
+                        };
+                        {
+                            // Announce inside the lock so a smaller count cannot overwrite a larger one.
+                            let mut seen = seen.lock().unwrap();
+                            seen.insert(code.clone());
+                            seen_tx.send_replace(seen.len());
+                        }
                         match code.as_str() {
                             "000001" => { let _ = first.wait_for(|open| *open).await; }
                             "000002" | "000003" | "000004" => { let _ = rest.wait_for(|open| *open).await; }
@@ -7163,34 +8282,47 @@ mod update_checkpoint_tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let state = fixture_engine_with_gateway(&root, None, &url);
         let status = |field: &str| collection_gate::control(&root, "status").unwrap()[field].as_u64().unwrap();
+        // Wait for a gate state change until `ready`; the waiter is registered before each check.
+        async fn wait_gate(root: &str, ready: impl Fn() -> bool) -> std::result::Result<(), tokio::time::error::Elapsed> {
+            let changed = collection_gate::changed(root);
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    let notified = changed.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if ready() { break; }
+                    notified.await;
+                }
+            })
+            .await
+        }
 
         let run = tokio::spawn(run_backfill(state.clone(), vec!["krx".into()], vec!["D".into()], 0, false));
         // cap legs (default 4) are in flight at the provider.
         let cap = collection_gate::cap();
         assert!(cap >= 2, "the drain order needs at least two legs in flight");
-        for _ in 0..500 {
-            if seen.lock().unwrap().len() >= cap { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(60), seen_rx.wait_for(|&n| n >= cap))
+            .await
+            .expect("cap legs must reach the provider")
+            .unwrap();
         assert_eq!(seen.lock().unwrap().len(), cap);
         // A regular update starts while leg 1 is still out; every other leg is parked.
         let mark = crate::backfill_util::RegularUpdateMark::new("kr", &root);
         first_gate.send(true).unwrap();
-        for _ in 0..6000 {
-            if status("inflight") < cap as u64 { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_gate(&root, || status("inflight") < cap as u64 && collection_gate::coordinate_lock(&root, "krx", "D", "000001").try_lock().is_ok())
+            .await
+            .expect("leg 1 must finish and release its slot");
         assert_eq!(status("inflight"), cap as u64 - 1, "legs are still in flight; the yield must wait for them");
+        assert_eq!(parked_rest.load(Ordering::SeqCst), cap - 1, "parked legs must still be waiting at the provider, not timed out");
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(status("inflight"), cap as u64 - 1, "legs are still in flight; the yield must wait for them");
+        assert_eq!(parked_rest.load(Ordering::SeqCst), cap - 1);
         rest_gate.send(true).unwrap();
         // The parked legs keep being polled and finish: nothing is left holding a
         // slot, a writer or a coordinate lock while the backfill yields.
-        let mut drained = false;
-        for _ in 0..6000 {
-            if status("inflight") == 0 { drained = true; break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(drained, "inflight legs must be polled to completion before yielding: {:?} {:?}", seen.lock().unwrap(), collection_gate::control(&root, "status").unwrap());
+        let drained = wait_gate(&root, || status("inflight") == 0 && status("writers") == 2).await;
+        assert!(drained.is_ok(), "inflight legs must be polled to completion before yielding: {:?} {:?}", seen.lock().unwrap(), collection_gate::control(&root, "status").unwrap());
         // run_backfill itself holds two writers (maintenance + collector); legs hold none.
         assert_eq!(status("writers"), 2, "no leg writer may remain while yielding");
         for code in ["000001", "000002", "000003", "000004"] {
@@ -7201,13 +8333,31 @@ mod update_checkpoint_tests {
         assert!(seen.lock().unwrap().len() <= cap, "no new leg starts while a regular update runs");
         // Drain ends the yield and run_backfill leaves a resumable checkpoint.
         collection_gate::control(&root, "drain").unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), run).await.expect("drain must end the yield").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), run).await.expect("drain must end the yield").unwrap();
         assert_eq!((status("writers"), status("inflight")), (0, 0));
         let progress = load_progress(&root);
         assert!(progress.paused_resume_pending);
         assert!(!progress.running);
         drop(mark);
         server.abort();
+
+        // Drain ends a yield that a live regular update would otherwise hold. The yield
+        // is run directly so run_backfill's own pause check cannot bypass it.
+        let drain_dir = temp_data_root("bt137-kr-drain");
+        let drain_root = drain_dir.as_str().to_owned();
+        let _drain_mark = crate::backfill_util::RegularUpdateMark::new("kr", &drain_root);
+        let drain_waiting = tokio::spawn({
+            let drain_root = drain_root.clone();
+            async move { crate::backfill_util::yield_to_regular_update("kr", &drain_root, "bt137").await }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!drain_waiting.is_finished());
+        collection_gate::control(&drain_root, "drain").unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(1000), drain_waiting)
+            .await
+            .expect("drain must end the yield")
+            .unwrap();
 
         // Shutdown ends a yield that a live regular update would otherwise hold.
         let other_dir = temp_data_root("bt137-kr-shutdown");
@@ -7217,7 +8367,8 @@ mod update_checkpoint_tests {
             let other = other.clone();
             async move { crate::backfill_util::yield_to_regular_update("kr", &other, "bt137").await }
         });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(!waiting.is_finished());
         collection_gate::begin_shutdown(&other);
         tokio::time::timeout(std::time::Duration::from_millis(1000), waiting)
@@ -8611,6 +9762,83 @@ mod update_checkpoint_tests {
     }
 
     #[tokio::test]
+    async fn bt164_kr_update_start_failure_status_and_actual_start_clear() {
+        let root_dir = temp_data_root("bt164-kr-update-start");
+        let root = root_dir.as_str().to_owned();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_master(&root, &["000001"]);
+        save_update_progress(&root, &UpdateProgress {
+            last_error: Some("file-old-error".into()),
+            ..UpdateProgress::default()
+        })
+        .unwrap();
+        let path = update_progress_path(&root);
+        let before = std::fs::read(&path).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let state = fixture_engine(&root, None);
+        let maintenance = crate::candle_store::collection_gate::maintenance(&root).unwrap();
+        let mut executor = FixtureExecutor::default();
+        let error = run_update_with_executor(
+            &root,
+            vec!["krx".into()],
+            vec!["D".into()],
+            0,
+            fixture_now(),
+            fixture_timing(),
+            &mut executor,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("collectors_paused_or_maintenance"), "{error:#}");
+        crate::backfill_util::record_memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsUpdate,
+            "collector: other-lane-error",
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "gate refusal must not write _update.json");
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        let axum::Json(status) =
+            crate::store_routes::candle_update_status(axum::extract::State(state.clone())).await;
+        assert!(
+            status["last_error"].as_str().is_some_and(|reason| reason.contains("collector:")
+                && reason.contains("collectors_paused_or_maintenance")),
+            "{status}"
+        );
+        drop(maintenance);
+        let mut executor = FixtureExecutor::default();
+        let progress = run_update_with_executor(
+            &root,
+            vec!["krx".into()],
+            vec!["D".into()],
+            0,
+            fixture_now(),
+            fixture_timing(),
+            &mut executor,
+        )
+        .await
+        .unwrap();
+        assert!(!executor.calls.is_empty(), "actual start processed a task: {progress:?}");
+        let axum::Json(status) =
+            crate::store_routes::candle_update_status(axum::extract::State(state)).await;
+        assert!(status["last_error"].is_null(), "actual start must clear last_error: {status}");
+        assert_eq!(
+            crate::backfill_util::memory_startup_error(
+                &root,
+                crate::backfill_util::StartupTask::UsUpdate,
+            )
+            .as_deref(),
+            Some("collector: other-lane-error"),
+            "KR admission success must not clear another lane"
+        );
+        crate::backfill_util::clear_memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsUpdate,
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn checkpoint_write_failure_still_aborts_before_provider_call() {
         let root_dir = temp_data_root("checkpoint-write-failure");
         let root = root_dir.as_str().to_owned();
@@ -8831,12 +10059,15 @@ mod update_checkpoint_tests {
         assert!(!progress.execution_settled);
         assert!(!progress.coverage_complete);
         assert_eq!(progress.unresolved_count, 2);
+        assert_eq!(progress.breaker_retry_count, 1);
+        assert!(progress.breaker_next_retry_at.is_some());
+        assert!(progress.retry_pending);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
-    async fn kis_transient_budget_is_three_then_breaker_preserves_the_tail() {
-        let root_dir = temp_data_root("n7c-kis-breaker");
+    async fn kis_transient_budget_is_coordinate_local_and_preserves_the_tail() {
+        let root_dir = temp_data_root("n7c-kis-transient-local");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
@@ -8862,7 +10093,7 @@ mod update_checkpoint_tests {
             &mut executor,
         )
         .await
-        .expect("breaker campaign");
+        .expect("campaign continues after transient coordinate");
         assert_eq!(
             executor
                 .calls
@@ -8871,14 +10102,25 @@ mod update_checkpoint_tests {
                 .count(),
             3
         );
-        assert!(!executor
+        assert!(executor
             .calls
             .iter()
             .any(|call| call.starts_with("krx:000002")));
-        assert_eq!(progress.done, 0);
-        assert_eq!(progress.stopped_because, "provider_breaker");
-        assert!(!progress.execution_settled);
+        assert_ne!(progress.stopped_because, "provider_breaker");
+        assert_eq!(progress.done, 2);
+        assert!(progress.execution_settled);
         assert!(!progress.coverage_complete);
+        let failed = progress
+            .coordinates
+            .values()
+            .find(|state| state.symbol == "000001")
+            .expect("failed coordinate");
+        assert_eq!(failed.coverage_state, UpdateCoverageState::MissingRetryable);
+        assert_eq!(failed.last_error_class, "provider_transient");
+        assert!(!progress
+            .alerts
+            .values()
+            .any(|alert| alert.error_class == "provider_global"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -9146,7 +10388,7 @@ mod update_checkpoint_tests {
     }
 
     #[tokio::test]
-    async fn restart_at_kis_attempt_limit_opens_breaker_without_fourth_call() {
+    async fn restart_at_kis_attempt_limit_settles_transient_retryable_without_fourth_call() {
         let root_dir = temp_data_root("n7c-kis-resume-limit");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -9201,10 +10443,15 @@ mod update_checkpoint_tests {
         .await
         .expect("resumed campaign");
         assert!(executor.calls.is_empty());
-        assert_eq!(progress.done, 0);
-        assert_eq!(progress.stopped_because, "provider_breaker");
-        assert!(!progress.execution_settled);
+        assert_eq!(progress.done, 1);
+        assert_ne!(progress.stopped_because, "provider_breaker");
+        assert!(progress.execution_settled);
         assert!(!progress.coverage_complete);
+        assert!(progress.retry_pending);
+        assert_eq!(
+            progress.coordinates.values().next().unwrap().coverage_state,
+            UpdateCoverageState::MissingRetryable
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

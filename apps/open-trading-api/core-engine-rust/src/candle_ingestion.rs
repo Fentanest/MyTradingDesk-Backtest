@@ -112,6 +112,13 @@ static WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
 static WAKE_MISSED: AtomicBool = AtomicBool::new(false);
 /// BT #127: at most one delayed automatic admission retry is pending.
 static ADMISSION_RETRY_SCHEDULED: AtomicBool = AtomicBool::new(false);
+/// BT #143: counts automatic admission retries so a test can wait for one
+/// deterministically instead of polling the 250 ms flag.
+#[cfg(test)]
+static BT127_AUTO_ADMISSION_RETRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static BT127_AUTO_ADMISSION_RETRY_NOTIFY: std::sync::OnceLock<Arc<tokio::sync::Notify>> =
+    std::sync::OnceLock::new();
 struct AdmissionRetryGuard;
 impl AdmissionRetryGuard {
     fn claim() -> Option<Self> {
@@ -1429,7 +1436,7 @@ impl CandleIngestionService {
         &self,
         now: chrono::DateTime<Utc>,
     ) -> Result<usize> {
-        if crate::candle_store::collection_gate::paused(&self.data_root) {
+        if crate::candle_store::collection_gate::automatic_collection_paused(&self.data_root) {
             return Ok(0);
         }
         let mut ledger = self.ledger.lock().unwrap();
@@ -1549,7 +1556,8 @@ impl CandleIngestionService {
             // Registration and retirement acquire the targets lock before the ledger.
             let _targets = crate::collection_targets::lock()?;
             let mut ledger = self.ledger.lock().unwrap();
-            let paused = crate::candle_store::collection_gate::paused(&self.data_root);
+            let paused = crate::candle_store::collection_gate::paused(&self.data_root)
+                || (manual.is_none() && crate::candle_store::collection_gate::maintenance_requested(&self.data_root));
             let admission = |request: &IngestionRequest| {
                 if vetoed.contains(&request.request_id) {
                     return Admission::No;
@@ -1851,7 +1859,8 @@ impl CandleIngestionService {
         {
             let _targets = crate::collection_targets::lock()?;
             let ledger = self.ledger.lock().unwrap();
-            let paused = crate::candle_store::collection_gate::paused(&self.data_root);
+            let paused = crate::candle_store::collection_gate::paused(&self.data_root)
+                || (manual.is_none() && crate::candle_store::collection_gate::maintenance_requested(&self.data_root));
             for request in &ledger.requests {
                 match self.request_admission_locked(&ledger, request, manual, paused) {
                     Admission::Yes => return Ok(true),
@@ -4754,6 +4763,11 @@ fn spawn_admission_retry(
     state: Arc<EngineState>, clock: fn() -> chrono::DateTime<Utc>,
     manual: Option<Arc<BTreeSet<String>>>, retry_guard: Option<AdmissionRetryGuard>,
 ) {
+    #[cfg(test)]
+    if manual.is_none() {
+        BT127_AUTO_ADMISSION_RETRIES.fetch_add(1, Ordering::SeqCst);
+        BT127_AUTO_ADMISSION_RETRY_NOTIFY.get_or_init(Default::default).notify_waiters();
+    }
     tokio::spawn(async move {
         tokio::select! {
             _ = crate::candle_store::collection_gate::wait_for_shutdown(&state.data_root) => return,
@@ -4771,7 +4785,7 @@ fn spawn_worker_for_requests_with_clock(
     if gate::is_shutting_down(&state.data_root) {
         return;
     }
-    if manual.is_none() && crate::candle_store::collection_gate::paused(&state.data_root) { return; }
+    if manual.is_none() && crate::candle_store::collection_gate::automatic_collection_paused(&state.data_root) { return; }
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "ingestion_worker");
     let collector = if manual.is_some() {
@@ -4840,7 +4854,8 @@ fn spawn_worker_for_requests_with_clock(
                 } else {
                     WAKE_MISSED.swap(false, Ordering::SeqCst)
                 };
-                let paused = gate::paused(&state.data_root);
+                let paused = gate::paused(&state.data_root)
+                    || (manual.is_none() && gate::maintenance_requested(&state.data_root));
                 if manual.is_some() {
                     spawn_admission_retry(state.clone(), clock, manual, None);
                     if missed && !paused {
@@ -6945,6 +6960,44 @@ mod tests {
         handle
     }
 
+    /// Holds the parser lock until `release` (or drop), with no wall-clock expiry.
+    struct ParseHoldGuard {
+        release_tx: Option<std::sync::mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+    impl ParseHoldGuard {
+        fn release(&mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(thread) = self.thread.take() {
+                thread.join().unwrap();
+            }
+        }
+    }
+    impl Drop for ParseHoldGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+    fn bt127_hold_parse_gated(owner: &Arc<crate::series_ledger_store::StoreHandle>) -> ParseHoldGuard {
+        let owner = owner.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _parser = owner.parse.lock().unwrap();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        ParseHoldGuard { release_tx: Some(release_tx), thread: Some(thread) }
+    }
+
     #[tokio::test]
     async fn bt127_transient_generation_busy_preserves_automatic_wake_and_clears_status() {
         let _worker_test = WORKER_TEST_LOCK.lock().await;
@@ -6989,23 +7042,30 @@ mod tests {
         // (2) Contention outlasting the backoff is visible as transient and the
         // deferred retry still dispatches the request once the parser frees.
         let second = register("MSFT");
-        let parser = bt127_hold_parse(&owner, Duration::from_millis(1500));
+        let mut parser = bt127_hold_parse_gated(&owner);
         spawn_worker(state.clone());
-        let mut saw_transient = false;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !attempted(&second) || worker_running() {
+        // The parser stays held until the transient state is observed: no wall-clock
+        // expiry can end the contention before the status shows it.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
                 let status = bt127_status_admission(&state).await;
                 if status["transient"] == json!(true) {
                     assert_eq!(status["kind"], json!("GenerationBusy"));
-                    saw_transient = true;
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
+        .expect("transient contention must be exposed while waiting");
+        parser.release();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !attempted(&second) || worker_running() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
         .expect("a persistently contended automatic wake must be retried, not lost");
-        parser.join().unwrap();
-        assert!(saw_transient, "transient contention must be exposed while waiting");
         assert!(bt127_status_admission(&state).await.is_null());
     }
 
@@ -7036,27 +7096,103 @@ mod tests {
             state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id == id).unwrap().attempt >= 1
         };
         let manual_id = register("AAPL");
-        let parser = bt127_hold_parse(&owner, Duration::from_millis(1500));
+        let mut parser = bt127_hold_parse_gated(&owner);
+        let before_auto_retries = BT127_AUTO_ADMISSION_RETRIES.load(Ordering::SeqCst);
         WAKE_MISSED.store(false, Ordering::SeqCst);
         spawn_worker_for_requests(state.clone(), vec![manual_id.clone()]);
         assert!(worker_running(), "manual worker waits in admission");
         let auto_id = register("MSFT");
         spawn_worker(state.clone());
         assert!(WAKE_MISSED.load(Ordering::SeqCst), "the lost CAS must be recorded");
-        // An unpaused manual worker also drains the queue, so the automatic wake's
-        // own deferred retry is observed directly.
-        let mut saw_auto_retry = false;
-        tokio::time::timeout(Duration::from_secs(30), async {
+        // The parser stays held until the automatic wake's own deferred retry is
+        // scheduled, so neither a 250 ms pulse nor a lock expiry can be missed.
+        let retry_notify = BT127_AUTO_ADMISSION_RETRY_NOTIFY.get_or_init(Default::default).clone();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let notified = retry_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if BT127_AUTO_ADMISSION_RETRIES.load(Ordering::SeqCst) > before_auto_retries { break; }
+                notified.await;
+            }
+        })
+        .await
+        .expect("the preserved automatic wake must get its own retry");
+        assert!(WAKE_MISSED.load(Ordering::SeqCst), "the manual worker must not erase the automatic wake");
+        assert_eq!(bt127_status_admission(&state).await["transient"], json!(true));
+        parser.release();
+        tokio::time::timeout(Duration::from_secs(15), async {
             while !(attempted(&manual_id) && attempted(&auto_id)) || worker_running() {
-                saw_auto_retry |= ADMISSION_RETRY_SCHEDULED.load(Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("a manual worker's contended admission must not lose the automatic wake");
-        assert!(saw_auto_retry, "the preserved automatic wake must get its own retry");
-        parser.join().unwrap();
         assert!(bt127_status_admission(&state).await.is_null());
+    }
+
+    #[tokio::test]
+    async fn bt165_pending_auto_maintenance_blocks_worker_and_ledger_then_release_resumes() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        let (root, service) = service("bt165-pending-worker");
+        let root_str = root.to_string_lossy().into_owned();
+        crate::collection_targets::test_admit(&root_str, &[], &["AAPL"]);
+        let _owner = crate::series_ledger_store::test_owner(&root_str);
+        let state = Arc::new(offline_engine(
+            &root,
+            service,
+            crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"),
+        ));
+        let key = IngestionKey {
+            asset: "equity_us".into(),
+            market: "nas".into(),
+            symbol: "AAPL".into(),
+            timeframe: "1m".into(),
+            physical_id: None,
+            identity_map_revision: None,
+        };
+        state
+            .candle_ingestion
+            .register_required(key, "consumer_store_miss", Some(1786053600), Some(1786053660))
+            .unwrap();
+        let ledger_before = std::fs::read(&state.candle_ingestion.path).unwrap();
+        let spy = crate::backfill_util::test_watch_worker_starts(&root_str);
+        let request = crate::candle_store::collection_gate::request_auto_maintenance(
+            &root_str,
+            "2026-12-16T03:00:00Z".into(),
+            "auto_basis_reimport",
+            1,
+        )
+        .unwrap();
+        spawn_worker(state.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            spy.snapshot().get("ingestion_worker").copied().unwrap_or(0),
+            0,
+            "pending refusal must not start the ingestion worker"
+        );
+        assert_eq!(
+            std::fs::read(&state.candle_ingestion.path).unwrap(),
+            ledger_before,
+            "pending refusal must not rewrite the request ledger"
+        );
+        assert!(!worker_running());
+        drop(request);
+        spawn_worker(state.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while spy.snapshot().get("ingestion_worker").copied().unwrap_or(0) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("release allows the ingestion worker to start immediately");
+        crate::candle_store::collection_gate::begin_shutdown(&root_str);
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while worker_running() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
     }
 
     #[tokio::test]

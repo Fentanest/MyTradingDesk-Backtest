@@ -119,6 +119,12 @@ pub(crate) struct IdentityRecord {
     pub valid_from: Option<NaiveDate>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub valid_to: Option<NaiveDate>,
+    /// Provenance floor from an earlier Form 25 delisted lifecycle on the same
+    /// symbol: rows on or before this date belong to the prior security and are
+    /// quarantined, while rows after it belong to this new lifecycle. Not a
+    /// `valid_from` estimate: `valid_from` stays `None` until a filing proves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_delisted_through: Option<NaiveDate>,
     /// Basis for `valid_to` (omitted when `None` to keep existing v1 records
     /// byte-compatible). For Form 25 / 25-NSE records this is `form25_rule_10d`
     /// (rule-based statutory estimate under 17 CFR 240.12d2-2; actual last
@@ -162,6 +168,7 @@ impl IdentityRecord {
             class_id: class.map(str::to_owned),
             valid_from: None,
             valid_to: None,
+            prior_delisted_through: None,
             valid_to_basis: None,
             validity_basis,
             grade: validity_basis.grade(),
@@ -180,6 +187,18 @@ impl IdentityRecord {
 
     pub fn security_key(&self) -> &UsSecurityKey {
         &self.security_key
+    }
+
+    /// Earliest date on which this record's lifecycle may hold rows: the later
+    /// of a proven `valid_from` and the day after `prior_delisted_through`.
+    pub(crate) fn effective_lower_bound(&self) -> Option<NaiveDate> {
+        let prior_start = self.prior_delisted_through.and_then(|date| date.succ_opt());
+        match (self.valid_from, prior_start) {
+            (Some(from), Some(prior)) => Some(from.max(prior)),
+            (Some(from), None) => Some(from),
+            (None, Some(prior)) => Some(prior),
+            (None, None) => None,
+        }
     }
 
     pub fn registry_status(&self) -> Option<&Status> {
@@ -206,6 +225,20 @@ impl IdentityRecord {
             ordered(self.valid_from, self.valid_to),
             "reversed validity range"
         );
+        if let Some(floor) = self.prior_delisted_through {
+            ensure!(
+                floor.succ_opt().is_some(),
+                "prior delisted floor out of date range"
+            );
+            ensure!(
+                ordered(floor.succ_opt(), self.valid_to),
+                "prior delisted floor after valid_to"
+            );
+            ensure!(
+                self.valid_from.is_none_or(|from| from > floor),
+                "valid_from overlaps prior delisted lifecycle"
+            );
+        }
         ensure!(
             self.valid_to_basis.is_none() || self.valid_to.is_some(),
             "valid_to_basis requires valid_to"
@@ -288,6 +321,38 @@ fn validate_symbol_exchange(symbol: &str, exchange: &str) -> Result<()> {
     Ok(())
 }
 
+/// A closed Form 25 life from a different CIK that ended strictly before the
+/// observed date can serve as a prior-lifecycle floor without guessing a new
+/// `valid_from`.
+fn record_is_closed_form25_prior(
+    record: &IdentityRecord,
+    observed_cik: &str,
+    observed_date: NaiveDate,
+) -> bool {
+    record.conflict_state == ConflictState::None
+        && record
+            .cik
+            .as_deref()
+            .is_some_and(|cik| cik != observed_cik)
+        && record.valid_to_basis == Some(ValidToBasis::Form25Rule10d)
+        && record.valid_to.is_some_and(|to| to < observed_date)
+}
+
+/// Any alias of `record` claiming `(symbol, exchange)` must also be closed
+/// strictly before `observed_date` for the prior-delisting reuse path.
+fn matching_alias_claims_closed_before(
+    record: &IdentityRecord,
+    symbol: &str,
+    exchange: &str,
+    observed_date: NaiveDate,
+) -> bool {
+    record
+        .aliases()
+        .iter()
+        .filter(|alias| alias.symbol == symbol && alias.exchange == exchange)
+        .all(|alias| alias.valid_to.is_some_and(|to| to < observed_date))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SecReconcileSummary {
     pub added: usize,
@@ -313,6 +378,19 @@ pub(crate) struct SecFilingLifecycleEvidence {
     pub evidence_url: String,
 }
 
+/// A Form 25 / 25-NSE delisting of a historical CIK that is not (or no longer)
+/// present in the current identity map. `valid_from` is intentionally absent:
+/// historical delistings never guess a listing start date.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HistoricalDelistingEvidence {
+    pub cik: String,
+    pub symbol: String,
+    pub exchange: String,
+    pub valid_to: NaiveDate,
+    pub form: FilingForm,
+    pub evidence_url: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SecFilingApplySummary {
     pub promoted: usize,
@@ -321,6 +399,10 @@ pub(crate) struct SecFilingApplySummary {
     pub rejected: usize,
     pub revision: u64,
     pub changed: bool,
+    #[serde(default)]
+    pub historical_added: usize,
+    #[serde(default)]
+    pub historical_skipped_overlap: usize,
 }
 
 /// One normalized SEC listing row ready for the identity-map batch. The caller
@@ -380,6 +462,22 @@ pub(crate) struct IdentityMap {
     records: Vec<IdentityRecord>,
 }
 
+/// Floor candidate contributed by this record's claim on `symbol`: primary
+/// claims use `record.valid_to`; alias-only claims use the matching alias
+/// `valid_to` (not the primary's later delisting date).
+fn prior_claim_floor(record: &IdentityRecord, symbol: &str) -> Option<NaiveDate> {
+    if record.symbol == symbol {
+        record.valid_to
+    } else {
+        record
+            .aliases()
+            .iter()
+            .filter(|alias| alias.symbol == symbol)
+            .filter_map(|alias| alias.valid_to)
+            .max()
+    }
+}
+
 type AliasClaim = (Option<NaiveDate>, Option<NaiveDate>, ConflictState, usize);
 
 impl IdentityMap {
@@ -426,7 +524,7 @@ impl IdentityMap {
             let primary = (
                 record.symbol.as_str(),
                 record.exchange.as_str(),
-                record.valid_from,
+                record.effective_lower_bound(),
                 record.valid_to,
             );
             let extras = record.aliases.iter().map(|alias| {
@@ -881,6 +979,38 @@ impl IdentityMapStore {
                         )
                     }),
             );
+            let targets_for_prior: Vec<usize> = targets.iter().copied().collect();
+            let prior_floor = if candidates.is_empty()
+                && targets_for_prior.iter().all(|&index| {
+                    let record = &map.records[index];
+                    record_is_closed_form25_prior(record, &observation.cik, observed_date)
+                        && matching_alias_claims_closed_before(
+                            record,
+                            &observation.symbol,
+                            &observation.exchange,
+                            observed_date,
+                        )
+                })
+            {
+                by_symbol
+                    .get(&observation.symbol)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|&index| {
+                        record_is_closed_form25_prior(
+                            &map.records[index],
+                            &observation.cik,
+                            observed_date,
+                        )
+                    })
+                    .filter_map(|index| prior_claim_floor(&map.records[index], &observation.symbol))
+                    .max()
+            } else {
+                None
+            };
             let mut generation = 1u16;
             'issue: loop {
                 let mut record = IdentityRecord::new(
@@ -926,7 +1056,18 @@ impl IdentityMapStore {
                     continue;
                 }
                 summary.added += 1;
-                if targets.is_empty() {
+                if let Some(floor) = prior_floor {
+                    record.valid_from = None;
+                    record.prior_delisted_through = Some(floor);
+                    record.conflict_state = ConflictState::None;
+                    let index = map.records.len();
+                    by_symbol
+                        .entry(observation.symbol.clone())
+                        .or_default()
+                        .push(index);
+                    key_index.insert(key, index);
+                    map.records.push(record);
+                } else if targets.is_empty() {
                     let index = map.records.len();
                     by_symbol
                         .entry(observation.symbol.clone())
@@ -985,6 +1126,19 @@ impl IdentityMapStore {
     pub(crate) fn apply_sec_filings(
         &self,
         evidences: &[SecFilingLifecycleEvidence],
+    ) -> Result<SecFilingApplySummary> {
+        self.apply_sec_filings_and_historical(evidences, &[])
+    }
+
+    /// Apply verified SEC filing lifecycle boundaries together with historical
+    /// delisted-CIK Form 25 records in one lock/validate/revision/publish batch.
+    /// Existing records are never modified or quarantined on a ticker-reuse
+    /// overlap (checked at symbol level across every exchange); the new
+    /// historical record is skipped and counted instead.
+    pub(crate) fn apply_sec_filings_and_historical(
+        &self,
+        evidences: &[SecFilingLifecycleEvidence],
+        historical: &[HistoricalDelistingEvidence],
     ) -> Result<SecFilingApplySummary> {
         let _lock = self.lock()?;
         let mut map = self.load()?;
@@ -1062,6 +1216,16 @@ impl IdentityMapStore {
                 );
                 if let Some(vf) = ev.valid_from {
                     if !manual_tr1 && candidate.valid_from.is_none() {
+                        if candidate
+                            .prior_delisted_through
+                            .is_some_and(|floor| vf <= floor)
+                        {
+                            // A filing start on/before the proven prior delisting
+                            // floor would overlap the prior lifecycle: never
+                            // silently overwrite, reject fail-closed.
+                            summary.rejected += 1;
+                            continue;
+                        }
                         candidate.valid_from = Some(vf);
                         boundary_applied = true;
                     }
@@ -1130,9 +1294,117 @@ impl IdentityMapStore {
             }
         }
 
+        // Historical delisted-CIK Form 25 records: valid_from is always None.
+        // Overlap protection is symbol-level across EVERY exchange (both
+        // primary symbols and proven aliases), so a historical `(XYZ, NYS,
+        // None..2015)` can never coexist with a current or other-exchange
+        // `XYZ` claim and make exchange-hint-less resolution ambiguous.
+        let mut declared_keys: HashSet<UsSecurityKey> = map
+            .records
+            .iter()
+            .map(|record| record.security_key().clone())
+            .collect();
+        // symbol -> (any claim with effective low bound None, earliest Some bound)
+        let mut claim_min_from: HashMap<String, (bool, Option<NaiveDate>)> = HashMap::new();
+        for record in &map.records {
+            for (symbol, from) in
+                std::iter::once((record.symbol.as_str(), record.effective_lower_bound()))
+                    .chain(
+                        record
+                            .aliases
+                            .iter()
+                            .map(|alias| (alias.symbol.as_str(), alias.valid_from)),
+                    )
+            {
+                let entry = claim_min_from
+                    .entry(symbol.to_owned())
+                    .or_insert((false, None));
+                if from.is_none() {
+                    entry.0 = true;
+                } else if let Some(from) = from {
+                    entry.1 = Some(entry.1.map_or(from, |prev| prev.min(from)));
+                }
+            }
+        }
+        for ev in historical {
+            if !valid_evidence_url(&ev.evidence_url)
+                || !digits(&ev.cik, 10)
+                || ev.cik == "0000000000"
+                || !valid_exchange(&ev.exchange)
+                || normalize_symbol(&ev.symbol).as_deref() != Some(ev.symbol.as_str())
+                || !matches!(ev.form, FilingForm::TwentyFive | FilingForm::TwentyFiveNse)
+                || !ordered(None, Some(ev.valid_to))
+            {
+                summary.rejected += 1;
+                continue;
+            }
+            // Any existing primary/alias claim of this symbol on any exchange
+            // that can overlap [None..ev.valid_to] blocks the new historical row.
+            let overlaps = claim_min_from
+                .get(&ev.symbol)
+                .is_some_and(|(always_none, min_from)| {
+                    *always_none || min_from.is_none_or(|from| from <= ev.valid_to)
+                });
+            if overlaps {
+                summary.historical_skipped_overlap += 1;
+                continue;
+            }
+            let mut key = None;
+            for generation in 1..=u16::MAX {
+                let Ok(candidate) = UsSecurityKey::issue(
+                    &ev.symbol,
+                    &ev.exchange,
+                    Some(&ev.cik),
+                    None,
+                    None,
+                    generation,
+                ) else {
+                    break;
+                };
+                if !declared_keys.contains(&candidate) {
+                    key = Some(candidate);
+                    break;
+                }
+            }
+            let Some(key) = key else {
+                summary.rejected += 1;
+                continue;
+            };
+            let mut record = IdentityRecord::new(
+                &ev.symbol,
+                &ev.exchange,
+                Some(&ev.cik),
+                None,
+                None,
+                1,
+            )?;
+            record.security_key = key.clone();
+            record.valid_from = None;
+            record.valid_to = Some(ev.valid_to);
+            record.valid_to_basis = Some(ValidToBasis::Form25Rule10d);
+            record.validity_basis = ValidityBasis::SecFilingProven;
+            record.grade = AttributionGrade::FinalProven;
+            record.conflict_state = ConflictState::None;
+            record.evidence_urls = vec![ev.evidence_url.clone()];
+            if record.validate().is_err() {
+                summary.rejected += 1;
+                continue;
+            }
+            declared_keys.insert(key);
+            claim_min_from
+                .entry(ev.symbol.clone())
+                .and_modify(|entry| entry.0 = true)
+                .or_insert((true, None));
+            map.records.push(record);
+            summary.historical_added += 1;
+        }
+
         summary.conflicts_resolved = clear_non_overlapping_conflicts(&mut map);
-        summary.changed =
-            summary.promoted + summary.updated + summary.conflicts_resolved > 0;
+        summary.changed = summary.promoted
+            + summary.updated
+            + summary.conflicts_resolved
+            + summary.historical_added
+            > 0;
         if summary.changed {
             map.validate()?;
             map.revision = map
@@ -1207,7 +1479,7 @@ fn clear_non_overlapping_conflicts(map: &mut IdentityMap) -> usize {
         claims_by_symbol
             .entry(record.symbol.clone())
             .or_default()
-            .push((record.valid_from, record.valid_to, idx));
+            .push((record.effective_lower_bound(), record.valid_to, idx));
         for alias in record.aliases() {
             claims_by_symbol
                 .entry(alias.symbol.clone())
