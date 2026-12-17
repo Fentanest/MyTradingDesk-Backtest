@@ -263,6 +263,8 @@ const stoppedLabels: Record<string, string> = {
   journal_unavailable: "수집 기록 확인 불가", bad_target_date: "목표 거래일 확인 필요", target_already_complete: "목표 구간 처리 기록 있음",
   no_ls_credentials: "LS 연결 정보 확인 필요", collection_targets_unavailable: "수집 대상 확인 불가", superseded: "새 요청으로 대체",
   replacement_pending: "대체 요청 대기", campaign_manifest_unavailable: "수집 대상 기록 확인 불가", listing_validity_unavailable: "종목 유효기간 확인 불가",
+  daily_family_pending: "일봉 계열 처리 보류", period_lane_pending: "기간봉 처리 대기",
+  daily_family_busy_exhausted: "저장소 점유 지속으로 일봉 계열 처리 중단",
   update_failed: "수집 기록상 실패", unknown: "상태 미확인",
 };
 export const stoppedReasonLabel = (value: unknown) => typeof value === "string" && Object.hasOwn(stoppedLabels, value) ? stoppedLabels[value] : "상태 미확인";

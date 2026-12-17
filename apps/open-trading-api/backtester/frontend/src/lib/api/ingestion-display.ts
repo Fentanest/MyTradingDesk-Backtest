@@ -52,6 +52,7 @@ export function indexName(asset: unknown, code: string): string {
 const nativeFailureReasons: Record<string, string> = {
     basis_mismatch: "기존 봉과 새 공급자 봉의 가격 기준이 달라 저장을 보류했습니다.",
     generation_busy: "다른 저장 처리가 진행 중이어서 다음 시도를 기다립니다.",
+    storage_pending: "저장소가 점유 중이어서 받은 자료의 저장을 잠시 보류했습니다.",
     provider_transient: "공급자 응답을 받지 못해 다시 수집해야 합니다.",
     provider_response_invalid: "공급자가 필요한 봉 자료를 보내지 않았습니다.",
     provider_empty: "증권사 응답에 수집할 봉이 없었습니다.",

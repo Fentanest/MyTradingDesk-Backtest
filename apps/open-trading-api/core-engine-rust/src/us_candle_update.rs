@@ -524,7 +524,7 @@ pub(super) enum Disposition {
     Breaker,
 }
 
-fn isolate_generation_busy(
+pub(super) fn isolate_generation_busy(
     root: &str,
     st: &mut UsUpdateState,
     leg: &UpdateLeg,
@@ -690,12 +690,17 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             let key = leg.security_key.as_deref().or(leg.symbol.security_key.as_deref());
             // `None`: an unresolved `by-id` life has nothing committed; never read the legacy path.
             let committed_path = match leg_collection_csv_path(root, leg) {
-                Some(path)
-                    if crate::candle_store::common_engine::is_collection_intent_committed(root, &path, intent)? =>
-                {
-                    Some(path)
-                }
-                _ => None,
+                Some(path) => match crate::candle_store::common_engine::is_collection_intent_committed(root, &path, intent) {
+                    Ok(true) => Some(path),
+                    Ok(false) => None,
+                    Err(error)
+                        if crate::candle_store::common_engine::is_generation_busy_error(&error) =>
+                    {
+                        return isolate_generation_busy(root, st, leg, budget, item, error);
+                    }
+                    Err(error) => return Err(error),
+                },
+                None => None,
             };
             if let Some(path) = committed_path {
                 let proofs = if let Some(plan) = &leg.completion {

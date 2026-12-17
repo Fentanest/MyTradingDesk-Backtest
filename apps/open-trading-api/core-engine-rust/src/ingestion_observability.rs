@@ -273,6 +273,9 @@ fn stopped_reason(raw: Option<&str>) -> Value {
         | "replacement_pending"
         | "campaign_manifest_unavailable"
         | "listing_validity_unavailable"
+        | "daily_family_pending"
+        | "period_lane_pending"
+        | "daily_family_busy_exhausted"
         | "update_failed" => code,
         "scope_blocked(universe_unavailable)" => "scope_blocked",
         _ => "unknown",
@@ -3447,6 +3450,15 @@ mod n7s9 {
         assert_eq!(
             stopped_reason(Some("listing_validity_unavailable:appsecret=SECRET")),
             "listing_validity_unavailable"
+        );
+        assert_eq!(
+            stopped_reason(Some("daily_family_pending:GenerationBusy: parser occupied")),
+            "daily_family_pending"
+        );
+        assert_eq!(stopped_reason(Some("period_lane_pending")), "period_lane_pending");
+        assert_eq!(
+            stopped_reason(Some("daily_family_busy_exhausted:GenerationBusy")),
+            "daily_family_busy_exhausted"
         );
     }
 

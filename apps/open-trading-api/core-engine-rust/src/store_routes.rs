@@ -765,7 +765,7 @@ pub(crate) async fn us_candle_update_status(State(state): State<Arc<EngineState>
         crate::backfill_util::StartupTask::UsUpdate,
     )
     .or_else(|| p.last_error.clone());
-    Json(json!({
+    let mut body = json!({
         "ticker_identity": crate::us_ticker_identity::summary(),
         "running": us_candle_store::update_is_running(),
         "checkpoint_running": p.running,
@@ -801,8 +801,15 @@ pub(crate) async fn us_candle_update_status(State(state): State<Arc<EngineState>
         "domestic_delay_seconds": p.domestic_delay_seconds,
         "cursor": p.cursor,
         "stopped_because": p.stopped_because,
-        "last_error": last_error,
-    }))
+    });
+    body["last_error"] = json!(last_error);
+    body["daily_family_busy_retry_count"] = json!(p.daily_family_busy_retry_count);
+    body["daily_family_busy_since"] = json!(p.daily_family_busy_since);
+    body["daily_family_busy_next_retry_at"] = json!(p.daily_family_busy_next_retry_at);
+    body["daily_busy_revival_done"] = json!(p.daily_busy_revival_done);
+    body["daily_busy_revived_count"] = json!(p.daily_busy_revived_count);
+    body["daily_busy_revived_at"] = json!(p.daily_busy_revived_at);
+    Json(body)
 }
 
 /// POST /api/us-candles/deepen — 1m 히스토리를 목표 깊이/source bottom까지 뒤로 판다.
