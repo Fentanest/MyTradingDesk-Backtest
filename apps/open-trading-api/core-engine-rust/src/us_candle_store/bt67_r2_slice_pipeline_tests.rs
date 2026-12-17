@@ -341,17 +341,17 @@ async fn bt159_daily_retry_real_provider_error_still_exhausts() {
     server.abort();
 }
 
-/// BT #159 blocker 1: a snapshot captured before the settlement boundary must
-/// not be treated as a promotion after replay, and must not remove the retry
-/// whose trading-date row was never stored.
+/// BT #159 r3: a snapshot captured before the settlement boundary
+/// (`promote=false`, target 2020-01-02) is never replayed after the boundary.
+/// LS is called again for the settled 2020-01-03 row and the retry promotes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn bt159_pre_boundary_snapshot_replayed_after_boundary_keeps_retry() {
+async fn bt159_pre_boundary_snapshot_refetches_after_boundary_and_promotes() {
     let _gate = crate::test_update_gate::us().await;
     let root_dir = crate::test_temp::TestTempDir::new("bt159-pre-boundary");
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
-    let ctl = Ctl::new("20200102".into());
+    let ctl = Ctl::new("20200103".into());
     let busy = Arc::new(AtomicUsize::new(100));
     let _hook = install_storage_busy_hook(&root, busy.clone());
     let (url, server) = serve(ctl.clone(), 1).await;
@@ -361,30 +361,83 @@ async fn bt159_pre_boundary_snapshot_replayed_after_boundary_keeps_retry() {
         ..Default::default()
     });
     run_due_daily_retries(state.clone(), 0).await;
+    assert_eq!(ctl.requests_of("AAPL"), 1);
     let mut st = checked_update_state(&root, false).unwrap();
     assert_eq!(st.daily_retries[0].outcome, "storage_pending");
+    let now = Utc::now().timestamp();
     {
-        // Shape like the pre-boundary stage: storage target is the earlier
-        // settled date while the retry-date row was observed before filtering.
         let pending = st.daily_retries[0].pending_storage.as_mut().expect("pending");
+        pending.promote = false;
         pending.target_trading_date = "2020-01-02".into();
         pending.target_row_count = 1;
         pending.observed_target_row = true;
+        assert!(!pending.usable_for_replay(true, "2020-01-03", now));
+        assert!(pending.usable_for_replay(false, "2020-01-02", now));
+        let mut wrong_target = pending.clone();
+        wrong_target.promote = true;
+        assert!(
+            !wrong_target.usable_for_replay(true, "2020-01-03", now),
+            "target mismatch rejects replay even when promote matches"
+        );
+        assert!(!wrong_target.persisted_promotion("2020-01-03"));
     }
     st.daily_retries[0].retry_at = "2000-01-01T00:00:00Z".into();
     save_update_state(&root, &st);
     busy.store(0, Ordering::SeqCst);
     run_due_daily_retries(state, 0).await;
-    assert_eq!(ctl.requests_of("AAPL"), 1);
+    assert_eq!(ctl.requests_of("AAPL"), 2, "pre-boundary snapshot is refetched");
     let after = checked_update_state(&root, false).unwrap();
     let stored = coverage(&root, "D", "AAPL");
     assert!(
-        !after.daily_retries.is_empty()
-            || stored.as_ref().is_some_and(|(_, to)| to.as_str() >= "20200103"),
-        "retry 2020-01-03 removed as promoted but its row was never stored (coverage={stored:?})"
+        stored.as_ref().is_some_and(|(_, to)| to.as_str() >= "20200103"),
+        "2020-01-03 row stored after boundary: {stored:?}"
     );
-    assert!(!after.daily_retries.is_empty());
-    assert!(!after.daily_retries[0].retry_at.is_empty());
+    assert!(after.daily_retries.is_empty(), "promotion completes: {:?}", after.daily_retries);
+    server.abort();
+}
+
+/// BT #159 r3: a preserved response older than six hours is also refetched
+/// instead of replayed over the current store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bt159_pending_storage_past_max_age_refetches_from_ls() {
+    let _gate = crate::test_update_gate::us().await;
+    let root_dir = crate::test_temp::TestTempDir::new("bt159-pending-expired");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+    let ctl = Ctl::new("20200103".into());
+    let busy = Arc::new(AtomicUsize::new(100));
+    let _hook = install_storage_busy_hook(&root, busy.clone());
+    let (url, server) = serve(ctl.clone(), 1).await;
+    let state = state_for(&root, &url);
+    save_update_state(&root, &UsUpdateState {
+        daily_retries: vec![retry_entry("AAPL", "2020-01-03")],
+        ..Default::default()
+    });
+    run_due_daily_retries(state.clone(), 0).await;
+    assert_eq!(ctl.requests_of("AAPL"), 1);
+    let mut st = checked_update_state(&root, false).unwrap();
+    let now = Utc::now().timestamp();
+    {
+        let pending = st.daily_retries[0].pending_storage.as_mut().expect("pending");
+        assert_eq!(pending.target_trading_date, "2020-01-03");
+        assert!(pending.promote);
+        assert!(pending.usable_for_replay(true, "2020-01-03", now));
+        pending.received_at = now - DAILY_STORAGE_PENDING_MAX_AGE_SECS - 1;
+        assert!(!pending.usable_for_replay(true, "2020-01-03", now));
+    }
+    st.daily_retries[0].retry_at = "2000-01-01T00:00:00Z".into();
+    save_update_state(&root, &st);
+    busy.store(0, Ordering::SeqCst);
+    run_due_daily_retries(state, 0).await;
+    assert_eq!(ctl.requests_of("AAPL"), 2, "expired snapshot is refetched");
+    let after = checked_update_state(&root, false).unwrap();
+    let stored = coverage(&root, "D", "AAPL");
+    assert!(
+        stored.as_ref().is_some_and(|(_, to)| to.as_str() >= "20200103"),
+        "2020-01-03 row stored after expiry: {stored:?}"
+    );
+    assert!(after.daily_retries.is_empty(), "promotion completes: {:?}", after.daily_retries);
     server.abort();
 }
 

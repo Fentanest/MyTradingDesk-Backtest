@@ -4624,8 +4624,9 @@ impl PendingDailyStorage {
             received_at,
         }
     }
-    fn usable_for_replay(&self, promote_now: bool, now: i64) -> bool {
+    fn usable_for_replay(&self, promote_now: bool, storage_target: &str, now: i64) -> bool {
         self.promote == promote_now
+            && self.target_trading_date == storage_target
             && (self.received_at <= 0
                 || now.saturating_sub(self.received_at) <= DAILY_STORAGE_PENDING_MAX_AGE_SECS)
     }
@@ -4635,9 +4636,10 @@ impl PendingDailyStorage {
     /// Raw provider bytes belong in content-addressed provider-raw storage;
     /// only proof metadata/references remain in the checkpoint.
     fn persist_provider_raws(&mut self, root: &str) -> Result<()> {
-        for proof in &self.proofs {
+        for proof in &mut self.proofs {
             if !proof.raw_response.is_empty() {
-                crate::candle_ingestion::persist_provider_raw(root, proof, false)?;
+                let relative = crate::candle_ingestion::persist_provider_raw(root, proof, false)?;
+                proof.raw_response_ref = relative;
             }
         }
         if self.proofs.iter().all(|proof| !proof.raw_response.is_empty()) {
@@ -4861,6 +4863,10 @@ async fn commit_daily_storage(
                         Path::new(&state.data_root).join(&relative),
                     )
                     .with_context(|| format!("read preserved provider raw {relative}"))?;
+                    anyhow::ensure!(
+                        crate::candle_csv::sha(raw.as_bytes()) == proof.response_hash,
+                        "preserved provider raw hash mismatch for {relative}"
+                    );
                     proof.raw_response = raw;
                     proof.raw_response_ref = relative;
                 }
@@ -6361,6 +6367,20 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                 parallel_update::run(&state.data_root, &mut st, &legs[..minute_start], &[],
                     &executor, &mut budget, &policy).await?;
             }
+            if st.stopped_because.is_empty()
+                && !shutdown_gate::paused(&state.data_root)
+                && !shutdown_gate::is_shutting_down(&state.data_root)
+            {
+                retry_due_generation_busy_daily_legs(
+                    &state.data_root,
+                    &mut st,
+                    &legs[..minute_start],
+                    &mut executor,
+                    &mut budget,
+                    &policy,
+                )
+                .await?;
+            }
             if st.next_leg >= minute_start && st.stopped_because.is_empty()
                 && !shutdown_gate::paused(&state.data_root) && !shutdown_gate::is_shutting_down(&state.data_root)
             {
@@ -6379,6 +6399,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                     &mut st,
                     &format!("{error:#}"),
                     Utc::now().timestamp(),
+                    &legs,
                 );
             } else {
                 st.stopped_because = format!("daily_family_pending:{error}");
@@ -6398,9 +6419,9 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             }
             return;
         }
-    }
-    if !current_generation_busy_leg(&st, &legs) && clear_daily_family_busy(&mut st) {
-        save_update_state(&state.data_root, &st);
+        if !current_generation_busy_leg(&st, &legs) && clear_daily_family_busy(&mut st) {
+            save_update_state(&state.data_root, &st);
+        }
     }
     if has_minute_work && env_bool("US_CANDLE_UPDATE_ENABLED", false) {
         // Yield the minute lane at the next existing D trigger. A high-volume
@@ -6414,7 +6435,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         ).await;
         policy.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds));
     }
-    if let Err(error) = incremental::run(
+    let run_ok = match incremental::run(
         &state.data_root,
         &mut st,
         &legs,
@@ -6424,21 +6445,36 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     )
     .await
     {
-        tracing::error!("us candle update stopped before losing durable progress: {error:#}");
-    } else if !has_minute_work {
-        run_period_after_daily(&state, max_calls).await;
-    } else if st.resume_pending && st.stopped_because == "window_exceeded"
-        && st.daily_retries.iter().any(|retry| retry_due_at(&retry.retry_at, Utc::now().timestamp()))
-    {
-        DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+        Ok(()) => true,
+        Err(error) => {
+            tracing::error!("us candle update stopped before losing durable progress: {error:#}");
+            false
+        }
+    };
+    if run_ok {
+        if !has_minute_work {
+            run_period_after_daily(&state, max_calls).await;
+        } else if st.resume_pending && st.stopped_because == "window_exceeded"
+            && st.daily_retries.iter().any(|retry| retry_due_at(&retry.retry_at, Utc::now().timestamp()))
+        {
+            DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+        }
     }
     if current_generation_busy_leg(&st, &legs) {
-        let resumed = record_daily_family_busy(&mut st, "GenerationBusy", Utc::now().timestamp());
-        save_update_state(&state.data_root, &st);
-        if resumed && !shutdown_gate::is_shutting_down(&state.data_root) {
-            DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
-        } else {
-            DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+        let shutdown = shutdown_gate::is_shutting_down(&state.data_root);
+        if let Some(resumed) = rearm_daily_family_busy_after_run(
+            &mut st,
+            &legs,
+            run_ok,
+            shutdown,
+            Utc::now().timestamp(),
+        ) {
+            save_update_state(&state.data_root, &st);
+            if resumed {
+                DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+            } else {
+                DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+            }
         }
     } else {
         let normal_end = st.stopped_because.is_empty()
@@ -6450,6 +6486,94 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             save_update_state(&state.data_root, &st);
         }
     }
+}
+
+/// BT #159 r3: retry a due GenerationBusy D leg of the current campaign before
+/// the remaining minute lane resumes, so a long minute backlog cannot starve it.
+async fn retry_due_generation_busy_daily_legs<E: incremental::Executor>(
+    root: &str,
+    st: &mut UsUpdateState,
+    daily_legs: &[UpdateLeg],
+    executor: &mut E,
+    budget: &mut RunBudget,
+    policy: &incremental::Policy,
+) -> Result<()> {
+    let now = Utc::now().timestamp();
+    let due: Vec<UpdateLeg> = daily_legs
+        .iter()
+        .filter_map(|leg| {
+            let leg = incremental::normalized_legacy_leg(st, leg);
+            let id = incremental::key(&leg);
+            if st.journal.settled.get(&id).copied().unwrap_or(false) {
+                return None;
+            }
+            let item = st.isolated.get(&id)?;
+            if item.state.last_error_class != "generation_busy"
+                || item.state.coverage_state.is_complete()
+            {
+                return None;
+            }
+            let timer_due = item
+                .state
+                .next_retry_at
+                .as_deref()
+                .is_some_and(|at| retry_due_at(at, now));
+            let provider_due = item
+                .busy_provider_retry_at
+                .as_deref()
+                .is_none_or(|at| retry_due_at(at, now));
+            (timer_due && provider_due).then_some(leg)
+        })
+        .collect();
+    for leg in due {
+        if shutdown_gate::is_shutting_down(root)
+            || !st.stopped_because.is_empty()
+            || budget.exhausted()
+            || !policy.permits(std::time::Duration::ZERO)
+        {
+            break;
+        }
+        let coordinate = collection_gate::coordinate(root, &leg);
+        let _coordinate = coordinate.lock_owned().await;
+        let complete = incremental::one(root, st, &leg, executor, budget, policy).await?
+            == incremental::Disposition::Settled(true);
+        if complete {
+            let id = incremental::key(&leg);
+            if st.journal.campaign == st.campaign_id
+                && !st.journal.settled.get(&id).copied().unwrap_or(false)
+            {
+                st.journal.settled.insert(id.clone(), true);
+                st.done += 1;
+            }
+            st.failed_legs.retain(|failed| failed != &id);
+            incremental::persist(root, st, budget)?;
+        }
+    }
+    Ok(())
+}
+
+/// BT #159 r3: only a normally settled run may turn a Busy leg into the bounded
+/// daily-family auto-resume. Pause, shutdown, breaker, budget stop and failed
+/// runs keep their own stop reason and retry accounting.
+fn rearm_daily_family_busy_after_run(
+    st: &mut UsUpdateState,
+    legs: &[UpdateLeg],
+    run_ok: bool,
+    shutting_down: bool,
+    now: i64,
+) -> Option<bool> {
+    if !current_generation_busy_leg(st, legs)
+        || !run_ok
+        || shutting_down
+        || !st.execution_settled
+        || !matches!(
+            st.stopped_because.as_str(),
+            "" | "finished" | "partial_failures"
+        )
+    {
+        return None;
+    }
+    Some(record_daily_family_busy(st, "GenerationBusy", now, legs))
 }
 
 /// A blocked D pool is re-observed at this cadence instead of holding the
@@ -6497,8 +6621,32 @@ fn daily_family_busy_backoff(attempt: u32) -> u64 {
     DAILY_FAMILY_BUSY_BACKOFF_SECS[index.min(DAILY_FAMILY_BUSY_BACKOFF_SECS.len() - 1)]
 }
 
+fn earliest_generation_busy_retry_at(st: &UsUpdateState, legs: &[UpdateLeg]) -> Option<i64> {
+    legs.iter()
+        .filter_map(|leg| {
+            let leg = incremental::normalized_legacy_leg(st, leg);
+            let item = st.isolated.get(&incremental::key(&leg))?;
+            if item.state.last_error_class != "generation_busy"
+                || item.state.coverage_state.is_complete()
+            {
+                return None;
+            }
+            item.state
+                .next_retry_at
+                .as_deref()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .map(|at| at.timestamp())
+        })
+        .min()
+}
+
 /// Returns true when a retry is scheduled; false means the 24h visible failure.
-fn record_daily_family_busy(st: &mut UsUpdateState, error: &str, now: i64) -> bool {
+fn record_daily_family_busy(
+    st: &mut UsUpdateState,
+    error: &str,
+    now: i64,
+    legs: &[UpdateLeg],
+) -> bool {
     let since = if st.daily_family_busy_since.is_empty() {
         st.daily_family_busy_since = retry_rfc3339(now);
         now
@@ -6514,7 +6662,11 @@ fn record_daily_family_busy(st: &mut UsUpdateState, error: &str, now: i64) -> bo
         return false;
     }
     let delay = daily_family_busy_backoff(st.daily_family_busy_retry_count);
-    st.daily_family_busy_next_retry_at = Some(retry_rfc3339(now + delay as i64));
+    let mut retry_at = now + delay as i64;
+    if let Some(leg_retry_at) = earliest_generation_busy_retry_at(st, legs) {
+        retry_at = retry_at.max(leg_retry_at);
+    }
+    st.daily_family_busy_next_retry_at = Some(retry_rfc3339(retry_at));
     st.stopped_because = format!("daily_family_pending:{error}");
     true
 }
@@ -6970,7 +7122,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 let replay_pending = retry
                     .pending_storage
                     .clone()
-                    .filter(|pending| pending.usable_for_replay(promote, attempt_now));
+                    .filter(|pending| pending.usable_for_replay(promote, &storage_target, attempt_now));
                 let result = if let Some(pending) = replay_pending {
                     // BT #159: the response already arrived. Replay only its
                     // storage stage; the provider is not called again.
