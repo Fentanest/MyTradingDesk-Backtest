@@ -1,15 +1,16 @@
 /** N7-§9-O shares the exact completion predicate between both status panels.
  * A percentage, terminal request, failed poll, or stale checkpoint cannot
  * certify coverage. Local expiry uses monotonic time and performs no I/O. */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { statusTimestamp } from "../../lib/display";
 import { shortDate, shortTime } from "../../lib/api/ingestion-display";
-import { campaignHealth, issueKindLabel, coordinateStateLabel, OBSERVATION_OWNERS, observationPresentation, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
-import { lastSuccessLabel, stablePresentationPerfNow } from "../../lib/api/ingestion-stability";
+import { campaignHealth, issueKindLabel, coordinateStateLabel, OBSERVATION_OWNERS, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
+import { initialOwnerStaleStability, lastSuccessLabel, stablePresentationPerfNow, stabilizeObservationOwners } from "../../lib/api/ingestion-stability";
 
 export function IngestionObservationCards({ observations, freshness }: { observations: ObservationView | null; freshness: ObservationFreshness }) {
   const [clockMs, setClockMs] = useState(() => performance.now());
+  const stabilityRef = useRef(initialOwnerStaleStability());
   const pending = freshness.pendingFailure === true && freshness.receivedAtMs !== null;
   const nowMs = stablePresentationPerfNow(
     freshness.receivedAtMs,
@@ -17,13 +18,21 @@ export function IngestionObservationCards({ observations, freshness }: { observa
     Math.max(clockMs, freshness.receivedAtMs ?? 0),
   );
   const failureVisible = freshness.readFailed || freshness.failureShown === true;
+  const stabilized = stabilizeObservationOwners(observations, freshness, nowMs, stabilityRef.current);
+  const graceExpiries = stabilized.graceExpiryPerfMs;
+  useEffect(() => {
+    stabilityRef.current = stabilized.state;
+  });
   useEffect(() => {
     // 실패 유예 동안에는 실패 시작 시각(단조)에 표시를 고정한다. 이미 15초를 넘긴 창은 되감지 않는다.
     if (freshness.pendingFailure && freshness.receivedAtMs !== null) return;
-    // Wake precisely when the earliest still-fresh block expires, even when
-    // polling hangs or the tab is hidden. Visibility also rechecks suspended tabs.
+    // Wake precisely when an owner-level stale grace expires or when the
+    // earliest still-fresh block expires, even when polling hangs or the tab
+    // is hidden. Visibility also rechecks suspended tabs.
     const refresh = () => setClockMs(performance.now());
     const remaining = OBSERVATION_OWNERS.flatMap(owner => {
+      const expiry = graceExpiries[owner];
+      if (expiry !== undefined) return [Math.max(0, expiry - performance.now()) + 1];
       const block = observations?.[owner];
       if (block?.status !== "ok" || block.value.projection_age_ms === null || freshness.receivedAtMs === null) return [];
       const delay = 15_000 - block.value.projection_age_ms - (performance.now() - freshness.receivedAtMs);
@@ -37,11 +46,11 @@ export function IngestionObservationCards({ observations, freshness }: { observa
     const timer = remaining.length ? window.setTimeout(refresh, Math.min(...remaining)) : undefined;
     document.addEventListener("visibilitychange", refresh);
     return () => { if (timer !== undefined) window.clearTimeout(timer); document.removeEventListener("visibilitychange", refresh); };
-  }, [observations, freshness, clockMs, nowMs]);
+  }, [observations, freshness, clockMs, nowMs, graceExpiries]);
   const labels = { ectl: "요청 처리 이력", kr_incremental: "국내 주식", us_incremental: "미국 주식", us_period_incremental: "미국 주·월·년봉" };
   const views = OBSERVATION_OWNERS.map(owner => {
     const block = observations?.[owner] ?? { status: "unavailable" as const };
-    return { owner, block, view: observationPresentation(block, freshness, nowMs), health: campaignHealth(block, observations?.servedAt, freshness, nowMs) };
+    return { owner, block, view: stabilized.views[owner], health: campaignHealth(block, observations?.servedAt, freshness, nowMs) };
   });
   // 상태 배지는 화면 위 한 곳에만 둔다.
   const unknown = (x: typeof views[number]) => x.owner !== "ectl" && x.health.label === "상태 미확인" && x.view.label !== "관측 갱신 지연";

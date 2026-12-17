@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { statusTimestamp } from "../display";
-import { OBSERVATION_OWNERS, type ObservationView } from "./ingestion-observability";
+import { OBSERVATION_OWNERS, observationBlockStale, observationPresentation, type ObservationFreshness, type ObservationOwner, type ObservationView } from "./ingestion-observability";
 
 /** 하나뿐인 실패 유예 상수. 이보다 짧은 실패는 마지막 정상 표시를 유지한다. */
 export const INGESTION_FAILURE_GRACE_MS = 15_000;
@@ -143,20 +143,93 @@ export function lastSuccessLabel(lastSuccessAtMs: number | null): string {
 
 const TRANSIENT_FAILURE_REASONS = new Set(["projection_timeout", "projection_unavailable", "projection_busy"]);
 
+function ownerTransientStale(value: Extract<ObservationView[ObservationOwner], { status: "ok" }>["value"]): boolean {
+  return value.availability === "available" && value.projection_stale && value.degraded_reason == null;
+}
+
 /**
- * 서버가 200으로 돌려준 응답 중 실제 일시 캐시/타임아웃 저하만 실패로 본다.
- * 영구·구조 오류(degraded_reason too_large/checkpoint_io_error, protocol_error,
- * 이전 스키마 등)는 일시 실패가 아니므로 응답 전체를 버리지 않고 오너별로 격리한다.
+ * 서버가 200으로 돌려준 응답 중 실제 일시 캐시/타임아웃 저하만 전역 실패로 본다.
+ * 영구·구조 오류(degraded_reason too_large/checkpoint_io_error/required_checkpoint_field_missing,
+ * protocol_error, 이전 스키마 등)는 일시 실패가 아니므로 응답 전체를 버리지 않고
+ * 오너별로 격리한다. 일부 오너만 일시 stale이면 정상 200 응답을 받아들이고 해당
+ * 오너만 오너별 유예로 안정화한다(전체 오너가 일시 저하/stale일 때만 전역 유예).
  */
 export function observationTransientFailure(view: ObservationView): boolean {
-  return OBSERVATION_OWNERS.some(owner => {
-    const block = view[owner];
+  const blocks = OBSERVATION_OWNERS.map(owner => view[owner]);
+  if (blocks.some(block => {
     if (block.status !== "ok") return false;
     const value = block.value;
     if (value.degraded_reason && TRANSIENT_FAILURE_REASONS.has(value.degraded_reason)) return true;
-    if (value.availability === "unavailable" && typeof value.reason === "string" && TRANSIENT_FAILURE_REASONS.has(value.reason)) return true;
-    return value.availability === "available" && value.projection_stale && value.degraded_reason == null;
-  });
+    return value.availability === "unavailable" && typeof value.reason === "string" && TRANSIENT_FAILURE_REASONS.has(value.reason);
+  })) return true;
+  return blocks.every(block => block.status === "ok" && ownerTransientStale(block.value));
+}
+
+export type ObservationOwnerPresentation = ReturnType<typeof observationPresentation>;
+export type OwnerStaleStability = {
+  /** 마지막 비-stale 정상 오너 표시. 일시 stale 유예는 이 표시를 잠시 유지한다. */
+  lastNormal: Partial<Record<ObservationOwner, ObservationOwnerPresentation>>;
+  /** 직전 정상 표시가 미완료/미확인인 오너의 stale 시작 단조 시각. */
+  staleSincePerfMs: Partial<Record<ObservationOwner, number>>;
+};
+export function initialOwnerStaleStability(): OwnerStaleStability {
+  return { lastNormal: {}, staleSincePerfMs: {} };
+}
+
+/**
+ * 오너별 일시 projection_stale/15초 초과 유예.
+ * - 직전 정상 표시가 complete(수집 완료 기록)였던 오너는 절대 연장하지 않는다(N7-§9-O).
+ * - 직전 정상 표시가 미완료/미확인이면 stale 시작 시각부터 graceMs 동안만 유지한다.
+ * - 초기 로드부터 stale이거나 유예를 초과하면 즉시 지연 표시한다.
+ */
+export function stabilizeObservationOwners(
+  observations: ObservationView | null,
+  freshness: ObservationFreshness,
+  nowMs: number,
+  previous: OwnerStaleStability = initialOwnerStaleStability(),
+  graceMs = INGESTION_FAILURE_GRACE_MS,
+): { views: Record<ObservationOwner, ObservationOwnerPresentation>; state: OwnerStaleStability; graceExpiryPerfMs: Partial<Record<ObservationOwner, number>> } {
+  const active = !freshness.readFailed && freshness.pendingFailure !== true && freshness.failureShown !== true;
+  const lastNormal = { ...previous.lastNormal };
+  const staleSincePerfMs = { ...previous.staleSincePerfMs };
+  const graceExpiryPerfMs: Partial<Record<ObservationOwner, number>> = {};
+  const views = {} as Record<ObservationOwner, ObservationOwnerPresentation>;
+  for (const owner of OBSERVATION_OWNERS) {
+    const block = observations?.[owner] ?? { status: "unavailable" as const };
+    const rawView = observationPresentation(block, freshness, nowMs);
+    if (!active) {
+      views[owner] = rawView;
+      continue;
+    }
+    const stale = observationBlockStale(block, freshness, nowMs);
+    const value = block.status === "ok" ? block.value : null;
+    const transientStale = value !== null && value.availability === "available" && value.degraded_reason == null && stale;
+    if (transientStale) {
+      const normal = lastNormal[owner];
+      if (normal && normal.complete === false) {
+        const since = staleSincePerfMs[owner] ?? nowMs;
+        staleSincePerfMs[owner] = since;
+        if (nowMs - since > graceMs) {
+          views[owner] = rawView;
+        } else {
+          views[owner] = normal;
+          graceExpiryPerfMs[owner] = since + graceMs;
+        }
+      } else {
+        views[owner] = rawView;
+        delete staleSincePerfMs[owner];
+      }
+      continue;
+    }
+    views[owner] = rawView;
+    delete staleSincePerfMs[owner];
+    if (block.status !== "ok") {
+      delete lastNormal[owner];
+    } else if (!stale) {
+      lastNormal[owner] = rawView;
+    }
+  }
+  return { views, state: { lastNormal, staleSincePerfMs }, graceExpiryPerfMs };
 }
 
 /** 여러 패널이 함께 쓰는 배경 조회 안정화 훅. 실패 유예 타이머도 단조 시계로 소유한다. */
