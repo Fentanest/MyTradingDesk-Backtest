@@ -147,10 +147,6 @@ async fn priced_gateway(rows: Vec<(String, String)>) -> Gateway {
     Gateway { url, queries, server }
 }
 
-thread_local! {
-    static CAPTURED: std::cell::RefCell<Vec<Map<String, Value>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
 struct Fields(Map<String, Value>);
 impl tracing::field::Visit for Fields {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
@@ -169,25 +165,17 @@ impl tracing::field::Visit for Fields {
         self.0.insert(field.name().into(), Value::from(format!("{value:?}")));
     }
 }
-struct GlobalLayer;
-impl<S: tracing::Subscriber> Layer<S> for GlobalLayer {
+struct EventLayer {
+    captured: Arc<Mutex<Vec<Map<String, Value>>>>,
+}
+impl<S: tracing::Subscriber> Layer<S> for EventLayer {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
         let mut fields = Fields(Map::new());
         event.record(&mut fields);
         if fields.0.get("event").and_then(Value::as_str) == Some("kr_update_leg_timing") {
-            let _ = CAPTURED.try_with(|captured| captured.borrow_mut().push(fields.0));
+            self.captured.lock().unwrap().push(fields.0);
         }
     }
-}
-fn install_capture() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let subscriber = tracing_subscriber::registry().with(GlobalLayer);
-        let _ = tracing::subscriber::set_global_default(subscriber);
-    });
-}
-fn take_captured() -> Vec<Map<String, Value>> {
-    CAPTURED.with(|captured| std::mem::take(&mut *captured.borrow_mut()))
 }
 
 async fn prepare_w_root(root: &str) {
@@ -223,18 +211,29 @@ fn bt147_b_multipage_regular_leg_merges_once_and_emits_timing() {
         (mock, state, task, progress, id)
     });
     crate::candle_wal::test_merge_runtime_reset();
-    install_capture();
-    let _ = take_captured();
-    runtime
-        .block_on(kis_pages::collect(
-            &state,
-            &task,
-            "2026-09-04",
-            fixture_now(),
-            &mut progress,
-            true,
-        ))
-        .unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let new_subscriber = || {
+        tracing_subscriber::registry().with(EventLayer {
+            captured: captured.clone(),
+        })
+    };
+    // tracing-core caches callsite interest process-wide; keep a second live
+    // dispatch so concurrent tests hitting emit_leg_timing without a thread-local
+    // subscriber still evaluate the shared callsite as enabled.
+    let _interest_keeper = tracing::Dispatch::new(new_subscriber());
+    let subscriber = new_subscriber();
+    tracing::subscriber::with_default(subscriber, || {
+        runtime
+            .block_on(kis_pages::collect(
+                &state,
+                &task,
+                "2026-09-04",
+                fixture_now(),
+                &mut progress,
+                true,
+            ))
+            .unwrap();
+    });
     let queries = mock.queries.lock().unwrap().len();
     assert!(queries > 1, "W full history must span multiple pages: {queries}");
     assert_eq!(crate::candle_wal::test_merge_runtime_count(), 1, "one end-of-leg merge");
@@ -244,7 +243,7 @@ fn bt147_b_multipage_regular_leg_merges_once_and_emits_timing() {
     let stored = read_candles(&root, "krx", "W", "000002");
     assert_eq!(stored.len(), 6, "multiple non-empty pages merged into one leg");
     assert!(stored.iter().any(|row| row.ts == day_candle("2026-09-04").ts));
-    let captured = take_captured();
+    let captured = captured.lock().unwrap().clone();
     assert_eq!(captured.len(), 1, "one timing event per leg: {captured:#?}");
     let event = &captured[0];
     assert_eq!(event["mode"], "update");
