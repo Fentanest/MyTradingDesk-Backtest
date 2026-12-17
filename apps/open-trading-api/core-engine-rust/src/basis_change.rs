@@ -294,10 +294,8 @@ fn leg_security_key(value: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// All active warning-period states (D/W/M/Y) from KR/US checkpoints, with the
-/// resolved US security key when the isolation record carries one. This is the
-/// single reader shared by the #150 list/warnings and the D548 queue scanner.
-pub(crate) fn load_active_states(root: &str) -> Vec<ActiveCoordinateState> {
+/// Active warning-period states (D/W/M/Y) from the three update checkpoints.
+pub(crate) fn load_checkpoint_states(root: &str) -> Vec<ActiveCoordinateState> {
     let store = Path::new(root).join("candle-store");
     let mut out = Vec::new();
     for (name, kr) in [
@@ -357,6 +355,68 @@ pub(crate) fn load_active_states(root: &str) -> Vec<ActiveCoordinateState> {
         }
     }
     out
+}
+
+/// BT #160: active warning-period states persisted as backfill basis holds in
+/// `candle-store/_progress.json` (BackfillProgress.basis_markers).
+pub(crate) fn load_backfill_marker_states(root: &str) -> Vec<ActiveCoordinateState> {
+    let path = Path::new(root).join("candle-store").join("_progress.json");
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let Some(markers) = raw.get("basis_markers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for value in markers.values() {
+        let Ok(mut state) = serde_json::from_value::<UpdateCoordinateState>(value.clone())
+        else {
+            continue;
+        };
+        if state.market.is_empty() {
+            state.market = "kr".to_string();
+        }
+        if active(&state) && warning_period(&state.timeframe) {
+            out.push(ActiveCoordinateState {
+                state,
+                security_key: None,
+            });
+        }
+    }
+    out
+}
+
+/// All active warning-period states (D/W/M/Y) from KR/US checkpoints and KR
+/// backfill basis holds, with the resolved US security key when the isolation
+/// record carries one. This is the single reader shared by the #150 list/
+/// warnings and the D548 queue scanner.
+pub(crate) fn load_active_states(root: &str) -> Vec<ActiveCoordinateState> {
+    let mut out = load_checkpoint_states(root);
+    out.extend(load_backfill_marker_states(root));
+    out
+}
+
+/// #150 warning items originating only from backfill basis holds.
+pub(crate) fn load_backfill_changes(root: &str) -> Vec<ActiveBasisChange> {
+    let statuses = crate::candle_store::basis_reimport::status_snapshot(root);
+    let mut items: Vec<ActiveBasisChange> = load_backfill_marker_states(root)
+        .into_iter()
+        .filter_map(|entry| active_change(&entry.state))
+        .collect();
+    for item in &mut items {
+        item.auto_reimport = statuses
+            .get(&(
+                item.market.clone(),
+                item.venue.clone(),
+                item.symbol.clone(),
+                item.period.clone(),
+            ))
+            .map(|status| (*status).to_string());
+    }
+    items
 }
 
 /// Read-only snapshot used by backtests. Unreadable checkpoint files contribute
@@ -500,6 +560,50 @@ mod tests {
         assert_eq!(loaded[0].detected_at, "2026-12-15T01:00:00Z");
         assert_eq!((loaded[1].market.as_str(), loaded[1].venue.as_str(), loaded[1].symbol.as_str()), ("us", "us", "AAPL"));
         assert!(loaded[1].receiving);
+    }
+
+    #[test]
+    fn backfill_progress_marker_matches_cross_engine_warning_fixture() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../contracts/backtest-basis-change-warning-v1.fixture.json"
+        ))
+        .unwrap();
+        let detected_at = fixture["item"]["detected_at"].as_str().unwrap();
+        let dir = crate::test_temp::TestTempDir::new("bt160-backfill-warning");
+        let root = dir.to_path_buf();
+        std::fs::create_dir_all(root.join("candle-store")).unwrap();
+        std::fs::write(
+            root.join("candle-store/_progress.json"),
+            serde_json::json!({"basis_markers": {
+                "krx:005930:D": {
+                    "market": "kr",
+                    "venue": "krx",
+                    "symbol": fixture["item"]["symbol"],
+                    "timeframe": fixture["item"]["period"],
+                    "bucket_id": "D:2025-01-02",
+                    "coverage_state": "missing_retryable",
+                    "resolved_at": null,
+                    "was_isolated": true,
+                    "last_error_class": "basis_mismatch",
+                    "last_error": "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요",
+                    "last_seen_at": detected_at,
+                    "basis_change": {
+                        "detected_at": detected_at,
+                        "reference_bucket": "2025-01-02",
+                        "ratio": 0.5,
+                        "issue_kind": "kis_scale_mismatch"
+                    }
+                }
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let active = load_active_changes(root.to_str().unwrap());
+        assert_eq!(active.len(), 1, "{active:?}");
+        assert_eq!(
+            warning_text(&active[0]),
+            fixture["warning"].as_str().unwrap()
+        );
     }
 
     #[test]

@@ -248,6 +248,12 @@ fn store_candle_d(date: &str, close: f64) -> Candle {
 }
 
 fn journal(root: &str) -> Vec<Value> {
+    // Product journal appends one full line under JOURNAL_LOCK and fdatasyncs
+    // before releasing it. Take the same lock so a background reconcile task
+    // finishing a write cannot be observed as a truncated final line.
+    let _writes_done = super::JOURNAL_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     std::fs::read_to_string(journal_path(root))
         .unwrap_or_default()
         .lines()

@@ -90,10 +90,52 @@ const emptyPage = (owner: string) => json({
   owner, snapshot_id: "snap", observed_at: nowIso, total: 0, returned_count: 0, next_cursor: null, rows: [],
 });
 
-type Controls = { mode: "ok" | "intermittent" | "fail" | "recover"; poll: number; timeframeRequests: number; timeframeFailOnce: boolean; timeframeFailOnRequest: number | null };
+type Controls = { mode: "ok" | "intermittent" | "fail" | "recover" | "wave"; poll: number; timeframeRequests: number; timeframeFailOnce: boolean; timeframeFailOnRequest: number | null };
+// BT #166 r4: flicker-candle-store-t2.json 실측 톱니파. 오너별 정상 갱신 사이클 때문에
+// projection_age_ms가 15초 경계를 넘나드는 동안에도 표시가 토글하지 않아야 한다.
+const waveSummaryBody = (poll: number) => {
+  const servedAt = "2026-12-17T08:14:10Z";
+  // poll1 정상, poll2 ectl·kr stale, poll3 ectl·us_period stale, poll4 이후 정상 복귀.
+  const ectlAge = poll === 2 || poll === 3 ? 28_000 : 5_000;
+  const krAge = poll === 2 ? 20_000 : 2_000;
+  const periodAge = poll === 3 ? 18_000 : 3_000;
+  const aged = (age: number) => ({ projection_age_ms: age, projection_stale: age > 15_000 });
+  return json({
+    schema_version: 3,
+    ingestion_observability: {
+      schema_version: 1, served_at: servedAt,
+      ectl: block({
+        authority: "ectl_request_ledger", scope: "retained_request_history", unit: "request", market_timezone: null,
+        evidence_level: "request_state_reported", coverage_state: "unavailable", coverage_complete: false,
+        reported_coverage_complete: null, total: null, processed_count: null, blocker_count: null,
+        processing_rate_percent: null, coverage_rate_percent: null, reason: "expected_bucket_evidence_not_projected",
+        source_updated_at: "2026-12-17T08:13:39Z", ...aged(ectlAge),
+      }),
+      kr_incremental: block({
+        coverage_state: "reported_incomplete", coverage_complete: false, reported_coverage_complete: false,
+        total: 24_540, processed_count: 4_862, blocker_count: 0, processing_rate_percent: 19.8, coverage_rate_percent: 90,
+        started_at: "2026-12-16T11:10:00Z", finished_at: "2026-12-16T17:15:50Z", execution_settled: false,
+        stopped_reason: "provider_breaker", source_updated_at: "2026-12-16T17:15:50Z", ...aged(krAge),
+      }),
+      us_incremental: usBlock({
+        total: 99_256, processed_count: 12_407, coverage_state: "reported_incomplete",
+        coverage_complete: false, reported_coverage_complete: false, processing_rate_percent: 12.5, coverage_rate_percent: 90,
+        degraded_reason: "required_checkpoint_field_missing", stopped_reason: "unknown",
+        projection_age_ms: 96_059, projection_stale: true, source_updated_at: "2026-12-17T07:51:56Z",
+      }),
+      us_period_incremental: usBlock({
+        total: 37_221, processed_count: 1_649, coverage_state: "reported_incomplete",
+        coverage_complete: false, reported_coverage_complete: false, processing_rate_percent: 4.4, coverage_rate_percent: 90,
+        started_at: "2026-12-17T07:52:09Z", finished_at: "2026-12-17T07:52:17Z", execution_settled: false,
+        stopped_reason: "update_failed", source_updated_at: "2026-12-17T07:52:16Z", ...aged(periodAge),
+      }),
+    },
+  });
+};
 async function baseMock(page: Page, controls: Controls) {
   await page.route("**/api/candles/ingestion/summary", route => {
     controls.poll += 1;
+    if (controls.mode === "wave") return route.fulfill(waveSummaryBody(controls.poll));
     if (controls.mode === "intermittent" && controls.poll === 2) return route.fulfill(json({ error: { code: "projection_unavailable" } }, 503));
     if (controls.mode === "intermittent" && controls.poll === 3) return route.fulfill(summaryBody(true));
     if (controls.mode === "fail") return route.fulfill(json({ error: { code: "badrow_upstream_unavailable" } }, 502));
@@ -285,4 +327,52 @@ test("BT #166 timeframe-progress 배경 폴링 단발 503은 수동 클릭 없�
   expect(controls.timeframeRequests, "수동 클릭 없이 유예 안 자동 재시도가 성공해야 한다").toBeGreaterThanOrEqual(3);
   expect(unique.length, `문구 기록: ${JSON.stringify(record.changedAt)}`).toBe(1);
   expect(samples[0]).toBe(initialText);
+});
+
+
+test("BT #166 r4 flicker-candle-store-t2 톱니파 1초 표본에서 토글 줄 0건", async ({ page }, info) => {
+  test.setTimeout(70_000);
+  const controls: Controls = { mode: "wave", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: null };
+  await baseMock(page, controls);
+  await page.goto(`${gateway}/backtest/markets/candle-store`);
+  await expect(page.getByText("기록된 중단 사유: 증권사 데이터 오류로 중단", { exact: true })).toBeVisible();
+  await expect(page.getByText("화면 갱신 보류: 이전 수집 기록으로 상세 조회 불가")).toBeVisible();
+  await expect.poll(() => controls.poll).toBeGreaterThanOrEqual(1);
+  await shot(page, `bt166-wave-initial-${info.project.name}`);
+  const normalizeLines = (text: string) => text.split("\n").map(line => line.trim()).filter(Boolean).map(line => line.replace(/\d+([.,:]+\d+)*/g, "N"));
+  const started = Date.now();
+  const lineSets: Set<string>[] = [];
+  const samples: string[] = [];
+  let waveRecoveredAt = -1;
+  while (Date.now() - started < 25_000) {
+    const text = await readText(page);
+    const lines = normalizeLines(text);
+    samples.push(lines.join("\n"));
+    lineSets.push(new Set(lines));
+    if (controls.poll >= 4 && waveRecoveredAt < 0) waveRecoveredAt = Date.now() - started;
+    if (waveRecoveredAt >= 0 && Date.now() - started - waveRecoveredAt >= 3_000) break;
+    await page.waitForTimeout(1_000);
+  }
+  await shot(page, `bt166-wave-after-${info.project.name}`);
+  const allLines = [...new Set(lineSets.flatMap(set => [...set]))];
+  const toggling = allLines.flatMap(line => {
+    const pattern = lineSets.map(set => set.has(line));
+    let changes = 0;
+    for (let index = 1; index < pattern.length; index += 1) if (pattern[index] !== pattern[index - 1]) changes += 1;
+    return changes >= 2 ? [{ line: line.slice(0, 160), changes, pattern: pattern.map(value => value ? 1 : 0).join("") }] : [];
+  });
+  const uniqueLineSets = [...new Set(lineSets.map(set => [...set].sort().join("\n")))];
+  const record = {
+    scenario: "wave", project: info.project.name, polls: controls.poll, samples: samples.length,
+    uniqueLineSets: uniqueLineSets.length, toggling, flickerCount: toggling.length,
+    changedAt: samples.map((sample, index) => sample === samples[0] ? null : index).filter(index => index !== null),
+  };
+  saveRecord(`bt166-wave-${info.project.name}`, record);
+  expect(controls.poll, "stale→회복 폴링 사이클을 실제로 겪어야 한다").toBeGreaterThanOrEqual(4);
+  expect(waveRecoveredAt, "복귀 뒤 표본 종료").toBeGreaterThanOrEqual(0);
+  expect(toggling, `토글 줄: ${JSON.stringify(toggling)}`).toEqual([]);
+  expect(uniqueLineSets.length, `줄 집합 기록: ${JSON.stringify(record.changedAt)}`).toBe(1);
+  expect(samples[0]).toContain("수집 상태 미확인");
+  expect(samples[0]).toContain("기록된 중단 사유: 증권사 데이터 오류로 중단");
+  expect(samples[0]).toContain("기록된 중단 사유: 수집 기록상 실패");
 });

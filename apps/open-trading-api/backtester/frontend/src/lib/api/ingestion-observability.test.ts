@@ -543,6 +543,29 @@ test("OBS-W1 ended, paused, old and failed observations describe records without
   assert.equal(campaignHealth(unknown.kr_incremental, unknown.servedAt, fresh, 1_000).label, "기록된 중단 사유: 상태 미확인");
 });
 
+test("BT #166 r4 정지 캠페인 사유 문구는 fresh/stale 모두 기록된 중단 사유로 같고 stale 안전 필드는 비운다", () => {
+  for (const [stopped, label] of [["provider_breaker", "증권사 데이터 오류로 중단"], ["update_failed", "수집 기록상 실패"]] as const) {
+    const view = campaignView({ stopped_reason: stopped, finished_at: "2026-09-04T00:30:00Z", processed_count: 2 });
+    const normal = campaignHealth(view.kr_incremental, view.servedAt, fresh, 1_000);
+    assert.equal(normal.label, `기록된 중단 사유: ${label}`);
+    assert.equal(normal.warning, false);
+    assert.notEqual(normal.averagePerHour, null);
+    const staleAge = campaignHealth(view.kr_incremental, view.servedAt, fresh, 16_001);
+    assert.equal(staleAge.label, `기록된 중단 사유: ${label}`);
+    assert.equal(staleAge.warning, false);
+    assert.equal(staleAge.ageMs, null);
+    assert.equal(staleAge.averagePerHour, null);
+    const staleView = campaignView({ stopped_reason: stopped, projection_stale: true });
+    const staleFlag = campaignHealth(staleView.kr_incremental, staleView.servedAt, fresh, 1_000);
+    assert.equal(staleFlag.label, `기록된 중단 사유: ${label}`);
+    assert.equal(staleFlag.warning, false);
+    assert.equal(staleFlag.ageMs, null);
+    assert.equal(staleFlag.averagePerHour, null);
+  }
+  const paused = campaignView({ stopped_reason: "collectors_paused", projection_stale: true });
+  assert.equal(campaignHealth(paused.kr_incremental, paused.servedAt, fresh, 1_000).label, "수집 일시 정지 중 (마지막 기록)");
+});
+
 test("OBS-W1 cumulative average freezes at finished_at and omits invalid durations", () => {
   const view = campaignView({ processed_count: 2, finished_at: "2026-09-04T00:30:00Z" });
   assert.equal(campaignHealth(view.kr_incremental, view.servedAt, fresh, 1_000).averagePerHour, 4);
@@ -563,6 +586,9 @@ test("OBS-W1 cards render held counts, safe Korean labels, owner links and unlin
   assert.ok(!html.includes("private-suffix"));
   assert.equal(issueKindLabel("future_kind"), "원인 미확인");
   assert.equal(stoppedReasonLabel("future_stop"), "상태 미확인");
+  assert.equal(stoppedReasonLabel("daily_family_pending"), "일봉 계열 처리 보류");
+  assert.equal(stoppedReasonLabel("period_lane_pending"), "기간봉 처리 대기");
+  assert.equal(stoppedReasonLabel("daily_family_busy_exhausted"), "저장소 점유 지속으로 일봉 계열 처리 중단");
   const old = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decodeIngestionObservability(envelope()), freshness: { receivedAtMs: performance.now(), readFailed: false } }));
   assert.ok(!old.includes("누적 평균")); assert.ok(!old.includes("보류 0"));
 });

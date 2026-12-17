@@ -28,8 +28,15 @@ struct Worker {
     tasks: Arc<Vec<UpdateTask>>,
     shared: Arc<Mutex<UpdateProgress>>,
     fallback: RefCell<BTreeMap<String, usize>>,
+    scheduler_wait: std::time::Duration,
 }
 tokio::task_local! { static WORKER: Worker; }
+
+/// BT #153(3): scheduler wait before a parallel worker gets its coordinate
+/// lock and collection slot, included in the leg timing event.
+pub(super) fn worker_scheduler_wait() -> Option<std::time::Duration> {
+    WORKER.try_with(|worker| worker.scheduler_wait).ok()
+}
 
 pub(super) fn project(progress: &mut UpdateProgress, tasks: &[UpdateTask]) {
     progress.execution_counts.clear();
@@ -572,6 +579,14 @@ pub(super) async fn run<E: UpdateExecutor>(
     let mut exhausted = 0;
     let mut carry_resumed = false;
     let mut status_refresh = std::time::Instant::now();
+    // BT #153(3): contended coordinates wait in a separate lock-wait list. Each
+    // assignment round retries their locks first, without blocking peers.
+    let mut lock_wait: Vec<UpdateTask> = Vec::new();
+    let mut prelocked: HashMap<String, tokio::sync::OwnedMutexGuard<()>> = HashMap::new();
+    let mut ready_at: HashMap<String, std::time::Instant> = tasks
+        .iter()
+        .map(|task| (task.key.clone(), std::time::Instant::now()))
+        .collect();
     // BT #68: coordinates waiting for a persisted retry time hold neither their
     // coordinate lock nor a collection slot; peers overtake them meanwhile.
     let mut retry_wait: Vec<(DateTime<Utc>, UpdateTask)> = Vec::new();
@@ -592,7 +607,9 @@ pub(super) async fn run<E: UpdateExecutor>(
         let mut index = 0;
         while index < retry_wait.len() {
             if retry_wait[index].0 <= due_at {
-                pending.push_front(retry_wait.swap_remove(index).1);
+                let task = retry_wait.swap_remove(index).1;
+                ready_at.insert(task.key.clone(), std::time::Instant::now());
+                pending.push_front(task);
             } else {
                 index += 1;
             }
@@ -622,7 +639,7 @@ pub(super) async fn run<E: UpdateExecutor>(
         // the snapshot before any new worker copies it; no worker can clobber it.
         if !stop
             && workers.is_empty()
-            && !pending.is_empty()
+            && (!pending.is_empty() || !lock_wait.is_empty())
             && halt::selection_pending(progress)
             && status_refresh.elapsed() >= std::time::Duration::from_secs(1)
         {
@@ -633,9 +650,46 @@ pub(super) async fn run<E: UpdateExecutor>(
             template.halt = progress.halt.clone();
             status_refresh = std::time::Instant::now();
         }
-        if !stop && workers.is_empty() && !pending.is_empty() && halt::selection_pending(progress) {
+        if !stop
+            && workers.is_empty()
+            && (!pending.is_empty() || !lock_wait.is_empty())
+            && halt::selection_pending(progress)
+        {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             continue;
+        }
+        // Retry contended coordinate locks before assigning any new candidate.
+        // Locked tasks stay in lock_wait and never block peers in pending.
+        lock_wait.sort_by_key(|task| (update_period_rank(&task.period), task.key.clone()));
+        let mut lock_index = 0;
+        while lock_index < lock_wait.len()
+            && !stop
+            && workers.len() < collection_gate::cap()
+        {
+            let rank = update_period_rank(&lock_wait[lock_index].period);
+            if pending
+                .front()
+                .is_some_and(|next| update_period_rank(&next.period) < rank)
+            {
+                break;
+            }
+            let task = &lock_wait[lock_index];
+            let lock =
+                collection_gate::coordinate_lock(root, &task.venue, &task.period, &task.code);
+            if let Ok(coordinate) = lock.try_lock_owned() {
+                let task = lock_wait.remove(lock_index);
+                prelocked.insert(task.key.clone(), coordinate);
+                let position = pending
+                    .iter()
+                    .position(|later| {
+                        let later_rank = update_period_rank(&later.period);
+                        later_rank > rank || (later_rank == rank && later.key > task.key)
+                    })
+                    .unwrap_or(pending.len());
+                pending.insert(position, task);
+            } else {
+                lock_index += 1;
+            }
         }
         let mut scanned = 0;
         let candidates = pending.len();
@@ -679,16 +733,27 @@ pub(super) async fn run<E: UpdateExecutor>(
             let task = pending.pop_front().expect("pending candidate");
             let id = coordinate_id(progress, &task);
             if progress.coordinates[&id].execution_state == UpdateExecutionState::Settled {
+                prelocked.remove(&task.key);
+                ready_at.remove(&task.key);
                 continue;
             }
             // Every consumer takes coordinate ownership BEFORE shared capacity.
             // Reserving a slot while waiting for a backfill's coordinate would
             // deadlock at one healthy key (backfill waits for that same slot).
-            let lock =
-                collection_gate::coordinate_lock(root, &task.venue, &task.period, &task.code);
-            let Ok(coordinate) = lock.try_lock_owned() else {
-                pending.push_back(task);
-                continue;
+            let coordinate = if let Some(coordinate) = prelocked.remove(&task.key) {
+                coordinate
+            } else {
+                let lock =
+                    collection_gate::coordinate_lock(root, &task.venue, &task.period, &task.code);
+                match lock.try_lock_owned() {
+                    Ok(coordinate) => coordinate,
+                    Err(_) => {
+                        if !lock_wait.iter().any(|waiting| waiting.key == task.key) {
+                            lock_wait.push(task);
+                        }
+                        continue;
+                    }
+                }
             };
             // No coordinate is dispatched until it owns shared capacity. Backfill
             // and manual retry use the same registry through enter().
@@ -732,6 +797,10 @@ pub(super) async fn run<E: UpdateExecutor>(
                 pending.push_front(task);
                 break;
             };
+            let scheduler_wait = ready_at
+                .remove(&task.key)
+                .map(|ready| ready.elapsed())
+                .unwrap_or_default();
             let mut local = template.clone();
             local
                 .coordinates
@@ -752,6 +821,7 @@ pub(super) async fn run<E: UpdateExecutor>(
                 tasks: tasks.clone(),
                 shared: shared.clone(),
                 fallback: RefCell::new(local.fallback_counts.clone()),
+                scheduler_wait,
             };
             let mut exec = executor.fork().expect("forkable executor");
             workers.push(async move {
@@ -775,13 +845,21 @@ pub(super) async fn run<E: UpdateExecutor>(
                     .await
             });
         }
+        let wait = {
+            let normal = wait_duration(timing, started);
+            if lock_wait.is_empty() {
+                normal
+            } else {
+                normal.min(std::time::Duration::from_millis(50))
+            }
+        };
         if workers.is_empty() {
-            if stop || (pending.is_empty() && retry_wait.is_empty()) {
+            if stop || (pending.is_empty() && lock_wait.is_empty() && retry_wait.is_empty()) {
                 break;
             }
             tokio::select! {
                 _ = &mut notified => {},
-                _ = tokio::time::sleep(wait_duration(timing, started)) => {},
+                _ = tokio::time::sleep(wait) => {},
             }
             continue;
         }
@@ -843,7 +921,7 @@ pub(super) async fn run<E: UpdateExecutor>(
                 if !progress.stopped_because.is_empty() { stop = true; }
             }
             _ = &mut notified, if !stop => {}
-            _ = tokio::time::sleep(wait_duration(timing, started)), if !stop => {}
+            _ = tokio::time::sleep(wait), if !stop => {}
         }
     }
     {

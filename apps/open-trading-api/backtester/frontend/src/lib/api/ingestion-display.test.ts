@@ -26,4 +26,5 @@ test("failure explanations do not render raw diagnostics", async () => {
 test("native candle failures explain empty data and invalid prices", () => {
   assert.equal(nativeFailureReason("provider_empty"), "증권사 응답에 수집할 봉이 없었습니다.");
   assert.equal(nativeFailureReason("nonpositive_price"), "공급된 봉에 0 이하 가격이 있어 저장하지 않았습니다.");
+  assert.equal(nativeFailureReason("storage_pending"), "저장소가 점유 중이어서 받은 자료의 저장을 잠시 보류했습니다.");
 });

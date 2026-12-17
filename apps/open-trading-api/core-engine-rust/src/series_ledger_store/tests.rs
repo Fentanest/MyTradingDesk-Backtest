@@ -13,10 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
 };
 
 const MANIFEST: &str =
@@ -89,12 +86,7 @@ impl Temp {
         temp
     }
     fn without_calendar() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "m2-foundation-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let p = crate::test_temp::unique_path("m2-foundation");
         fs::create_dir(&p).unwrap();
         Self(p)
     }

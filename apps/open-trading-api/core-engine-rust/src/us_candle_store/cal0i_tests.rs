@@ -2,8 +2,6 @@ use super::*;
 use crate::data_integrity_ledger::{
     CalendarProof, CalendarState, MarketCalendarEntry, MarketCalendarLedger,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
-static SEQ: AtomicU64 = AtomicU64::new(0);
 struct Fixture {
     root: String,
     _owner: Arc<crate::series_ledger_store::StoreHandle>,
@@ -14,12 +12,7 @@ impl Drop for Fixture {
     }
 }
 fn fixture(symbols: usize) -> (Fixture, UpdatePlan) {
-    let root = std::env::temp_dir()
-        .join(format!(
-            "cal0i-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ))
+    let root = crate::test_temp::unique_path("cal0i")
         .to_string_lossy()
         .into_owned();
     std::fs::create_dir_all(&root).unwrap();

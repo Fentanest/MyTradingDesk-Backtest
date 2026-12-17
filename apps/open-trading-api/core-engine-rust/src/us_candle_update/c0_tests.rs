@@ -14,12 +14,7 @@ impl Drop for FixtureCleanup {
     }
 }
 fn fixture_root(label: &str) -> (String, FixtureCleanup) {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let p = std::env::temp_dir().join(format!(
-        "us-zero-scope-{}-{}-{label}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    let p = crate::test_temp::unique_path(&format!("us-zero-scope-{label}"));
     std::fs::create_dir_all(&p).unwrap();
     let owner = crate::series_ledger_store::test_owner(&p);
     (p.to_str().unwrap().into(), FixtureCleanup(p, owner))

@@ -429,8 +429,15 @@ async fn reconcile_provider_empty_periods(
             period_completion::verify_stored_complete(&root_owned, &leg_owned)
         })
         .await;
-        let Ok(Ok(proof_ids)) = verified else {
-            continue;
+        let proof_ids = match verified {
+            Ok(Ok(proof_ids)) => proof_ids,
+            Ok(Err(error))
+                if crate::candle_store::common_engine::is_generation_busy_error(&error) =>
+            {
+                tracing::warn!(coordinate = %id, "US provider-empty recheck deferred: GenerationBusy");
+                continue;
+            }
+            Ok(Err(_)) | Err(_) => continue,
         };
         let Some(item) = st.isolated.get_mut(&id) else {
             continue;
@@ -478,6 +485,7 @@ pub(super) async fn run<E: Executor>(
     }
     // Like MK-2, a committed intent is reconciled before health admission.
     // No transport is required to settle it, including when every key is down.
+    let mut precheck_busy: HashMap<String, String> = HashMap::new();
     for leg in legs {
         let leg = incremental::normalized_legacy_leg(st, leg);
         let id = incremental::key(&leg);
@@ -500,7 +508,22 @@ pub(super) async fn run<E: Executor>(
             let _guard = lock.lock().await;
             // `None` (unresolved `by-id` life): nothing committed; never read the legacy path.
             let committed = match leg_collection_csv_path(root, &leg) {
-                Some(path) => crate::candle_wal::collection_committed(root, &path, &intent)?,
+                Some(path) => match crate::candle_wal::collection_committed(root, &path, &intent) {
+                    Ok(committed) => committed,
+                    // Busy is deferral, not a campaign stop: keep this leg's
+                    // isolation and commit_intent untouched for the next visit.
+                    Err(error)
+                        if crate::candle_store::common_engine::is_generation_busy_error(&error) =>
+                    {
+                        tracing::warn!(
+                            coordinate = %id,
+                            "US daily intent check deferred: GenerationBusy"
+                        );
+                        precheck_busy.insert(id.clone(), format!("{error:#}"));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                },
                 None => false,
             };
             if committed {
@@ -713,6 +736,8 @@ pub(super) async fn run<E: Executor>(
             } else {
                 next
             };
+            let precheck_busy_error = precheck_busy.get(&id).cloned();
+            let worker_id = id.clone();
             let worker = Worker {
                 id,
                 counts: !is_carry,
@@ -734,17 +759,39 @@ pub(super) async fn run<E: Executor>(
             workers.push(async move {
                 let (_guard, _slot) = (guard, slot);
                 let mut local_budget = RunBudget::new(allowance);
+                let prechecked_busy = precheck_busy_error.is_some();
                 let result = collection_gate::scope(WORKER.scope(worker, async {
-                    let result = incremental::one(
-                        root,
-                        &mut local,
-                        &leg,
-                        &mut worker_executor,
-                        &mut local_budget,
-                        policy,
-                    )
-                    .await;
-                    if result.is_ok() && local_budget.used == 0 {
+                    let result = if let Some(message) = precheck_busy_error {
+                        let item = local
+                            .isolated
+                            .get(&worker_id)
+                            .cloned()
+                            .unwrap_or_else(|| incremental::fresh(&local, &leg));
+                        let error = crate::series_ledger_store::StoreError::new(
+                            crate::series_ledger_store::ErrorKind::GenerationBusy,
+                            message,
+                        )
+                        .into();
+                        incremental::isolate_generation_busy(
+                            root,
+                            &mut local,
+                            &leg,
+                            &mut local_budget,
+                            item,
+                            error,
+                        )
+                    } else {
+                        incremental::one(
+                            root,
+                            &mut local,
+                            &leg,
+                            &mut worker_executor,
+                            &mut local_budget,
+                            policy,
+                        )
+                        .await
+                    };
+                    if result.is_ok() && local_budget.used == 0 && !prechecked_busy {
                         incremental::persist(root, &mut local, &local_budget)?;
                     }
                     result

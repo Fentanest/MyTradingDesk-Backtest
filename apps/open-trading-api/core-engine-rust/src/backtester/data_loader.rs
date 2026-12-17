@@ -1686,6 +1686,59 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn bt151_backtest_loader_survives_parser_hold_and_active_projection() {
+        use std::sync::Barrier;
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = Path::new(&root).join("candle-store/krx/D/BT1220.csv");
+        crate::candle_wal::bt122_fixture::merge_day(&owner, &root, &path, 0).unwrap();
+        let coordinate = crate::candle_wal::coordinate(&root, &path).unwrap();
+        let req = RunRequest {
+            market: "kr".into(),
+            venue: Some("krx".into()),
+            session: Some("J".into()),
+            symbols: vec!["BT1220".into()],
+            start_date: "2026-09-01".into(),
+            end_date: "2026-09-01".into(),
+            interval: "1d".into(),
+            initial_capital: 10_000.,
+            ..Default::default()
+        };
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let loader = ProvenHistoricalLoader::capture(&root, &req, &cache).unwrap();
+
+        let parser_ready = Arc::new(Barrier::new(2));
+        let parser_owner = owner.clone();
+        let parser_barrier = parser_ready.clone();
+        let parser_holder = std::thread::spawn(move || {
+            let _parser = parser_owner.parse.lock().unwrap();
+            parser_barrier.wait();
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        });
+        let active_ready = Arc::new(Barrier::new(2));
+        let active_owner = owner.clone();
+        let active_coordinate = coordinate.clone();
+        let active_barrier = active_ready.clone();
+        let active_holder = std::thread::spawn(move || {
+            let guard = active_owner.begin_active_commit(&active_coordinate);
+            active_owner.set_projection_pending(&active_coordinate, Some("projection_incomplete"));
+            active_barrier.wait();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            active_owner.set_projection_pending(&active_coordinate, None);
+            drop(guard);
+        });
+        parser_ready.wait();
+        active_ready.wait();
+        let rows = loader.domestic(&root, "krx", "BT1220", "1d");
+        parser_holder.join().unwrap();
+        active_holder.join().unwrap();
+        let rows = rows.unwrap_or_else(|error| {
+            panic!("backtest data load failed during parser hold/active projection: {error}")
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ts, crate::candle_wal::bt122_fixture::DAY);
+    }
+
     fn write_rows(path: &Path, rows: &[Candle]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, rows.iter().map(|c| crate::candle_csv::Row::legacy(*c).encode()).collect::<String>()).unwrap();

@@ -106,6 +106,22 @@ def load_active_changes(root: Path) -> dict[tuple[str, str, str, str], dict]:
                 continue
             key = (item["market"], item["venue"], item["symbol"], item["period"])
             found.setdefault(key, item)
+    # BT #160: KR backfill basis holds in _progress.json use the same
+    # UpdateCoordinateState/marker shape; checkpoint items keep precedence.
+    try:
+        progress_raw = json.loads((root / "candle-store" / "_progress.json").read_text())
+    except (OSError, ValueError, TypeError):
+        progress_raw = None
+    markers = progress_raw.get("basis_markers") if isinstance(progress_raw, dict) else None
+    if isinstance(markers, dict):
+        for state in markers.values():
+            item = _active_change(state, True)
+            if item is None:
+                continue
+            if item["period"] not in {"D", "W", "M", "Y"}:
+                continue
+            key = (item["market"], item["venue"], item["symbol"], item["period"])
+            found.setdefault(key, item)
     return found
 
 

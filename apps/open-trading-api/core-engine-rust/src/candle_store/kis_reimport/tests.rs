@@ -13,7 +13,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("p5f1-{}", crate::candle_wal::tx_id()));
+        let root = crate::test_temp::unique_path("p5f1");
         let canonical = root.join("canonical");
         let staging = root.join("staging");
         std::fs::create_dir_all(&canonical).unwrap();
@@ -1146,6 +1146,140 @@ fn p5f3_basis(f: &Fixture, spec: &RunSpec) -> (String, store_alias::UpdateProgre
 use crate::candle_store as store_alias;
 
 #[tokio::test]
+async fn bt160_u10_settle_releases_real_backfill_hold_and_no_requeue() {
+    use crate::candle_store as s;
+    let f = Fixture::new();
+    let root = f.canonical.to_str().unwrap();
+    let _owner = crate::series_ledger_store::test_owner(&f.canonical);
+    let master = f.canonical.join("shared/catalog/kr/symbols.json");
+    std::fs::create_dir_all(master.parent().unwrap()).unwrap();
+    std::fs::write(
+        &master,
+        serde_json::json!([{"code":"005930","name":"fixture-005930","market":"KOSPI"}]).to_string(),
+    )
+    .unwrap();
+    crate::provider_bad_rows::tests::initialize(root);
+    let coordinate = spec("D", "19850101", "20260918").coordinates[0].clone();
+    f.original(&coordinate, &[row("20260917"), row("20260918")]);
+    let app = axum::Router::new().route(
+        "/internal/candle-ingestion/domestic-equity/:code",
+        axum::routing::get(
+            |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| async move {
+                let from = q.get("from").cloned().unwrap_or_default();
+                let to = q.get("to").cloned().unwrap_or_default();
+                let day = "20260918";
+                let rows = if from.as_str() <= day && day <= to.as_str() {
+                    vec![serde_json::json!({
+                        "stck_bsop_date": day,
+                        "stck_oprc": "50", "stck_hgpr": "51", "stck_lwpr": "49",
+                        "stck_clpr": "50", "acml_vol": "5"
+                    })]
+                } else {
+                    vec![]
+                };
+                let raw = serde_json::json!({
+                    "rt_cd": "0", "msg_cd": "MCA00000", "msg1": "ok", "output2": rows
+                })
+                .to_string();
+                axum::Json(serde_json::json!({
+                    "request": {"from": from, "to": to},
+                    "response": serde_json::from_str::<Value>(&raw).unwrap(),
+                    "response_sha256": crate::candle_csv::sha(raw.as_bytes()),
+                    "raw_response": raw,
+                }))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = Arc::new(crate::state::EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: None,
+        candle_ingestion: Arc::new(
+            crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+        ),
+        data_root: root.into(),
+        gateway_internal_url: url,
+        backtest_jobs: crate::backtester::JobStore::new(),
+    });
+    crate::candle_store::run_backfill(
+        state,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        false,
+    )
+    .await;
+    server.abort();
+    let progress: s::BackfillProgress = serde_json::from_slice(
+        &std::fs::read(f.canonical.join("candle-store/_progress.json")).unwrap(),
+    )
+    .unwrap();
+    let key = s::completed_key("krx", "005930", "D");
+    let hold = progress
+        .basis_markers
+        .get(&key)
+        .expect("real backfill path must persist a D hold");
+    assert!(!hold.bucket_id.is_empty(), "real hold must record its bucket_id");
+    let bucket = hold.bucket_id.trim();
+    let bucket = bucket.strip_prefix("D:").unwrap_or(bucket);
+    let target = bucket.replace('-', "");
+    let settle_coord = Coordinate {
+        venue: "krx".into(),
+        period: "D".into(),
+        code: "005930".into(),
+        start: "19850101".into(),
+        target: target.clone(),
+        path: None,
+    };
+    let settlement = f.staging.join("bt160-backfill-settle.json");
+    let manifest_hash = "a".repeat(64);
+    let pending = || {
+        serde_json::json!({
+            "manifest_sha256": manifest_hash.clone(),
+            "campaign_id": "",
+            "coordinate_revision": 0,
+            "basis": [],
+            "result": "pending"
+        })
+        .to_string()
+    };
+    std::fs::write(&settlement, pending()).unwrap();
+    let short = Coordinate {
+        start: "20260917".into(),
+        ..settle_coord.clone()
+    };
+    operator::settle(root, &settlement, &short, "applied").unwrap();
+    let after_short: s::BackfillProgress = serde_json::from_slice(
+        &std::fs::read(f.canonical.join("candle-store/_progress.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        after_short.basis_markers.contains_key(&key),
+        "short candidate must not release a deep-history backfill hold"
+    );
+    assert!(
+        !after_short.completed.contains(&key),
+        "a hold that remains must not be marked backfill completed"
+    );
+    std::fs::write(&settlement, pending()).unwrap();
+    operator::settle(root, &settlement, &settle_coord, "applied").unwrap();
+    let after: s::BackfillProgress = serde_json::from_slice(
+        &std::fs::read(f.canonical.join("candle-store/_progress.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !after.basis_markers.contains_key(&key),
+        "real-path backfill hold must be released by U10 settle"
+    );
+    assert!(after.completed.contains(&key));
+    assert_eq!(s::basis_reimport::safety_net_once(root).unwrap(), 0);
+}
+
+#[tokio::test]
 async fn u10_runtime_apply_recovers_only_its_coordinate_v2() {
     use crate::series_ledger_store::paths::READ_TRACE;
     let (f, owner, spec, _) = p5f3_fixture().await;
@@ -1900,4 +2034,261 @@ fn bt156_coordinate_path_additively_resolves_by_id_one_minute_locator() {
     assert_eq!(coordinate.path(), by_id);
     let legacy = Coordinate { path: None, ..coordinate };
     assert_eq!(legacy.path(), "candle-store/us/1m/AAPL.csv");
+}
+
+async fn bt169_ls_mock(
+    payload: Value,
+) -> (
+    crate::ls_rest::LsAuth,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let app = axum::Router::new().route(
+        "/v2/execute",
+        axum::routing::post(move |axum::Json(input): axum::Json<Value>| {
+            let seen = seen.clone();
+            let payload = payload.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(input["tr"], "g3204");
+                assert_eq!(input["max_physical_attempts"], 1);
+                axum::Json(json!({
+                    "status": 200,
+                    "headers": {"tr_cont": "N", "tr_cont_key": "bt169-next"},
+                    "payload": payload,
+                    "sent_at": "2026-11-02T12:00:00Z",
+                    "attempts": 1,
+                    "result": "success",
+                    "outcome_unknown": false,
+                    "error": null
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (
+        crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{address}")),
+        calls,
+        server,
+    )
+}
+
+#[tokio::test]
+async fn bt169_us_by_id_reimport_with_ls_bad_row_classifies_applies_and_settles() {
+    use crate::provider_bad_rows::ingestion;
+    use crate::us_ticker_identity::identity_map::IdentityRecord;
+    use crate::us_ticker_identity::{IdentityMapStore, UsSecurityKey};
+    use crate::us_ticker_identity::coords::{initialize_by_id_layout, UsStoreLayout};
+    let f = Fixture::new();
+    let _owner = crate::series_ledger_store::test_owner(&f.canonical);
+    let root = f.canonical.to_str().unwrap();
+    crate::collection_targets::test_admit(&f.canonical, &["005930"], &["AAPL"]);
+    initialize_by_id_layout(root, "bt169-generation").unwrap();
+    assert!(matches!(
+        crate::us_ticker_identity::coords::detect_layout(root).unwrap(),
+        UsStoreLayout::ByIdV1 { .. }
+    ));
+    crate::provider_bad_rows::tests::initialize(root);
+    let catalog = f.canonical.join("shared/catalog/us/symbols.json");
+    std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+    std::fs::write(
+        &catalog,
+        r#"[{"symbol":"AAPL","exchcd":"82","exchange":"NAS","source":["master"],"active":true}]"#,
+    )
+    .unwrap();
+    let key = UsSecurityKey::issue("AAPL", "NAS", Some("0000320193"), None, None, 1).unwrap();
+    let other_key =
+        UsSecurityKey::issue("AAPL", "NAS", Some("0000320193"), None, None, 2).unwrap();
+    assert_ne!(key.as_str(), other_key.as_str());
+    let by_id = format!("candle-store/us/by-id/D/{}.csv", key.as_str());
+    let mut spec = spec("D", "20261028", "20261030");
+    spec.coordinates[0] = Coordinate {
+        venue: "us".into(),
+        period: "D".into(),
+        code: "AAPL".into(),
+        start: "20261028".into(),
+        target: "20261030".into(),
+        path: Some(by_id),
+    };
+    assert_eq!(spec.coordinates[0].security_key().as_deref(), Some(key.as_str()));
+    IdentityMapStore::new(&crate::us_ticker_identity::coords::identity_dir(root))
+        .register(
+            IdentityRecord::new("AAPL", "NAS", Some("0000320193"), None, None, 1).unwrap(),
+        )
+        .unwrap();
+    spec.badrow_policy = Some(crate::provider_bad_rows::policy::current(root).unwrap());
+    let ls_row = |date: &str, open: f64, high: f64, low: f64, close: f64, volume: f64| {
+        json!({
+            "date": date, "loctime": "093100",
+            "open": open, "high": high, "low": low, "close": close,
+            "volume": volume, "exevol": volume
+        })
+    };
+    let payload = json!({
+        "rsp_cd": "00000",
+        "g3204OutBlock": {"cts_date": "20261028", "cts_info": "0", "cts_time": "093000"},
+        "g3204OutBlock1": [
+            ls_row("20261030", 100., 110., 90., 105., 10.),
+            ls_row("20261029", 0., 0., 0., 0., 0.),
+            ls_row("20261028", 100., 110., 90., 105., 10.),
+            ls_row("20261027", 0., 0., 0., 0., 0.)
+        ]
+    });
+    let payload_text = payload.to_string();
+    let response_hash = sha(payload_text.as_bytes());
+    // Seed an existing bad-row item for the same ticker but another life that
+    // shares this raw response hash. An unkeyed filter would mix it in.
+    let ts27 = NaiveDate::parse_from_str("20261027", "%Y%m%d")
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    let mut proof = crate::candle_ingestion::ProviderProof {
+        provider: "ls".into(),
+        endpoint_tr: "g3204".into(),
+        response_hash,
+        raw_response: payload_text,
+        response_at: "2026-11-02T12:00:00Z".into(),
+        http_status: 200,
+        ..Default::default()
+    };
+    let other_page = ingestion::classify_with_key(
+        root,
+        "bt169-other-life",
+        &ingestion::Coordinate {
+            market: "us",
+            venue: "us",
+            session: "regular",
+            symbol: "AAPL",
+            period: "D",
+        },
+        Some(other_key.as_str()),
+        &mut proof,
+        Some((ts27, ts27)),
+        |ts| Ok(Some(ts)),
+        chrono::Utc::now(),
+        false,
+    )
+    .unwrap();
+    let other_id = other_page
+        .labels
+        .iter()
+        .find_map(|label| label.bad_item_id.clone())
+        .expect("other-life bad row recorded");
+    let seeded = crate::provider_bad_rows::load(root).unwrap();
+    assert_eq!(
+        seeded.items[&other_id].observation.security_key.as_deref(),
+        Some(other_key.as_str())
+    );
+    f.original(
+        &spec.coordinates[0],
+        &[row("20261028"), row("20261030")],
+    );
+    let (ls, calls, server) = bt169_ls_mock(payload).await;
+    let manifest = collect_sources(&f.staging, &f.canonical, "http://127.0.0.1:1", &spec, Some(&ls))
+        .await
+        .unwrap();
+    let c = &manifest.candidates[0];
+    assert!(c.failure_detail.is_none(), "{:?}", c.failure_detail);
+    assert!(c.comparison.eligible, "{:?}", c.comparison.reasons);
+    assert_eq!(c.provider_bad_rows.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let doc = crate::provider_bad_rows::load(root).unwrap();
+    let bad_id = &c.provider_bad_rows[0];
+    assert_eq!(
+        doc.items[bad_id].observation.security_key.as_deref(),
+        Some(key.as_str())
+    );
+    assert!(doc.items.contains_key(&other_id));
+    assert_ne!(bad_id, &other_id);
+    assert!(!c.provider_bad_rows.contains(&other_id));
+    assert_eq!(
+        doc.items[bad_id].observation.response_sha256,
+        doc.items[&other_id].observation.response_sha256,
+        "other life shares the raw response hash so the key filter is what excludes it"
+    );
+    let buckets = provider_gap_buckets(&f.canonical, c).unwrap();
+    let expected = crate::provider_bad_rows::bucket(&doc.items[bad_id].observation)
+        .unwrap()
+        .unwrap();
+    let other_bucket = crate::provider_bad_rows::bucket(&doc.items[&other_id].observation)
+        .unwrap()
+        .unwrap();
+    assert_eq!(buckets, std::collections::BTreeSet::from([expected]));
+    assert!(!buckets.contains(&other_bucket));
+    let receipt = apply_coordinate(&f.staging, &f.canonical, &spec, 0)
+        .await
+        .unwrap();
+    assert_eq!(receipt.projection, "applied", "{:?}", receipt.error);
+    assert!(receipt.error.is_none());
+    assert!(!receipt.error.as_deref().unwrap_or("").contains("us_identity_migration_required"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn bt169_us_by_id_reimport_unkeyed_coordinate_still_fails_closed() {
+    use crate::us_ticker_identity::coords::{initialize_by_id_layout, UsStoreLayout};
+    let f = Fixture::new();
+    let _owner = crate::series_ledger_store::test_owner(&f.canonical);
+    let root = f.canonical.to_str().unwrap();
+    crate::collection_targets::test_admit(&f.canonical, &["005930"], &["AAPL"]);
+    initialize_by_id_layout(root, "bt169-generation").unwrap();
+    assert!(matches!(
+        crate::us_ticker_identity::coords::detect_layout(root).unwrap(),
+        UsStoreLayout::ByIdV1 { .. }
+    ));
+    crate::provider_bad_rows::tests::initialize(root);
+    let catalog = f.canonical.join("shared/catalog/us/symbols.json");
+    std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+    std::fs::write(
+        &catalog,
+        r#"[{"symbol":"AAPL","exchcd":"82","exchange":"NAS","source":["master"],"active":true}]"#,
+    )
+    .unwrap();
+    let mut spec = spec("D", "20261028", "20261030");
+    spec.coordinates[0] = Coordinate {
+        venue: "us".into(),
+        period: "D".into(),
+        code: "AAPL".into(),
+        start: "20261028".into(),
+        target: "20261030".into(),
+        path: None,
+    };
+    assert_eq!(spec.coordinates[0].security_key(), None);
+    spec.badrow_policy = Some(crate::provider_bad_rows::policy::current(root).unwrap());
+    f.original(
+        &spec.coordinates[0],
+        &[row("20261028"), row("20261030")],
+    );
+    let payload = json!({
+        "rsp_cd": "00000",
+        "g3204OutBlock": {"cts_date": "20261028", "cts_info": "0", "cts_time": "093000"},
+        "g3204OutBlock1": [
+            {"date":"20261030","loctime":"093100","open":100.,"high":110.,"low":90.,"close":105.,"volume":10.,"exevol":10.},
+            {"date":"20261029","loctime":"093100","open":0.,"high":0.,"low":0.,"close":0.,"volume":0.,"exevol":0.},
+            {"date":"20261028","loctime":"093100","open":100.,"high":110.,"low":90.,"close":105.,"volume":10.,"exevol":10.}
+        ]
+    });
+    let (ls, calls, server) = bt169_ls_mock(payload).await;
+    let manifest = collect_sources(&f.staging, &f.canonical, "http://127.0.0.1:1", &spec, Some(&ls))
+        .await
+        .unwrap();
+    let c = &manifest.candidates[0];
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!c.comparison.eligible);
+    assert_eq!(c.comparison.reasons, ["candidate_integrity_or_proof_failed"]);
+    let detail = c.failure_detail.as_deref().unwrap();
+    assert!(
+        detail.contains("us_identity_migration_required"),
+        "{detail}"
+    );
+    assert_eq!(apply_coordinate(&f.staging, &f.canonical, &spec, 0).await.unwrap().projection, "ineligible");
+    server.abort();
 }

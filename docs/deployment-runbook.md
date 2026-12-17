@@ -4,9 +4,9 @@
 
 ## 실행자·판정자
 
-구현을 지시한 부총괄 Neon이 고정 후보를 검수하고 최종 필수 검사를 직접 실행한다. Neon이 직접 수정한 후보의 검수는 별도 Opus가 맡는다. 총괄은 같은 후보의 검수·검사 증거를 확인하고 통합 직전 감사와 통합을 수행한다.
+구현을 지시한 부총괄 Neon이 고정 후보를 검수하고 최종 필수 검사를 직접 실행한다. Neon이 직접 수정한 후보의 검수는 별도 Neon 세션(`neon-review-<작업>`)이 맡는다(2026-12-16 사용자 지시로 Opus 검수 대리 금지). 총괄은 같은 후보의 검수·검사 증거를 확인하고 통합 직전 감사와 통합을 수행한다.
 
-배포와 승인된 운영 명령은 총괄이 띄운 운영 전용 Neon(`neon-ops`)이 실행한다. 운영 전용 Neon의 한도에 도달하면 운영 전용 Opus(`opus-ops`)가 맡는다. 인계에는 고정 소스·이미지·서비스·절차·현재 승인된 달력 watermark·통과 기준·복귀 방법을 넣는다.
+배포와 승인된 운영 명령은 총괄이 띄운 운영 전용 Neon(`neon-ops`)이 실행한다. 운영 전용 Neon의 한도에 도달해도 Opus로 대리하지 않으며, 한도 동안은 총괄이 직접 챙기고 Neon 복귀 즉시 `neon-ops`가 이어받는다. 인계에는 고정 소스·이미지·서비스·절차·현재 승인된 달력 watermark·통과 기준·복귀 방법을 넣는다.
 
 환경 승인이 필요한 명령은 해당 승인 경로로 실행한다. 운영 담당이 실행할 수 없으면 미실행 명령·인계 담당·관련 오프라인 검사와 그 한계를 기록하고 배포를 미완료로 둔다. 운영 게이트 통과는 실제 운영 검사로 확인한다.
 
@@ -473,7 +473,7 @@ expectations, collection boundary_wait and U10 `target_period_closed` for W/M/Y.
 Held/stale and >7-day expiry must revoke the affected scope. US early-close
 daytime is unknown; premarket and the approved 13:00–17:00 after remain usable.
 Unknown dates/phases remain unavailable as official schedule facts, without blocking received candles;
-no WTS order route is restored. Before integration, obtain the assigned Neon review (separate Opus review for a direct Neon fix),
+no WTS order route is restored. Before integration, obtain the assigned Neon review (separate Neon review session for a direct Neon fix; no Opus deputy),
 run the final full gate on the fixed candidate, and obtain the lead’s pre-integration audit.
 The designated operations agent performs the approved deployment.
 

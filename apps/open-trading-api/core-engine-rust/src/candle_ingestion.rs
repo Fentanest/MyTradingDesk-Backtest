@@ -5641,11 +5641,12 @@ pub(crate) fn persist_provider_proof(
     persist_provider_proof_with(data_root, request_id, proof, false)
 }
 
-/// `private` creates raw and proof files owner-only from the first byte.
-pub(crate) fn persist_provider_proof_with(
+/// Persist only the content-addressed raw provider bytes. Reused by the US
+/// daily retry storage deferral so a retained response is not stored twice in
+/// the large checkpoint file.
+pub(crate) fn persist_provider_raw(
     data_root: &str,
-    request_id: &str,
-    proof: &mut ProviderProof,
+    proof: &ProviderProof,
     private: bool,
 ) -> Result<String> {
     let response_hash = hex::encode(Sha256::digest(proof.raw_response.as_bytes()));
@@ -5669,6 +5670,18 @@ pub(crate) fn persist_provider_proof_with(
     } else {
         crate::backfill_util::write_atomic_with(&raw_path, &proof.raw_response, private)?;
     }
+    Ok(raw_relative)
+}
+
+/// `private` creates raw and proof files owner-only from the first byte.
+pub(crate) fn persist_provider_proof_with(
+    data_root: &str,
+    request_id: &str,
+    proof: &mut ProviderProof,
+    private: bool,
+) -> Result<String> {
+    let response_hash = proof.response_hash.clone();
+    let raw_relative = persist_provider_raw(data_root, proof, private)?;
     proof.raw_response_ref = raw_relative;
     let encoded = serde_json::to_string(&serde_json::to_value(&*proof)?)?;
     let document_hash = crate::candle_csv::sha(encoded.as_bytes());
