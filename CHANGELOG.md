@@ -1,3 +1,7 @@
+## 미출고 — BT #166 r4 수집 현황 오너별 일시 stale 유예·정지 사유 문구 통일 (2026-12-17)
+
+- DeepSeek: 운영 반영 검증에서 남은 `/backtest/markets/candle-store` 깜빡임을 막았다. 정지 캠페인의 `campaignHealth` 문구를 fresh/stale 모두 「기록된 중단 사유: …」로 통일하고(stale의 `warning: false`·`ageMs: null`·`averagePerHour: null` 안전 동작 유지), `observationTransientFailure`는 일부 오너 일시 `projection_stale`만으로 200 응답 전체를 보류하지 않으며 전체 오너 일시 저하/stale 또는 `projection_timeout`·`projection_unavailable`·`projection_busy`·전송 오류일 때만 기존 전역 유예를 쓴다. 영구·구조 `degraded_reason`은 오너에 즉시 격리 표시하고, 오너별로 직전 정상 표시가 미완료/미확인이면 stale 시작 단조 시각부터 15초 동안만 유지하며 완료 기록(`complete: true`) 오너는 15초 경계 초과·`projection_stale` 즉시 「관측 갱신 지연」으로 전환한다(N7-§9-O 유지). 상단 요약 배지·설명·로컬 타이머도 안정화된 오너 뷰와 오너별 유예 만료 시각에 맞췄다. `flicker-candle-store-t2.json` 톱니파 재현 Playwright 1초 표본에서 토글 줄 0건, 단위 시험·기존 #166 E2E 전원 통과. `Refs #166`.
+
 ## 미출고 — BT #159 GenerationBusy 를 보류로: 미장 갱신 정지·재시도 소진 수리 (2026-12-16)
 
 - DeepSeek: r3 검수 수리 — 일봉 갱신 런 끝 Busy 재무장은 종료 가드(종료 신호 없음·`incremental::run` 성공·`execution_settled`·`stopped_because` 가 빈 값/`finished`/`partial_failures`)를 통과할 때만 수행해 `collectors_paused`·종료·`provider_breaker`·`runaway_guard`·`window_exceeded`·`update_failed` 사유를 덮어쓰지 않는다. 미완료 분봉 캠페인에서는 다음 런 진입 시 due 상태인 현재 캠페인 `generation_busy` D 레그를 분봉보다 먼저 재시도하고, `daily_family_busy_next_retry_at` 은 레그의 가장 이른 `next_retry_at` 보다 앞서지 않게 맞춘다. `PendingDailyStorage::usable_for_replay` 에 저장 대상 비교를 추가해 경계 전 보관 응답(승격 여부·대상 불일치)과 6시간 넘은 응답은 LS 재조회로 처리하며, 보관 원문 읽기 직후 해시를 검증하고 `provider-raw` 참조를 증명에 기록한다. `clear_daily_family_busy` 는 분봉 작업 블록 안으로 되돌리고 미사용 import 경고를 제거했다.
