@@ -12,7 +12,7 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     io::{BufReader, Read},
     rc::Rc,
@@ -1063,6 +1063,7 @@ impl ReadView {
     }
     /// Same lookup as `metadata_entry` but the page is charged only while the
     /// entry is read and is not pinned in this view (long scans stay in budget).
+    #[allow(dead_code)]
     pub(crate) fn metadata_entry_scan(&self, store_ref: &str) -> Result<Option<MetadataEntryV2>> {
         let hash = format::sha(store_ref.as_bytes());
         let index = usize::from_str_radix(&hash[..2], 16)
@@ -1074,6 +1075,38 @@ impl ReadView {
                 .find(|entry| entry.store_ref == store_ref)
                 .cloned())
         })
+    }
+    /// Batched scan lookup: group requested store_refs by their 2-hex metadata
+    /// bucket, scan each non-empty bucket's page at most once (one page in
+    /// memory at a time, never pinned) and binary-search the sorted entries.
+    pub(crate) fn metadata_entries_scan(
+        &self,
+        store_refs: &[&str],
+    ) -> Result<HashMap<String, Option<MetadataEntryV2>>> {
+        let mut buckets: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+        for store_ref in store_refs {
+            let hash = format::sha(store_ref.as_bytes());
+            let index = usize::from_str_radix(&hash[..2], 16)
+                .map_err(|_| format::invalid("coordinate bucket"))?;
+            buckets.entry(index).or_default().push(store_ref);
+        }
+        let mut result = HashMap::with_capacity(store_refs.len());
+        for (index, mut refs) in buckets {
+            refs.sort_unstable();
+            refs.dedup();
+            self.with_page_scan_retry(index, |page| {
+                for store_ref in &refs {
+                    let found = page
+                        .entries
+                        .binary_search_by(|entry| entry.store_ref.as_str().cmp(store_ref))
+                        .ok()
+                        .map(|position| page.entries[position].clone());
+                    result.insert((*store_ref).to_owned(), found);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(result)
     }
     pub fn listing(&self, market: &str) -> Result<Listing> {
         let h = &self.lease.handle;
@@ -1353,5 +1386,129 @@ mod bt122_cache_tests {
         // Re-insert of the same key does not double count.
         small.insert("4", Arc::new(4), 1, 3, 100);
         assert_eq!(small.total_bytes, 3);
+    }
+}
+
+#[cfg(test)]
+mod bt162_stage2_batch_scan_tests {
+    use super::*;
+    use crate::data_integrity_ledger::{
+        EligibilityEvidence, ReconcileLimits, SeriesDateLedger, SeriesLedgerSeries, SeriesScanStats,
+    };
+    use std::path::Path;
+
+    fn eligibility() -> EligibilityEvidence {
+        EligibilityEvidence {
+            listing_start_date: Some("2020-01-02".into()),
+            listing_start_proof: "fixture".into(),
+            listing_end_date: None,
+            listing_end_proof: String::new(),
+            eligibility_start_date: "2020-01-02".into(),
+            eligibility_start_proof: "fixture".into(),
+            eligibility_end_date: None,
+            eligibility_end_proof: String::new(),
+        }
+    }
+
+    #[test]
+    fn bt162_stage2_summary_batches_metadata_page_scans_by_bucket() {
+        let mut store_refs = Vec::new();
+        let mut series = Vec::new();
+        let mut candidate = 0u32;
+        while store_refs.len() < 12 {
+            let symbol = format!("BT162S{candidate:05}");
+            let store_ref = format!("candle-store/us/D/{symbol}.csv");
+            let bucket = &format::sha(store_ref.as_bytes())[..2];
+            if bucket == "00" || bucket == "01" {
+                store_refs.push(store_ref.clone());
+                series.push(SeriesLedgerSeries {
+                    asset: "equity_us".into(),
+                    market: "us".into(),
+                    venue: "regular".into(),
+                    symbol,
+                    timeframe: "D".into(),
+                    eligibility: eligibility(),
+                    store_ref,
+                    dates: Vec::new(),
+                });
+            }
+            candidate += 1;
+        }
+        let mut buckets = BTreeSet::new();
+        for store_ref in &store_refs {
+            buckets.insert(format::sha(store_ref.as_bytes())[..2].to_owned());
+        }
+        assert!(!buckets.is_empty() && buckets.len() <= 2);
+        let ledger = SeriesDateLedger {
+            schema_version: 1,
+            reconciled_at: "2026-10-25T00:00:00Z".into(),
+            window_start: "20200102".into(),
+            window_end: "20261231".into(),
+            scan_complete: true,
+            stats: SeriesScanStats {
+                files_discovered: store_refs.len(),
+                series_scanned: store_refs.len(),
+                bytes_read: 0,
+                entries_written: 0,
+                limits: ReconcileLimits {
+                    max_series: 100_000,
+                    max_bytes: 1 << 30,
+                    max_entries: 1_000_000,
+                    max_wall_seconds: 600,
+                },
+            },
+            series,
+        };
+        let dir = crate::test_temp::TestTempDir::new("bt162-stage2-batch");
+        let root = dir.as_str().to_owned();
+        let owner = crate::series_ledger_store::test_owner(&root);
+        crate::series_ledger_store::test_materialize_physical(Path::new(&root), &ledger);
+        let view = owner.try_read_view().unwrap();
+        let refs: Vec<&str> = store_refs.iter().map(String::as_str).collect();
+        let mut with_duplicate = refs.clone();
+        with_duplicate.push(refs[0]);
+        crate::series_ledger_store::format::TEST_DECODE_PAGE_CALLS.with(|c| c.set(0));
+        let scanned = view.metadata_entries_scan(&with_duplicate).unwrap();
+        let calls = crate::series_ledger_store::format::TEST_DECODE_PAGE_CALLS.with(|c| c.get());
+        assert_eq!(scanned.len(), store_refs.len());
+        let epoch = "a".repeat(64);
+        for store_ref in &store_refs {
+            let entry = scanned
+                .get(store_ref)
+                .unwrap_or_else(|| panic!("missing scan result for {store_ref}"))
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing metadata entry for {store_ref}"));
+            assert_eq!(&entry.store_ref, store_ref);
+            assert_eq!(
+                entry.payload_ref,
+                crate::series_ledger_store::paths::payload_ref(&epoch, store_ref)
+            );
+        }
+        let bucket_count = buckets.len();
+        assert!(
+            calls <= bucket_count,
+            "decode_page calls {calls} exceeded unique buckets {bucket_count}"
+        );
+        assert_eq!(calls, bucket_count, "one scan decode per requested bucket");
+
+        // Foreign parser hold fails closed instead of silently returning absent entries.
+        {
+            let _parse = owner.parse.lock().unwrap();
+            let error = view.metadata_entries_scan(&refs[..1]).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::GenerationBusy, "{error:?}");
+        }
+
+        // Page generation/digest validation still fails closed for batch scans.
+        let snapshot = view.root().unwrap();
+        let index = usize::from_str_radix(&format::sha(refs[0].as_bytes())[..2], 16).unwrap();
+        let page_path = Path::new(&root)
+            .join(paths::NAMESPACE)
+            .join(&snapshot.pages[index].path);
+        let original = std::fs::read(&page_path).unwrap();
+        std::fs::write(&page_path, b"{}").unwrap();
+        let error = view.metadata_entries_scan(&refs[..1]).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidFormat, "{error:?}");
+        assert!(error.detail.contains("metadata page digest"), "{error:?}");
+        std::fs::write(&page_path, &original).unwrap();
     }
 }

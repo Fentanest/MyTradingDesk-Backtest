@@ -373,7 +373,7 @@ pub(crate) fn open_read_view_with_retry(owner: &std::sync::Arc<StoreHandle>) -> 
     Ok(retry_store_busy_read(|| owner.try_read_view())?)
 }
 
-const VERIFIED_RECEIPT_CACHE_CAPACITY: usize = 4096;
+const VERIFIED_RECEIPT_CACHE_CAPACITY: usize = 32_768;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct VerifiedReceiptKey {
@@ -391,8 +391,61 @@ struct VerifiedReceipt {
     receipt_binding: crate::series_ledger_store::reader::ReceiptBinding,
 }
 
-static VERIFIED_COORDINATE_RECEIPTS: LazyLock<Mutex<HashMap<VerifiedReceiptKey, VerifiedReceipt>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Exact single-entry LRU. A full cache retires only the oldest key instead
+/// of clearing the whole working set on every capacity crossing.
+struct VerifiedReceiptCache {
+    clock: u64,
+    entries: HashMap<VerifiedReceiptKey, (VerifiedReceipt, u64)>,
+    lru: BTreeMap<u64, VerifiedReceiptKey>,
+}
+impl VerifiedReceiptCache {
+    fn new() -> Self {
+        Self {
+            clock: 0,
+            entries: HashMap::new(),
+            lru: BTreeMap::new(),
+        }
+    }
+    fn get(&mut self, key: &VerifiedReceiptKey) -> Option<VerifiedReceipt> {
+        let old_tick = self.entries.get(key).map(|(_, tick)| *tick)?;
+        let value = self.entries.get(key).map(|(value, _)| value.clone())?;
+        self.clock += 1;
+        let tick = self.clock;
+        self.lru.remove(&old_tick);
+        if let Some((_, current)) = self.entries.get_mut(key) {
+            *current = tick;
+        }
+        self.lru.insert(tick, key.clone());
+        Some(value)
+    }
+    fn insert(&mut self, key: VerifiedReceiptKey, value: VerifiedReceipt, capacity: usize) {
+        if capacity == 0 {
+            return;
+        }
+        if let Some((_, old_tick)) = self.entries.remove(&key) {
+            self.lru.remove(&old_tick);
+        } else if self.entries.len() >= capacity {
+            if let Some((_, oldest)) = self.lru.pop_first() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.clock += 1;
+        let tick = self.clock;
+        self.lru.insert(tick, key.clone());
+        self.entries.insert(key, (value, tick));
+    }
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+static VERIFIED_COORDINATE_RECEIPTS: LazyLock<Mutex<VerifiedReceiptCache>> =
+    LazyLock::new(|| Mutex::new(VerifiedReceiptCache::new()));
 
 #[cfg(test)]
 thread_local! {
@@ -429,8 +482,7 @@ fn verified_coordinate_receipt(
     let cached = VERIFIED_COORDINATE_RECEIPTS
         .lock()
         .map_err(|_| anyhow::anyhow!("verified_receipt_lock_unavailable"))?
-        .get(&key)
-        .cloned();
+        .get(&key);
     if let Some(verified) = cached {
         #[cfg(test)]
         VERIFIED_RECEIPT_HITS.with(|count| count.set(count.get() + 1));
@@ -450,12 +502,8 @@ fn verified_coordinate_receipt(
     let mut cache = VERIFIED_COORDINATE_RECEIPTS
         .lock()
         .map_err(|_| anyhow::anyhow!("verified_receipt_lock_unavailable"))?;
-    let retired = (cache.len() >= VERIFIED_RECEIPT_CACHE_CAPACITY
-        && !cache.contains_key(&insert_key))
-    .then(|| std::mem::take(&mut *cache));
-    cache.insert(insert_key, verified.clone());
+    cache.insert(insert_key, verified.clone(), VERIFIED_RECEIPT_CACHE_CAPACITY);
     drop(cache);
-    drop(retired);
     Ok(Some(verified))
 }
 
@@ -7646,5 +7694,60 @@ mod bt122_historical_reader_tests {
             }
             other => panic!("expected InvalidStore, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod bt162_stage2_cache_tests {
+    use super::*;
+    use crate::series_ledger_store::reader::ReceiptBinding;
+
+    fn receipt_key(n: u8) -> VerifiedReceiptKey {
+        VerifiedReceiptKey {
+            canonical_root: "/synthetic/root".into(),
+            coordinate: format!("candle-store/us/D/KEY{n:02}.csv"),
+            ledger_epoch: "a".repeat(64),
+            payload_ref: format!("series/00/KEY{n:02}.json"),
+            eligibility_digest: "b".repeat(64),
+            raw_payload_sha256: format!("{n:02}").repeat(32),
+        }
+    }
+    fn receipt_value() -> VerifiedReceipt {
+        VerifiedReceipt {
+            receipt: None,
+            receipt_binding: ReceiptBinding::MissingOrStale,
+        }
+    }
+
+    #[test]
+    fn bt162_stage2_verified_receipt_cache_lru_evicts_single_oldest_not_all() {
+        assert_eq!(VERIFIED_RECEIPT_CACHE_CAPACITY, 32_768);
+        let mut cache = VerifiedReceiptCache::new();
+        for n in 0..4u8 {
+            cache.insert(receipt_key(n), receipt_value(), 4);
+        }
+        assert_eq!(cache.len(), 4);
+        assert!(cache.get(&receipt_key(1)).is_some());
+        cache.insert(receipt_key(4), receipt_value(), 4);
+        assert_eq!(cache.len(), 4);
+        assert!(cache.entries.contains_key(&receipt_key(4)));
+        assert!(
+            !cache.entries.contains_key(&receipt_key(0)),
+            "only the oldest single entry may be retired"
+        );
+        for n in [1u8, 2, 3] {
+            assert!(
+                cache.entries.contains_key(&receipt_key(n)),
+                "recently accessed/retained key {n} must stay"
+            );
+        }
+        // Replacing an existing key refreshes it without evicting a neighbor.
+        cache.insert(receipt_key(2), receipt_value(), 4);
+        assert_eq!(cache.len(), 4);
+        for n in [1u8, 2, 3, 4] {
+            assert!(cache.entries.contains_key(&receipt_key(n)));
+        }
+        cache.clear();
+        assert_eq!(cache.len(), 0);
     }
 }
