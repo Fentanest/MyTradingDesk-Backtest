@@ -546,6 +546,7 @@ fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
     } // index uses ingestion checkpoints.
     let (venue, period, symbol) = (parts[1], parts[2], parts[3].trim_end_matches(".csv"));
     let key = completed_key(venue, symbol, period);
+    super::remove_kis_backfill_checkpoint(root, &key);
     super::period_completion::invalidate_verified(root, c)?;
     let checkpoint = parallel_update::checkpoint_lock(root);
     let _guard = checkpoint.lock().unwrap();
@@ -657,10 +658,25 @@ fn mark_receiving_done(root: &str, c: &str) -> Result<()> {
             "reset incomplete at KIS completion"
         );
         if r.receiving {
+            // Release before flipping the receipt: if the process stops in
+            // between, receiving=true makes the next completion retry release.
+            clear_backfill_basis_for_coordinate(root, c)?;
             r.receiving = false;
             save(root, &r)?;
         }
         return Ok(());
+    }
+    Ok(())
+}
+
+/// BT #160: period_reset full reception completion releases any backfill basis
+/// hold for the same KR coordinate through the shared marker-map cleanup.
+fn clear_backfill_basis_for_coordinate(root: &str, c: &str) -> Result<()> {
+    let parts: Vec<_> = c.split('/').collect();
+    if let ["candle-store", venue @ ("krx" | "nxt" | "unified"), period, file] =
+        parts.as_slice()
+    {
+        super::clear_backfill_basis_marker(root, venue, file.trim_end_matches(".csv"), period)?;
     }
     Ok(())
 }

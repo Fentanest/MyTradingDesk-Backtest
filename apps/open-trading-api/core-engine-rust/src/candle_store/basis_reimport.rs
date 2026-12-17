@@ -74,25 +74,31 @@ fn checkpoint_signature(root: &str) -> CheckpointSignature {
 /// missing queue item is re-enqueued.
 fn cached_active_states(root: &str) -> Vec<basis_change::ActiveCoordinateState> {
     let signature = checkpoint_signature(root);
-    {
+    let cached = {
         let cache = ACTIVE_STATES_CACHE.lock().unwrap();
-        if let Some(cached) = cache.get(root) {
-            if cached.signature == signature {
-                return cached.states.clone();
-            }
+        cache
+            .get(root)
+            .filter(|cached| cached.signature == signature)
+            .map(|cached| cached.states.clone())
+    };
+    let mut all = match cached {
+        Some(states) => states,
+        None => {
+            #[cfg(test)]
+            TEST_ACTIVE_CHECKPOINT_PARSES.with(|count| count.set(count.get() + 1));
+            let states = basis_change::load_checkpoint_states(root);
+            ACTIVE_STATES_CACHE.lock().unwrap().insert(
+                root.to_string(),
+                CachedActiveStates {
+                    signature,
+                    states: states.clone(),
+                },
+            );
+            states
         }
-    }
-    #[cfg(test)]
-    TEST_ACTIVE_CHECKPOINT_PARSES.with(|count| count.set(count.get() + 1));
-    let states = basis_change::load_active_states(root);
-    ACTIVE_STATES_CACHE.lock().unwrap().insert(
-        root.to_string(),
-        CachedActiveStates {
-            signature,
-            states: states.clone(),
-        },
-    );
-    states
+    };
+    all.extend(basis_change::load_backfill_marker_states(root));
+    all
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -91,7 +91,7 @@ pub const PERIODS: [&str; 4] = ["D", "W", "M", "Y"];
 const INGESTION_EXCLUDED_SYMBOLS: [&str; 1] = ["008500"];
 /// Earliest date we walk back to (005930 daily was observed back to 1985). NXT only
 /// has data since 2025-03 so its pagination naturally stops early (empty responses).
-const FLOOR_DATE: &str = "19850101";
+pub(crate) const FLOOR_DATE: &str = "19850101";
 
 /// Backfill walk floor. Production always walks to `FLOOR_DATE`; tests may shorten
 /// the walk per data root so a leg ends after a page or two (BT #143).
@@ -517,6 +517,11 @@ pub struct BackfillProgress {
     /// BT #121: the newest `BACKFILL_RECENT_ERRORS` failed legs, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_errors: Vec<String>,
+    /// BT #160: per-coordinate basis holds from backfill legs. Serialized with
+    /// the same UpdateCoordinateState/BasisChange shape as update basis_markers
+    /// so #150 list/warnings and reconcile_active read it without a new format.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub basis_markers: BTreeMap<String, UpdateCoordinateState>,
 }
 
 /// BT #121: one definition of the backfill pacing. KIS spacing is enforced by the
@@ -1634,6 +1639,68 @@ fn kr_minute_leg_admitted(root: &str, venue: &str, code: &str, period: &str) -> 
 #[error("minute_collection_not_admitted")]
 struct MinuteCollectionUnavailable;
 
+/// BT #160: carries the backfill leg's basis_mismatch marker to the backfill
+/// loop so it is persisted in BackfillProgress.basis_markers instead of being
+/// lost when the per-leg checkpoint file is removed. Display keeps the original
+/// error text so existing logs/tests see the same reason.
+#[derive(Debug)]
+struct BackfillBasisHold {
+    message: String,
+    key: String,
+    state: UpdateCoordinateState,
+}
+impl std::fmt::Display for BackfillBasisHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for BackfillBasisHold {}
+
+fn backfill_basis_hold(
+    progress: &UpdateProgress,
+    task: &UpdateTask,
+    error: &anyhow::Error,
+) -> Option<BackfillBasisHold> {
+    if !matches!(task.period.as_str(), "D" | "W" | "M" | "Y") {
+        return None;
+    }
+    let id = coordinate_id(progress, task);
+    let state = progress.coordinates.get(&id).or_else(|| {
+        progress.coordinates.values().find(|state| {
+            state.venue.eq_ignore_ascii_case(&task.venue)
+                && state.symbol == task.code
+                && state.timeframe == task.period
+        })
+    })?;
+    if state.last_error_class != "basis_mismatch" && state.basis_change.is_none() {
+        return None;
+    }
+    let mut marker = state.clone();
+    marker.kis_pages = None;
+    if marker.market.is_empty() {
+        marker.market = "kr".into();
+    }
+    if marker.venue.is_empty() {
+        marker.venue = normalize_venue(&task.venue).into();
+    }
+    if marker.symbol.is_empty() {
+        marker.symbol = task.code.clone();
+    }
+    if marker.timeframe.is_empty() {
+        marker.timeframe = task.period.clone();
+    }
+    // Backfill legs stage their coordinate without a bucket; record the real
+    // bucket so U10 settle can prove the candidate covers this hold.
+    marker.bucket_id = task_bucket_id(progress, task);
+    marker.resolved_at = None;
+    marker.was_isolated = true;
+    Some(BackfillBasisHold {
+        message: format!("{error:#}"),
+        key: completed_key(&task.venue, &task.code, &task.period),
+        state: marker,
+    })
+}
+
 /// Backfill one (venue, symbol, period): walk the chart cursor backward to
 /// FLOOR_DATE, merging into the on-disk store. Returns the total stored bar count.
 async fn backfill_symbol_period(
@@ -1729,19 +1796,62 @@ async fn backfill_symbol_period(
         }
         result
     } else {
-        // D/W/M/Y backfills start fresh each run. Their page checkpoints must
-        // never reach the campaign-wide `_update.json` via save_update_progress.
+        // D/W/M/Y page checkpoints must never reach the campaign-wide
+        // `_update.json` via save_update_progress. A walk stopped at a per-run
+        // cap preserves its cursor (like 1m) so the next run resumes; other
+        // outcomes keep the previous fresh-start cleanup contract.
         let hash = hex::encode(Sha256::digest(task.key.as_bytes()));
         let checkpoint = store_dir(&state.data_root).join("kis-backfill").join(format!("{hash}.json"));
+        match std::fs::read(&checkpoint) {
+            Ok(bytes) => progress = serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let target = if progress.target_date.is_empty() {
+            target
+        } else {
+            progress.target_date.clone()
+        };
+        let id = coordinate_id(&progress, &task);
+        if let Some(coordinate) = progress.coordinates.get_mut(&id) {
+            if coordinate
+                .kis_pages
+                .as_mut()
+                .is_some_and(|journal| journal.reset_run_budget_for_resume())
+            {
+                coordinate.kis_physical_calls = 0;
+            }
+        }
         let result = KIS_PAGE_CHECKPOINT.scope(
             checkpoint.clone(), kis_pages::collect(state, &task, &target, now, &mut progress, false),
         ).await;
-        match std::fs::remove_file(&checkpoint) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(%error, "KIS backfill checkpoint cleanup failed"),
+        let outcome = match result {
+            Err(error) if error.to_string().contains("cap_reached") => {
+                tracing::warn!(
+                    coordinate = %task.key,
+                    error = %error,
+                    "KIS backfill paused at per-run cap; checkpoint cursor preserved for next run"
+                );
+                return Err(error);
+            }
+            other => {
+                match std::fs::remove_file(&checkpoint) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => tracing::warn!(%error, "KIS backfill checkpoint cleanup failed"),
+                }
+                other
+            }
+        };
+        match outcome {
+            Ok(success) => success,
+            Err(error) => {
+                if let Some(hold) = backfill_basis_hold(&progress, &task, &error) {
+                    return Err(anyhow::Error::new(hold));
+                }
+                return Err(error);
+            }
         }
-        result?
     };
     match outcome {
         UpdateProviderSuccess::Complete { rows, .. } => Ok(rows),
@@ -1916,14 +2026,60 @@ thread_local! {
 #[cfg(test)]
 static TEST_BACKFILL_SAVES_BY_ROOT: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
 
+type BackfillReleaseKey = (String, String, String, String);
+static BACKFILL_BASIS_RELEASED: LazyLock<Mutex<BTreeSet<BackfillReleaseKey>>> =
+    LazyLock::new(Default::default);
+
+fn backfill_release_key(root: &str, venue: &str, symbol: &str, period: &str) -> BackfillReleaseKey {
+    (
+        collection_gate::canonical_root_path(root)
+            .to_string_lossy()
+            .into_owned(),
+        normalize_venue(venue).to_ascii_lowercase(),
+        symbol.to_string(),
+        period.to_string(),
+    )
+}
+
+/// BT #160: apply admin reimport releases to a backfill marker map. `consume`
+/// is true only when the running backfill's own in-memory progress is updated;
+/// plain saves filter without consuming so a later flush cannot resurrect a
+/// released hold.
+fn apply_backfill_releases(
+    root: &str,
+    markers: &mut BTreeMap<String, UpdateCoordinateState>,
+    consume: bool,
+) {
+    let root_key = collection_gate::canonical_root_path(root)
+        .to_string_lossy()
+        .into_owned();
+    let mut released = BACKFILL_BASIS_RELEASED.lock().unwrap();
+    markers.retain(|_, state| {
+        let venue = normalize_venue(&state.venue).to_ascii_lowercase();
+        !released.iter().any(|(r, v, s, p)| {
+            r == &root_key && v == &venue && s == &state.symbol && p == &state.timeframe
+        })
+    });
+    if consume {
+        released.retain(|(r, _, _, _)| r != &root_key);
+    }
+}
+
+fn clear_backfill_release_for(root: &str, venue: &str, symbol: &str, period: &str) {
+    let key = backfill_release_key(root, venue, symbol, period);
+    BACKFILL_BASIS_RELEASED.lock().unwrap().remove(&key);
+}
+
 fn save_progress(data_root: &str, progress: &BackfillProgress) {
-    crate::backfill_util::save_progress_json(&progress_path(data_root), progress);
+    let mut saved = progress.clone();
+    apply_backfill_releases(data_root, &mut saved.basis_markers, false);
+    crate::backfill_util::save_progress_json(&progress_path(data_root), &saved);
     #[cfg(test)]
     {
         TEST_BACKFILL_PROGRESS_SAVES.with(|count| count.set(count.get() + 1));
         *TEST_BACKFILL_SAVES_BY_ROOT.lock().unwrap().entry(data_root.to_string()).or_default() += 1;
     }
-    *PROGRESS.lock().unwrap() = Some(progress.clone());
+    *PROGRESS.lock().unwrap() = Some(saved);
 }
 
 /// BT #144: bounded retry schedule for transient startup contention.
@@ -2307,6 +2463,7 @@ async fn run_backfill_mode(
         }
     };
     let mut progress = load_progress(&state.data_root);
+    apply_backfill_releases(&state.data_root, &mut progress.basis_markers, true);
     // BT-C3-F1: 목록→전체 전환으로 새로 든 종목은 완료 키를 지워 처음부터 다시 받는다
     // (전환 직전 대상이던 종목의 키는 건드리지 않는다). 지운 상태를 영속한 뒤에만 대기를 비운다.
     match crate::collection_targets::reseed_pending(&state.data_root, crate::collection_targets::Market::Kr) {
@@ -2419,10 +2576,9 @@ async fn run_backfill_mode(
     progress.periods = periods.clone();
     progress.venues = venues.clone();
     progress.throttle_ms = throttle_ms;
-    progress.total = legs.len();
     progress.started_at = Utc::now().to_rfc3339();
     progress.finished_at = None;
-    progress.done = scoped_done_count(&progress.completed, &legs);
+    sync_backfill_progress_counts(&mut progress, &legs);
     save_progress(&state.data_root, &progress);
 
     const NXT_SKIP_FLUSH_BATCH: usize = 256;
@@ -2438,8 +2594,10 @@ async fn run_backfill_mode(
             for period in &periods {
                 if collection_gate::is_shutting_down(&state.data_root) { break 'collect; }
                 if collection_gate::automatic_collection_paused(&state.data_root) { paused_break = true; break 'collect; }
+                apply_backfill_releases(&state.data_root, &mut progress.basis_markers, true);
                 let key = completed_key(venue, &symbol.code, period);
                 if !backfill_key_in_scope(&key, &legs) || progress.completed.contains(&key)
+                    || progress.basis_markers.contains_key(&key)
                     || !kr_minute_leg_admitted(&state.data_root, venue, &symbol.code, period)
                 {
                     continue;
@@ -2471,7 +2629,7 @@ async fn run_backfill_mode(
                 // 정기 갱신(parallel_update)과 같은 수집 한도를 공유한다.
                 while inflight.len() >= cap {
                     let finished = futures::StreamExt::next(&mut inflight).await.expect("inflight leg");
-                    apply_backfill_leg(&mut progress, finished);
+                    apply_backfill_leg(&state.data_root, &mut progress, finished);
                     unsaved_legs += 1;
                     flush_backfill_progress(&state.data_root, &progress, &mut unsaved_legs, &mut last_flush, false).await;
                 }
@@ -2480,7 +2638,7 @@ async fn run_backfill_mode(
                 // 락·Writer 를 쥔 채 멈추면 정기 갱신과 교착한다(BT #137).
                 if crate::backfill_util::regular_update_active("kr", &state.data_root) {
                     while let Some(finished) = futures::StreamExt::next(&mut inflight).await {
-                        apply_backfill_leg(&mut progress, finished);
+                        apply_backfill_leg(&state.data_root, &mut progress, finished);
                         unsaved_legs += 1;
                         flush_backfill_progress(&state.data_root, &progress, &mut unsaved_legs, &mut last_flush, false).await;
                     }
@@ -2493,6 +2651,7 @@ async fn run_backfill_mode(
                 // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지
                 // 않는다 — 다시 추가하면 같은 키가 이어 받는다.
                 if kr_leg_removed(&state.data_root, &symbol.code).is_some() {
+                    remove_kis_backfill_checkpoint(&state.data_root, &key);
                     continue;
                 }
                 progress.current = key.clone();
@@ -2513,11 +2672,13 @@ async fn run_backfill_mode(
         }
     }
     while let Some(finished) = futures::StreamExt::next(&mut inflight).await {
-        apply_backfill_leg(&mut progress, finished);
+        apply_backfill_leg(&state.data_root, &mut progress, finished);
         unsaved_legs += 1;
         flush_backfill_progress(&state.data_root, &progress, &mut unsaved_legs, &mut last_flush, false).await;
     }
     drop(inflight);
+    apply_backfill_releases(&state.data_root, &mut progress.basis_markers, true);
+    sync_backfill_progress_counts(&mut progress, &legs);
 
     if collection_gate::is_shutting_down(&state.data_root) {
         // 이어 받을 수 있도록 running 은 그대로 두고 지금까지의 완료 키만 남긴다.
@@ -2566,7 +2727,28 @@ async fn flush_backfill_progress(
     *last_flush = std::time::Instant::now();
 }
 
+fn sync_backfill_progress_counts(progress: &mut BackfillProgress, legs: &HashSet<String>) {
+    let held = progress
+        .basis_markers
+        .keys()
+        .filter(|key| legs.contains(*key))
+        .count();
+    progress.total = legs.len().saturating_sub(held);
+    progress.done = scoped_done_count(&progress.completed, legs);
+}
+
+fn remove_kis_backfill_checkpoint(root: &str, key: &str) {
+    let hash = hex::encode(Sha256::digest(key.as_bytes()));
+    let path = store_dir(root).join("kis-backfill").join(format!("{hash}.json"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(%error, "KIS backfill checkpoint cleanup failed"),
+    }
+}
+
 fn apply_backfill_leg(
+    root: &str,
     progress: &mut BackfillProgress,
     (key, period, result): (String, String, Result<usize>),
 ) {
@@ -2578,6 +2760,7 @@ fn apply_backfill_leg(
             if minute_ncnt(&period).is_some() {
                 progress.minute_settled.insert(key.clone());
             }
+            progress.basis_markers.remove(&key);
             if progress.completed.insert(key) {
                 progress.done += 1;
             }
@@ -2585,6 +2768,23 @@ fn apply_backfill_leg(
         Err(err) if err.is::<MinuteCollectionUnavailable>() => {}
         // A shutdown stops the walk; the leg stays resumable, it did not fail.
         Err(err) if err.is::<collection_gate::ShuttingDown>() => {}
+        // A basis hold is a manual-reimport hold, not a failed leg count.
+        Err(err) if err.is::<BackfillBasisHold>() => {
+            if let Some(hold) = err.downcast_ref::<BackfillBasisHold>() {
+                clear_backfill_release_for(
+                    root,
+                    &hold.state.venue,
+                    &hold.state.symbol,
+                    &hold.state.timeframe,
+                );
+                progress
+                    .basis_markers
+                    .insert(hold.key.clone(), hold.state.clone());
+            }
+            let reason = format!("{err:#}");
+            tracing::warn!(coordinate = %key, period = %period, error = %reason, "candle backfill leg held for manual reimport");
+            progress.last_error = Some(format!("{key}: {reason}"));
+        }
         Err(err) => {
             progress.errors += 1;
             let reason = format!("{err:#}");
@@ -6339,19 +6539,80 @@ fn carried_basis_markers(previous: &UpdateProgress) -> BTreeMap<String, UpdateCo
     markers
 }
 
+pub(crate) fn clear_basis_marker_map(
+    markers: &mut BTreeMap<String, UpdateCoordinateState>,
+    venue: &str,
+    symbol: &str,
+    timeframe: &str,
+) -> bool {
+    let before = markers.len();
+    markers.retain(|_, state| {
+        !(state.venue.eq_ignore_ascii_case(venue)
+            && state.symbol == symbol
+            && state.timeframe == timeframe)
+    });
+    markers.len() != before
+}
+
 pub(crate) fn clear_basis_markers_for(
     progress: &mut UpdateProgress,
     venue: &str,
     symbol: &str,
     timeframe: &str,
 ) -> bool {
-    let before = progress.basis_markers.len();
-    progress.basis_markers.retain(|_, state| {
-        !(state.venue.eq_ignore_ascii_case(venue)
-            && state.symbol == symbol
-            && state.timeframe == timeframe)
-    });
-    progress.basis_markers.len() != before
+    clear_basis_marker_map(&mut progress.basis_markers, venue, symbol, timeframe)
+}
+
+/// BT #160: clear a backfill basis hold at admin reimport completion. Uses the
+/// existing update-side marker map cleanup and the existing _progress.json
+/// persistence path.
+pub(crate) fn clear_backfill_basis_marker(
+    root: &str,
+    venue: &str,
+    symbol: &str,
+    timeframe: &str,
+) -> Result<bool> {
+    // Record the release before touching disk so a concurrently running
+    // backfill's stale in-memory flush cannot resurrect the hold. Parse/read
+    // problems are logged and never fail period_reset/KIS reception.
+    BACKFILL_BASIS_RELEASED
+        .lock()
+        .unwrap()
+        .insert(backfill_release_key(root, venue, symbol, timeframe));
+    let path = progress_path(root);
+    match path.try_exists() {
+        Ok(false) => return Ok(false),
+        Ok(true) => {}
+        Err(error) => {
+            tracing::warn!(%error, "backfill basis hold release status unreadable; the next backfill run re-evaluates the hold");
+            return Ok(false);
+        }
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(%error, "backfill basis hold release read failed; the next backfill run re-evaluates the hold");
+            return Ok(false);
+        }
+    };
+    let mut progress: BackfillProgress = match serde_json::from_slice(&bytes) {
+        Ok(progress) => progress,
+        Err(error) => {
+            tracing::warn!(%error, "backfill basis hold release parse failed; the next backfill run re-evaluates the hold");
+            return Ok(false);
+        }
+    };
+    if !clear_basis_marker_map(&mut progress.basis_markers, venue, symbol, timeframe) {
+        return Ok(false);
+    }
+    if let Err(error) =
+        crate::backfill_util::write_atomic(&path, &serde_json::to_string(&progress)?)
+    {
+        tracing::warn!(%error, "backfill basis hold release write failed; the next backfill run re-evaluates the hold");
+        return Ok(false);
+    }
+    *PROGRESS.lock().unwrap() = None;
+    Ok(true)
 }
 
 /// `admitted` turns true only once collector and ledger admission both passed.
@@ -8271,6 +8532,7 @@ mod update_checkpoint_tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
     mod bt121_backfill;
+    mod bt160_backfill;
     mod bt136_closed_day;
     mod bt147_b;
     mod genbusy;

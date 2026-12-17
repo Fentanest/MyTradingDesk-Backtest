@@ -2214,12 +2214,81 @@ pub(crate) fn self_check(data_root: &str, summary: &Value) -> Value {
     })
 }
 
+/// BT #160: append KR backfill basis holds to the #150 list, preferring an
+/// existing update-checkpoint item for the same coordinate.
+fn merge_backfill_basis_changes(root: &str, summary: &mut Value) {
+    let changes = crate::basis_change::load_backfill_changes(root);
+    if changes.is_empty() {
+        return;
+    }
+    let prior_total = summary
+        .pointer("/basis_changes/total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let Some(items) = summary
+        .pointer_mut("/basis_changes/items")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut seen: BTreeSet<(String, String, String, String)> = items
+        .iter()
+        .map(|item| {
+            (
+                item["market"].as_str().unwrap_or("").to_string(),
+                item["venue"].as_str().unwrap_or("").to_string(),
+                item["symbol"].as_str().unwrap_or("").to_string(),
+                item["period"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    let mut added = 0u64;
+    for change in changes {
+        let key = (
+            change.market.clone(),
+            change.venue.clone(),
+            change.symbol.clone(),
+            change.period.clone(),
+        );
+        if seen.insert(key) {
+            items.push(basis_item(&change));
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return;
+    }
+    items.sort_by(|left, right| {
+        (
+            left["market"].as_str().unwrap_or(""),
+            left["venue"].as_str().unwrap_or(""),
+            left["symbol"].as_str().unwrap_or(""),
+            left["period"].as_str().unwrap_or(""),
+        )
+            .cmp(&(
+                right["market"].as_str().unwrap_or(""),
+                right["venue"].as_str().unwrap_or(""),
+                right["symbol"].as_str().unwrap_or(""),
+                right["period"].as_str().unwrap_or(""),
+            ))
+    });
+    if items.len() > 100 {
+        items.truncate(100);
+    }
+    let item_len = items.len() as u64;
+    let total = prior_total.saturating_add(added);
+    let truncated = total > item_len;
+    summary["basis_changes"]["total"] = json!(total);
+    summary["basis_changes"]["truncated"] = json!(truncated);
+}
+
 pub async fn summary_handler(
     State(engine): State<Arc<EngineState>>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let cache = engine.candle_ingestion.observations.clone();
     cache.ensure(engine.clone()).await.map_err(Failure::response)?;
     let mut summary=cache.summary().map_err(Failure::response)?;
+    merge_backfill_basis_changes(&engine.data_root, &mut summary);
     if crate::candle_store::basis_reimport::queue_unreadable(&engine.data_root) {
         summary["basis_changes"]["error"] = json!("basis_reimport_queue_unreadable");
     }
@@ -3425,6 +3494,16 @@ mod n7s9 {
             (
                 "provider_transient",
                 "KIS page cap_reached: range incomplete",
+                "kis_page_cap",
+            ),
+            (
+                "provider_transient",
+                "KIS page cap_reached: range incomplete (calls)",
+                "kis_page_cap",
+            ),
+            (
+                "provider_transient",
+                "KIS page cap_reached: range incomplete (deadline)",
                 "kis_page_cap",
             ),
         ] {

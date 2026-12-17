@@ -170,18 +170,19 @@ async fn bt121_staged_batch_crash_replays_without_refetching_kis() {
 #[test]
 fn bt121_backfill_leg_failure_records_error_reason_and_handles_shutdown_cleanly() {
     let mut progress = BackfillProgress::default();
+    let root = "";
     let failed = |key: &str, message: &str| (key.to_string(), "1m".to_string(), Err(anyhow::anyhow!(message.to_string())));
-    apply_backfill_leg(&mut progress, failed("krx:005930:1m", "KIS backfill ended with provider gap: rows=3 unhandled=1 excluded=0"));
+    apply_backfill_leg(root, &mut progress, failed("krx:005930:1m", "KIS backfill ended with provider gap: rows=3 unhandled=1 excluded=0"));
     assert_eq!(progress.errors, 1);
     let last = progress.last_error.clone().unwrap();
     assert!(last.contains("krx:005930:1m") && last.contains("provider gap"), "{last}");
     assert_eq!(progress.recent_errors, vec![last]);
     assert!(progress.completed.is_empty());
-    apply_backfill_leg(&mut progress, ("krx:000660:1m".into(), "1m".into(), Err(collection_gate::ShuttingDown.into())));
-    apply_backfill_leg(&mut progress, ("krx:000660:1m".into(), "1m".into(), Err(MinuteCollectionUnavailable.into())));
+    apply_backfill_leg(root, &mut progress, ("krx:000660:1m".into(), "1m".into(), Err(collection_gate::ShuttingDown.into())));
+    apply_backfill_leg(root, &mut progress, ("krx:000660:1m".into(), "1m".into(), Err(MinuteCollectionUnavailable.into())));
     assert_eq!(progress.errors, 1, "shutdown and not-admitted legs are resumable, not failures");
     for n in 0..40 {
-        apply_backfill_leg(&mut progress, failed(&format!("krx:{n:06}:D"), "boom"));
+        apply_backfill_leg(root, &mut progress, failed(&format!("krx:{n:06}:D"), "boom"));
     }
     assert_eq!(progress.recent_errors.len(), 32);
     assert!(progress.recent_errors.last().unwrap().starts_with("krx:000039:D"));
