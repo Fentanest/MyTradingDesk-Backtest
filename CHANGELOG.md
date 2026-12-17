@@ -1,3 +1,7 @@
+## 미출고 — BT #169 미장 by-id 자동 기준변경 재수집 불량 행 격리 (2026-12-17)
+
+- DeepSeek: 미장 `UsStoreLayout::ByIdV1` 저장소의 U10 재수집에서 LS 응답에 0원 불량 행이 섞이면 정상 격리되지 않고 `us_identity_migration_required`로 실패하던 결함을 고쳤다. 재수집 좌표가 `by-id/{period}/{security_key}.csv` 경로에서 기간이 일치하는 실제 `security_key`만 해석(`Coordinate::security_key`, 레거시·미지정·기간 불일치는 `None` 유지)해 수집 분류와 적용 후 정산 분류가 `classify_with_key`로 그 키를 전달한다. 저장된 불량 행 수집과 gap 계산도 같은 키로 제한해 같은 티커의 다른 life 항목이 섞이지 않게 했다. by-id 불량 행 수집·적용·정산 회귀 시험과 미지정 키 fail-closed 시험을 추가했다. `Fixes #169`.
+
 ## 미출고 — BT #164 증분 갱신 시작 실패 last_error 기록·반복 쓰기 방지 (2026-12-16)
 
 - DeepSeek: 국장·미장 증분(정기) 갱신의 시작 단계 실패를 공용 `backfill_util::record_startup_failure` 경로로 갱신 상태 파일 `last_error`에 남기고 상태 API(`candle_update_status`·`us_candle_update_status`)에 additive로 노출해 같은 수집 관리 화면 증분 갱신 카드에서 보이게 했다. 실제 시작(`running=true` 저장) 때 지우며, 정상 완료까지 이어진다. 같은 오류가 반복되면 공용 기록 함수가 변경 여부를 판단해 상태 파일(진행 파일)을 다시 쓰지 않고 바이트·mtime을 유지하며, 오류가 바뀌거나 시작으로 해소되면 기록한다. writer 허가를 얻지 못한 게이트 거절·runtime_write 실패는 상태 파일을 건드리지 않고 (`data_root`, `StartupTask`) 키의 국장·미장 공용 메모리 사유로만 노출하며(각 작업 입장 성공 시 자기 사유만 지움), 상태 API가 메모리 사유를 우선 표시하고 실제 시작 시 함께 지운다. 증분 갱신 카드는 「다음 예약 실행에서 다시 시도합니다」로 안내하고 수동 백필 카드만 「다시 시작해 주세요」로 안내하며, `collector:` 사유를 번역 사전에 추가했다(원문 병기). 국장·미장 갱신 시작 실패·해소, 작업별 메모리 격리·지움, 반복 무변경 쓰기 방지 시험, `Refs #161 #164`.

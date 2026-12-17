@@ -79,6 +79,20 @@ impl Coordinate {
             catch_up: None,
         }
     }
+    /// Resolved `by-id` life key for a US coordinate. Legacy, unspecified or
+    /// period-mismatched paths stay `None`; the key is never guessed.
+    pub(crate) fn security_key(&self) -> Option<String> {
+        if !self.is_us() {
+            return None;
+        }
+        use crate::us_ticker_identity::coords::{parse_us_coordinate, ParsedUsCoordinate};
+        match parse_us_coordinate(&self.path()) {
+            Some(ParsedUsCoordinate::ById { period, security_key }) if period == self.period => {
+                Some(security_key.as_str().to_owned())
+            }
+            _ => None,
+        }
+    }
     fn cursor(&self) -> Result<Cursor> {
         if self.is_us() { ls_pages::cursor(self) } else { kis_pages::reimport_cursor(&self.task(), &self.start, &self.target) }
     }
@@ -652,8 +666,10 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate, spec: &RunSp
             let mut proof=pending.provider.clone();
             proof.raw_response=String::from_utf8(raw.clone()).context("raw response encoding")?;
             let observed_at=chrono::DateTime::parse_from_rfc3339(&proof.response_at)?.with_timezone(&chrono::Utc);
-            let page=crate::provider_bad_rows::ingestion::classify(canonical_root.to_str().context("canonical root encoding")?,
+            let security_key = c.coordinate.security_key();
+            let page=crate::provider_bad_rows::ingestion::classify_with_key(canonical_root.to_str().context("canonical root encoding")?,
                 "kis-reimport",&crate::provider_bad_rows::ingestion::Coordinate {market:c.coordinate.market(),venue:&c.coordinate.venue,session:if c.coordinate.is_us() { "regular" } else { kis_market_code(&c.coordinate.venue) },symbol:&c.coordinate.code,period:&c.coordinate.period},
+                security_key.as_deref(),
                 &mut proof,Some(if c.coordinate.is_us() {(pending.page.cursor_before.start,pending.page.cursor_before.end)} else {(pending.page.cursor_before.window_start,pending.page.cursor_before.inner_end)}),|ts|Ok(Some(if c.coordinate.period=="1m" {ts-60} else {ts})),
                 observed_at,true)?;
             ensure!(!page.unknown_date,"provider row date unknown");
@@ -745,9 +761,10 @@ fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Ca
     };
     let (rows, applied) = candidate_rows(run, canonical_root, c, spec)?;
     if spec.badrow_policy.is_some() {
+        let security_key = c.coordinate.security_key();
         let doc=crate::provider_bad_rows::load(canonical_root.to_str().context("root encoding")?)?;
         let responses=c.pages.iter().map(|p|p.page.response_hash.as_str()).collect::<std::collections::BTreeSet<_>>();
-        c.provider_bad_rows=doc.items.values().filter(|i|i.observation.market==c.coordinate.market() && i.observation.venue==c.coordinate.venue && i.observation.symbol==c.coordinate.code && i.observation.period==c.coordinate.period && responses.contains(i.observation.response_sha256.as_str())).map(|i|i.id.clone()).collect();
+        c.provider_bad_rows=doc.items.values().filter(|i|i.observation.market==c.coordinate.market() && i.observation.venue==c.coordinate.venue && i.observation.symbol==c.coordinate.code && i.observation.period==c.coordinate.period && responses.contains(i.observation.response_sha256.as_str()) && (security_key.is_none() || i.observation.security_key.as_deref()==security_key.as_deref())).map(|i|i.id.clone()).collect();
     }
     c.row_exceptions_applied = applied;
     let complete = c
@@ -789,7 +806,8 @@ fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Ca
 fn provider_gap_buckets(root:&Path,c:&Candidate)->Result<std::collections::BTreeSet<String>> {
     if c.provider_bad_rows.is_empty() {return Ok(Default::default());}
     let root=root.to_str().context("root encoding")?;
-    let gaps=crate::provider_bad_rows::ingestion::gaps(root,c.coordinate.market(),&c.coordinate.venue,&c.coordinate.code,&c.coordinate.period,None)?;
+    let security_key = c.coordinate.security_key();
+    let gaps=crate::provider_bad_rows::ingestion::gaps_with_key(root,c.coordinate.market(),&c.coordinate.venue,&c.coordinate.code,&c.coordinate.period,None,security_key.as_deref())?;
     let doc=crate::provider_bad_rows::load(root)?;
     gaps.item_ids.iter().filter(|id|c.provider_bad_rows.contains(id)).filter_map(|id|doc.items.get(id))
         .filter_map(|i|crate::provider_bad_rows::bucket(&i.observation).transpose()).collect()
@@ -1370,8 +1388,10 @@ async fn apply_coordinate_inner(
             let mut proof=pending.provider.clone();
             proof.raw_response=String::from_utf8(read_fixed(&run,&proof.raw_response_ref,&proof.response_hash)?).context("raw response encoding")?;
             let at=chrono::DateTime::parse_from_rfc3339(&proof.response_at)?.with_timezone(&chrono::Utc);
-            let page=crate::provider_bad_rows::ingestion::classify(root_str,"kis-reimport",
+            let security_key = c.coordinate.security_key();
+            let page=crate::provider_bad_rows::ingestion::classify_with_key(root_str,"kis-reimport",
                 &crate::provider_bad_rows::ingestion::Coordinate{market:c.coordinate.market(),venue:&c.coordinate.venue,session:if c.coordinate.is_us() { "regular" } else { kis_market_code(&c.coordinate.venue) },symbol:&c.coordinate.code,period:&c.coordinate.period},
+                security_key.as_deref(),
                 &mut proof,Some(if c.coordinate.is_us() {(pending.page.cursor_before.start,pending.page.cursor_before.end)} else {(pending.page.cursor_before.window_start,pending.page.cursor_before.inner_end)}),|ts|Ok(Some(if c.coordinate.period=="1m" {ts-60} else {ts})),at,true)?;
             crate::provider_bad_rows::settlement::normal_stored(root_str,&page.labels,&spec.run_id,&c.coordinate.period,chrono::Utc::now())?;
         }
