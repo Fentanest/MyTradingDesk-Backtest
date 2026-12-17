@@ -1410,3 +1410,312 @@ async fn manual_breaker_timer_does_not_complete_scheduled_fire() {
     gateway.server.abort();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn scheduled_takeover_of_manual_full_period_campaign_records_origin_and_finishes_once() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt158-takeover-manual-full");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let target = kst_date();
+    let target_compact = compact(target);
+    let target_iso = iso(target);
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    seed_kis_daily_row(
+        &root,
+        "000001",
+        &target_compact,
+        10.0,
+        &Utc::now().to_rfc3339(),
+    )
+    .await;
+    let gateway = dynamic_gateway(10.0, vec![target_compact]).await;
+    let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+
+    // Manual full-period campaign stops mid-way with one remaining coordinate.
+    let mut executor = FixtureExecutor::default();
+    executor.push(
+        "krx:000001:Y",
+        UpdateProvider::Kis,
+        Err(fixture_error(
+            UpdateErrorKind::Global,
+            "provider_global",
+            "fixture global outage",
+        )),
+    );
+    let mut admitted = false;
+    let manual = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        scheduled_periods(),
+        0,
+        Utc::now(),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(manual.stopped_because, "provider_breaker");
+    assert_eq!(manual.periods, scheduled_periods());
+    assert_eq!(manual.scheduled_fire, None);
+    assert_eq!(manual.next_key, "krx:000001:Y");
+
+    // Make it the manual campaign a 20:10 scheduled fire takes over, then the
+    // scheduled takeover hits the breaker again.
+    let mut paused_manual = parallel_update::load(&root).unwrap();
+    paused_manual.stopped_because = "collectors_paused".into();
+    paused_manual.running = false;
+    paused_manual.retry_pending = true;
+    paused_manual.execution_settled = false;
+    paused_manual.breaker_retry_count = 0;
+    paused_manual.breaker_next_retry_at = None;
+    save_update_progress(&root, &paused_manual).unwrap();
+    let mut executor = FixtureExecutor::default();
+    executor.push(
+        "krx:000001:Y",
+        UpdateProvider::Kis,
+        Err(fixture_error(
+            UpdateErrorKind::Global,
+            "provider_global",
+            "fixture global outage",
+        )),
+    );
+    let mut admitted = false;
+    let resumed = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        scheduled_periods(),
+        0,
+        Utc::now(),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        Some(target),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.campaign_id, manual.campaign_id);
+    assert_eq!(resumed.stopped_because, "provider_breaker");
+    assert_eq!(resumed.periods, scheduled_periods());
+    assert_eq!(
+        resumed.scheduled_fire,
+        Some(ScheduledFireOrigin {
+            venue: "krx".into(),
+            fire_date: target_iso.clone(),
+        })
+    );
+
+    // Timer completion marks the fire done, and the scheduled poll does not
+    // rerun the same target.
+    let mut persisted = parallel_update::load(&root).unwrap();
+    persisted.breaker_next_retry_at =
+        Some((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
+    save_update_progress(&root, &persisted).unwrap();
+    schedule_breaker_retry_if_needed(&state, &persisted);
+    let after = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let progress = parallel_update::load(&root).unwrap();
+            if !update_is_running()
+                && breaker_timer_count_for(&root) == 0
+                && progress.execution_settled
+                && progress.stopped_because != "provider_breaker"
+            {
+                return progress;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("scheduled-origin breaker timer resumes the taken-over manual campaign");
+    assert_eq!(after.campaign_id, manual.campaign_id);
+    assert_eq!(after.target_date, target_iso);
+    assert!(scheduled_done(&root, "krx", target));
+
+    let seen_before = gateway.seen.lock().unwrap().len();
+    let polling = scheduled_fire_tick(
+        &state,
+        "krx",
+        &scheduled_periods(),
+        0,
+        target,
+        target.and_hms_opt(21, 20, 0).unwrap(),
+        (20, 10),
+    );
+    assert!(!polling, "completed fire must not rerun");
+    assert!(!update_is_running());
+    assert_eq!(
+        parallel_update::load(&root).unwrap().campaign_id,
+        manual.campaign_id
+    );
+    assert_eq!(gateway.seen.lock().unwrap().len(), seen_before);
+    gateway.server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn scheduled_takeover_of_manual_d_only_campaign_keeps_no_origin_and_runs_separately() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt158-takeover-manual-d");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let target = kst_date();
+    let target_iso = iso(target);
+    write_master(&root, &["000001"]);
+
+    let mut executor = FixtureExecutor::default();
+    executor.push(
+        "krx:000001:D",
+        UpdateProvider::Kis,
+        Err(fixture_error(
+            UpdateErrorKind::Global,
+            "provider_global",
+            "fixture global outage",
+        )),
+    );
+    let mut admitted = false;
+    let manual = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        Utc::now(),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(manual.stopped_because, "provider_breaker");
+    assert_eq!(manual.scheduled_fire, None);
+    let mut paused_manual = parallel_update::load(&root).unwrap();
+    paused_manual.stopped_because = "collectors_paused".into();
+    paused_manual.running = false;
+    paused_manual.retry_pending = true;
+    paused_manual.execution_settled = false;
+    paused_manual.breaker_retry_count = 0;
+    paused_manual.breaker_next_retry_at = None;
+    save_update_progress(&root, &paused_manual).unwrap();
+
+    // A scheduled invocation resumes the manual D-only campaign but must not
+    // claim it as the scheduled fire's campaign.
+    let mut executor = FixtureExecutor::default();
+    let mut admitted = false;
+    let resumed = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        scheduled_periods(),
+        0,
+        Utc::now(),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        Some(target),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.campaign_id, manual.campaign_id);
+    assert_eq!(resumed.periods, vec!["D".to_string()]);
+    assert_eq!(resumed.scheduled_fire, None);
+    assert!(!scheduled_run_finished(
+        admitted,
+        Some(&resumed),
+        "krx",
+        &scheduled_periods()
+    ));
+    assert!(!scheduled_done(&root, "krx", target));
+
+    // The scheduled fire runs separately with its full scheduled periods.
+    let mut executor = FixtureExecutor::default();
+    let mut admitted = false;
+    let separate = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        scheduled_periods(),
+        0,
+        Utc::now(),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        Some(target),
+    )
+    .await
+    .unwrap();
+    assert_ne!(separate.campaign_id, manual.campaign_id);
+    assert_eq!(separate.target_date, target_iso);
+    assert_eq!(separate.periods, scheduled_periods());
+    assert_eq!(
+        separate.scheduled_fire,
+        Some(ScheduledFireOrigin {
+            venue: "krx".into(),
+            fire_date: target_iso,
+        })
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn krx_scheduled_resume_of_nxt_only_manual_campaign_does_not_claim_krx_origin() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt158-nxt-manual-krx-resume");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let target = kst_date();
+    let target_compact = compact(target);
+    let target_iso = iso(target);
+    write_master(&root, &["000001"]);
+    write_nxt_roster(&root, &target_compact, &["000001"]);
+
+    // Manual full-period campaign limited to NXT stops while still running.
+    let mut executor = FixtureExecutor::default();
+    let mut admitted = false;
+    let manual = run_update_admitted(
+        &root,
+        vec!["nxt".into()],
+        scheduled_periods(),
+        0,
+        Utc::now(),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(manual.venues, vec!["nxt"]);
+    assert_eq!(manual.periods, scheduled_periods());
+    assert_eq!(manual.scheduled_fire, None);
+    let mut running_manual = parallel_update::load(&root).unwrap();
+    running_manual.running = true;
+    running_manual.stopped_because.clear();
+    running_manual.finished_at = None;
+    save_update_progress(&root, &running_manual).unwrap();
+
+    // A KRX scheduled fire resumes the interrupted NXT-only campaign, but KRX
+    // is not one of the campaign's venues so it must not be attributed to it.
+    let mut executor = FixtureExecutor::default();
+    let mut admitted = false;
+    let resumed = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        scheduled_periods(),
+        0,
+        Utc::now(),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        Some(target),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.campaign_id, manual.campaign_id);
+    assert_eq!(resumed.target_date, target_iso);
+    assert_eq!(resumed.venues, vec!["nxt"]);
+    assert_eq!(resumed.scheduled_fire, None);
+    assert!(!scheduled_done(&root, "krx", target));
+    let _ = std::fs::remove_dir_all(root);
+}
