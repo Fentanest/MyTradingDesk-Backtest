@@ -56,6 +56,7 @@ M2_RAW_ACCESS_OWNERS = {
     "apps/open-trading-api/core-engine-rust/src/ingestion_coordinates_u28a_tests.rs": "U28-A cfg(test) isolated holiday-label legacy/v2 WAL replay and coverage fixture (Codx); retire with fixture",
     "apps/open-trading-api/core-engine-rust/src/us_ticker_identity/migration/tests.rs": "TR-1 cfg(test) synthetic legacy/v2 direct-commit refusal and WAL filtering regression (Codx); retire with fixture",
     "apps/open-trading-api/core-engine-rust/src/us_candle_store/cal0i_tests.rs": "CAL-0i cfg(test) synthetic eligibility/WAL regression fixture (Codx)",
+    "apps/open-trading-api/core-engine-rust/src/us_candle_store/bt159_busy_tests.rs": "BT #159 cfg(test) synthetic US listing_validity GenerationBusy fixture (DeepSeek); retire with fixture",
     "apps/open-trading-api/core-engine-rust/src/candle_store/update_checkpoint_tests/mk2.rs": "MK-2 cfg(test) synthetic WAL/checkpoint crash regression owner (Codx); retire with fixture",
     "apps/open-trading-api/core-engine-rust/src/ingestion_coordinates_wf2_tests.rs": "WF-2 synthetic APPLIED/receipt coverage regression only",
     "tests/architecture/n1_data_ledger_contracts.py": "scanner negative control contains a literal unowned reader",
@@ -111,7 +112,7 @@ def _m2_repo_sources():
 
 def test_m2_repo_wide_raw_access_has_exact_owners():
     # Exact synthetic owners include INC-WAL-1 and MK-2; no directory exemption.
-    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 33
+    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 34
 
 
 def test_m2_repo_scanner_rejects_zero_and_new_unowned_consumer():
