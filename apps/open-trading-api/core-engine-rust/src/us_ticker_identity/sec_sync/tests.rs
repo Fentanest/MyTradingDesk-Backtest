@@ -2391,6 +2391,7 @@ async fn bt155_minor4_unknown_cik_form25_is_pre_rejected_without_http_budget() {
         schema_version: 1,
         bulk_imported_at_utc: Some(Utc::now()),
         historical_bulk_scanned_at_utc: Some(Utc::now()),
+        historical_ixbrl_scanned_at_utc: Some(Utc::now()),
         inspected_accessions: BTreeSet::new(),
         cik_synced_at: BTreeMap::new(),
         pending_candidates: vec![
@@ -2414,6 +2415,7 @@ async fn bt155_minor4_unknown_cik_form25_is_pre_rejected_without_http_budget() {
         latest_listing_filing_date: BTreeMap::new(),
         investment_ciks: BTreeSet::new(),
         historical_cik_meta: BTreeMap::new(),
+        ..SecSubmissionsState::default()
     };
     state_in.save(&identity_dir, None).unwrap();
 
@@ -3219,6 +3221,7 @@ fn bt155_stage2_minor4_prunes_completed_historical_meta_and_keeps_pending() {
         candidates: Vec::new(),
         tickers: vec![ticker.into()],
         exchanges: vec![Some(exchange.into())],
+        ixbrl_cover_filings: Vec::new(),
     };
     let done = summary("0009700001", "BBBYQ", "OTC");
     let pending = summary("0009700002", "PEND", "NASDAQ");
@@ -3426,6 +3429,7 @@ async fn bt167_defect1_tier2_reserved_sub_budget_prevents_tier1_starvation_and_r
                     exchanges: vec![Some("NASDAQ".into())],
                     is_investment_company: false,
                     latest_listing_filing_date: None,
+                    ixbrl_cover_filings: Vec::new(),
                 },
             );
             archives.insert(
@@ -4212,6 +4216,7 @@ async fn bt155_option_b_conflicted_cert_queue_respects_tier2_reservation_and_rol
                     exchanges: vec![Some("NASDAQ".into())],
                     is_investment_company: false,
                     latest_listing_filing_date: None,
+                    ixbrl_cover_filings: Vec::new(),
                 },
             );
             archives.insert(
@@ -4563,4 +4568,884 @@ async fn bt155_option_b_mid_loop_429_preserves_all_four_queues() {
     );
     assert!(saved.historical_cik_meta.contains_key("0009830021"));
     assert!(saved.historical_cik_meta.contains_key("0009830022"));
+}
+
+fn bt155_stage3_ixbrl_html(symbol: &str, exchange: &str, title: &str, cik: &str) -> String {
+    format!(
+        r#"<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:dei="http://xbrl.sec.gov/dei/2024"><body><xbrli:context id="c-1"><xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">{cik}</xbrli:identifier></xbrli:entity></xbrli:context><ix:nonNumeric contextRef="c-1" name="dei:EntityCentralIndexKey">{cik}</ix:nonNumeric><ix:nonNumeric contextRef="c-1" name="dei:TradingSymbol">{symbol}</ix:nonNumeric><ix:nonNumeric contextRef="c-1" name="dei:SecurityExchangeName">{exchange}</ix:nonNumeric><ix:nonNumeric contextRef="c-1" name="dei:Security12bTitle">{title}</ix:nonNumeric></body></html>"#
+    )
+}
+
+fn bt155_stage3_ixbrl_submissions_json(
+    tickers: &[&str],
+    exchanges: &[&str],
+    rows: &[(&str, &str, &str, &str, bool)],
+) -> Value {
+    let forms: Vec<&str> = rows.iter().map(|row| row.0).collect();
+    let dates: Vec<&str> = rows.iter().map(|row| row.1).collect();
+    let accessions: Vec<&str> = rows.iter().map(|row| row.2).collect();
+    let docs: Vec<&str> = rows.iter().map(|row| row.3).collect();
+    let inline: Vec<u8> = rows.iter().map(|row| if row.4 { 1 } else { 0 }).collect();
+    let descriptions: Vec<&str> = vec![""; rows.len()];
+    json!({
+        "entityType": "operating",
+        "tickers": tickers,
+        "exchanges": exchanges,
+        "filings": {"recent": {
+            "form": forms,
+            "filingDate": dates,
+            "accessionNumber": accessions,
+            "primaryDocument": docs,
+            "primaryDocDescription": descriptions,
+            "isInlineXBRL": inline
+        }}
+    })
+}
+
+#[tokio::test]
+async fn bt155_stage3_e2e_ixbrl_cover_registers_otc_migrated_delisting_and_respects_doc_budget() {
+    use super::super::identity_map::{AttributionGrade, IdentityRecord, ValidToBasis};
+    use axum::{extract::Path as AxumPath, http::StatusCode as AxumStatus};
+    use std::sync::{Arc, Mutex};
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&identity_dir);
+    store
+        .register(
+            IdentityRecord::new("CURR", "NAS", Some("0009900000"), None, None, 1).unwrap(),
+        )
+        .unwrap();
+    // EXPT is a current target whose Form 25-NSE XML already carries an
+    // explicit Ticker label: registers through the target path with 0 iXBRL
+    // cover HTTP requests.
+    store
+        .register(
+            IdentityRecord::new("EXPT", "NAS", Some("0009900002"), None, None, 1).unwrap(),
+        )
+        .unwrap();
+    write_snapshot_for_active_listings(&identity_dir, &[]);
+
+    let target_sub = bt155_stage2_submissions_json("operating", &["CURR"], &["NASDAQ"], &[]);
+    let expt_sub = bt155_stage3_ixbrl_submissions_json(
+        &["EXPT"],
+        &["NASDAQ"],
+        &[(
+            "25-NSE",
+            "2024-02-10",
+            "0001354457-24-000102",
+            "xslF25X02/primary_doc.xml",
+            false,
+        )],
+    );
+    let lesl_sub = bt155_stage3_ixbrl_submissions_json(
+        &["LESLQ"],
+        &["OTC"],
+        &[
+            (
+                "25-NSE",
+                "2024-02-15",
+                "0001354457-24-000101",
+                "xslF25X02/primary_doc.xml",
+                false,
+            ),
+            (
+                "8-K",
+                "2023-11-01",
+                "0009900001-23-000111",
+                "lesl-cover.htm",
+                true,
+            ),
+        ],
+    );
+    let wrnt_sub = bt155_stage3_ixbrl_submissions_json(
+        &["WRNTQ"],
+        &["OTC"],
+        &[
+            (
+                "25-NSE",
+                "2024-02-05",
+                "0001354457-24-000103",
+                "xslF25X02/primary_doc.xml",
+                false,
+            ),
+            (
+                "8-K",
+                "2023-09-01",
+                "0009900003-23-000113",
+                "wrnt-cover.htm",
+                true,
+            ),
+        ],
+    );
+
+    let zip_bytes = Arc::new(build_test_zip(&[
+        ("CIK0009900000.json", &serde_json::to_vec(&target_sub).unwrap()),
+        ("CIK0009900002.json", &serde_json::to_vec(&expt_sub).unwrap()),
+        ("CIK0009900001.json", &serde_json::to_vec(&lesl_sub).unwrap()),
+        ("CIK0009900003.json", &serde_json::to_vec(&wrnt_sub).unwrap()),
+    ]));
+    let mut archives: HashMap<String, Vec<u8>> = HashMap::new();
+    archives.insert(
+        "9900001/000135445724000101/primary_doc.xml".into(),
+        form25_xml_payload("0009900001", "Nasdaq Stock Market LLC", "Common Stock, $0.001 par value"),
+    );
+    archives.insert(
+        "9900001/000990000123000111/lesl-cover.htm".into(),
+        bt155_stage3_ixbrl_html("LESL", "NASDAQ", "Common Stock, par value $0.001", "0009900001")
+            .into_bytes(),
+    );
+    archives.insert(
+        "9900002/000135445724000102/primary_doc.xml".into(),
+        form25_xml_payload("0009900002", "Nasdaq Stock Market LLC", "Common Stock (Ticker: EXPT)"),
+    );
+    archives.insert(
+        "9900002/000990000223000112/expt-cover.htm".into(),
+        bt155_stage3_ixbrl_html("EXPT", "NASDAQ", "Common Stock", "0009900002").into_bytes(),
+    );
+    archives.insert(
+        "9900003/000135445724000103/primary_doc.xml".into(),
+        form25_xml_payload("0009900003", "Nasdaq Stock Market LLC", "Redeemable Warrants"),
+    );
+    archives.insert(
+        "9900003/000990000323000113/wrnt-cover.htm".into(),
+        bt155_stage3_ixbrl_html("WRNT", "NASDAQ", "Common Stock", "0009900003").into_bytes(),
+    );
+    let archives = Arc::new(archives);
+    let visited = Arc::new(Mutex::new(Vec::new()));
+    let zip_handler = {
+        let z = zip_bytes.clone();
+        move || {
+            let body = (*z).clone();
+            async move { body }
+        }
+    };
+    let arch_handler = {
+        let archives = archives.clone();
+        let visited = visited.clone();
+        move |AxumPath((cik, acc, doc)): AxumPath<(String, String, String)>| {
+            let archives = archives.clone();
+            let visited = visited.clone();
+            async move {
+                let path = format!("{cik}/{acc}/{doc}");
+                visited.lock().unwrap().push(path.clone());
+                match archives.get(&path) {
+                    Some(body) => (AxumStatus::OK, body.clone()),
+                    None => (AxumStatus::NOT_FOUND, Vec::new()),
+                }
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/bulk/submissions.zip", get(zip_handler))
+        .route(
+            "/submissions/:file",
+            get(|| async { (AxumStatus::OK, b"{}".to_vec()) }),
+        )
+        .route("/archives/:cik/:acc/:doc", get(arch_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let doc_budget = 10usize;
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: true,
+        incremental_cik_budget: 0,
+        doc_budget,
+        historical_doc_budget: 10,
+    };
+    let report = sync_submissions_and_apply_from(
+        &temp.0,
+        &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+        &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+        &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+        opts,
+    )
+    .await
+    .unwrap();
+
+    let hits = visited.lock().unwrap().clone();
+    assert_eq!(
+        hits,
+        vec![
+            "9900002/000135445724000102/primary_doc.xml",
+            "9900001/000135445724000101/primary_doc.xml",
+            "9900001/000990000123000111/lesl-cover.htm",
+            "9900003/000135445724000103/primary_doc.xml",
+        ]
+    );
+    assert!(
+        hits.len() <= doc_budget,
+        "archive HTTP attempts must stay bounded by doc_budget"
+    );
+    assert_eq!(hits.len(), 4);
+    assert_eq!(report.documents_inspected, 4);
+    assert_eq!(report.form25_verified, 1);
+    assert_eq!(report.historical_form25_verified, 1);
+    assert_eq!(report.historical_ixbrl_cover_inspected, 1);
+    assert_eq!(report.historical_ixbrl_verified, 1);
+    assert_eq!(report.form25_rejected_non_equity, 1);
+    assert_eq!(report.historical_ixbrl_rejected_no_candidate, 0);
+    assert_eq!(report.historical_ixbrl_rejected_ambiguous, 0);
+    assert_eq!(report.historical_ixbrl_rejected_exchange_mismatch, 0);
+    assert_eq!(report.historical_ixbrl_rejected_non_equity, 0);
+    assert_eq!(report.historical_ixbrl_rejected_parse_or_cik, 0);
+    assert_eq!(report.historical_ixbrl_deferred_budget, 0);
+    assert_eq!(report.apply.historical_added, 1);
+    assert!(
+        hits.iter().all(|path| !path.contains("expt-cover.htm")
+            && !path.contains("wrnt-cover.htm")),
+        "explicit ticker and non-equity Form 25s must make 0 iXBRL HTTP requests"
+    );
+
+    let map = store.load().unwrap();
+    let lesl = map
+        .records()
+        .iter()
+        .find(|record| record.symbol == "LESL")
+        .expect("iXBRL cover fallback must register LESL");
+    assert_eq!(lesl.cik.as_deref(), Some("0009900001"));
+    assert_eq!(lesl.exchange, "NAS");
+    assert_eq!(lesl.grade, AttributionGrade::FinalProven);
+    assert_eq!(lesl.validity_basis, ValidityBasis::SecFilingProven);
+    assert_eq!(lesl.valid_from, None);
+    assert_eq!(
+        lesl.valid_to,
+        Some(NaiveDate::from_ymd_opt(2024, 2, 25).unwrap())
+    );
+    assert_eq!(lesl.valid_to_basis, Some(ValidToBasis::Form25Rule10d));
+    assert!(!map.records().iter().any(|record| record.symbol == "LESLQ"));
+    assert!(!map.records().iter().any(|record| record.symbol == "WRNT"));
+    assert!(!map.records().iter().any(|record| record.symbol == "WRNTQ"));
+
+    let expt = map
+        .records()
+        .iter()
+        .find(|record| record.symbol == "EXPT")
+        .expect("explicit Ticker Form 25-NSE must register EXPT");
+    assert_eq!(expt.cik.as_deref(), Some("0009900002"));
+    assert_eq!(expt.exchange, "NAS");
+    assert_eq!(expt.grade, AttributionGrade::FinalProven);
+    assert_eq!(expt.validity_basis, ValidityBasis::SecFilingProven);
+    assert_eq!(
+        expt.valid_to,
+        Some(NaiveDate::from_ymd_opt(2024, 2, 20).unwrap())
+    );
+    assert_eq!(expt.valid_to_basis, Some(ValidToBasis::Form25Rule10d));
+
+    let saved = SecSubmissionsState::load_or_default(&identity_dir);
+    assert!(saved.pending_candidates.is_empty());
+    assert!(saved.historical_cik_meta.is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn bt155_stage3_ixbrl_budget_deferral_and_mid_ixbrl_429_preserve_candidate_and_queues() {
+    use super::super::identity_map::{AttributionGrade, IdentityRecord, ValidityBasis};
+    use axum::{extract::Path as AxumPath, http::StatusCode as AxumStatus};
+    use std::sync::{Arc, Mutex};
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+
+    // Part 1: doc_budget=3, historical_doc_budget=3. CIK A consumes 2 slots
+    // (Form 25-NSE + iXBRL cover); CIK B consumes slot 3 for Form 25-NSE and
+    // defers its iXBRL cover without a 4th HTTP request, uninspected, pending.
+    {
+        let temp = TempRoot::new();
+        let root = temp.0.to_str().unwrap();
+        coords::initialize_by_id_layout(root, "generation-1").unwrap();
+        let identity_dir = coords::identity_dir(root);
+        let store = IdentityMapStore::new(&identity_dir);
+        store
+            .register(
+                IdentityRecord::new("TGT", "NAS", Some("0009910000"), None, None, 1).unwrap(),
+            )
+            .unwrap();
+        write_snapshot_for_active_listings(&identity_dir, &[]);
+
+        let d = NaiveDate::from_ymd_opt(2024, 5, 1).unwrap();
+        let candidate = |cik: &str, date: NaiveDate, acc: &str| SubmissionFilingCandidate {
+            cik: cik.into(),
+            form: "25-NSE".into(),
+            filing_date: date,
+            accession_number: acc.into(),
+            primary_document: "primary_doc.xml".into(),
+            primary_doc_description: String::new(),
+        };
+        let meta = |ticker: &str, cover_acc: &str, cover_doc: &str| HistoricalCikMeta {
+            tickers: vec![ticker.into()],
+            exchanges: vec![Some("OTC".into())],
+            is_investment_company: false,
+            latest_listing_filing_date: None,
+            ixbrl_cover_filings: vec![sec_filings::IxbrlCoverFiling {
+                form: "8-K".into(),
+                filing_date: NaiveDate::from_ymd_opt(2024, 4, 1).unwrap(),
+                accession_number: cover_acc.into(),
+                primary_document: cover_doc.into(),
+            }],
+        };
+        let mut hist_meta = BTreeMap::new();
+        hist_meta.insert(
+            "0009910001".to_owned(),
+            meta("AAAQ", "0009910001-24-000201", "a-cover.htm"),
+        );
+        hist_meta.insert(
+            "0009910002".to_owned(),
+            meta("BBBQ", "0009910002-24-000202", "b-cover.htm"),
+        );
+        let state = SecSubmissionsState {
+            schema_version: 2,
+            bulk_imported_at_utc: Some(Utc::now()),
+            historical_bulk_scanned_at_utc: Some(Utc::now()),
+            historical_ixbrl_scanned_at_utc: Some(Utc::now()),
+            pending_candidates: vec![
+                candidate("0009910001", d + chrono::Duration::days(1), "0001354457-24-000101"),
+                candidate("0009910002", d, "0001354457-24-000102"),
+            ],
+            historical_cik_meta: hist_meta,
+            ..SecSubmissionsState::default()
+        };
+        state.save(&identity_dir, None).unwrap();
+
+        let invoked = Arc::new(Mutex::new(Vec::new()));
+        let arch_handler = {
+            let invoked = invoked.clone();
+            move |AxumPath((cik, acc, doc)): AxumPath<(String, String, String)>| {
+                let invoked = invoked.clone();
+                async move {
+                    invoked.lock().unwrap().push(format!("{cik}/{acc}/{doc}"));
+                    let body = match (cik.as_str(), doc.as_str()) {
+                        ("9910001", "primary_doc.xml") => form25_xml_payload(
+                            "0009910001",
+                            "Nasdaq Stock Market LLC",
+                            "Common Stock, $0.001 par value",
+                        ),
+                        ("9910001", "a-cover.htm") => bt155_stage3_ixbrl_html(
+                            "AAA",
+                            "NASDAQ",
+                            "Common Stock, $0.001",
+                            "0009910001",
+                        )
+                        .into_bytes(),
+                        ("9910002", "primary_doc.xml") => form25_xml_payload(
+                            "0009910002",
+                            "Nasdaq Stock Market LLC",
+                            "Common Stock, $0.001 par value",
+                        ),
+                        ("9910002", "b-cover.htm") => bt155_stage3_ixbrl_html(
+                            "BBB",
+                            "NASDAQ",
+                            "Common Stock, $0.001",
+                            "0009910002",
+                        )
+                        .into_bytes(),
+                        _ => return (AxumStatus::NOT_FOUND, Vec::new()),
+                    };
+                    (AxumStatus::OK, body)
+                }
+            }
+        };
+        let app = Router::new()
+            .route(
+                "/bulk/submissions.zip",
+                get(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()) }),
+            )
+            .route(
+                "/submissions/:file",
+                get(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()) }),
+            )
+            .route("/archives/:cik/:acc/:doc", get(arch_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let bulk_url = Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap();
+        let subs_base = Url::parse(&format!("http://{addr}/submissions/")).unwrap();
+        let arch_base = Url::parse(&format!("http://{addr}/archives/")).unwrap();
+        let opts = SecSubmissionsSyncOptions {
+            enable_bulk: false,
+            incremental_cik_budget: 0,
+            doc_budget: 3,
+            historical_doc_budget: 3,
+        };
+        let report = sync_submissions_and_apply_from(
+            &temp.0,
+            &bulk_url,
+            &subs_base,
+            &arch_base,
+            opts.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.documents_inspected, 3);
+        assert_eq!(report.historical_ixbrl_cover_inspected, 1);
+        assert_eq!(report.historical_ixbrl_verified, 1);
+        assert_eq!(report.historical_ixbrl_deferred_budget, 1);
+        assert_eq!(report.apply.historical_added, 1);
+        assert_eq!(
+            *invoked.lock().unwrap(),
+            vec![
+                "9910001/000135445724000101/primary_doc.xml".to_owned(),
+                "9910001/000991000124000201/a-cover.htm".to_owned(),
+                "9910002/000135445724000102/primary_doc.xml".to_owned(),
+            ],
+            "budget deferral must not issue a 4th archive HTTP request"
+        );
+        let saved = SecSubmissionsState::load_or_default(&identity_dir);
+        assert!(!saved.is_inspected("0009910002", "0001354457-24-000102"));
+        assert!(saved
+            .pending_candidates
+            .iter()
+            .any(|cand| cand.cik == "0009910002"));
+        assert!(saved.historical_cik_meta.contains_key("0009910002"));
+        let map = store.load().unwrap();
+        assert!(map.records().iter().any(|r| r.symbol == "AAA"));
+        assert!(!map.records().iter().any(|r| r.symbol == "BBB"));
+
+        // Next cycle completes the deferred candidate using its preserved meta.
+        let report2 = sync_submissions_and_apply_from(
+            &temp.0,
+            &bulk_url,
+            &subs_base,
+            &arch_base,
+            opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report2.documents_inspected, 2);
+        assert_eq!(report2.historical_ixbrl_cover_inspected, 1);
+        assert_eq!(report2.historical_ixbrl_verified, 1);
+        assert_eq!(report2.historical_ixbrl_deferred_budget, 0);
+        assert_eq!(report2.apply.historical_added, 1);
+        assert_eq!(invoked.lock().unwrap().len(), 5);
+        let map2 = store.load().unwrap();
+        let bbb = map2
+            .records()
+            .iter()
+            .find(|r| r.symbol == "BBB")
+            .expect("deferred candidate must complete next cycle");
+        assert_eq!(bbb.cik.as_deref(), Some("0009910002"));
+        assert_eq!(bbb.grade, AttributionGrade::FinalProven);
+        assert_eq!(bbb.validity_basis, ValidityBasis::SecFilingProven);
+        assert_eq!(
+            bbb.valid_to,
+            Some(NaiveDate::from_ymd_opt(2024, 5, 11).unwrap())
+        );
+        let saved2 = SecSubmissionsState::load_or_default(&identity_dir);
+        assert!(saved2.is_inspected("0009910002", "0001354457-24-000102"));
+        assert!(saved2.pending_candidates.is_empty());
+        server.abort();
+    }
+
+    // Part 2: mid-iXBRL HTTP 429 leaves the Form 25-NSE candidate uninspected
+    // and preserves it plus every remaining queue and historical metadata.
+    {
+        let temp = TempRoot::new();
+        let root = temp.0.to_str().unwrap();
+        coords::initialize_by_id_layout(root, "generation-1").unwrap();
+        let identity_dir = coords::identity_dir(root);
+        let store = IdentityMapStore::new(&identity_dir);
+        store
+            .register(
+                IdentityRecord::new("EQX", "NAS", Some("0009840001"), None, None, 1).unwrap(),
+            )
+            .unwrap();
+        let mut conflicted =
+            IdentityRecord::new("CFX", "NAS", Some("0009840101"), None, None, 1).unwrap();
+        conflicted.conflict_state = ConflictState::OverlappingAliasConflict;
+        store.register(conflicted).unwrap();
+        store
+            .register(
+                IdentityRecord::new("PRX", "NAS", Some("0009840011"), None, None, 1).unwrap(),
+            )
+            .unwrap();
+        write_snapshot_for_active_listings(&identity_dir, &[]);
+
+        let d = NaiveDate::from_ymd_opt(2024, 5, 1).unwrap();
+        let mk = |cik: &str, form: &str, date: NaiveDate, acc: &str, doc: &str| {
+            SubmissionFilingCandidate {
+                cik: cik.into(),
+                form: form.into(),
+                filing_date: date,
+                accession_number: acc.into(),
+                primary_document: doc.into(),
+                primary_doc_description: String::new(),
+            }
+        };
+        let mut hist_meta = BTreeMap::new();
+        for (cik, ticker, cover_acc, cover_doc) in [
+            (
+                "0009840021",
+                "TRGQ",
+                "0009840021-24-000901",
+                "trg-cover.htm",
+            ),
+            (
+                "0009840022",
+                "SECQ",
+                "0009840022-24-000902",
+                "sec-cover.htm",
+            ),
+        ] {
+            hist_meta.insert(
+                cik.to_owned(),
+                HistoricalCikMeta {
+                    tickers: vec![ticker.into()],
+                    exchanges: vec![Some("OTC".into())],
+                    is_investment_company: false,
+                    latest_listing_filing_date: None,
+                    ixbrl_cover_filings: vec![sec_filings::IxbrlCoverFiling {
+                        form: "8-K".into(),
+                        filing_date: NaiveDate::from_ymd_opt(2024, 4, 1).unwrap(),
+                        accession_number: cover_acc.into(),
+                        primary_document: cover_doc.into(),
+                    }],
+                },
+            );
+        }
+        let state = SecSubmissionsState {
+            schema_version: 2,
+            bulk_imported_at_utc: Some(Utc::now()),
+            historical_bulk_scanned_at_utc: Some(Utc::now()),
+            historical_ixbrl_scanned_at_utc: Some(Utc::now()),
+            pending_candidates: vec![
+                mk(
+                    "0009840001",
+                    "25-NSE",
+                    d + chrono::Duration::days(2),
+                    "0001354457-24-000951",
+                    "primary_doc.xml",
+                ),
+                mk(
+                    "0009840101",
+                    "8-A12B",
+                    d,
+                    "0009840101-21-000952",
+                    "8a.htm",
+                ),
+                mk(
+                    "0009840021",
+                    "25-NSE",
+                    d + chrono::Duration::days(1),
+                    "0001354457-24-000961",
+                    "primary_doc.xml",
+                ),
+                mk(
+                    "0009840022",
+                    "25-NSE",
+                    d,
+                    "0001354457-24-000962",
+                    "primary_doc.xml",
+                ),
+                mk(
+                    "0009840011",
+                    "8-A12B",
+                    d,
+                    "0009840011-21-000957",
+                    "8a.htm",
+                ),
+            ],
+            historical_cik_meta: hist_meta,
+            ..SecSubmissionsState::default()
+        };
+        state.save(&identity_dir, None).unwrap();
+
+        let invoked = Arc::new(Mutex::new(Vec::new()));
+        let arch_handler = {
+            let invoked = invoked.clone();
+            move |AxumPath((cik, acc, doc)): AxumPath<(String, String, String)>| {
+                let invoked = invoked.clone();
+                async move {
+                    invoked.lock().unwrap().push(format!("{cik}/{acc}/{doc}"));
+                    match (cik.as_str(), doc.as_str()) {
+                        ("9840001", "primary_doc.xml") => (
+                            AxumStatus::OK,
+                            form25_xml_payload(
+                                "0009840001",
+                                "Nasdaq Stock Market LLC",
+                                "Common Stock (EQX)",
+                            ),
+                        ),
+                        ("9840021", "primary_doc.xml") => (
+                            AxumStatus::OK,
+                            form25_xml_payload(
+                                "0009840021",
+                                "Nasdaq Stock Market LLC",
+                                "Common Stock, $0.001 par value",
+                            ),
+                        ),
+                        ("9840021", "trg-cover.htm") => {
+                            (AxumStatus::TOO_MANY_REQUESTS, Vec::new())
+                        }
+                        ("9840022", "primary_doc.xml") => (
+                            AxumStatus::OK,
+                            form25_xml_payload(
+                                "0009840022",
+                                "Nasdaq Stock Market LLC",
+                                "Common Stock, $0.001 par value",
+                            ),
+                        ),
+                        ("9840022", "sec-cover.htm") => (
+                            AxumStatus::OK,
+                            bt155_stage3_ixbrl_html(
+                                "SEC",
+                                "NASDAQ",
+                                "Common Stock, $0.001",
+                                "0009840022",
+                            )
+                            .into_bytes(),
+                        ),
+                        _ => (AxumStatus::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }
+        };
+        let app = Router::new()
+            .route(
+                "/bulk/submissions.zip",
+                get(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()) }),
+            )
+            .route(
+                "/submissions/:file",
+                get(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()) }),
+            )
+            .route("/archives/:cik/:acc/:doc", get(arch_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let opts = SecSubmissionsSyncOptions {
+            enable_bulk: false,
+            incremental_cik_budget: 0,
+            doc_budget: 3,
+            historical_doc_budget: 3,
+        };
+        let err = sync_submissions_and_apply_from(
+            &temp.0,
+            &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+            &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+            &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+            opts,
+        )
+        .await
+        .expect_err("mid-iXBRL 429 must propagate");
+        assert!(err.to_string().contains("429"), "unexpected err: {err:#}");
+        assert_eq!(
+            *invoked.lock().unwrap(),
+            vec![
+                "9840001/000135445724000951/primary_doc.xml".to_owned(),
+                "9840021/000135445724000961/primary_doc.xml".to_owned(),
+                "9840021/000984002124000901/trg-cover.htm".to_owned(),
+            ]
+        );
+
+        let saved = SecSubmissionsState::load_or_default(&identity_dir);
+        assert!(
+            !saved.is_inspected("0009840021", "0001354457-24-000961"),
+            "mid-iXBRL 429 must not mark the Form 25-NSE candidate inspected"
+        );
+        let pending_ciks: BTreeSet<String> = saved
+            .pending_candidates
+            .iter()
+            .map(|cand| cand.cik.clone())
+            .collect();
+        assert_eq!(
+            pending_ciks,
+            BTreeSet::from([
+                "0009840021".to_owned(),
+                "0009840022".to_owned(),
+                "0009840101".to_owned(),
+                "0009840011".to_owned(),
+            ]),
+            "trigger candidate + remaining conflicted/historical/provisional queues must be preserved"
+        );
+        assert!(saved.historical_cik_meta.contains_key("0009840021"));
+        assert!(saved.historical_cik_meta.contains_key("0009840022"));
+        let map = store.load().unwrap();
+        let eqx = map.records().iter().find(|r| r.symbol == "EQX").unwrap();
+        assert_eq!(
+            eqx.valid_to,
+            Some(NaiveDate::from_ymd_opt(2024, 5, 13).unwrap())
+        );
+        assert_eq!(eqx.validity_basis, ValidityBasis::SecFilingProven);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn bt155_stage3_local_bulk_cache_rescan_populates_ixbrl_at_zero_http() {
+    use super::super::identity_map::IdentityRecord;
+    use axum::http::StatusCode as AxumStatus;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&identity_dir);
+    store
+        .register(
+            IdentityRecord::new("CURR", "NAS", Some("0009930000"), None, None, 1).unwrap(),
+        )
+        .unwrap();
+    write_snapshot_for_active_listings(&identity_dir, &[]);
+
+    let target_sub = bt155_stage2_submissions_json("operating", &["CURR"], &["NASDAQ"], &[]);
+    let hist_sub = bt155_stage3_ixbrl_submissions_json(
+        &["LESLQ"],
+        &["OTC"],
+        &[
+            (
+                "25-NSE",
+                "2024-02-15",
+                "0001354457-24-000301",
+                "xslF25X02/primary_doc.xml",
+                false,
+            ),
+            (
+                "8-K",
+                "2023-11-01",
+                "0009930001-23-000301",
+                "hist-cover.htm",
+                true,
+            ),
+        ],
+    );
+    let cached_zip = build_test_zip(&[
+        ("CIK0009930000.json", &serde_json::to_vec(&target_sub).unwrap()),
+        ("CIK0009930001.json", &serde_json::to_vec(&hist_sub).unwrap()),
+    ]);
+    let cache_path = identity_dir.join(SUBMISSIONS_BULK_CACHE_NAME);
+    std::fs::write(&cache_path, &cached_zip).unwrap();
+    let cache_mtime =
+        DateTime::<Utc>::from_timestamp(Utc::now().timestamp() - 5 * 86_400, 0).unwrap();
+    let cache_mtime_std =
+        std::time::UNIX_EPOCH + Duration::from_secs(cache_mtime.timestamp() as u64);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cache_path)
+        .unwrap()
+        .set_modified(cache_mtime_std)
+        .unwrap();
+
+    // Existing schema v2 state already bulk-scanned WITHOUT the iXBRL marker.
+    let state = SecSubmissionsState {
+        schema_version: 2,
+        bulk_imported_at_utc: Some(Utc::now()),
+        historical_bulk_scanned_at_utc: Some(Utc::now()),
+        historical_ixbrl_scanned_at_utc: None,
+        ..SecSubmissionsState::default()
+    };
+    state.save(&identity_dir, None).unwrap();
+
+    let bulk_hits = Arc::new(AtomicUsize::new(0));
+    let sub_hits = Arc::new(AtomicUsize::new(0));
+    let arch_hits = Arc::new(AtomicUsize::new(0));
+    let bulk_handler = {
+        let hits = bulk_hits.clone();
+        move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new())
+            }
+        }
+    };
+    let sub_handler = {
+        let hits = sub_hits.clone();
+        move |axum::extract::Path(_file): axum::extract::Path<String>| {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new())
+            }
+        }
+    };
+    let arch_handler = {
+        let hits = arch_hits.clone();
+        move |axum::extract::Path((_cik, _acc, _doc)): axum::extract::Path<(
+            String,
+            String,
+            String,
+        )>| {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new())
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/bulk/submissions.zip", get(bulk_handler))
+        .route("/submissions/:file", get(sub_handler))
+        .route("/archives/:cik/:acc/:doc", get(arch_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: true,
+        incremental_cik_budget: 0,
+        doc_budget: 0,
+        historical_doc_budget: 10,
+    };
+    let report = sync_submissions_and_apply_from(
+        &temp.0,
+        &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+        &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+        &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bulk_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(sub_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(arch_hits.load(Ordering::SeqCst), 0);
+    assert!(report.bulk_reused_local_cache);
+    assert!(!report.bulk_imported);
+    assert_eq!(report.bulk_ciks_indexed, 1);
+    assert_eq!(report.bulk_historical_ciks_indexed, 1);
+    assert_eq!(report.bulk_historical_entries_skipped_error, 0);
+
+    let saved = SecSubmissionsState::load_or_default(&identity_dir);
+    assert_eq!(saved.schema_version, 2);
+    assert!(saved.historical_ixbrl_scanned_at_utc.is_some());
+    assert!(saved
+        .pending_candidates
+        .iter()
+        .any(|cand| cand.cik == "0009930001"));
+    let meta = saved
+        .historical_cik_meta
+        .get("0009930001")
+        .expect("historical iXBRL cover metadata must survive zero-doc-budget Phase C");
+    assert_eq!(meta.tickers, vec!["LESLQ".to_owned()]);
+    assert_eq!(meta.exchanges, vec![Some("OTC".to_owned())]);
+    assert_eq!(
+        meta.ixbrl_cover_filings,
+        vec![sec_filings::IxbrlCoverFiling {
+            form: "8-K".into(),
+            filing_date: NaiveDate::from_ymd_opt(2023, 11, 1).unwrap(),
+            accession_number: "0009930001-23-000301".into(),
+            primary_document: "hist-cover.htm".into(),
+        }]
+    );
+    assert_eq!(std::fs::read(&cache_path).unwrap(), cached_zip);
+    server.abort();
 }

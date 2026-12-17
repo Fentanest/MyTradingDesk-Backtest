@@ -51,6 +51,14 @@ pub(crate) struct SubmissionFilingCandidate {
     pub primary_doc_description: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct IxbrlCoverFiling {
+    pub form: String,
+    pub filing_date: NaiveDate,
+    pub accession_number: String,
+    pub primary_document: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CikSubmissionsSummary {
     pub cik: String,
@@ -67,6 +75,8 @@ pub(crate) struct CikSubmissionsSummary {
     pub tickers: Vec<String>,
     #[serde(default)]
     pub exchanges: Vec<Option<String>>,
+    #[serde(default)]
+    pub ixbrl_cover_filings: Vec<IxbrlCoverFiling>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,6 +253,7 @@ pub(crate) fn extract_submission_candidates(
         candidates: Vec::new(),
         tickers,
         exchanges,
+        ixbrl_cover_filings: Vec::new(),
     };
     let table = obj
         .get("filings")
@@ -264,6 +275,18 @@ pub(crate) fn merge_paginated_submissions(
         .context("paginated submissions payload must be a JSON object")?;
     append_candidates_from_columnar(&summary.cik.clone(), obj, summary);
     Ok(())
+}
+
+fn is_truthy_inline_xbrl(value: &Value) -> bool {
+    value.as_i64() == Some(1)
+        || value.as_u64() == Some(1)
+        || value.as_bool() == Some(true)
+        || value.as_str() == Some("1")
+}
+
+fn is_ixbrl_cover_document_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".htm") || lower.ends_with(".html") || lower.ends_with(".xhtml")
 }
 
 fn append_candidates_from_columnar(
@@ -351,6 +374,62 @@ fn append_candidates_from_columnar(
             .cmp(&a.filing_date)
             .then_with(|| a.accession_number.cmp(&b.accession_number))
     });
+
+    let Some(inline_xbrl) = table.get("isInlineXBRL").and_then(Value::as_array) else {
+        return;
+    };
+    let mut seen_ixbrl: HashSet<String> = summary
+        .ixbrl_cover_filings
+        .iter()
+        .map(|filing| filing.accession_number.clone())
+        .collect();
+    let ixbrl_len = len.min(inline_xbrl.len());
+    for i in 0..ixbrl_len {
+        if !is_truthy_inline_xbrl(&inline_xbrl[i]) {
+            continue;
+        }
+        let Some(raw_form) = forms[i].as_str() else {
+            continue;
+        };
+        let form = raw_form.trim().to_ascii_uppercase();
+        if !matches!(form.as_str(), "10-K" | "10-Q" | "8-K" | "20-F") {
+            continue;
+        }
+        let Some(date_str) = dates[i].as_str() else {
+            continue;
+        };
+        let Ok(filing_date) = NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d") else {
+            continue;
+        };
+        let Some(accession) = accessions[i].as_str().map(str::trim).filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(primary_document) = docs[i]
+            .as_str()
+            .and_then(raw_primary_document_name)
+            .filter(|name| is_ixbrl_cover_document_name(name))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !seen_ixbrl.insert(accession.to_owned()) {
+            continue;
+        }
+        summary.ixbrl_cover_filings.push(IxbrlCoverFiling {
+            form,
+            filing_date,
+            accession_number: accession.to_owned(),
+            primary_document,
+        });
+    }
+    if !summary.ixbrl_cover_filings.is_empty() {
+        summary.ixbrl_cover_filings.sort_by(|a, b| {
+            b.filing_date
+                .cmp(&a.filing_date)
+                .then_with(|| b.accession_number.cmp(&a.accession_number))
+        });
+    }
 }
 
 /// Result of scanning a bulk `submissions.zip`: current identity-map target
@@ -382,6 +461,12 @@ fn contains_listing_filing_marker(bytes: &[u8]) -> bool {
     contains_subslice(bytes, b"\"CERT\"") || contains_subslice(bytes, b"\"8-A12B\"")
 }
 
+/// Fast byte pre-check for a paginated submissions file carrying Inline XBRL
+/// cover candidates (`isInlineXBRL` column).
+fn contains_inline_xbrl_marker(bytes: &[u8]) -> bool {
+    contains_subslice(bytes, b"\"isInlineXBRL\"")
+}
+
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
@@ -406,6 +491,63 @@ fn filter_historical_superseded_candidates(summary: &mut CikSubmissionsSummary) 
     summary.candidates.retain(|candidate| {
         !within_exchange_transfer_guard(candidate.filing_date, latest_listing)
     });
+}
+
+fn ixbrl_cover_form_rank(form: &str) -> u8 {
+    match form.trim().to_ascii_uppercase().as_str() {
+        "8-K" => 3,
+        "10-Q" => 2,
+        "10-K" => 1,
+        "20-F" => 0,
+        _ => 0,
+    }
+}
+
+/// Select the single best pre-delisting Inline XBRL cover filing for a Form 25
+/// candidate: within `[form25_filing_date - 365d, form25_filing_date]`, newest
+/// `filing_date` first, then smaller cover forms (`8-K` > `10-Q` > `10-K` >
+/// `20-F`), then `accession_number` descending.
+pub(crate) fn select_ixbrl_cover_for_form25<'a>(
+    filings: &'a [IxbrlCoverFiling],
+    form25_filing_date: NaiveDate,
+) -> Option<&'a IxbrlCoverFiling> {
+    let earliest = form25_filing_date.checked_sub_days(Days::new(365))?;
+    filings
+        .iter()
+        .filter(|filing| {
+            filing.filing_date <= form25_filing_date && filing.filing_date >= earliest
+        })
+        .max_by(|a, b| {
+            a.filing_date
+                .cmp(&b.filing_date)
+                .then_with(|| {
+                    ixbrl_cover_form_rank(&a.form).cmp(&ixbrl_cover_form_rank(&b.form))
+                })
+                .then_with(|| a.accession_number.cmp(&b.accession_number))
+        })
+}
+
+fn prune_ixbrl_cover_filings_for_form25(summary: &mut CikSubmissionsSummary) {
+    let mut selected: BTreeMap<String, IxbrlCoverFiling> = BTreeMap::new();
+    for candidate in &summary.candidates {
+        if !matches!(candidate.form.as_str(), "25" | "25-NSE") {
+            continue;
+        }
+        if let Some(cover) =
+            select_ixbrl_cover_for_form25(&summary.ixbrl_cover_filings, candidate.filing_date)
+        {
+            selected
+                .entry(cover.accession_number.clone())
+                .or_insert_with(|| cover.clone());
+        }
+    }
+    let mut pruned: Vec<IxbrlCoverFiling> = selected.into_values().collect();
+    pruned.sort_by(|a, b| {
+        b.filing_date
+            .cmp(&a.filing_date)
+            .then_with(|| b.accession_number.cmp(&a.accession_number))
+    });
+    summary.ixbrl_cover_filings = pruned;
 }
 
 /// Test-only target-only bulk scan wrapper (kept out of production build so
@@ -472,7 +614,8 @@ fn scan_submissions_zip_internal(
             let bytes = read_zip_entry_bytes(&mut file, file_len, &entry)?;
             let value: Value = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse {} in bulk submissions archive", entry.name))?;
-            let summary = extract_submission_candidates(&cik, &value)?;
+            let mut summary = extract_submission_candidates(&cik, &value)?;
+            summary.ixbrl_cover_filings.clear();
             summaries.insert(cik, summary);
             continue;
         }
@@ -545,6 +688,7 @@ fn scan_submissions_zip_internal(
             let value: Value = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse {} in bulk submissions archive", entry.name))?;
             merge_paginated_submissions(summary, &value)?;
+            summary.ixbrl_cover_filings.clear();
             continue;
         }
         if !historical_mode || !historical_interest.contains(&cik) {
@@ -561,7 +705,10 @@ fn scan_submissions_zip_internal(
                 continue;
             }
         };
-        if !contains_form25_marker(&bytes) && !contains_listing_filing_marker(&bytes) {
+        if !contains_form25_marker(&bytes)
+            && !contains_listing_filing_marker(&bytes)
+            && !contains_inline_xbrl_marker(&bytes)
+        {
             continue;
         }
         let value: Value = match serde_json::from_slice(&bytes) {
@@ -617,14 +764,33 @@ fn scan_submissions_zip_internal(
                 .then_with(|| a.accession_number.cmp(&b.accession_number))
         });
         filter_historical_superseded_candidates(summary);
+        if !page_summary.ixbrl_cover_filings.is_empty() {
+            let mut seen_ixbrl: HashSet<String> = summary
+                .ixbrl_cover_filings
+                .iter()
+                .map(|filing| filing.accession_number.clone())
+                .collect();
+            for filing in page_summary.ixbrl_cover_filings {
+                if seen_ixbrl.insert(filing.accession_number.clone()) {
+                    summary.ixbrl_cover_filings.push(filing);
+                }
+            }
+            summary.ixbrl_cover_filings.sort_by(|a, b| {
+                b.filing_date
+                    .cmp(&a.filing_date)
+                    .then_with(|| b.accession_number.cmp(&a.accession_number))
+            });
+        }
     }
 
     let mut historical = BTreeMap::new();
     for (cik, mut summary) in historical_work {
         filter_historical_superseded_candidates(&mut summary);
-        if !summary.candidates.is_empty() {
-            historical.insert(cik, summary);
+        if summary.candidates.is_empty() {
+            continue;
         }
+        prune_ixbrl_cover_filings_for_form25(&mut summary);
+        historical.insert(cik, summary);
     }
     Ok(BulkSubmissionsScan {
         targets: summaries,
@@ -1282,6 +1448,650 @@ pub(crate) fn evaluate_historical_form25_delisting(
             evidence_url: evidence_url.clone(),
         })
         .collect())
+}
+
+/// Strict Inline XBRL cover-page fallback rejection reasons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IxbrlCoverReject {
+    NoCandidate,
+    Ambiguous,
+    ExchangeMismatch,
+    NonEquity,
+    ParseOrCik,
+}
+
+/// True iff the submissions payload carries any non-OTC exchange-labeled
+/// ticker that maps to a supported national exchange. OTC-migrated issuers
+/// (`LESLQ` / `OTC`) return false and remain eligible for the iXBRL cover
+/// fallback.
+pub(crate) fn has_non_otc_submissions_ticker(
+    tickers: &[String],
+    exchanges: &[Option<String>],
+) -> bool {
+    tickers.iter().enumerate().any(|(index, _ticker)| {
+        exchanges
+            .get(index)
+            .and_then(|exchange| exchange.as_deref())
+            .is_some_and(|label| {
+                !is_otc_exchange_label(label) && map_ixbrl_exchange(label).is_some()
+            })
+    })
+}
+
+/// Map official SEC DEI `dei:SecurityExchangeName` codes and full exchange
+/// names to canonical identity-map exchanges (`NAS` / `NYS` / `AMS`). Fails
+/// closed for unmapped venues (`Cboe`, `BATS`, `IEX`, `MEMX`, `LTSE`, `TXSE`,
+/// `MIAX`, Chicago/National/Texas venues, OTC) and mixed-exchange prose.
+pub(crate) fn map_ixbrl_exchange(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let tokens: BTreeSet<&str> = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    const UNMAPPED_TOKENS: &[&str] = &[
+        "cboe", "cboebzx", "cboebyx", "cboeedga", "cboeedgx", "bats", "iex", "iexg", "memx",
+        "ltse", "txse", "miax", "chx", "nysechx", "nysenat", "bstx",
+    ];
+    if UNMAPPED_TOKENS.iter().any(|token| tokens.contains(token))
+        || lower.contains("nasdaq texas")
+        || lower.contains("nyse texas")
+        || lower.contains("nyse chicago")
+        || lower.contains("nyse national")
+        || lower.contains("over-the-counter")
+        || lower.contains("otc")
+    {
+        return None;
+    }
+    if matches!(lower.as_str(), "nyseamer" | "nysearca") {
+        return Some("AMS");
+    }
+    if mapped_exchanges_in_text(raw).len() > 1 {
+        return None;
+    }
+    map_filing_exchange(raw)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedIxbrlContext {
+    has_typed_member: bool,
+    explicit_members: BTreeSet<(String, String)>,
+}
+
+fn find_tag_end(bytes: &[u8], start_lt: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut i = start_lt + 1;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_tag_attributes(tag: &str) -> Vec<(String, String)> {
+    let bytes = tag.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = tag[name_start..i].to_owned();
+        if name.is_empty() {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let value_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let value = tag[value_start..i].to_owned();
+                if i < bytes.len() {
+                    i += 1;
+                }
+                attrs.push((name, value));
+            } else {
+                let value_start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'>'
+                {
+                    i += 1;
+                }
+                attrs.push((name, tag[value_start..i].to_owned()));
+            }
+        } else {
+            attrs.push((name, String::new()));
+        }
+    }
+    attrs
+}
+
+fn attr_value<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+fn find_open_tag<'a>(
+    lower: &str,
+    from: usize,
+    names: &[&'a str],
+) -> Option<(usize, &'a str)> {
+    let mut search = from;
+    while let Some(rel) = lower[search..].find('<') {
+        let pos = search + rel;
+        let rest = &lower[pos + 1..];
+        for &name in names {
+            if rest.starts_with(name) {
+                let next = rest.as_bytes().get(name.len()).copied();
+                if next.is_some_and(|byte| {
+                    byte.is_ascii_whitespace() || byte == b'>' || byte == b'/'
+                }) {
+                    return Some((pos, name));
+                }
+            }
+        }
+        search = pos + 1;
+    }
+    None
+}
+
+fn find_close_tag(lower: &str, from: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let needle = format!("</{tag_name}");
+    let mut search = from;
+    while let Some(rel) = lower[search..].find(&needle) {
+        let start = search + rel;
+        let after = start + needle.len();
+        let rest = &lower[after..];
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with('>') {
+            let gt = after + (rest.len() - trimmed.len());
+            return Some((start, gt + 1));
+        }
+        search = after;
+    }
+    None
+}
+
+fn find_matching_tag_close(
+    lower: &str,
+    from: usize,
+    tag_name: &str,
+) -> Option<(usize, usize)> {
+    let open_needle = format!("<{tag_name}");
+    let close_needle = format!("</{tag_name}");
+    let mut depth = 0usize;
+    let mut search = from;
+    while let Some(rel) = lower[search..].find('<') {
+        let pos = search + rel;
+        let rest = &lower[pos..];
+        if rest.starts_with(&close_needle) {
+            let after = pos + close_needle.len();
+            let rest_after = &lower[after..];
+            let trimmed = rest_after.trim_start();
+            if trimmed.starts_with('>') {
+                let gt = after + (rest_after.len() - trimmed.len());
+                if depth == 0 {
+                    return Some((pos, gt + 1));
+                }
+                depth -= 1;
+                search = gt + 1;
+                continue;
+            }
+        } else if rest.starts_with(&open_needle) {
+            let next = rest.as_bytes().get(open_needle.len()).copied();
+            if next.is_some_and(|byte| {
+                byte.is_ascii_whitespace() || byte == b'>' || byte == b'/'
+            }) {
+                if let Some(gt) = find_tag_end(lower.as_bytes(), pos) {
+                    let tag_content = &lower[pos + 1..gt];
+                    if !tag_content.trim_end().ends_with('/') {
+                        depth += 1;
+                    }
+                    search = gt + 1;
+                    continue;
+                }
+            }
+        }
+        search = pos + 1;
+    }
+    None
+}
+
+fn parse_ixbrl_context_body(body: &str) -> ParsedIxbrlContext {
+    let lower = body.to_ascii_lowercase();
+    let has_typed_member =
+        lower.contains("<xbrldi:typedmember") || lower.contains("<typedmember");
+    let mut explicit_members = BTreeSet::new();
+    let mut cursor = 0usize;
+    while let Some((open_pos, tag_name)) =
+        find_open_tag(&lower, cursor, &["xbrldi:explicitmember", "explicitmember"])
+    {
+        let Some(gt) = find_tag_end(body.as_bytes(), open_pos) else {
+            break;
+        };
+        let tag_content = &body[open_pos + 1..gt];
+        let attrs = parse_tag_attributes(tag_content);
+        let dimension = attr_value(&attrs, "dimension")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if tag_content.trim_end().ends_with('/') {
+            explicit_members.insert((dimension, String::new()));
+            cursor = gt + 1;
+            continue;
+        }
+        match find_matching_tag_close(&lower, gt + 1, tag_name) {
+            Some((close_start, close_end)) => {
+                let raw_member = &body[gt + 1..close_start];
+                let member = strip_html_and_normalize(raw_member).trim().to_owned();
+                explicit_members.insert((dimension, member));
+                cursor = close_end;
+            }
+            None => {
+                explicit_members.insert((dimension, String::new()));
+                cursor = gt + 1;
+            }
+        }
+    }
+    ParsedIxbrlContext {
+        has_typed_member,
+        explicit_members,
+    }
+}
+
+fn parse_ixbrl_contexts(
+    cleaned: &str,
+    lower: &str,
+) -> std::result::Result<BTreeMap<String, ParsedIxbrlContext>, IxbrlCoverReject> {
+    let mut contexts: BTreeMap<String, ParsedIxbrlContext> = BTreeMap::new();
+    let mut cursor = 0usize;
+    while let Some((open_pos, tag_name)) =
+        find_open_tag(lower, cursor, &["xbrli:context", "context"])
+    {
+        let Some(gt) = find_tag_end(cleaned.as_bytes(), open_pos) else {
+            return Err(IxbrlCoverReject::ParseOrCik);
+        };
+        let tag_content = &cleaned[open_pos + 1..gt];
+        if tag_content.trim_end().ends_with('/') {
+            cursor = gt + 1;
+            continue;
+        }
+        let attrs = parse_tag_attributes(tag_content);
+        let id = attr_value(&attrs, "id").map(str::trim).unwrap_or("");
+        let Some((close_start, close_end)) = find_close_tag(lower, gt + 1, tag_name) else {
+            return Err(IxbrlCoverReject::ParseOrCik);
+        };
+        let body = &cleaned[gt + 1..close_start];
+        let parsed = parse_ixbrl_context_body(body);
+        if !id.is_empty() {
+            let conflicting = contexts
+                .get(id)
+                .is_some_and(|existing| existing != &parsed);
+            if conflicting {
+                return Err(IxbrlCoverReject::Ambiguous);
+            }
+            contexts.entry(id.to_owned()).or_insert(parsed);
+        }
+        cursor = close_end;
+    }
+    Ok(contexts)
+}
+
+/// Strict fail-closed Inline XBRL cover-page ticker extraction. Fails closed on
+/// axis mixing, typed/duplicate-collision contexts, partial triples, multiple
+/// primary-equity classes, exchange mismatch/unmapped venues, non-equity rows,
+/// missing contexts, and CIK mismatch.
+pub(crate) fn extract_ixbrl_cover_ticker(
+    expected_cik: &str,
+    expected_exchange: &str,
+    html: &str,
+) -> std::result::Result<String, IxbrlCoverReject> {
+    let cleaned = strip_xml_comments(html);
+    let lower = cleaned.to_ascii_lowercase();
+    let contexts = parse_ixbrl_contexts(&cleaned, &lower)?;
+    let expected_cik = pad_cik(expected_cik).ok_or(IxbrlCoverReject::ParseOrCik)?;
+
+    let mut ciks: Vec<String> = Vec::new();
+    let mut symbols_by_ctx: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut exchanges_by_ctx: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut titles_by_ctx: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut no_symbol_flags_by_ctx: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    let mut cursor = 0usize;
+    while let Some((open_pos, tag_name)) = find_open_tag(&lower, cursor, &["ix:nonnumeric"]) {
+        let Some(gt) = find_tag_end(cleaned.as_bytes(), open_pos) else {
+            return Err(IxbrlCoverReject::ParseOrCik);
+        };
+        let tag_content = &cleaned[open_pos + 1..gt];
+        if tag_content.trim_end().ends_with('/') {
+            cursor = gt + 1;
+            continue;
+        }
+        let attrs = parse_tag_attributes(tag_content);
+        let concept = attr_value(&attrs, "name")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let is_target_concept = matches!(
+            concept.as_str(),
+            "dei:entitycentralindexkey"
+                | "dei:tradingsymbol"
+                | "dei:securityexchangename"
+                | "dei:security12btitle"
+                | "dei:notradingsymbolflag"
+        );
+        if !is_target_concept {
+            // Step into non-target wrapper `<ix:nonNumeric>` blocks (e.g.
+            // `us-gaap:*TextBlock`) so nested DEI cover tags are never skipped.
+            cursor = gt + 1;
+            continue;
+        }
+        let context_ref = attr_value(&attrs, "contextRef")
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let Some((close_start, close_end)) =
+            find_matching_tag_close(&lower, gt + 1, tag_name)
+        else {
+            return Err(IxbrlCoverReject::ParseOrCik);
+        };
+        let value = strip_html_and_normalize(&cleaned[gt + 1..close_start])
+            .trim()
+            .to_owned();
+        cursor = close_end;
+        match concept.as_str() {
+            "dei:entitycentralindexkey" => ciks.push(value),
+            "dei:tradingsymbol" => {
+                symbols_by_ctx
+                    .entry(context_ref)
+                    .or_default()
+                    .insert(value);
+            }
+            "dei:securityexchangename" => {
+                exchanges_by_ctx
+                    .entry(context_ref)
+                    .or_default()
+                    .insert(value);
+            }
+            "dei:security12btitle" => {
+                titles_by_ctx
+                    .entry(context_ref)
+                    .or_default()
+                    .insert(value);
+            }
+            "dei:notradingsymbolflag" => {
+                no_symbol_flags_by_ctx
+                    .entry(context_ref)
+                    .or_default()
+                    .insert(value);
+            }
+            _ => {}
+        }
+    }
+
+    for raw_cik in &ciks {
+        let padded = pad_cik(raw_cik).ok_or(IxbrlCoverReject::ParseOrCik)?;
+        if padded != expected_cik {
+            return Err(IxbrlCoverReject::ParseOrCik);
+        }
+    }
+
+    if symbols_by_ctx.is_empty() && exchanges_by_ctx.is_empty() && titles_by_ctx.is_empty() {
+        return Err(IxbrlCoverReject::ParseOrCik);
+    }
+    let mut referenced_contexts: BTreeSet<String> = BTreeSet::new();
+    referenced_contexts.extend(symbols_by_ctx.keys().cloned());
+    referenced_contexts.extend(exchanges_by_ctx.keys().cloned());
+    referenced_contexts.extend(titles_by_ctx.keys().cloned());
+    referenced_contexts.extend(no_symbol_flags_by_ctx.keys().cloned());
+    for context_ref in &referenced_contexts {
+        if context_ref.is_empty() || !contexts.contains_key(context_ref) {
+            return Err(IxbrlCoverReject::ParseOrCik);
+        }
+        if contexts
+            .get(context_ref)
+            .is_some_and(|context| context.has_typed_member)
+        {
+            return Err(IxbrlCoverReject::Ambiguous);
+        }
+    }
+    let mut triple_contexts: BTreeSet<&str> = BTreeSet::new();
+    for context_ref in symbols_by_ctx
+        .keys()
+        .chain(exchanges_by_ctx.keys())
+        .chain(titles_by_ctx.keys())
+    {
+        triple_contexts.insert(context_ref.as_str());
+    }
+    let mut saw_dimensionless = false;
+    let mut saw_dimensional = false;
+    for context_ref in &triple_contexts {
+        let Some(context) = contexts.get(*context_ref) else {
+            continue;
+        };
+        if context.explicit_members.is_empty() {
+            saw_dimensionless = true;
+        } else {
+            saw_dimensional = true;
+        }
+    }
+    if saw_dimensionless && saw_dimensional {
+        return Err(IxbrlCoverReject::Ambiguous);
+    }
+
+    let mut validated: Vec<(String, String, String, String)> = Vec::new();
+    let mut saw_non_equity_no_symbol = false;
+    for context_ref in &referenced_contexts {
+        let flag_true = no_symbol_flags_by_ctx
+            .get(context_ref)
+            .is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|value| value.trim().eq_ignore_ascii_case("true"))
+            });
+        let symbol_values = symbols_by_ctx.get(context_ref);
+        let exchange_values = exchanges_by_ctx.get(context_ref);
+        let title_values = titles_by_ctx.get(context_ref);
+        if flag_true {
+            if symbol_values
+                .is_some_and(|values| values.iter().any(|value| !value.trim().is_empty()))
+            {
+                return Err(IxbrlCoverReject::Ambiguous);
+            }
+            continue;
+        }
+        let has_any =
+            symbol_values.is_some() || exchange_values.is_some() || title_values.is_some();
+        if !has_any {
+            continue;
+        }
+        let nonempty = |values: Option<&BTreeSet<String>>| -> Vec<String> {
+            values
+                .into_iter()
+                .flat_map(|set| set.iter())
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| value.trim().to_owned())
+                .collect()
+        };
+        let symbols = nonempty(symbol_values);
+        let exchanges = nonempty(exchange_values);
+        let titles = nonempty(title_values);
+        if symbols.len() > 1 || exchanges.len() > 1 || titles.len() > 1 {
+            return Err(IxbrlCoverReject::Ambiguous);
+        }
+        // Exchange-listed corporate debt/notes often omit `dei:TradingSymbol`
+        // without setting `NoTradingSymbolFlag`. Skip unambiguously non-equity
+        // rows without aborting a valid Common Stock row in the same table.
+        if symbols.is_empty()
+            && titles.len() == 1
+            && exchanges.len() <= 1
+            && !is_primary_equity_class(&titles[0])
+        {
+            saw_non_equity_no_symbol = true;
+            continue;
+        }
+        if symbols.len() != 1 || exchanges.len() != 1 || titles.len() != 1 {
+            return Err(IxbrlCoverReject::Ambiguous);
+        }
+        validated.push((
+            context_ref.clone(),
+            symbols[0].clone(),
+            exchanges[0].clone(),
+            titles[0].clone(),
+        ));
+    }
+
+    let mut by_dimension: BTreeMap<BTreeSet<(String, String)>, (String, String, String)> =
+        BTreeMap::new();
+    for (context_ref, symbol_raw, exchange_raw, title_raw) in &validated {
+        let Some(context) = contexts.get(context_ref) else {
+            return Err(IxbrlCoverReject::ParseOrCik);
+        };
+        let existing = by_dimension.get(&context.explicit_members).cloned();
+        if let Some((existing_symbol, existing_exchange, existing_title)) = existing {
+            if existing_symbol.as_str() != symbol_raw.as_str()
+                || existing_exchange.as_str() != exchange_raw.as_str()
+                || existing_title.as_str() != title_raw.as_str()
+            {
+                return Err(IxbrlCoverReject::Ambiguous);
+            }
+        } else {
+            by_dimension.insert(
+                context.explicit_members.clone(),
+                (
+                    symbol_raw.clone(),
+                    exchange_raw.clone(),
+                    title_raw.clone(),
+                ),
+            );
+        }
+    }
+
+    let mut matched_symbols: BTreeSet<String> = BTreeSet::new();
+    let mut saw_exchange_mismatch = false;
+    let mut saw_non_equity = saw_non_equity_no_symbol;
+    for (_context_ref, symbol_raw, exchange_raw, title_raw) in validated {
+        let mapped = map_ixbrl_exchange(&exchange_raw);
+        if !matches!(mapped, Some(mapped_exchange) if mapped_exchange == expected_exchange) {
+            saw_exchange_mismatch = true;
+            continue;
+        }
+        if !is_primary_equity_class(&title_raw) {
+            saw_non_equity = true;
+            continue;
+        }
+        let trimmed = symbol_raw.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if trimmed.is_empty()
+            || trimmed != upper.as_str()
+            || !matches!(trimmed.as_bytes().first().copied(), Some(b'A'..=b'Z'))
+            || is_blacklisted_ticker_token(trimmed)
+        {
+            return Err(IxbrlCoverReject::ParseOrCik);
+        }
+        let Some(normalized) = crate::us_candle_store::normalize_symbol(trimmed) else {
+            return Err(IxbrlCoverReject::ParseOrCik);
+        };
+        if normalized != trimmed {
+            return Err(IxbrlCoverReject::ParseOrCik);
+        }
+        matched_symbols.insert(normalized);
+    }
+
+    if matched_symbols.len() > 1 {
+        return Err(IxbrlCoverReject::Ambiguous);
+    }
+    if let Some(symbol) = matched_symbols.into_iter().next() {
+        return Ok(symbol);
+    }
+    if saw_non_equity {
+        Err(IxbrlCoverReject::NonEquity)
+    } else if saw_exchange_mismatch {
+        Err(IxbrlCoverReject::ExchangeMismatch)
+    } else {
+        Err(IxbrlCoverReject::ParseOrCik)
+    }
+}
+
+/// Re-validate a historical Form 25-NSE XML and verify the pre-delisting iXBRL
+/// cover ticker, returning a `HistoricalDelistingEvidence` effective 10 days
+/// after the Form 25 filing date.
+pub(crate) fn evaluate_historical_form25_with_ixbrl_cover(
+    candidate: &SubmissionFilingCandidate,
+    form25_xml: &str,
+    latest_listing_filing_date: Option<NaiveDate>,
+    ixbrl_html: &str,
+    evidence_url: String,
+) -> std::result::Result<HistoricalDelistingEvidence, IxbrlCoverReject> {
+    let parsed = parse_form25_xml(form25_xml).ok_or(IxbrlCoverReject::ParseOrCik)?;
+    if parsed.issuer_cik != candidate.cik {
+        return Err(IxbrlCoverReject::ParseOrCik);
+    }
+    let exchange = parsed
+        .canonical_exchange
+        .ok_or(IxbrlCoverReject::ExchangeMismatch)?;
+    if within_exchange_transfer_guard(candidate.filing_date, latest_listing_filing_date) {
+        return Err(IxbrlCoverReject::ExchangeMismatch);
+    }
+    if !is_primary_equity_class(&parsed.description_class_security) {
+        return Err(IxbrlCoverReject::NonEquity);
+    }
+    let symbol = extract_ixbrl_cover_ticker(&candidate.cik, exchange, ixbrl_html)?;
+    let effective_delist = candidate
+        .filing_date
+        .checked_add_days(Days::new(FORM25_STATUTORY_EFFECTIVE_DAYS))
+        .ok_or(IxbrlCoverReject::ParseOrCik)?;
+    let form = if candidate.form == "25-NSE" {
+        FilingForm::TwentyFiveNse
+    } else {
+        FilingForm::TwentyFive
+    };
+    Ok(HistoricalDelistingEvidence {
+        cik: candidate.cik.clone(),
+        symbol,
+        exchange: exchange.to_owned(),
+        valid_to: effective_delist,
+        form,
+        evidence_url,
+    })
 }
 
 /// Case-insensitive whole-word / whole-phrase ASCII boundary check so short
@@ -3118,5 +3928,706 @@ mod tests {
             .unwrap_or_else(|e| panic!("{venue} must map to AMS: {e:?}"));
             assert_eq!(ok.exchange, Some("AMS"));
         }
+    }
+
+    fn bt155_stage3_cover(contexts: &str, facts: &str) -> String {
+        format!(
+            "<html xmlns:ix=\"http://www.xbrl.org/2013/inlineXBRL\" xmlns:xbrli=\"http://www.xbrl.org/2003/instance\" xmlns:xbrldi=\"http://xbrl.org/2006/xbrldi\" xmlns:dei=\"http://xbrl.sec.gov/dei/2024\"><body>{contexts}{facts}</body></html>"
+        )
+    }
+
+    fn bt155_stage3_plain_context(id: &str) -> String {
+        format!(
+            "<xbrli:context id=\"{id}\"><xbrli:entity><xbrli:identifier scheme=\"http://www.sec.gov/CIK\">0001738177</xbrli:identifier></xbrli:entity></xbrli:context>"
+        )
+    }
+
+    fn bt155_stage3_dim_context(id: &str, dimension: &str, member: &str) -> String {
+        format!(
+            "<xbrli:context id=\"{id}\"><xbrli:entity><xbrli:identifier scheme=\"http://www.sec.gov/CIK\">0001738177</xbrli:identifier></xbrli:entity><xbrli:segment><xbrldi:explicitMember dimension=\"{dimension}\">{member}</xbrldi:explicitMember></xbrli:segment></xbrli:context>"
+        )
+    }
+
+    fn bt155_stage3_triple_facts(
+        context_ref: &str,
+        symbol: &str,
+        exchange: &str,
+        title: &str,
+    ) -> String {
+        format!(
+            "<ix:nonNumeric contextRef=\"{context_ref}\" name=\"dei:TradingSymbol\">{symbol}</ix:nonNumeric><ix:nonNumeric name=\"dei:SecurityExchangeName\" contextRef=\"{context_ref}\">{exchange}</ix:nonNumeric><ix:nonNumeric contextRef=\"{context_ref}\" name=\"dei:Security12bTitle\">{title}</ix:nonNumeric>"
+        )
+    }
+
+    fn bt155_stage3_columnar_json(rows: &[(&str, &str, &str, &str, bool)]) -> Value {
+        let forms: Vec<&str> = rows.iter().map(|row| row.0).collect();
+        let dates: Vec<&str> = rows.iter().map(|row| row.1).collect();
+        let accessions: Vec<&str> = rows.iter().map(|row| row.2).collect();
+        let docs: Vec<&str> = rows.iter().map(|row| row.3).collect();
+        let inline: Vec<u8> = rows
+            .iter()
+            .map(|row| if row.4 { 1 } else { 0 })
+            .collect();
+        let descriptions: Vec<&str> = vec![""; rows.len()];
+        serde_json::json!({
+            "entityType": "operating",
+            "tickers": [],
+            "exchanges": [],
+            "filings": {"recent": {
+                "form": forms,
+                "filingDate": dates,
+                "accessionNumber": accessions,
+                "primaryDocument": docs,
+                "primaryDocDescription": descriptions,
+                "isInlineXBRL": inline
+            }}
+        })
+    }
+
+    #[test]
+    fn bt155_stage3_ixbrl_cover_extracts_single_and_multi_row_primary_equity_only() {
+        let single_html = r#"<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:dei="http://xbrl.sec.gov/dei/2024"><body>
+<!-- <ix:nonNumeric contextRef="c-1" name="dei:TradingSymbol">BAD</ix:nonNumeric> -->
+<context id='c-1'><entity><identifier scheme="http://www.sec.gov/CIK">0001738177</identifier></entity></context>
+<ix:header><ix:hidden><ix:nonNumeric name="dei:EntityCentralIndexKey" contextRef='c-1'>0001738177</ix:nonNumeric></ix:hidden></ix:header>
+<ix:nonNumeric contextRef='c-1' name="dei:TradingSymbol"><span>LESL</span>&nbsp;</ix:nonNumeric>
+<ix:nonNumeric name = 'dei:SecurityExchangeName' contextRef = "c-1"> &nbsp;NASDAQ&nbsp; </ix:nonNumeric>
+<ix:nonNumeric contextRef="c-1" name="dei:Security12bTitle">Common Stock, par value $0.001</ix:nonNumeric>
+</body></html>"#;
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", single_html),
+            Ok("LESL".to_owned())
+        );
+
+        let multi_contexts = format!(
+            "{}{}{}",
+            bt155_stage3_dim_context(
+                "c-common",
+                "us-gaap:StatementClassOfStockAxis",
+                "us-gaap:CommonStockMember",
+            ),
+            bt155_stage3_dim_context(
+                "c-warrant",
+                "us-gaap:StatementClassOfStockAxis",
+                "us-gaap:WarrantMember",
+            ),
+            bt155_stage3_dim_context(
+                "c-units",
+                "us-gaap:StatementClassOfStockAxis",
+                "us-gaap:UnitsMember",
+            ),
+        );
+        let multi_facts = format!(
+            "{}{}{}",
+            bt155_stage3_triple_facts(
+                "c-common",
+                "ACME",
+                "NASDAQ",
+                "Common Stock, par value $0.0001",
+            ),
+            bt155_stage3_triple_facts(
+                "c-warrant",
+                "ACMEW",
+                "NASDAQ",
+                "Redeemable Warrants, each exercisable for one share",
+            ),
+            bt155_stage3_triple_facts(
+                "c-units",
+                "ACMEU",
+                "NASDAQ",
+                "Units, each consisting of one share of Common Stock and one Warrant",
+            ),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker(
+                "0001738177",
+                "NAS",
+                &bt155_stage3_cover(&multi_contexts, &multi_facts)
+            ),
+            Ok("ACME".to_owned())
+        );
+
+        for (venue, symbol) in [("NYSEAMER", "AMER"), ("NYSEARCA", "ACTA")] {
+            let html = bt155_stage3_cover(
+                &bt155_stage3_plain_context("c-1"),
+                &bt155_stage3_triple_facts("c-1", symbol, venue, "Common Stock"),
+            );
+            assert_eq!(
+                extract_ixbrl_cover_ticker("0001738177", "AMS", &html),
+                Ok(symbol.to_owned()),
+                "venue={venue}"
+            );
+        }
+        assert_eq!(map_ixbrl_exchange("NYSEAMER"), Some("AMS"));
+        assert_eq!(map_ixbrl_exchange("nysearca"), Some("AMS"));
+    }
+
+    #[test]
+    fn bt155_stage3_ixbrl_cover_fails_closed_on_ambiguity_axis_mixing_mismatch_and_cik() {
+        let cover = |contexts: String, facts: String| bt155_stage3_cover(&contexts, &facts);
+
+        // Axis mixing: dimensionless + dimensional contexts both carrying 12(b) facts.
+        let mixed = cover(
+            format!(
+                "{}{}",
+                bt155_stage3_plain_context("c-1"),
+                bt155_stage3_dim_context(
+                    "c-2",
+                    "us-gaap:StatementClassOfStockAxis",
+                    "us-gaap:CommonStockMember",
+                )
+            ),
+            format!(
+                "{}{}",
+                bt155_stage3_triple_facts("c-1", "AAA", "NASDAQ", "Common Stock"),
+                bt155_stage3_triple_facts("c-2", "BBB", "NASDAQ", "Common Stock"),
+            ),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &mixed),
+            Err(IxbrlCoverReject::Ambiguous)
+        );
+        // Pure axis mixing where only the dimensionless row is primary equity
+        // (dimensional row is a warrant): must still fail closed solely via the
+        // axis-mixing guard rather than returning Ok("AAA").
+        let mixed_single_primary = cover(
+            format!(
+                "{}{}",
+                bt155_stage3_plain_context("c-1"),
+                bt155_stage3_dim_context(
+                    "c-2",
+                    "us-gaap:StatementClassOfStockAxis",
+                    "us-gaap:WarrantMember",
+                )
+            ),
+            format!(
+                "{}{}",
+                bt155_stage3_triple_facts("c-1", "AAA", "NASDAQ", "Common Stock"),
+                bt155_stage3_triple_facts("c-2", "AAAW", "NASDAQ", "Redeemable Warrants"),
+            ),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &mixed_single_primary),
+            Err(IxbrlCoverReject::Ambiguous)
+        );
+
+        // Duplicate values inside one contextRef for each 12(b) concept.
+        let dup_symbol = cover(
+            bt155_stage3_plain_context("c-1"),
+            format!(
+                "{}<ix:nonNumeric contextRef=\"c-1\" name=\"dei:TradingSymbol\">BBB</ix:nonNumeric>",
+                bt155_stage3_triple_facts("c-1", "AAA", "NASDAQ", "Common Stock")
+            ),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &dup_symbol),
+            Err(IxbrlCoverReject::Ambiguous)
+        );
+        let dup_exchange = cover(
+            bt155_stage3_plain_context("c-1"),
+            format!(
+                "{}<ix:nonNumeric contextRef=\"c-1\" name=\"dei:SecurityExchangeName\">NYSE</ix:nonNumeric>",
+                bt155_stage3_triple_facts("c-1", "AAA", "NASDAQ", "Common Stock")
+            ),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &dup_exchange),
+            Err(IxbrlCoverReject::Ambiguous)
+        );
+        let dup_title = cover(
+            bt155_stage3_plain_context("c-1"),
+            format!(
+                "{}<ix:nonNumeric contextRef=\"c-1\" name=\"dei:Security12bTitle\">Common Stock Class B</ix:nonNumeric>",
+                bt155_stage3_triple_facts("c-1", "AAA", "NASDAQ", "Common Stock Class A")
+            ),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &dup_title),
+            Err(IxbrlCoverReject::Ambiguous)
+        );
+
+        // Multi-class primary equity on the same exchange.
+        let multi_class = cover(
+            format!(
+                "{}{}",
+                bt155_stage3_plain_context("c-1"),
+                bt155_stage3_plain_context("c-2")
+            ),
+            format!(
+                "{}{}",
+                bt155_stage3_triple_facts("c-1", "FOOA", "NASDAQ", "Class A Common Stock"),
+                bt155_stage3_triple_facts("c-2", "FOOB", "NASDAQ", "Class B Common Stock"),
+            ),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &multi_class),
+            Err(IxbrlCoverReject::Ambiguous)
+        );
+
+        // Partial triple (TradingSymbol only).
+        let partial = cover(
+            bt155_stage3_plain_context("c-1"),
+            "<ix:nonNumeric contextRef=\"c-1\" name=\"dei:TradingSymbol\">AAA</ix:nonNumeric>"
+                .to_owned(),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &partial),
+            Err(IxbrlCoverReject::Ambiguous)
+        );
+
+        // Typed member in context.
+        let typed_ctx = "<xbrli:context id=\"c-1\"><xbrli:entity><xbrli:identifier>0001738177</xbrli:identifier></xbrli:entity><xbrli:segment><xbrldi:typedMember dimension=\"foo:BarAxis\"><foo:Bar>X</foo:Bar></xbrldi:typedMember></xbrli:segment></xbrli:context>";
+        let typed = cover(
+            typed_ctx.to_owned(),
+            bt155_stage3_triple_facts("c-1", "AAA", "NASDAQ", "Common Stock"),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &typed),
+            Err(IxbrlCoverReject::Ambiguous)
+        );
+
+        // Duplicate context id with conflicting definitions.
+        let conflict_ctx = format!(
+            "{}{}",
+            bt155_stage3_plain_context("c-1"),
+            bt155_stage3_dim_context(
+                "c-1",
+                "us-gaap:StatementClassOfStockAxis",
+                "us-gaap:CommonStockMember",
+            ),
+        );
+        let conflict = cover(
+            conflict_ctx,
+            bt155_stage3_triple_facts("c-1", "AAA", "NASDAQ", "Common Stock"),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &conflict),
+            Err(IxbrlCoverReject::Ambiguous)
+        );
+
+        // Missing context definition for referenced contextRef.
+        let missing = cover(
+            String::new(),
+            bt155_stage3_triple_facts("missing", "AAA", "NASDAQ", "Common Stock"),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &missing),
+            Err(IxbrlCoverReject::ParseOrCik)
+        );
+
+        // Wrong EntityCentralIndexKey.
+        let wrong_cik = cover(
+            bt155_stage3_plain_context("c-1"),
+            format!(
+                "<ix:nonNumeric contextRef=\"c-1\" name=\"dei:EntityCentralIndexKey\">0009999999</ix:nonNumeric>{}",
+                bt155_stage3_triple_facts("c-1", "AAA", "NASDAQ", "Common Stock")
+            ),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &wrong_cik),
+            Err(IxbrlCoverReject::ParseOrCik)
+        );
+
+        // NoTradingSymbolFlag=true alone, and paired with a non-empty symbol.
+        let flag_only = cover(
+            bt155_stage3_plain_context("c-1"),
+            "<ix:nonNumeric contextRef=\"c-1\" name=\"dei:NoTradingSymbolFlag\">true</ix:nonNumeric>"
+                .to_owned(),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &flag_only),
+            Err(IxbrlCoverReject::ParseOrCik)
+        );
+        let flag_with_symbol = cover(
+            bt155_stage3_plain_context("c-1"),
+            format!(
+                "{}<ix:nonNumeric contextRef=\"c-1\" name=\"dei:NoTradingSymbolFlag\">TRUE</ix:nonNumeric>",
+                bt155_stage3_triple_facts("c-1", "AAA", "NASDAQ", "Common Stock")
+            ),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &flag_with_symbol),
+            Err(IxbrlCoverReject::Ambiguous)
+        );
+
+        // Exchange mismatch against expected NAS.
+        let exchange_mismatch = cover(
+            bt155_stage3_plain_context("c-1"),
+            bt155_stage3_triple_facts("c-1", "AAA", "NYSE", "Common Stock"),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &exchange_mismatch),
+            Err(IxbrlCoverReject::ExchangeMismatch)
+        );
+        for venue in ["Cboe BZX", "IEXG", "TXSE", "OTC", "NYSECHX"] {
+            let html = cover(
+                bt155_stage3_plain_context("c-1"),
+                bt155_stage3_triple_facts("c-1", "AAA", venue, "Common Stock"),
+            );
+            assert_eq!(
+                extract_ixbrl_cover_ticker("0001738177", "NAS", &html),
+                Err(IxbrlCoverReject::ExchangeMismatch),
+                "venue={venue}"
+            );
+        }
+
+        // Non-equity-only titles.
+        for title in ["Redeemable Warrants", "Preferred Stock", "Notes"] {
+            let html = cover(
+                bt155_stage3_plain_context("c-1"),
+                bt155_stage3_triple_facts("c-1", "AAA", "NASDAQ", title),
+            );
+            assert_eq!(
+                extract_ixbrl_cover_ticker("0001738177", "NAS", &html),
+                Err(IxbrlCoverReject::NonEquity),
+                "title={title}"
+            );
+        }
+
+        // Invalid symbols fail closed (placeholder/lowercase/exchange name).
+        for symbol in ["N/A", "lesl", "NYSE"] {
+            let html = cover(
+                bt155_stage3_plain_context("c-1"),
+                bt155_stage3_triple_facts("c-1", symbol, "NASDAQ", "Common Stock"),
+            );
+            assert_eq!(
+                extract_ixbrl_cover_ticker("0001738177", "NAS", &html),
+                Err(IxbrlCoverReject::ParseOrCik),
+                "symbol={symbol}"
+            );
+        }
+
+        // Section 12(g) title only (ignored; no 12(b) triple facts).
+        let section12g = cover(
+            bt155_stage3_plain_context("c-1"),
+            "<ix:nonNumeric contextRef=\"c-1\" name=\"dei:Security12gTitle\">Common Stock</ix:nonNumeric>"
+                .to_owned(),
+        );
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001738177", "NAS", &section12g),
+            Err(IxbrlCoverReject::ParseOrCik)
+        );
+    }
+
+    #[test]
+    fn bt155_stage3_bulk_scan_indexes_latest_pre_delisting_ixbrl_within_365d_only() {
+        let noise = bt155_stage3_columnar_json(&[
+            (
+                "25-NSE",
+                "2024-05-01",
+                "0001354457-24-001001",
+                "xslF25X02/primary_doc.xml",
+                false,
+            ),
+            (
+                "10-K",
+                "2024-04-15",
+                "0009920001-24-001002",
+                "old-10k.htm",
+                true,
+            ),
+            (
+                "8-K",
+                "2024-04-15",
+                "0009920001-24-001003",
+                "cover8k.htm",
+                true,
+            ),
+            (
+                "10-K",
+                "2023-01-01",
+                "0009920001-23-001004",
+                "stale10k.htm",
+                true,
+            ),
+            (
+                "10-K",
+                "2024-05-02",
+                "0009920001-24-001005",
+                "post10k.htm",
+                true,
+            ),
+            (
+                "8-K",
+                "2024-04-10",
+                "0009920001-24-001006",
+                "nonixbrl-cover.htm",
+                false,
+            ),
+            (
+                "S-1",
+                "2024-04-12",
+                "0009920001-24-001007",
+                "s1.htm",
+                true,
+            ),
+            (
+                "DEF 14A",
+                "2024-04-13",
+                "0009920001-24-001008",
+                "def14a.htm",
+                true,
+            ),
+            (
+                "8-K",
+                "2024-04-14",
+                "0009920001-24-001009",
+                "cover.txt",
+                true,
+            ),
+        ]);
+        let ten_k = bt155_stage3_columnar_json(&[
+            (
+                "25-NSE",
+                "2024-05-01",
+                "0001354457-24-002001",
+                "primary_doc.xml",
+                false,
+            ),
+            (
+                "10-K",
+                "2024-04-20",
+                "0009920002-24-002002",
+                "b1-10k.htm",
+                true,
+            ),
+        ]);
+        let ten_q_boundary = bt155_stage3_columnar_json(&[
+            (
+                "25-NSE",
+                "2024-05-01",
+                "0001354457-24-003001",
+                "primary_doc.xml",
+                false,
+            ),
+            (
+                "10-Q",
+                "2023-05-02",
+                "0009920003-23-003002",
+                "b2-10q.htm",
+                true,
+            ),
+        ]);
+        let twenty_f = bt155_stage3_columnar_json(&[
+            (
+                "25-NSE",
+                "2024-05-01",
+                "0001354457-24-004001",
+                "primary_doc.xml",
+                false,
+            ),
+            (
+                "20-F",
+                "2024-03-01",
+                "0009920004-24-004002",
+                "b3-20f.htm",
+                true,
+            ),
+        ]);
+        let stale_only = bt155_stage3_columnar_json(&[
+            (
+                "25-NSE",
+                "2024-05-01",
+                "0001354457-24-005001",
+                "primary_doc.xml",
+                false,
+            ),
+            (
+                "10-K",
+                "2023-05-01",
+                "0009920005-23-005002",
+                "b4-stale10k.htm",
+                true,
+            ),
+        ]);
+        let paginated_main = bt155_stage3_columnar_json(&[(
+            "25-NSE",
+            "2024-05-01",
+            "0001354457-24-006001",
+            "primary_doc.xml",
+            false,
+        )]);
+        let paginated_page = bt155_stage3_columnar_json(&[(
+            "8-K",
+            "2024-04-01",
+            "0009920006-24-006002",
+            "page-cover.htm",
+            true,
+        )]);
+
+        let zip_bytes = build_zip(&[
+            (
+                "CIK0009920001.json",
+                &serde_json::to_vec(&noise).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009920002.json",
+                &serde_json::to_vec(&ten_k).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009920003.json",
+                &serde_json::to_vec(&ten_q_boundary).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009920004.json",
+                &serde_json::to_vec(&twenty_f).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009920005.json",
+                &serde_json::to_vec(&stale_only).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009920006.json",
+                &serde_json::to_vec(&paginated_main).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009920006-submissions-001.json",
+                &serde_json::to_vec(&paginated_page).unwrap(),
+                false,
+            ),
+        ]);
+        let dir = crate::test_temp::TestTempDir::new("bt155-stage3-ixbrl");
+        let zip_path = dir.join("submissions.zip");
+        std::fs::write(&zip_path, zip_bytes).unwrap();
+        let targets = HashSet::from(["0009999999".to_owned()]);
+        let active = HashSet::new();
+        let scan =
+            scan_submissions_zip_with_historical(&zip_path, &targets, &active, None).unwrap();
+        assert_eq!(scan.historical_entries_skipped_error, 0);
+        assert_eq!(
+            scan.historical.get("0009920001").unwrap().ixbrl_cover_filings,
+            vec![IxbrlCoverFiling {
+                form: "8-K".into(),
+                filing_date: NaiveDate::from_ymd_opt(2024, 4, 15).unwrap(),
+                accession_number: "0009920001-24-001003".into(),
+                primary_document: "cover8k.htm".into(),
+            }]
+        );
+        assert_eq!(
+            scan.historical.get("0009920002").unwrap().ixbrl_cover_filings,
+            vec![IxbrlCoverFiling {
+                form: "10-K".into(),
+                filing_date: NaiveDate::from_ymd_opt(2024, 4, 20).unwrap(),
+                accession_number: "0009920002-24-002002".into(),
+                primary_document: "b1-10k.htm".into(),
+            }]
+        );
+        assert_eq!(
+            scan.historical.get("0009920003").unwrap().ixbrl_cover_filings,
+            vec![IxbrlCoverFiling {
+                form: "10-Q".into(),
+                filing_date: NaiveDate::from_ymd_opt(2023, 5, 2).unwrap(),
+                accession_number: "0009920003-23-003002".into(),
+                primary_document: "b2-10q.htm".into(),
+            }]
+        );
+        assert_eq!(
+            scan.historical.get("0009920004").unwrap().ixbrl_cover_filings,
+            vec![IxbrlCoverFiling {
+                form: "20-F".into(),
+                filing_date: NaiveDate::from_ymd_opt(2024, 3, 1).unwrap(),
+                accession_number: "0009920004-24-004002".into(),
+                primary_document: "b3-20f.htm".into(),
+            }]
+        );
+        assert!(scan
+            .historical
+            .get("0009920005")
+            .unwrap()
+            .ixbrl_cover_filings
+            .is_empty());
+        assert_eq!(
+            scan.historical.get("0009920006").unwrap().ixbrl_cover_filings,
+            vec![IxbrlCoverFiling {
+                form: "8-K".into(),
+                filing_date: NaiveDate::from_ymd_opt(2024, 4, 1).unwrap(),
+                accession_number: "0009920006-24-006002".into(),
+                primary_document: "page-cover.htm".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn bt155_stage3_r2_nested_textblock_truncated_tag_and_symbolless_debt_row() {
+        // M1: DEI cover facts nested inside an outer `us-gaap:*TextBlock` wrapper
+        // `<ix:nonNumeric>` must still be extracted.
+        let nested_html = r#"<html><body>
+<ix:header><ix:resources>
+  <xbrli:context id="c1"><xbrli:entity><xbrli:identifier>0001821806</xbrli:identifier></xbrli:entity></xbrli:context>
+</ix:resources></ix:header>
+<ix:nonNumeric name="us-gaap:CoverPageTextBlock" contextRef="c1">
+  <div>
+    <ix:nonNumeric name="dei:EntityCentralIndexKey" contextRef="c1">0001821806</ix:nonNumeric>
+    <ix:nonNumeric name="dei:Security12bTitle" contextRef="c1">Common Stock, par value $0.001</ix:nonNumeric>
+    <ix:nonNumeric name="dei:TradingSymbol" contextRef="c1">LESL</ix:nonNumeric>
+    <ix:nonNumeric name="dei:SecurityExchangeName" contextRef="c1">NASDAQ</ix:nonNumeric>
+  </div>
+</ix:nonNumeric>
+</body></html>"#;
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001821806", "NAS", nested_html),
+            Ok("LESL".to_owned())
+        );
+
+        // M2: Truncated/unclosed target `<ix:nonNumeric>` must fail closed (ParseOrCik)
+        // instead of returning a partial match before truncation.
+        let truncated_html = r#"<html><body>
+<ix:header><ix:resources>
+  <xbrli:context id="c1"><xbrli:entity><xbrli:identifier>0001821806</xbrli:identifier><xbrli:segment>
+    <xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">us-gaap:CommonClassAMember</xbrldi:explicitMember>
+  </xbrli:segment></xbrli:entity></xbrli:context>
+  <xbrli:context id="c2"><xbrli:entity><xbrli:identifier>0001821806</xbrli:identifier><xbrli:segment>
+    <xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">us-gaap:CommonClassBMember</xbrldi:explicitMember>
+  </xbrli:segment></xbrli:entity></xbrli:context>
+</ix:resources></ix:header>
+<ix:nonNumeric name="dei:Security12bTitle" contextRef="c1">Class A Common Stock</ix:nonNumeric>
+<ix:nonNumeric name="dei:TradingSymbol" contextRef="c1">FOOA</ix:nonNumeric>
+<ix:nonNumeric name="dei:SecurityExchangeName" contextRef="c1">NASDAQ</ix:nonNumeric>
+<ix:nonNumeric name="dei:TradingSymbol" contextRef="c2">FOOB"#;
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001821806", "NAS", truncated_html),
+            Err(IxbrlCoverReject::ParseOrCik)
+        );
+
+        // M3: Listed debt/notes row omitting `dei:TradingSymbol` without
+        // `NoTradingSymbolFlag` must not abort a valid Common Stock row in the same table.
+        let equity_plus_symbolless_notes = r#"<html><body>
+<ix:header><ix:resources>
+  <xbrli:context id="c_eq"><xbrli:entity><xbrli:identifier>0001821806</xbrli:identifier><xbrli:segment>
+    <xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">us-gaap:CommonStockMember</xbrldi:explicitMember>
+  </xbrli:segment></xbrli:entity></xbrli:context>
+  <xbrli:context id="c_note"><xbrli:entity><xbrli:identifier>0001821806</xbrli:identifier><xbrli:segment>
+    <xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">ex:SeniorNotes2029Member</xbrldi:explicitMember>
+  </xbrli:segment></xbrli:entity></xbrli:context>
+</ix:resources></ix:header>
+<ix:nonNumeric name="dei:Security12bTitle" contextRef="c_eq">Common Stock, $0.01 par value</ix:nonNumeric>
+<ix:nonNumeric name="dei:TradingSymbol" contextRef="c_eq">ACME</ix:nonNumeric>
+<ix:nonNumeric name="dei:SecurityExchangeName" contextRef="c_eq">NYSE</ix:nonNumeric>
+<ix:nonNumeric name="dei:Security12bTitle" contextRef="c_note">5.50% Senior Notes due 2029</ix:nonNumeric>
+<ix:nonNumeric name="dei:SecurityExchangeName" contextRef="c_note">NYSE</ix:nonNumeric>
+</body></html>"#;
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001821806", "NYS", equity_plus_symbolless_notes),
+            Ok("ACME".to_owned())
+        );
+
+        // A primary-equity row omitting `dei:TradingSymbol` STILL fails closed as Ambiguous.
+        let primary_missing_symbol = r#"<html><body>
+<ix:header><ix:resources>
+  <xbrli:context id="c_eq"><xbrli:entity><xbrli:identifier>0001821806</xbrli:identifier></xbrli:entity></xbrli:context>
+</ix:resources></ix:header>
+<ix:nonNumeric name="dei:Security12bTitle" contextRef="c_eq">Common Stock</ix:nonNumeric>
+<ix:nonNumeric name="dei:SecurityExchangeName" contextRef="c_eq">NYSE</ix:nonNumeric>
+</body></html>"#;
+        assert_eq!(
+            extract_ixbrl_cover_ticker("0001821806", "NYS", primary_missing_symbol),
+            Err(IxbrlCoverReject::Ambiguous)
+        );
     }
 }
