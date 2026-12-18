@@ -64,18 +64,23 @@ const expectedRow = {
   request_binding: { state: "none", request_ids: [], reason: null },
   retry: { supported: true, eligible: true, reason: null, native_owner: "kr_incremental", coordinate_revision: `rev1:${hex("c")}`, not_before: null },
 };
-const expectedPage = () => {
-  const observed = new Date(Date.now() - 5_000).toISOString();
+const expectedPage = (projectionAgeMs = 5_000, projectionStale = false) => {
+  const observed = new Date(Date.now() - projectionAgeMs).toISOString();
   return json({
     schema_version: 1, population: "frozen_expected_coordinates", owner: "kr_incremental",
     snapshot_campaign_id: "campaign", manifest_sha256: hex("d"), snapshot_id: "snapshot",
     snapshot_semantics: "materialized_coordinate_read_set", snapshot_started_at: observed, observed_at: observed,
     target: { target_date: "2026-12-12", market_timezone: "Asia/Seoul" },
     authority: "frozen_manifest_with_coordinate_evidence", evidence_level: "mixed_coordinate_evidence",
-    projection_age_ms: 5_000, projection_stale: false, total: 1, returned_count: 1, next_cursor: null,
+    projection_age_ms: projectionAgeMs, projection_stale: projectionStale, total: 1, returned_count: 1, next_cursor: null,
     counts: { certified: 0, incomplete: 0, unavailable: 1, conflict: 0 }, rows: [expectedRow],
   });
 };
+// 운영 실측 파동: 4s → 9s → 11s → 단발 stale 19s → 1s → 8s → 10s.
+const ttlWaveSteps = [
+  [4_000, false], [9_000, false], [11_000, false], [19_000, true],
+  [1_000, false], [8_000, false], [10_000, false],
+] as const;
 const timeframeProgress = () => json({
   schema_version: 1, observed_at: nowIso, cached: false,
   markets: (["kr", "us"] as const).map(market => ({
@@ -90,7 +95,7 @@ const emptyPage = (owner: string) => json({
   owner, snapshot_id: "snap", observed_at: nowIso, total: 0, returned_count: 0, next_cursor: null, rows: [],
 });
 
-type Controls = { mode: "ok" | "intermittent" | "fail" | "recover" | "wave"; poll: number; timeframeRequests: number; timeframeFailOnce: boolean; timeframeFailOnRequest: number | null };
+type Controls = { mode: "ok" | "intermittent" | "fail" | "recover" | "wave"; poll: number; timeframeRequests: number; timeframeFailOnce: boolean; timeframeFailOnRequest: number | null; expectedMode: "ok" | "ttl-wave" | "sustained-stale"; expectedRequests: number };
 // BT #166 r4: flicker-candle-store-t2.json 실측 톱니파. 오너별 정상 갱신 사이클 때문에
 // projection_age_ms가 15초 경계를 넘나드는 동안에도 표시가 토글하지 않아야 한다.
 const waveSummaryBody = (poll: number) => {
@@ -141,7 +146,17 @@ async function baseMock(page: Page, controls: Controls) {
     if (controls.mode === "fail") return route.fulfill(json({ error: { code: "badrow_upstream_unavailable" } }, 502));
     return route.fulfill(summaryBody(false));
   });
-  await page.route("**/api/candles/ingestion/expected-coordinates?**", route => route.fulfill(expectedPage()));
+  await page.route("**/api/candles/ingestion/expected-coordinates?**", route => {
+    controls.expectedRequests += 1;
+    if (controls.expectedMode === "ttl-wave") {
+      const [age, stale] = ttlWaveSteps[Math.min(controls.expectedRequests - 1, ttlWaveSteps.length - 1)];
+      return route.fulfill(expectedPage(age, stale));
+    }
+    if (controls.expectedMode === "sustained-stale" && controls.expectedRequests > 1) {
+      return route.fulfill(expectedPage(19_000, true));
+    }
+    return route.fulfill(expectedPage());
+  });
   await page.route("**/api/candles/ingestion/timeframe-progress", route => {
     controls.timeframeRequests += 1;
     if (controls.timeframeFailOnRequest === controls.timeframeRequests) {
@@ -179,7 +194,7 @@ async function shot(page: Page, name: string) {
 
 test("BT #166 간헐 실패(503·저하 캐시) 속 배경 갱신 문구는 변하지 않는다", async ({ page }, info) => {
   test.setTimeout(75_000);
-  const controls: Controls = { mode: "intermittent", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: null };
+  const controls: Controls = { mode: "intermittent", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: null, expectedMode: "ok", expectedRequests: 0 };
   await baseMock(page, controls);
   await page.goto(`${gateway}/backtest/markets/candle-store`);
   await expect(page.getByText("수집 완료 기록", { exact: true })).toBeVisible();
@@ -228,7 +243,7 @@ test("BT #166 간헐 실패(503·저하 캐시) 속 배경 갱신 문구는 변�
 
 test("BT #166 지속 실패는 유예 뒤 한 번만 미확인+마지막 성공 시각으로 바뀌고 회복 시 한 번 돌아온다", async ({ page }, info) => {
   test.setTimeout(90_000);
-  const controls: Controls = { mode: "fail", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: null };
+  const controls: Controls = { mode: "fail", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: null, expectedMode: "ok", expectedRequests: 0 };
   await baseMock(page, controls);
   // 첫 성공을 확보한 뒤 다음 폴링부터 지속 실패로 전환한다.
   controls.mode = "ok";
@@ -296,7 +311,7 @@ test("BT #166 지속 실패는 유예 뒤 한 번만 미확인+마지막 성공 
 
 test("BT #166 timeframe-progress 배경 폴링 단발 503은 수동 클릭 없이 유예 안 자동 재시도로 회복한다", async ({ page }, info) => {
   test.setTimeout(100_000);
-  const controls: Controls = { mode: "ok", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: 2 };
+  const controls: Controls = { mode: "ok", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: 2, expectedMode: "ok", expectedRequests: 0 };
   await baseMock(page, controls);
   await page.goto(`${gateway}/backtest/markets/candle-store`);
   await expect(page.getByText("수집 완료 기록", { exact: true })).toBeVisible();
@@ -332,7 +347,7 @@ test("BT #166 timeframe-progress 배경 폴링 단발 503은 수동 클릭 없�
 
 test("BT #166 r4 flicker-candle-store-t2 톱니파 1초 표본에서 토글 줄 0건", async ({ page }, info) => {
   test.setTimeout(70_000);
-  const controls: Controls = { mode: "wave", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: null };
+  const controls: Controls = { mode: "wave", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: null, expectedMode: "ok", expectedRequests: 0 };
   await baseMock(page, controls);
   await page.goto(`${gateway}/backtest/markets/candle-store`);
   await expect(page.getByText("기록된 중단 사유: 증권사 데이터 오류로 중단", { exact: true })).toBeVisible();
@@ -375,4 +390,76 @@ test("BT #166 r4 flicker-candle-store-t2 톱니파 1초 표본에서 토글 줄 
   expect(samples[0]).toContain("수집 상태 미확인");
   expect(samples[0]).toContain("기록된 중단 사유: 증권사 데이터 오류로 중단");
   expect(samples[0]).toContain("기록된 중단 사유: 수집 기록상 실패");
+});
+
+test("BT #166 잔여 TTL 적응형 배경 갱신: 운영 projection_age 파동과 단발 stale에서 1초 표본 토글 0줄", async ({ page }, info) => {
+  test.setTimeout(70_000);
+  const controls: Controls = { mode: "ok", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: null, expectedMode: "ttl-wave", expectedRequests: 0 };
+  await baseMock(page, controls);
+  await page.goto(`${gateway}/backtest/markets/candle-store`);
+  await expect(page.getByText("범위 초과 · 미검증")).toBeVisible();
+  await expect.poll(() => controls.expectedRequests).toBeGreaterThanOrEqual(1);
+  await shot(page, `bt166-expected-ttl-initial-${info.project.name}`);
+  const started = Date.now();
+  const lineSets: Set<string>[] = [];
+  const samples: string[] = [];
+  let waveCompleteAt = -1;
+  while (Date.now() - started < 35_000) {
+    const text = await readText(page);
+    const lines = normalize(text).split("\n");
+    samples.push(lines.join("\n"));
+    lineSets.push(new Set(lines));
+    if (controls.expectedRequests >= ttlWaveSteps.length && waveCompleteAt < 0) waveCompleteAt = Date.now() - started;
+    if (waveCompleteAt >= 0 && Date.now() - started - waveCompleteAt >= 2_000) break;
+    await page.waitForTimeout(1_000);
+  }
+  await shot(page, `bt166-expected-ttl-after-${info.project.name}`);
+  const allLines = [...new Set(lineSets.flatMap(set => [...set]))];
+  const toggling = allLines.flatMap(line => {
+    const pattern = lineSets.map(set => set.has(line));
+    let changes = 0;
+    for (let index = 1; index < pattern.length; index += 1) if (pattern[index] !== pattern[index - 1]) changes += 1;
+    return changes >= 2 ? [{ line: line.slice(0, 160), changes, pattern: pattern.map(value => value ? 1 : 0).join("") }] : [];
+  });
+  const uniqueLineSets = [...new Set(lineSets.map(set => [...set].sort().join("\n")))];
+  const record = {
+    scenario: "expected-ttl-wave", project: info.project.name, expectedRequests: controls.expectedRequests,
+    samples: samples.length, uniqueLineSets: uniqueLineSets.length, toggling, flickerCount: toggling.length,
+    changedAt: samples.map((sample, index) => sample === samples[0] ? null : index).filter(index => index !== null),
+  };
+  saveRecord(`bt166-expected-ttl-${info.project.name}`, record);
+  expect(controls.expectedRequests, "운영 실측 파동과 단발 stale 응답을 실제로 모두 거쳐야 한다").toBeGreaterThanOrEqual(ttlWaveSteps.length);
+  expect(waveCompleteAt, "파동 완료 뒤 표본 종료").toBeGreaterThanOrEqual(0);
+  expect(toggling, `토글 줄: ${JSON.stringify(toggling)}`).toEqual([]);
+  expect(uniqueLineSets.length, `줄 집합 기록: ${JSON.stringify(record.changedAt)}`).toBe(1);
+  expect(samples.every(sample => !sample.includes("스냅샷 유효기간"))).toBe(true);
+  expect(samples[0]).toContain("범위 초과 · 미검증");
+});
+
+test("BT #166 지속 stale(>15초)에서는 만료 배너와 재수집 버튼 잠금이 유지된다", async ({ page }, info) => {
+  test.setTimeout(65_000);
+  const controls: Controls = { mode: "ok", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: null, expectedMode: "sustained-stale", expectedRequests: 0 };
+  await baseMock(page, controls);
+  await page.goto(`${gateway}/backtest/markets/candle-store`);
+  await expect(page.getByText("범위 초과 · 미검증")).toBeVisible();
+  await expect.poll(() => controls.expectedRequests).toBeGreaterThanOrEqual(1);
+  const banner = page.getByText(/스냅샷 유효기간\(15초\)이 지나 재수집 버튼이 잠겼습니다/);
+  await expect(banner).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText("목록을 새로고침해 주세요").first()).toBeVisible();
+  await expect(page.getByText("미확인", { exact: true }).first()).toBeVisible();
+  const retryButton = page.getByRole("button", { name: "다시 수집" }).first();
+  await expect(retryButton).toBeVisible();
+  await expect(retryButton).toBeDisabled();
+  await shot(page, `bt166-expected-sustained-expired-${info.project.name}`);
+  await page.waitForTimeout(10_000);
+  await expect(banner).toBeVisible();
+  await expect(retryButton).toBeDisabled();
+  await expect(page.getByText("목록을 새로고침해 주세요").first()).toBeVisible();
+  await shot(page, `bt166-expected-sustained-locked-${info.project.name}`);
+  const record = {
+    scenario: "expected-sustained-stale", project: info.project.name, expectedRequests: controls.expectedRequests,
+    bannerVisible: await banner.isVisible(), retryDisabled: await retryButton.isDisabled(),
+  };
+  saveRecord(`bt166-expected-sustained-${info.project.name}`, record);
+  expect(controls.expectedRequests).toBeGreaterThanOrEqual(3);
 });

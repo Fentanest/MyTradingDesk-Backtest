@@ -8,8 +8,42 @@ import { coordinateStateLabel, type DecodedAutoBasisReimportMaintenance, type Ob
 export const INGESTION_TIMEFRAMES = ["D", "W", "M", "Y", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"] as const;
 /** 15초 신선도 창(`projection_age_ms + elapsed > 15_000`)보다 충분히 짧아야 한다. */
 export const SUMMARY_POLL_INTERVAL_MS = 5_000;
-/** 서버 신선도 한도 5초 + 15초 만료 창에 여유를 남긴다. */
-export const EXPECTED_AUTO_REFRESH_INTERVAL_MS = 8_000;
+/** N7-§9-O 15초 신선도 창은 완화하지 않고, 남은 TTL 안에서 만료 전 배경 갱신을 예약한다. */
+export const EXPECTED_SNAPSHOT_TTL_MS = 15_000;
+export const EXPECTED_AUTO_REFRESH_LEAD_MS = 5_000;
+export const EXPECTED_AUTO_REFRESH_MIN_MS = 2_000;
+export const EXPECTED_AUTO_REFRESH_MAX_MS = 5_000;
+export const EXPECTED_AUTO_REFRESH_RETRY_MS = 2_000;
+const EXPECTED_AUTO_REFRESH_RETRY_SAFETY_MS = 1_000;
+const EXPECTED_AUTO_REFRESH_RETRY_FLOOR_MS = 500;
+
+/**
+ * 배경 기대 좌표 갱신 간격(ms). 정상 응답은 남은 TTL에서 5초 여유를 뺀 값으로
+ * 만료 전에 갱신하되 2~5초로 클램프한다. 단발 stale·일시 실패·만료 뒤에는
+ * 2초를 기다리지 않고 신속 재확인하며, 남은 TTL이 그보다 짧으면 만료 전에
+ * 다시 확인하도록 더 짧게 잡는다(최소 500ms).
+ */
+export function expectedAutoRefreshDelayMs(input: {
+  projectionAgeMs: number | null;
+  elapsedMs: number;
+  retrying: boolean;
+}): number {
+  const age = input.projectionAgeMs === null ? null : Math.max(0, input.projectionAgeMs);
+  const elapsed = Math.max(0, input.elapsedMs);
+  const remaining = age === null ? null : EXPECTED_SNAPSHOT_TTL_MS - age - elapsed;
+  if (input.retrying) {
+    if (remaining === null || remaining <= 0) return EXPECTED_AUTO_REFRESH_RETRY_MS;
+    return Math.max(
+      EXPECTED_AUTO_REFRESH_RETRY_FLOOR_MS,
+      Math.min(EXPECTED_AUTO_REFRESH_RETRY_MS, remaining - EXPECTED_AUTO_REFRESH_RETRY_SAFETY_MS),
+    );
+  }
+  if (remaining === null) return EXPECTED_AUTO_REFRESH_MAX_MS;
+  return Math.min(
+    EXPECTED_AUTO_REFRESH_MAX_MS,
+    Math.max(EXPECTED_AUTO_REFRESH_MIN_MS, remaining - EXPECTED_AUTO_REFRESH_LEAD_MS),
+  );
+}
 
 /** BT #165: absolute-time maintenance notice. Same input values render the same
  *  string (minute granularity), so 5-second polling does not flicker. */

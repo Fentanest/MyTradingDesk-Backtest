@@ -10,6 +10,7 @@ import { symbolLookupKey, useSymbolNames } from "../use-symbol-names";
 import { ApiError } from "./client";
 import { coordinateFailureText, haltStatusLabel, campaignHealth, issueKindLabel, stoppedReasonLabel, observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation, ownerDetailGate } from "./ingestion-observability";
 import { INGESTION_FAILURE_GRACE_MS, initialStablePoll, observationTransientFailure, stablePollFailure, stablePollSuccess, stablePollTick, stablePresentationPerfNow } from "./ingestion-stability";
+import { expectedAutoRefreshDelayMs, expectedEvidencePresentation } from "./ingestion-controls";
 import { expectedSnapshotExpired } from "./n7s9-lrh";
 
 const block = (extra = {}) => ({ market_timezone: "Asia/Seoul", authority: "kr_update_checkpoint", scope: "frozen_campaign", unit: "planned_task", snapshot_id: "kr-one", observed_at: "2026-09-04T01:00:00Z", source_updated_at: "2026-09-04T01:00:00Z", availability: "available", reason: null, target: { target_date: "2026-09-04" }, coverage_state: "reported_complete", coverage_complete: true, reported_coverage_complete: true, total: 2, processed_count: 2, processing_rate_percent: 100, coverage_rate_percent: 100, blocker_count: 0, projection_age_ms: 1, projection_stale: false, target_freshness: "not_evaluated", evidence_level: "checkpoint_reported", current_store_verification: "not_performed", ...extra });
@@ -322,6 +323,92 @@ test("BT #166 initial/reset stale expected snapshot stays expired, untrusted and
   assert.equal(guards.expectedAgeExpired, true);
   assert.equal(guards.expectedUntrusted, true);
   assert.equal(guards.expectedLocked, true);
+});
+
+test("BT #166 실제 패널 경로: TTL 적응형 갱신 중 파동·단발 stale은 깜빡이지 않고 지속 실패는 배너·잠금을 유지한다", () => {
+  const source = fs.readFileSync(new URL("../../components/markets/CandleIngestionPanel.tsx", import.meta.url), "utf8");
+  assert.match(source, /expectedAutoRefreshDelayMs\(\{/);
+  assert.doesNotMatch(source, /EXPECTED_AUTO_REFRESH_INTERVAL_MS/);
+  const start = source.indexOf("  const expectedPendingPerf");
+  const endMarker = "  const expectedLocked = expectedUntrusted || expected === null || expectedPoll.failureSincePerfMs !== null;";
+  const end = source.indexOf(endMarker, start) + endMarker.length;
+  assert.ok(start >= 0 && end > start, "expected guard source selected");
+  const js = ts.transpile(`const guards = (() => {\n${source.slice(start, end)}\n  return { expectedAgeExpired, expectedUntrusted, expectedLocked };\n})();`, { target: ts.ScriptTarget.ES2022 }).replace(/^const guards = /, "return ");
+  type ExpectedPage = { projection_age_ms: number; projection_stale: boolean };
+  const makePage = (age: number, stale = false): ExpectedPage => ({ projection_age_ms: age, projection_stale: stale });
+  let state = initialStablePoll<ExpectedPage>();
+  let now = 0;
+  let expectedActionError = "";
+  const guardsFor = () => new Function("expected", "expectedPoll", "clock", "performance", "stablePresentationPerfNow", "expectedSnapshotExpired", "expectedActionError", js)(
+    state.data, state, 0, { now: () => now }, stablePresentationPerfNow, expectedSnapshotExpired, expectedActionError,
+  ) as { expectedAgeExpired: boolean; expectedUntrusted: boolean; expectedLocked: boolean };
+  const evidence = { coverage_complete: true, coverage_state: "complete_ls", reason: null, validation: "verified" };
+  const visibleText = () => {
+    const guard = guardsFor();
+    const presentation = expectedEvidencePresentation(evidence, guard.expectedUntrusted);
+    return `${presentation.badge}|${presentation.note}|${guard.expectedUntrusted && state.data !== null ? "만료 배너" : ""}`;
+  };
+  const schedule = () => {
+    const guard = guardsFor();
+    const elapsedMs = state.displayPerfMs === null ? 0 : Math.max(0, now - state.displayPerfMs);
+    const retrying = guard.expectedAgeExpired || state.data?.projection_stale === true || state.failureSincePerfMs !== null || state.failed;
+    return expectedAutoRefreshDelayMs({ projectionAgeMs: state.data?.projection_age_ms ?? null, elapsedMs, retrying });
+  };
+
+  // 운영 실측 파동: 4s → 9s → 11s → 단발 stale 19s → 1s → 8s → 10s.
+  state = stablePollSuccess(initialStablePoll<ExpectedPage>(), makePage(4_000), 0, 0);
+  const texts = new Set<string>();
+  let staleGraceSamples = 0;
+  const sample = () => {
+    const guard = guardsFor();
+    texts.add(visibleText());
+    assert.equal(guard.expectedUntrusted, false, `TTL 파동 중 만료 표시가 떠서는 안 된다 at ${now}ms`);
+    if (state.failureSincePerfMs !== null && !state.failed) {
+      assert.equal(guard.expectedLocked, true, "유예 중 실패/stale은 버튼을 즉시 잠근다");
+      staleGraceSamples += 1;
+    }
+  };
+  for (const [age, stale] of [[9_000, false], [11_000, false], [19_000, true], [1_000, false], [8_000, false], [10_000, false]] as const) {
+    const target = now + schedule();
+    while (now + 1_000 <= target) {
+      now += 1_000;
+      state = stablePollTick(state, now, INGESTION_FAILURE_GRACE_MS);
+      sample();
+    }
+    now = target;
+    if (stale) state = stablePollFailure(state, "stale", now, INGESTION_FAILURE_GRACE_MS, makePage(age, true));
+    else state = stablePollSuccess(state, makePage(age), now, now);
+    sample();
+  }
+  assert.ok(staleGraceSamples >= 1, "단발 stale 유예 구간을 실제로 거쳐야 한다");
+  assert.deepEqual([...texts], ["자료 있음|상태 미확인|"], "파동·단발 stale 중 기대 좌표 표시 문구 토글 0건");
+  assert.equal(guardsFor().expectedLocked, false, "정상 수신 뒤 잠금 해제");
+
+  // 지속 전송 실패: 단발 실패는 유예 중 잠금만, 15초 도달 뒤에는 만료 배너·미확인·잠금을 유지한다.
+  now = 0;
+  state = stablePollSuccess(initialStablePoll<ExpectedPage>(), makePage(5_000), 0, 0);
+  let nextRequestAt = now + schedule();
+  let bannerAt = -1;
+  for (let second = 1; second <= 26; second += 1) {
+    now = second * 1_000;
+    state = stablePollTick(state, now, INGESTION_FAILURE_GRACE_MS);
+    if (now >= nextRequestAt) {
+      state = stablePollFailure(state, "수집 현황을 조회하지 못했습니다.", now, INGESTION_FAILURE_GRACE_MS);
+      nextRequestAt = now + schedule();
+    }
+    const guard = guardsFor();
+    if (now === 5_000) {
+      assert.equal(state.failureSincePerfMs, 5_000);
+      assert.equal(guard.expectedUntrusted, false, "한 번의 실패는 즉시 만료로 표시하지 않는다");
+      assert.equal(guard.expectedLocked, true, "실패 유예 중에도 다시 수집 버튼은 즉시 잠근다");
+    }
+    if (guard.expectedUntrusted && bannerAt < 0) bannerAt = now;
+  }
+  assert.equal(bannerAt, 20_000, "유예 중 만료 시계를 되감지 않고 15초 유예 도달 시 만료·실패 표시");
+  assert.equal(state.failed, true, "지속 실패는 15초 유예 뒤 실패 상태로 전환");
+  assert.equal(guardsFor().expectedUntrusted, true);
+  assert.equal(guardsFor().expectedLocked, true);
+  assert.equal(visibleText(), "미확인|목록을 새로고침해 주세요|만료 배너");
 });
 
 test("N7S9 page producer fields are required with owner-specific nullable errors", () => {

@@ -1,3 +1,7 @@
+## 미출고 — BT #166 수집 현황 기대 좌표 만료 깜빡임 제거 (2026-12-18)
+
+- DeepSeek: `/backtest/markets/candle-store` 기대 좌표 배경 갱신을 고정 8초 `setInterval`에서 현재 스냅샷의 남은 15초 신선도 TTL(`15_000 - projection_age_ms - 경과`) 기반 적응형 스케줄(`expectedAutoRefreshDelayMs`, 만료 전 5초 여유·2~5초 클램프)로 바꿨다. 단발 `projection_stale`·일시 실패·만료 뒤에는 2초 이하로 신속 재확인하되 남은 TTL이 짧으면 더 앞당기고, 타이머 재스케줄이 진행 중 배경 요청을 abort하지 않으며 중복 배경 요청을 막는다. N7-§9-O 15초 만료 기준·잠금 계약은 그대로 보존하고, 단위 시험(TTL 표·실제 패널 가드 경로 파동·단발 stale 토글 0·지속 실패 배너/잠금)과 `bt166-status-stability.spec.ts` E2E(운영 실측 `projection_age_ms` 파동 1초 표본 토글 0줄, 지속 stale 만료 배너·버튼 잠금)를 추가했다. `Fixes #166`.
+
 ## 미출고 — BT #170 미장 SEC CIK by-id 좌표 정산 심볼 해석 (2026-12-18)
 
 - DeepSeek: 미장 `by-id` 좌표의 SEC CIK·시리즈·클래스 키(`cik-...__s-...__c-...`)는 `UsSecurityKey::symbol()`이 `None`이라 U10 재적용 직후 정산(`operator::settle` → `us_candle_store::reset_coordinate`)이 `US reset by-id symbol unavailable`로 고착되던 결함을 고쳤다. `us_candle_store`에 공용 해석 헬퍼를 두어 키에 심볼이 없을 때만 정본 `us_ticker_identity` `IdentityMap`에서 정확히 `record.security_key() == key`인 레코드를 조회하고, 레코드·심볼 부재나 호출자 기대 심볼(`operator::settle`의 `c.code`) 불일치(대소문자 정규화 비교, 현재 심볼·증명 별칭 확인)는 추측 없이 fail-closed로 거부한다. `retire_coordinate`도 같은 헬퍼를 쓰고, by-id 정리에서는 `security_key`가 기록된 `daily_retries`·동결 레그·6분절 체크포인트 키를 다른 life와 구분해 보존한다. `operator::recover`는 `binding_alarm`으로 남은 기적용·미정산 상태에서 정산을 자동 재시도해 `settled`로 마감한다. 회귀 시험 3건(`bt170_*`) 추가. `Fixes #170`.

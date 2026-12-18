@@ -36,7 +36,7 @@ import {
 import { formatOperatorError, issueOperatorChallenge } from "@/lib/api/system-status";
 import { collectSymbolMaster } from "@/lib/api/symbols";
 import { collectorAction, getCollectors, type Collectors } from "@/lib/api/candle-reimport";
-import { EXPECTED_AUTO_REFRESH_INTERVAL_MS, INGESTION_TIMEFRAMES, SUMMARY_POLL_INTERVAL_MS, autoBasisReimportMaintenanceText, expectedEvidencePresentation, formatTxIdDisplay, summaryShowsPaused } from "@/lib/api/ingestion-controls";
+import { INGESTION_TIMEFRAMES, SUMMARY_POLL_INTERVAL_MS, autoBasisReimportMaintenanceText, expectedAutoRefreshDelayMs, expectedEvidencePresentation, formatTxIdDisplay, summaryShowsPaused } from "@/lib/api/ingestion-controls";
 import { CollectorControlBar } from "./CollectorControlBar";
 import { IngestionObservationCards } from "./IngestionObservationCards";
 import { TimeframeProgressTable } from "./TimeframeProgressTable";
@@ -78,6 +78,9 @@ export function CandleIngestionPanel() {
   const [expectedNotice, setExpectedNotice] = useState("");
   const [expectedLoading, setExpectedLoading] = useState(false);
   const expectedSequence = useRef(0);
+  const expectedBackgroundInFlight = useRef(false);
+  const expectedBackgroundAbort = useRef<AbortController | null>(null);
+  const [expectedRefreshTick, setExpectedRefreshTick] = useState(0);
   const [expTrail, setExpTrail] = useState<(string | undefined)[]>([]);
   const expCur = useRef<string | undefined>(undefined);
   const [trail, setTrail] = useState<(string | undefined)[]>([]);
@@ -163,9 +166,12 @@ export function CandleIngestionPanel() {
 
   const expectedGate = ownerDetailGate(status, observationFreshness, expectedOwner);
   const loadExpected = useCallback(async (cursor?: string, signal?: AbortSignal, background = false) => {
+    if (background && expectedBackgroundInFlight.current) return;
+    if (background) expectedBackgroundInFlight.current = true;
     const sequence = ++expectedSequence.current;
     if (!cursor) { setExpTrail([]); expCur.current = undefined; }
     if (expectedGate !== "ready") {
+      if (background) expectedBackgroundInFlight.current = false;
       resetExpected(); setExpectedLoading(false);
       setExpectedNotice(expectedGate === "absent" ? "아직 수집 기록이 없습니다." : "");
       return;
@@ -196,6 +202,10 @@ export function CandleIngestionPanel() {
     } catch (cause) {
       if (expectedRequestIsCurrent(sequence, expectedSequence.current, signal?.aborted)) recordExpectedFailure(observationError(cause));
     } finally {
+      if (background) {
+        expectedBackgroundInFlight.current = false;
+        if (!signal?.aborted) setExpectedRefreshTick(value => value + 1);
+      }
       if (!background && expectedRequestIsCurrent(sequence, expectedSequence.current, signal?.aborted)) setExpectedLoading(false);
     }
   }, [expectedOwner, expectedSymbol, expectedTimeframe, expectedGate, recordExpectedSuccess, recordExpectedFailure, resetExpected]);
@@ -209,15 +219,15 @@ export function CandleIngestionPanel() {
     return () => controller.abort();
   }, [loadExpected, expectedOwner, expectedSymbol, expectedTimeframe, resetExpected]);
 
-  // 15초 신선도 창이 지나 「다시 수집」이 침묵 비활성되지 않도록 첫 페이지를 배경 갱신한다.
+  // 배경 갱신 요청 신호는 필터/오너 변경·언마운트 때만 끊는다. 타이머 재스케줄은 진행 중 요청을 취소하지 않는다.
   useEffect(() => {
-    if (expectedGate !== "ready" || retryBusy !== "") return;
     const controller = new AbortController();
-    const timer = window.setInterval(() => {
-      if (expCur.current === undefined && document.visibilityState === "visible") void loadExpected(undefined, controller.signal, true);
-    }, EXPECTED_AUTO_REFRESH_INTERVAL_MS);
-    return () => { controller.abort(); window.clearInterval(timer); };
-  }, [loadExpected, expectedGate, retryBusy]);
+    expectedBackgroundAbort.current = controller;
+    return () => {
+      controller.abort();
+      if (expectedBackgroundAbort.current === controller) expectedBackgroundAbort.current = null;
+    };
+  }, [expectedOwner, expectedSymbol, expectedTimeframe]);
 
   // 운영자 토큰이 있을 때만 수집기 상태를 읽는다. 배경 갱신은 기존 상태를 지우지 않는다.
   useEffect(() => {
@@ -273,6 +283,22 @@ export function CandleIngestionPanel() {
     ? expectedSnapshotExpired(expected, expectedPoll.displayPerfMs, expectedDisplayPerfNow) : false;
   const expectedUntrusted = expectedPoll.failed || expectedActionError !== "" || expectedAgeExpired;
   const expectedLocked = expectedUntrusted || expected === null || expectedPoll.failureSincePerfMs !== null;
+  // 15초 신선도 창이 지나 「다시 수집」이 침묵 비활성되지 않도록 남은 TTL에 맞춰 첫 페이지를 배경 갱신한다.
+  useEffect(() => {
+    if (expectedGate !== "ready" || retryBusy !== "" || expCur.current !== undefined) return;
+    if (expected === null && expectedPoll.failureSincePerfMs === null && !expectedPoll.failed) return;
+    const elapsedMs = expectedPoll.displayPerfMs === null ? 0 : Math.max(0, performance.now() - expectedPoll.displayPerfMs);
+    const retrying = expectedAgeExpired || expected?.projection_stale === true || expectedPoll.failureSincePerfMs !== null || expectedPoll.failed;
+    const delay = expectedAutoRefreshDelayMs({ projectionAgeMs: expected?.projection_age_ms ?? null, elapsedMs, retrying });
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState !== "visible") { setExpectedRefreshTick(value => value + 1); return; }
+      if (expCur.current !== undefined) return;
+      const controller = expectedBackgroundAbort.current;
+      if (!controller || controller.signal.aborted) return;
+      void loadExpected(undefined, controller.signal, true);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [loadExpected, expectedGate, retryBusy, expected, expectedPoll.failureSincePerfMs, expectedPoll.failed, expectedPoll.displayPerfMs, expectedAgeExpired, expectedRefreshTick]);
   const collectorsPendingPerf = collectorsPoll.failureSincePerfMs !== null && !collectorsPoll.failed ? collectorsPoll.failureSincePerfMs : null;
   const collectorsDisplayPerfNow = stablePresentationPerfNow(collectorsPoll.displayPerfMs, collectorsPendingPerf, performance.now());
 

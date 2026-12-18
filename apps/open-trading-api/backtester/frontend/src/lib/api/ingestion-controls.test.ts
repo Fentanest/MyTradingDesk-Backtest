@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { INGESTION_TIMEFRAMES, SUMMARY_POLL_INTERVAL_MS, autoBasisReimportMaintenanceText, collectorStatusSummary, expectedEvidencePresentation, formatKstTimestamp, formatTxIdDisplay, summaryShowsPaused } from "./ingestion-controls";
+import { INGESTION_TIMEFRAMES, SUMMARY_POLL_INTERVAL_MS, autoBasisReimportMaintenanceText, collectorStatusSummary, expectedAutoRefreshDelayMs, expectedEvidencePresentation, formatKstTimestamp, formatTxIdDisplay, summaryShowsPaused } from "./ingestion-controls";
 
 const idle = { hasToken: true, busy: false };
 const evidence = (over: Record<string, unknown> = {}) => ({ coverage_complete: false, coverage_state: "incomplete", reason: null, validation: "not_performed", ...over });
@@ -11,6 +11,30 @@ test("주기 필터는 5m~240m(10m 포함) 13종이다", () => {
 });
 
 test("요약 폴링은 15초 신선도 창보다 짧다", () => assert.ok(SUMMARY_POLL_INTERVAL_MS < 15_000));
+
+test("BT #166 기대 좌표 배경 갱신은 남은 15초 TTL에 맞춰 2~5초로 클램프한다", () => {
+  const delay = (projectionAgeMs: number, elapsedMs = 0, retrying = false) =>
+    expectedAutoRefreshDelayMs({ projectionAgeMs, elapsedMs, retrying });
+  assert.equal(delay(0), 5_000);
+  assert.equal(delay(5_000), 5_000);
+  assert.equal(delay(9_000), 2_000);
+  assert.equal(delay(11_000), 2_000);
+  assert.equal(delay(14_000), 2_000);
+  assert.equal(delay(7_500), 2_500, "남은 TTL - 5초 여유를 그대로 쓴다");
+  assert.equal(delay(5_000, 2_000), 3_000, "수신 후 경과를 TTL에서 뺀다");
+  assert.ok(delay(0, 0) <= 5_000 && delay(14_000, 0) >= 2_000, "최소 바닥·최대 상한");
+});
+
+test("BT #166 단발 stale·일시 실패·만료 뒤에는 신속 재확인하고 만료가 가까우면 더 앞당긴다", () => {
+  const retry = (projectionAgeMs: number, elapsedMs = 0) =>
+    expectedAutoRefreshDelayMs({ projectionAgeMs, elapsedMs, retrying: true });
+  assert.equal(retry(5_000), 2_000);
+  assert.equal(retry(11_000), 2_000, "여유가 3초 이상이면 2초 상한");
+  assert.equal(retry(11_000, 2_000), 1_000, "남은 TTL 2초면 만료 전에 응답을 받도록 앞당긴다");
+  assert.equal(retry(11_000, 3_000), 500, "최소 재확인 바닥");
+  assert.equal(retry(19_000), 2_000, "이미 지난 stale 응답도 2초 주기로 재확인");
+  assert.equal(expectedAutoRefreshDelayMs({ projectionAgeMs: null, elapsedMs: 0, retrying: true }), 2_000);
+});
 
 test("저장 처리 번호는 실값을 보이고, 없으면 사유를 보인다", () => {
   assert.equal(formatTxIdDisplay("tx-123", null), "저장 처리 번호 tx-123");
