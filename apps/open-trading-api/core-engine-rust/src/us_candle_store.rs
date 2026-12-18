@@ -1138,8 +1138,20 @@ async fn write_period(
     bars: &[Candle],
     replace: bool,
 ) -> Result<usize> {
+    write_period_keyed(root, symbol, None, None, period, bars, replace).await
+}
+
+async fn write_period_keyed(
+    root: &str,
+    symbol: &str,
+    security_key: Option<&str>,
+    exchange: Option<&str>,
+    period: &str,
+    bars: &[Candle],
+    replace: bool,
+) -> Result<usize> {
     let permit = crate::series_ledger_store::runtime_write_after_contention(root).await?;
-    let resolved = writer_coordinate(root, period, symbol, None, None, bars)?;
+    let resolved = writer_coordinate(root, period, symbol, security_key, exchange, bars)?;
     let (path, coordinate) = (resolved.path, resolved.coordinate);
     let filtered = crate::us_ticker_identity::filter(root, &coordinate, bars)?;
     let bars = filtered.as_slice();
@@ -13994,6 +14006,7 @@ fn reset_coordinate_impl(
 ) -> Result<()> {
     let target = Path::new(root).join(coordinate);
     let (symbol,period,by_id,key_str)=resolve_us_reset_coordinate(root,coordinate,expected_symbol)?;
+    crate::candle_store::period_completion::invalidate_verified(root, coordinate)?;
     let leg_symbol = symbol.clone();
     let matches = |item: &incremental::Isolation| {
         if leg_collection_csv_path(root, &item.leg).is_some_and(|path| path == target) {

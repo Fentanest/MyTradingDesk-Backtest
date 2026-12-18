@@ -37,13 +37,13 @@ pub(crate) struct PeriodVerification {
     pub verified_at: String,
 }
 
-pub(super) fn verification_path(root: &str, coordinate: &str) -> PathBuf {
+pub(crate) fn verification_path(root: &str, coordinate: &str) -> PathBuf {
     Path::new(root)
         .join("candle-ingestion/period-verification/coordinates")
         .join(format!("{}.json", crate::candle_csv::sha(coordinate.as_bytes())))
 }
 
-pub(super) fn verified(root: &str, coordinate: &str, period: &str) -> bool {
+pub(crate) fn verified(root: &str, coordinate: &str, period: &str) -> bool {
     if !matches!(period, "W" | "M" | "Y") {
         return false;
     }
@@ -76,7 +76,7 @@ pub(super) fn verified(root: &str, coordinate: &str, period: &str) -> bool {
     true
 }
 
-pub(super) fn invalidate_verified(root: &str, coordinate: &str) -> Result<()> {
+pub(crate) fn invalidate_verified(root: &str, coordinate: &str) -> Result<()> {
     let path = verification_path(root, coordinate);
     match std::fs::remove_file(&path) {
         Ok(()) => crate::backfill_util::sync_parent(&path),
@@ -85,21 +85,21 @@ pub(super) fn invalidate_verified(root: &str, coordinate: &str) -> Result<()> {
     }
 }
 
-pub(super) fn record_verified(
+pub(crate) fn record_verified(
     root: &str,
     coordinate: &str,
-    task: &UpdateTask,
+    period: &str,
     start: &str,
     end: &str,
     last_page_proof_id: &str,
     page_proof_sha256: &str,
 ) -> Result<()> {
-    if !matches!(task.period.as_str(), "W" | "M" | "Y") {
+    if !matches!(period, "W" | "M" | "Y") {
         return Ok(());
     }
     let marker = PeriodVerification {
         coordinate: coordinate.to_string(),
-        period: task.period.clone(),
+        period: period.to_string(),
         start: start.to_string(),
         end: end.to_string(),
         termination: "range_complete".into(),
@@ -111,6 +111,251 @@ pub(super) fn record_verified(
         &verification_path(root, coordinate),
         &serde_json::to_string(&marker)?,
     )
+}
+
+/// BT #147 r3: short W/M/Y refreshes overlap three closed weekly/monthly/yearly
+/// buckets before the last stored bucket so the existing merge basis_mismatch
+/// guard can detect a retroactive adjusted-price change.
+const CLOSED_BUCKET_OVERLAP: usize = 3;
+
+fn shift_period_bucket_back(period: &str, start: NaiveDate, count: usize) -> Option<NaiveDate> {
+    match period {
+        "W" => Some(start - Duration::days(7 * count as i64)),
+        "M" => start.checked_sub_months(chrono::Months::new(count as u32)),
+        "Y" => start.checked_sub_months(chrono::Months::new(12 * count as u32)),
+        _ => None,
+    }
+}
+
+/// Shared W/M/Y short-refresh start. After a full-history proof, the next
+/// daily update starts `CLOSED_BUCKET_OVERLAP` closed buckets before the last
+/// stored bucket (or at the target when it is older than that bucket).
+pub(crate) fn incremental_period_start(
+    period: &str,
+    last_stored_date: NaiveDate,
+    target_date: NaiveDate,
+) -> Option<NaiveDate> {
+    if !matches!(period, "W" | "M" | "Y") {
+        return None;
+    }
+    let last_bucket = crate::candle_ingestion_fetch::index_bucket_start(period, last_stored_date);
+    if target_date >= last_bucket {
+        shift_period_bucket_back(period, last_bucket, CLOSED_BUCKET_OVERLAP)
+    } else {
+        Some(target_date)
+    }
+}
+
+/// BT #149: one definition of full-history freshness for KR and US period
+/// updates. A receiving reset never counts as verified; a settled completed
+/// reset does even without a marker file.
+pub(crate) fn is_full_history_verified(
+    root: &str,
+    coordinate: &str,
+    period: &str,
+) -> Result<bool> {
+    if !matches!(period, "W" | "M" | "Y") {
+        return Ok(false);
+    }
+    if super::period_reset::receiving(root, coordinate)? {
+        return Ok(false);
+    }
+    Ok(verified(root, coordinate, period)
+        || super::period_reset::receiving_completed(root, coordinate)?)
+}
+
+/// BT #149: a basis mismatch on an overlapping closed bucket must clear the
+/// full-range proof so the next update walks the whole history again. Failure
+/// to delete the marker is logged without replacing the original error.
+pub(crate) fn invalidate_verified_on_basis_mismatch(
+    root: &str,
+    coordinate: &str,
+    period: &str,
+    error: &anyhow::Error,
+) {
+    if !matches!(period, "W" | "M" | "Y")
+        || !format!("{error:#}").contains("basis_mismatch")
+    {
+        return;
+    }
+    if let Err(marker_error) = invalidate_verified(root, coordinate) {
+        tracing::warn!(
+            coordinate = %coordinate,
+            error = %format!("{marker_error:#}"),
+            "period verification marker invalidation failed; keeping original basis_mismatch"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeriodFetchWindow {
+    pub start: NaiveDate,
+    pub end: NaiveDate,
+    pub incremental: bool,
+    pub receiving: bool,
+}
+
+/// Resolve the actual provider request window for one W/M/Y coordinate.
+/// Receiving resets keep the full floor, an unverified coordinate keeps the
+/// planned full range, and a verified coordinate refreshes only the overlapping
+/// closed-bucket suffix.
+pub(crate) fn resolve_period_fetch_window(
+    root: &str,
+    coordinate: &str,
+    csv_path: &Path,
+    period: &str,
+    planned_start: NaiveDate,
+    target_date: NaiveDate,
+    default_floor: NaiveDate,
+) -> Result<PeriodFetchWindow> {
+    let receiving = super::period_reset::receiving(root, coordinate)?;
+    if receiving {
+        return Ok(PeriodFetchWindow {
+            start: default_floor.min(target_date),
+            end: target_date,
+            incremental: false,
+            receiving: true,
+        });
+    }
+    if is_full_history_verified(root, coordinate, period)? {
+        if let Some((_, last_date)) = csv_boundary_dates(csv_path) {
+            if let Some(inc) = incremental_period_start(period, last_date, target_date) {
+                let effective = inc.max(planned_start).min(target_date);
+                return Ok(PeriodFetchWindow {
+                    start: effective,
+                    end: target_date,
+                    incremental: effective > planned_start,
+                    receiving: false,
+                });
+            }
+        }
+    }
+    Ok(PeriodFetchWindow {
+        start: planned_start.min(target_date),
+        end: target_date,
+        incremental: false,
+        receiving: false,
+    })
+}
+
+const CSV_BOUNDARY_CHUNK: usize = 8192;
+
+#[cfg(test)]
+thread_local! {
+    /// (bytes read from disk, candidate lines parsed) for boundary tests.
+    pub(crate) static CSV_BOUNDARY_SCAN_STATS: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_csv_boundary_scan_stats() {
+    CSV_BOUNDARY_SCAN_STATS.with(|stats| stats.set((0, 0)));
+}
+
+#[cfg(test)]
+pub(crate) fn csv_boundary_scan_stats() -> (u64, u64) {
+    CSV_BOUNDARY_SCAN_STATS.with(|stats| stats.get())
+}
+
+fn record_csv_boundary_bytes(bytes: usize) {
+    #[cfg(test)]
+    CSV_BOUNDARY_SCAN_STATS.with(|stats| {
+        let (read, parsed) = stats.get();
+        stats.set((read + bytes as u64, parsed));
+    });
+    #[cfg(not(test))]
+    let _ = bytes;
+}
+
+fn boundary_row_date(line: &str) -> Option<NaiveDate> {
+    #[cfg(test)]
+    CSV_BOUNDARY_SCAN_STATS.with(|stats| {
+        let (read, parsed) = stats.get();
+        stats.set((read, parsed + 1));
+    });
+    let row = crate::candle_csv::Row::parse(line.trim_end()).ok()?;
+    let ts = crate::candle_store::normalize_daily_ts(row.candle.ts);
+    DateTime::from_timestamp(ts, 0).map(|at| at.date_naive())
+}
+
+/// O(1) first/last valid row dates of a stored daily-family CSV. Files up to
+/// 8KiB are read once (tolerating unsorted fixtures); larger files read only a
+/// prefix chunk for the first date and an 8KiB tail chunk for the last date so
+/// the middle of a long history is never parsed.
+pub(crate) fn csv_boundary_dates(path: &Path) -> Option<(NaiveDate, NaiveDate)> {
+    use std::io::{Read, Seek, SeekFrom};
+    if !crate::candle_wal::readable(path) {
+        return None;
+    }
+    let len = std::fs::metadata(path).ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    if len <= CSV_BOUNDARY_CHUNK as u64 {
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut bytes).ok()?;
+        record_csv_boundary_bytes(bytes.len());
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let mut first: Option<NaiveDate> = None;
+        let mut last: Option<NaiveDate> = None;
+        for line in text.lines() {
+            if let Some(date) = boundary_row_date(line) {
+                first = Some(first.map_or(date, |current| current.min(date)));
+                last = Some(last.map_or(date, |current| current.max(date)));
+            }
+        }
+        return first.zip(last);
+    }
+    let prefix_len = CSV_BOUNDARY_CHUNK.min(len as usize);
+    let mut prefix = vec![0u8; prefix_len];
+    file.read_exact(&mut prefix).ok()?;
+    record_csv_boundary_bytes(prefix.len());
+    let prefix_text = String::from_utf8_lossy(&prefix);
+    let mut first: Option<NaiveDate> = None;
+    let mut lines: Vec<&str> = prefix_text.split('\n').collect();
+    if !prefix.ends_with(b"\n") {
+        lines.pop();
+    }
+    for line in lines {
+        if let Some(date) = boundary_row_date(line) {
+            first = Some(date);
+            break;
+        }
+    }
+    let first = first?;
+    let mut span = CSV_BOUNDARY_CHUNK as u64;
+    let mut last: Option<NaiveDate> = None;
+    loop {
+        let start = len.saturating_sub(span);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut tail = vec![0u8; (len - start) as usize];
+        file.read_exact(&mut tail).ok()?;
+        record_csv_boundary_bytes(tail.len());
+        let text = String::from_utf8_lossy(&tail);
+        let complete = if start > 0 {
+            match text.find('\n') {
+                Some(index) => &text[index + 1..],
+                None => "",
+            }
+        } else {
+            &text[..]
+        };
+        for line in complete.lines().rev() {
+            if let Some(date) = boundary_row_date(line) {
+                last = Some(date);
+                break;
+            }
+        }
+        if last.is_some() || start == 0 {
+            break;
+        }
+        if span >= len {
+            break;
+        }
+        span = (span.saturating_mul(2)).min(len);
+    }
+    Some((first, last?))
 }
 
 /// 저장 봉 집합의 해시. 가격 교정처럼 membership 이 그대로여도 값이 바뀐 경우를
@@ -272,8 +517,8 @@ pub(super) fn plan(
 ) -> Result<()> {
     for task in tasks.iter_mut().filter(|t| matches!(t.period.as_str(), "W" | "M" | "Y")) {
         task.catch_up = None;
-        let coordinate = crate::candle_wal::coordinate(root,
-            &csv_path(root, &task.venue, &task.period, &task.code))?;
+        let path = csv_path(root, &task.venue, &task.period, &task.code);
+        let coordinate = crate::candle_wal::coordinate(root, &path)?;
         // A partially received reset keeps its full original range across restarts.
         let receiving = match super::period_reset::receiving(root, &coordinate) {
             Ok(receiving) => receiving,
@@ -282,10 +527,12 @@ pub(super) fn plan(
                 continue;
             }
         };
-        let observed = read_candles(root, &task.venue, &task.period, &task.code)
-            .iter().filter_map(|c| DateTime::from_timestamp(c.ts, 0))
-            .map(|at| at.date_naive()).min();
-        let floor = if receiving { None } else { observed }
+        let observed = if receiving {
+            None
+        } else {
+            csv_boundary_dates(&path).map(|(first, _)| first)
+        };
+        let floor = observed
             .unwrap_or(parse_target_date(FLOOR_DATE).expect("history floor"));
         // Retain the old manifest fields without inferring market-day sets.
         // calendar_start=None records the absent calendar expectation.
