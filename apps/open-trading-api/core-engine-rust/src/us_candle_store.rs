@@ -5997,11 +5997,84 @@ async fn run_period_after_daily(state: &Arc<EngineState>, max_calls: u32) {
     let Ok(daily) = checked_update_state(&state.data_root, false) else {
         return;
     };
-    if daily.execution_settled || matches!(
-        daily.stopped_because.as_str(), "boundary_not_due" | "target_already_complete"
-    ) {
-        if let Err(error) = period_completion::run_campaign(state, max_calls).await {
+    let eligible = daily.execution_settled
+        || matches!(
+            daily.stopped_because.as_str(),
+            "boundary_not_due" | "target_already_complete" | "period_lane_pending"
+        )
+        || (daily.stopped_because == "window_exceeded"
+            && daily_d_lane_complete(&state.data_root, &daily));
+    if eligible {
+        if let Err(error) = period_campaign_future(state, max_calls).await {
             tracing::warn!("us period campaign pending: {error:#}");
+        }
+    }
+}
+
+fn daily_d_lane_complete(root: &str, daily: &UsUpdateState) -> bool {
+    if daily.frozen_work_ref.is_empty() {
+        return daily.legs_total > 0 && daily.next_leg >= daily.legs_total;
+    }
+    match crate::candle_due::thaw_work::<(UpdatePlan, Vec<UpdateLeg>)>(
+        root,
+        &daily.frozen_work_ref,
+    ) {
+        Ok((_, legs)) => {
+            let minute_start = legs
+                .iter()
+                .position(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
+                .unwrap_or(legs.len());
+            daily.next_leg >= minute_start
+        }
+        Err(_) => false,
+    }
+}
+
+const D_LANE_PERIOD_SLICE_SECONDS: u64 = 300;
+
+fn record_period_campaign_error(root: &str, message: &str) -> Result<()> {
+    let mut st = checked_update_state(root, true)?;
+    st.period_only = true;
+    st.running = false;
+    st.resume_pending = true;
+    st.stopped_because = format!("update_failed:{message}");
+    st.finished_at = Some(Utc::now().to_rfc3339());
+    save_update_state(root, &st);
+    Ok(())
+}
+
+fn period_campaign_future<'a>(
+    state: &'a Arc<EngineState>,
+    max_calls: u32,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(period_completion::run_campaign(state, max_calls))
+}
+
+fn period_campaign_yield_future<'a>(
+    state: &'a Arc<EngineState>,
+    max_calls: u32,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(period_completion::run_campaign_yield(state, max_calls))
+}
+
+async fn run_period_slice_best_effort(state: &Arc<EngineState>, max_calls: u32) {
+    match period_campaign_yield_future(state, max_calls).await {
+        Ok(()) => {}
+        Err(error) => {
+            let message = format!("{error:#}");
+            if !crate::candle_store::common_engine::is_generation_busy_error(&error)
+                && !shutdown_gate::is_shutting_down(&state.data_root)
+                && !shutdown_gate::automatic_collection_paused(&state.data_root)
+            {
+                if let Err(record_error) =
+                    record_period_campaign_error(&state.data_root, &message)
+                {
+                    tracing::warn!(
+                        "us period campaign failure checkpoint unavailable: {record_error:#}"
+                    );
+                }
+            }
+            tracing::warn!("us period campaign slice pending: {message}");
         }
     }
 }
@@ -6610,9 +6683,64 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             && minute_leg_admitted(&state.data_root, &leg.symbol.symbol, &leg.period));
     if has_minute_work {
         let priority_result = async {
+            let mut period_ran_for_due = false;
             if st.next_leg < minute_start {
-                parallel_update::run(&state.data_root, &mut st, &legs[..minute_start], &[],
-                    &executor, &mut budget, &policy).await?;
+                let paused_or_stopping = || {
+                    shutdown_gate::automatic_collection_paused(&state.data_root)
+                        || shutdown_gate::is_shutting_down(&state.data_root)
+                };
+                let mut due = period_resume_due(&state.data_root, Utc::now().timestamp());
+                if due && !paused_or_stopping() {
+                    period_ran_for_due = true;
+                    run_period_slice_best_effort(&state, max_calls).await;
+                    due = period_resume_due(&state.data_root, Utc::now().timestamp());
+                }
+                if !due {
+                    parallel_update::run(&state.data_root, &mut st, &legs[..minute_start], &[],
+                        &executor, &mut budget, &policy).await?;
+                } else {
+                    loop {
+                        if st.next_leg >= minute_start
+                            || !st.stopped_because.is_empty()
+                            || paused_or_stopping()
+                        {
+                            break;
+                        }
+                        let slice_policy = incremental::Policy {
+                            deadline: Some(
+                                std::time::Instant::now()
+                                    + std::time::Duration::from_secs(
+                                        D_LANE_PERIOD_SLICE_SECONDS,
+                                    ),
+                            ),
+                            delays: [
+                                std::time::Duration::from_secs(60),
+                                std::time::Duration::from_secs(300),
+                            ],
+                        };
+                        parallel_update::run(&state.data_root, &mut st, &legs[..minute_start], &[],
+                            &executor, &mut budget, &slice_policy).await?;
+                        if st.next_leg >= minute_start {
+                            break;
+                        }
+                        if st.stopped_because == "window_exceeded" {
+                            st.stopped_because.clear();
+                        } else if !st.stopped_because.is_empty() {
+                            break;
+                        }
+                        if paused_or_stopping() {
+                            break;
+                        }
+                        due = period_resume_due(&state.data_root, Utc::now().timestamp());
+                        if !due {
+                            parallel_update::run(&state.data_root, &mut st, &legs[..minute_start], &[],
+                                &executor, &mut budget, &policy).await?;
+                            break;
+                        }
+                        period_ran_for_due = true;
+                        run_period_slice_best_effort(&state, max_calls).await;
+                    }
+                }
             }
             if st.stopped_because.is_empty()
                 && !shutdown_gate::automatic_collection_paused(&state.data_root)
@@ -6631,9 +6759,20 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             if st.next_leg >= minute_start && st.stopped_because.is_empty()
                 && !shutdown_gate::automatic_collection_paused(&state.data_root) && !shutdown_gate::is_shutting_down(&state.data_root)
             {
-                period_completion::run_campaign(&state, max_calls).await?;
-                if checked_update_state(&state.data_root, true)?.resume_pending {
-                    st.stopped_because = "period_lane_pending".into();
+                if period_ran_for_due {
+                    if checked_update_state(&state.data_root, true)?.resume_pending {
+                        run_period_slice_best_effort(&state, max_calls).await;
+                    }
+                    if checked_update_state(&state.data_root, true)?.resume_pending
+                        && period_resume_due(&state.data_root, Utc::now().timestamp())
+                    {
+                        st.stopped_because = "period_lane_pending".into();
+                    }
+                } else {
+                    period_campaign_future(&state, max_calls).await?;
+                    if checked_update_state(&state.data_root, true)?.resume_pending {
+                        st.stopped_because = "period_lane_pending".into();
+                    }
                 }
             }
             Ok::<(), anyhow::Error>(())
@@ -8620,8 +8759,10 @@ struct TickSignature {
 
 #[derive(Clone)]
 struct DailyTickSummary {
+    root: String,
     signature: TickSignature,
     journal_dir: PathBuf,
+    period_only: bool,
     stopped_because: String,
     retry_at: Vec<String>,
     running: bool,
@@ -8705,12 +8846,14 @@ fn daily_tick_summary(root: &str, periods: bool) -> DailyTickSummary {
         Ok(state) => {
             let journal_dir = parallel_update::dir(root, &state.campaign_id, periods);
             let mut summary = DailyTickSummary {
+                root: root.to_owned(),
                 signature: TickSignature {
                     state: None,
                     journal: None,
                     frozen: None,
                 },
                 journal_dir,
+                period_only: state.period_only,
                 stopped_because: state.stopped_because.clone(),
                 retry_at: state.daily_retries.iter().map(|retry| retry.retry_at.clone()).collect(),
                 running: state.running,
@@ -8727,12 +8870,14 @@ fn daily_tick_summary(root: &str, periods: bool) -> DailyTickSummary {
             summary
         }
         Err(error) => DailyTickSummary {
+            root: root.to_owned(),
             signature: TickSignature {
                 state: None,
                 journal: None,
                 frozen: None,
             },
             journal_dir: PathBuf::new(),
+            period_only: periods,
             stopped_because: format!("journal_unavailable:{error:#}"),
             retry_at: Vec::new(),
             running: true,
@@ -8743,6 +8888,40 @@ fn daily_tick_summary(root: &str, periods: bool) -> DailyTickSummary {
             daily_family_busy_next_retry_at: None,
         },
     }
+}
+
+/// Whether a persisted `us_period` continuation should receive another slice.
+/// Backoff waits, exhausted stops, pause and shutdown are admission gates here,
+/// not only caller-side hints, so the 30s tick cannot spin on the same state.
+fn period_resume_due_from_summary(summary: &DailyTickSummary, now_ts: i64) -> bool {
+    if summary.load_error
+        || !summary.resume_pending
+        || !summary.period_only
+        || summary
+            .stopped_because
+            .starts_with("daily_family_busy_exhausted")
+    {
+        return false;
+    }
+    if summary
+        .daily_family_busy_next_retry_at
+        .as_deref()
+        .is_some_and(|at| !retry_due_at(at, now_ts))
+    {
+        return false;
+    }
+    if shutdown_gate::automatic_collection_paused(&summary.root)
+        || shutdown_gate::is_shutting_down(&summary.root)
+    {
+        return false;
+    }
+    true
+}
+
+fn period_resume_due(root: &str, now_ts: i64) -> bool {
+    let summary = daily_tick_summary(root, true);
+    !summary.frozen_work_ref.is_empty()
+        && period_resume_due_from_summary(&summary, now_ts)
 }
 
 // Return whether the existing 30-second loop should keep waiting.
@@ -8793,7 +8972,9 @@ fn daily_retry_tick(
         return true;
     }
     if update_enabled {
-        let period_pending = daily_tick_summary(&state.data_root, true).resume_pending;
+        let period_summary = daily_tick_summary(&state.data_root, true);
+        let period_pending =
+            period_resume_due_from_summary(&period_summary, now.timestamp());
         let yielded_turn = crate::backfill_util::take_yielded_turn("us", &state.data_root);
         if yielded_turn && period_pending {
             spawn_update_with_trigger(state, max_calls, "period_resume_after_daily");

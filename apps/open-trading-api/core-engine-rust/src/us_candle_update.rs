@@ -1394,6 +1394,11 @@ pub(super) async fn run<E: Executor>(
             st.resume_pending = true;
             st.stopped_because = format!("update_failed:{error:#}");
             st.finished_at = Some(Utc::now().to_rfc3339());
+            if st.period_only {
+                // The period resume contract reads resume_pending, not running;
+                // a failed period slice must not leave a stale running=true.
+                st.running = false;
+            }
             if let Err(checkpoint_error) = persist_failure(root, st) {
                 tracing::error!("us update failure checkpoint unavailable: {checkpoint_error:#}");
             }
@@ -1444,6 +1449,7 @@ fn persist_failure(root: &str, st: &UsUpdateState) -> Result<()> {
     fields.insert("stopped_because".into(), st.stopped_because.clone().into());
     fields.insert("finished_at".into(), serde_json::to_value(&st.finished_at)?);
     fields.insert("resume_pending".into(), true.into());
+    fields.insert("running".into(), st.running.into());
     crate::backfill_util::write_atomic(&path, &serde_json::to_string(&saved)?)
 }
 
