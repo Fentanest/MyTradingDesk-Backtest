@@ -59,6 +59,13 @@ impl ProofMetaCollector {
             collect_stamps,
         }
     }
+    fn abort_cache_collection(&mut self) {
+        self.cacheable = false;
+        self.meta.row_content_hashes.clear();
+        self.meta.row_content_hashes.shrink_to_fit();
+        self.raw_stamps.clear();
+        self.raw_stamps.shrink_to_fit();
+    }
 }
 type EvidenceStamp = authority::EvidenceStamp;
 struct ProofSeed<'a> {
@@ -195,7 +202,25 @@ impl<'de> Visitor<'de> for Hashes<'_> {
             let mut key = [0; 32];
             hex::decode_to_slice(hash, &mut key).map_err(de::Error::custom)?;
             if let Some(meta) = self.meta {
-                meta.borrow_mut().meta.row_content_hashes.insert(key);
+                let mut collected = meta.borrow_mut();
+                if collected.collect_stamps {
+                    if collected.cacheable {
+                        collected.meta.row_content_hashes.insert(key);
+                        if collected
+                            .meta
+                            .row_content_hashes
+                            .len()
+                            .saturating_mul(80)
+                            > VERIFIED_PROOF_CACHE_MAX_BYTES
+                        {
+                            collected.abort_cache_collection();
+                        }
+                    }
+                } else {
+                    // Call-local KRX witness verification still collects the
+                    // full hash set for membership checks.
+                    collected.meta.row_content_hashes.insert(key);
+                }
             }
             if previous.is_some_and(|p| key < p) {
                 cursor = self.slots.partition_point(|s| s.hash < key);
@@ -248,9 +273,13 @@ impl<'de> Visitor<'de> for Pages<'_> {
             if self.storage.borrow().is_some() {
                 continue;
             }
-            let collect_stamps = self
-                .meta
-                .is_some_and(|meta| meta.borrow().collect_stamps);
+            let collect_stamps = match self.meta {
+                Some(meta) => {
+                    let collected = meta.borrow();
+                    collected.collect_stamps && collected.cacheable
+                }
+                None => false,
+            };
             let result = if collect_stamps {
                 authority::hash_observed_stamped(self.root, &expected, Source::Raw).map(
                     |(hash, stamp)| {
@@ -260,7 +289,7 @@ impl<'de> Visitor<'de> for Pages<'_> {
                                 .borrow_mut()
                                 .raw_stamps
                                 .push((Path::new(self.root).join(&expected), stamp)),
-                            None => meta.borrow_mut().cacheable = false,
+                            None => meta.borrow_mut().abort_cache_collection(),
                         }
                         hash
                     },
@@ -272,7 +301,7 @@ impl<'de> Visitor<'de> for Pages<'_> {
                 Ok(hash) => hash,
                 Err(error) if self.allow_missing && authority::is_not_found(&error) => {
                     if let Some(meta) = self.meta {
-                        meta.borrow_mut().cacheable = false;
+                        meta.borrow_mut().abort_cache_collection();
                     }
                     continue;
                 }
@@ -458,11 +487,17 @@ fn proof_cache_insert(key: ProofCacheKey, mut entry: CachedProof) {
 }
 
 #[cfg(test)]
-pub(crate) fn clear_verified_proof_cache() {
+pub(crate) fn clear_verified_proof_cache_for_root(root: &str) {
     if let Ok(mut cache) = VERIFIED_PROOF_CACHE.lock() {
-        cache.entries.clear();
-        cache.lru.clear();
-        cache.total_bytes = 0;
+        let keys: Vec<ProofCacheKey> = cache
+            .entries
+            .keys()
+            .filter(|(cached_root, _)| cached_root == root)
+            .cloned()
+            .collect();
+        for key in keys {
+            remove_cached_proof(&mut cache, &key);
+        }
     }
 }
 

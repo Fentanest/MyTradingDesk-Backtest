@@ -6389,7 +6389,7 @@ mod tests {
 
         // The 1-stage cold-cache invariant below is unchanged: clear the
         // process-local proof cache that commit_new populated for proof1.
-        crate::candle_provenance::clear_verified_proof_cache();
+        crate::candle_provenance::clear_verified_proof_cache_for_root(&root);
         let capture = crate::boot_recovery_metrics::Capture::start(false);
         {
             let permit = owner.try_new_write().unwrap();
@@ -6737,7 +6737,7 @@ mod tests {
         };
 
         // Cold cache: every historical proof/raw plus the new proof is read.
-        crate::candle_provenance::clear_verified_proof_cache();
+        crate::candle_provenance::clear_verified_proof_cache_for_root(&root);
         let (cold_rows, _cold_proof, cold_proof_len, _cold_raws, cold_raw_total) =
             next_rows(12, 112.0, "cold", 1024);
         let capture = crate::boot_recovery_metrics::Capture::start(false);

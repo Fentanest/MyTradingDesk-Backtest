@@ -10,7 +10,7 @@
 
 pub(crate) mod stream;
 #[cfg(test)]
-pub(crate) use stream::clear_verified_proof_cache;
+pub(crate) use stream::clear_verified_proof_cache_for_root;
 
 use crate::{
     candle::Candle,
