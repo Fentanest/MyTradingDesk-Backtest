@@ -416,6 +416,7 @@ fn bt155_r5_alias_only_prior_claim_uses_alias_valid_to_for_prior_floor() {
                 cik: "0005000042".into(),
                 series_id: None,
                 class_id: None,
+                exchange_from_sec: true,
             }],
             observed,
         )
@@ -436,4 +437,108 @@ fn bt155_r5_alias_only_prior_claim_uses_alias_valid_to_for_prior_floor() {
         successor.effective_lower_bound(),
         Some(NaiveDate::from_ymd_opt(2011, 1, 1).unwrap())
     );
+}
+
+#[test]
+fn bt125_reconcile_retires_same_cik_phantom_and_skips_manifest_only_observation() {
+    let root = TempRoot::new();
+    let data_root = root.0.to_str().unwrap();
+    crate::us_ticker_identity::coords::initialize_by_id_layout(data_root, "generation-1").unwrap();
+    let store = IdentityMapStore::new(&crate::us_ticker_identity::coords::identity_dir(data_root));
+
+    let mut closed = IdentityRecord::new(
+        "AMZE",
+        "NAS",
+        Some("0001880343"),
+        None,
+        None,
+        1,
+    )
+    .unwrap();
+    closed.valid_from = None;
+    closed.valid_to = Some(NaiveDate::from_ymd_opt(2025, 6, 10).unwrap());
+    closed.valid_to_basis = Some(ValidToBasis::Form25Rule10d);
+    closed.validity_basis = ValidityBasis::SecFilingProven;
+    closed.grade = AttributionGrade::FinalProven;
+    closed.conflict_state = ConflictState::OverlappingAliasConflict;
+    closed.evidence_urls = vec!["https://example.test/amze-form25".into()];
+    let closed_key = closed.security_key().clone();
+
+    let phantom = {
+        let mut record = IdentityRecord::new(
+            "AMZE",
+            "NAS",
+            Some("0001880343"),
+            None,
+            None,
+            2,
+        )
+        .unwrap();
+        record.conflict_state = ConflictState::OverlappingAliasConflict;
+        record
+    };
+    let phantom_key = phantom.security_key().clone();
+
+    let mut map = store.load().unwrap();
+    map.push_record(closed);
+    map.push_record(phantom);
+    map.bump_revision().unwrap();
+    store.publish(&map).unwrap();
+
+    let observed: DateTime<Utc> = "2025-12-01T15:00:00Z".parse().unwrap();
+    let manifest_only = [SecObservation {
+        symbol: "AMZE".into(),
+        exchange: "NAS".into(),
+        cik: "0001880343".into(),
+        series_id: None,
+        class_id: None,
+        exchange_from_sec: false,
+    }];
+    let mut retirable = HashSet::new();
+    retirable.insert(phantom_key.clone());
+    let summary = store
+        .reconcile_sec_with_retirements(&manifest_only, observed, &HashSet::new(), &retirable)
+        .unwrap()
+        .summary;
+    assert_eq!(summary.retired_same_cik_phantom_conflicts, 1);
+    assert_eq!(summary.conflicts_resolved, 1);
+    assert_eq!(summary.added, 0);
+    assert_eq!(summary.conflicted, 0);
+    assert!(summary.changed);
+
+    let after = store.load().unwrap();
+    let amze: Vec<_> = after
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "AMZE")
+        .collect();
+    assert_eq!(amze.len(), 1);
+    assert_eq!(amze[0].security_key(), &closed_key);
+    assert_eq!(amze[0].conflict_state, ConflictState::None);
+    assert_eq!(amze[0].grade, AttributionGrade::FinalProven);
+    assert!(after.record(&phantom_key).is_none());
+
+    // Explicit SEC national-exchange confirmation for the same CIK is never
+    // silently ignored: it spawns the successor and flags the overlap again.
+    let sec_confirmed = [SecObservation {
+        symbol: "AMZE".into(),
+        exchange: "NAS".into(),
+        cik: "0001880343".into(),
+        series_id: None,
+        class_id: None,
+        exchange_from_sec: true,
+    }];
+    let outcome = store.reconcile_sec(&sec_confirmed, observed).unwrap();
+    assert_eq!(outcome.summary.added, 1);
+    assert_eq!(outcome.summary.conflicted, 2);
+    let after = store.load().unwrap();
+    let amze: Vec<_> = after
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "AMZE")
+        .collect();
+    assert_eq!(amze.len(), 2);
+    assert!(amze
+        .iter()
+        .all(|record| record.conflict_state == ConflictState::OverlappingAliasConflict));
 }
