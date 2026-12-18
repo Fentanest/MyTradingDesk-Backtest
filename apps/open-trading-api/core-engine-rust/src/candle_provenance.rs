@@ -9,6 +9,8 @@
 //! extending the LS/KIS enum or disabling unrelated history was rejected.
 
 pub(crate) mod stream;
+#[cfg(test)]
+pub(crate) use stream::clear_verified_proof_cache;
 
 use crate::{
     candle::Candle,

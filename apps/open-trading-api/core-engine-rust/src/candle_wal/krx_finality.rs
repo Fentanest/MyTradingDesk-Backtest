@@ -164,6 +164,13 @@ pub(crate) fn classify(
         tracing::warn!(%coordinate, %error, "KRX minute witness unavailable; confirmation held");
     }
     let mut verdicts = BTreeMap::new();
+    // One classify() call spans many daily rows that share the same minute
+    // witnesses. Verify each unique proof_id once for this call only; every
+    // row still keeps its own binding checks and per-day fail-closed verdict.
+    let mut verified_minute_proofs: HashMap<
+        String,
+        std::result::Result<crate::candle_provenance::stream::ProofMeta, String>,
+    > = HashMap::new();
     for (row, bounds) in rows.iter().zip(bounds) {
         if archived(period, row.candle.ts)? {
             verdicts.insert(row.content_hash(), true);
@@ -191,8 +198,46 @@ pub(crate) fn classify(
                 || m.candle.ts == start + 60 && m.source == "kis");
             let closing = witnesses.last().filter(|m| m.candle.ts == end);
             if opening.is_some() || closing.is_some() {
-                let evidence: Vec<_> = witnesses.iter().map(|r| (*r).clone()).collect();
-                if let Err(error) = crate::candle_provenance::verify(root, &minute_coordinate, &evidence) {
+                let mut proof_error = None;
+                for witness in &witnesses {
+                    let proof_id = witness.proof_id.as_str();
+                    if !verified_minute_proofs.contains_key(proof_id) {
+                        let verified = crate::candle_provenance::stream::verify_proof_meta(
+                            root,
+                            &minute_coordinate,
+                            proof_id,
+                        )
+                        .map_err(|error| format!("{error:#}"));
+                        verified_minute_proofs.insert(proof_id.to_owned(), verified);
+                    }
+                    let meta = match verified_minute_proofs.get(proof_id) {
+                        Some(Ok(meta)) => meta,
+                        Some(Err(error)) => {
+                            proof_error = Some(error.clone());
+                            break;
+                        }
+                        None => unreachable!("minute proof verification was just cached"),
+                    };
+                    let content = witness.content_hash();
+                    let mut hash = [0u8; 32];
+                    let hash_ok = hex::decode_to_slice(&content, &mut hash).is_ok();
+                    let binding_ok = witness.source != "legacy_unattributed"
+                        && meta.coordinate == minute_coordinate
+                        && meta.source == witness.source
+                        && meta.price_basis == witness.price_basis
+                        && witness.row_hash
+                            == crate::candle_csv::sha(
+                                format!("{content}{proof_id}").as_bytes(),
+                            )
+                        && hash_ok
+                        && meta.row_content_hashes.contains(&hash);
+                    if !binding_ok {
+                        proof_error =
+                            Some(format!("minute proof row binding mismatch for {proof_id}"));
+                        break;
+                    }
+                }
+                if let Some(error) = proof_error {
                     tracing::warn!(%coordinate, %error, "KRX minute proof unavailable; confirmation held");
                     verdicts.insert(row.content_hash(), false);
                     continue;
