@@ -3094,17 +3094,26 @@ fn bt162_http_summary_fail_closed_errors_and_transient_fallback_never_cached() {
         assert!(summary_for_http_cached(&env.root, &env.filter, env.now).is_err());
         assert!(!HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key));
     }
-    assert!(summary_for_http_cached(&env.root, &env.filter, env.now).is_ok());
+    let warm_value = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
     assert!(HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key));
 
-    // (b) A warm entry also fails closed while the parser is occupied.
+    // (b) Warm TTL hit must not touch owner.parse: a brief parser occupancy
+    // still returns 200 fast without rescanning.
+    let before_compute = l9_compute_calls(&env.root);
+    let before_load = bt162_incremental_load_calls(&env.root);
     {
         let _parse = env.owner.parse.lock().unwrap();
-        let error = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap_err();
+        let started = std::time::Instant::now();
+        let warm = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
+        let elapsed = started.elapsed();
         assert!(
-            format!("{error:#}").contains("parser occupied"),
-            "{error:#}"
+            elapsed < std::time::Duration::from_millis(50),
+            "warm TTL hit under parser occupancy took {elapsed:?}"
         );
+        assert_eq!(warm, warm_value);
+        assert_eq!(l9_compute_calls(&env.root), before_compute);
+        assert_eq!(bt162_incremental_load_calls(&env.root), before_load);
+        assert_eq!(bt129_counts(&env), (0, 1));
     }
 
     // (c) Corrupt state.json invalidates by stamp and fails closed without caching the error.

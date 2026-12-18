@@ -1897,11 +1897,7 @@ fn registered_http_summary_owner(
     }
 }
 
-fn http_summary_cache_lookup(
-    root: &str,
-    cache_key: &SummaryCacheKey,
-    owner: Option<&crate::series_ledger_store::StoreHandle>,
-) -> Result<Option<Value>> {
+fn http_summary_cache_lookup(root: &str, cache_key: &SummaryCacheKey) -> Result<Option<Value>> {
     let epoch = http_summary_epoch(&cache_key.canonical_root);
     let state_stamp = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
     let migration_stamp = FileStamp::read(&marker(root))?;
@@ -1928,15 +1924,6 @@ fn http_summary_cache_lookup(
     let Some((value, coord_count)) = hit else {
         return Ok(None);
     };
-    if let Some(owner) = owner {
-        if owner.parse.try_lock().is_err() {
-            return Err(crate::series_ledger_store::StoreError::new(
-                crate::series_ledger_store::ErrorKind::GenerationBusy,
-                "parser occupied",
-            )
-            .into());
-        }
-    }
     #[cfg(test)]
     {
         if let Ok(mut counts) = SUMMARY_COUNTS.lock() {
@@ -2003,10 +1990,19 @@ pub(crate) fn summary_for_http_cached(root: &str, f: &Filter, now: DateTime<Utc>
         owner.check_startup_write()?;
     }
     let cache_key = SummaryCacheKey::new(root, f);
-    if let Some(value) = http_summary_cache_lookup(root, &cache_key, owner.as_deref())? {
+    if let Some(value) = http_summary_cache_lookup(root, &cache_key)? {
         return Ok(value);
     }
     let outcome = singleflight_http_summary(cache_key.clone(), || {
+        // Re-check once as flight leader: a predecessor may have populated the
+        // cache just before handing off the flight slot.
+        if let Some(value) = http_summary_cache_lookup(root, &cache_key)? {
+            return Ok(SummaryFinished {
+                value,
+                coord_count: 0,
+                from_transient_fallback: false,
+            });
+        }
         let invalidation_epoch = http_summary_epoch(&cache_key.canonical_root);
         let state_stamp = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
         let migration_stamp = FileStamp::read(&marker(root))?;
