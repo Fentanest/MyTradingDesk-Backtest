@@ -383,7 +383,14 @@ pub(crate) fn reconcile_sec_snapshot(
     let observations = sec_sync::sec_observations(data_root, snapshot)?;
     let store = IdentityMapStore::new(&coords::identity_dir(data_root));
     let retirable = find_retirable_unexchanged_fund_conflicts(data_root, &store)?;
-    let outcome = store.reconcile_sec_with_retirements(&observations, observed_at, &retirable)?;
+    let retirable_same_cik_phantoms =
+        find_retirable_same_cik_post_form25_phantoms(data_root, &store)?;
+    let outcome = store.reconcile_sec_with_retirements(
+        &observations,
+        observed_at,
+        &retirable,
+        &retirable_same_cik_phantoms,
+    )?;
     let mut summary = outcome.summary;
     for key in &outcome.conflicted_keys {
         summary.demoted_dates += coords::demote_conflicted_key(data_root, key)?;
@@ -409,6 +416,36 @@ fn find_retirable_unexchanged_fund_conflicts(
             || record.valid_to.is_some()
             || !record.evidence_urls.is_empty()
             || !record.aliases().is_empty()
+        {
+            continue;
+        }
+        if coords::by_id_coordinates_for_key(data_root, record.security_key())?.is_empty() {
+            retirable.insert(record.security_key().clone());
+        }
+    }
+    Ok(retirable)
+}
+
+/// Identify existing `OverlappingAliasConflict` provisional equity phantom
+/// records (`g-002` style) that hold zero candle files on disk across all
+/// timeframes, so `reconcile_sec` may safely retire them when a closed same-CIK
+/// `FinalProven` `Form25Rule10d` sibling exists on the same `(symbol, exchange)`
+/// and SEC does not actively confirm that exchange.
+fn find_retirable_same_cik_post_form25_phantoms(
+    data_root: &str,
+    store: &IdentityMapStore,
+) -> Result<std::collections::HashSet<UsSecurityKey>> {
+    let map = store.load()?;
+    let mut retirable = std::collections::HashSet::new();
+    for record in map.records() {
+        if record.conflict_state != identity_map::ConflictState::OverlappingAliasConflict
+            || record.series_id.is_some()
+            || record.grade != identity_map::AttributionGrade::ProvisionalUnverified
+            || record.valid_from.is_some()
+            || record.valid_to.is_some()
+            || !record.evidence_urls.is_empty()
+            || !record.aliases().is_empty()
+            || record.cik.is_none()
         {
             continue;
         }

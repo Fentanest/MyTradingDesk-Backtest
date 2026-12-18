@@ -39,8 +39,8 @@ const SUBMISSIONS_STATE_NAME: &str = "sec-submissions-state.json";
 const SUBMISSIONS_DIAGNOSTICS_NAME: &str = "sec-submissions-diagnostics.json";
 const BULK_REFRESH_INTERVAL_SECS: f64 = 30.0 * 86_400.0;
 const DEFAULT_SUBMISSIONS_INCREMENTAL_CIK_BUDGET: usize = 15;
-const DEFAULT_SUBMISSIONS_DOC_BUDGET: usize = 25;
-const DEFAULT_HISTORICAL_SUBMISSIONS_DOC_BUDGET: usize = 10;
+const DEFAULT_SUBMISSIONS_DOC_BUDGET: usize = 100;
+const DEFAULT_HISTORICAL_SUBMISSIONS_DOC_BUDGET: usize = 60;
 const REQUEST_TIMEOUT: f64 = 25.0;
 const BULK_DOWNLOAD_TIMEOUT: f64 = 300.0;
 /// Hard cap for a single historical Inline XBRL cover-page document fetch.
@@ -439,10 +439,25 @@ pub(crate) fn sec_observations(
         .filter(|entry| matches!(entry.exchange.as_str(), "NAS" | "NYS" | "AMS"))
         .map(|entry| (entry.symbol, entry.exchange))
         .collect();
-    let exchange_for = |symbol: &str, raw: Option<&str>| {
-        mapped_exchange(raw)
-            .map(str::to_owned)
-            .or_else(|| universe.get(symbol).cloned())
+    let exchange_for = |symbol: &str, raw: Option<&str>| -> Option<(String, bool)> {
+        // An explicit SEC OTC-family label is a delisting/transfer signal, never
+        // permission to fall back to the stale local universe manifest.
+        let explicit_otc = raw
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .is_some_and(sec_filings::is_otc_exchange_label);
+        if explicit_otc {
+            return None;
+        }
+        if let Some(exchange) = mapped_exchange(raw) {
+            return Some((exchange.to_owned(), true));
+        }
+        universe.get(symbol).map(|exchange| {
+            (
+                exchange.clone(),
+                active_national_exchange_label(raw).is_some(),
+            )
+        })
     };
     // Aggregate the fund file first. A fund row and an exchange row for the
     // same (cik, symbol) describe one security; emitting a `series_id: None`
@@ -493,9 +508,18 @@ pub(crate) fn sec_observations(
         };
         let fund_key = (cik.clone(), symbol.clone());
         if let Some(series) = funds.remove(&fund_key) {
-            if let Some(exchange) = exchange_for(&symbol, row[exchange_column].as_str()) {
+            if let Some((exchange, exchange_from_sec)) =
+                exchange_for(&symbol, row[exchange_column].as_str())
+            {
                 exchange_claimed_symbols.insert(symbol.clone());
-                push_fund_observations(&mut observations, &symbol, &exchange, &cik, series);
+                push_fund_observations(
+                    &mut observations,
+                    &symbol,
+                    &exchange,
+                    &cik,
+                    series,
+                    exchange_from_sec,
+                );
             }
             continue;
         }
@@ -504,7 +528,9 @@ pub(crate) fn sec_observations(
         if fund_keys.contains(&fund_key) {
             continue;
         }
-        let Some(exchange) = exchange_for(&symbol, row[exchange_column].as_str()) else {
+        let Some((exchange, exchange_from_sec)) =
+            exchange_for(&symbol, row[exchange_column].as_str())
+        else {
             continue;
         };
         exchange_claimed_symbols.insert(symbol.clone());
@@ -515,6 +541,7 @@ pub(crate) fn sec_observations(
                 cik,
                 series_id: None,
                 class_id: None,
+                exchange_from_sec,
             });
         }
     }
@@ -529,7 +556,7 @@ pub(crate) fn sec_observations(
         let Some(exchange) = universe.get(&symbol).cloned() else {
             continue;
         };
-        push_fund_observations(&mut observations, &symbol, &exchange, &cik, series);
+        push_fund_observations(&mut observations, &symbol, &exchange, &cik, series, false);
     }
     observations.sort_by(|left, right| {
         left.symbol
@@ -548,6 +575,7 @@ fn push_fund_observations(
     exchange: &str,
     cik: &str,
     series: BTreeMap<String, BTreeSet<String>>,
+    exchange_from_sec: bool,
 ) {
     for (series_id, classes) in series {
         // §2-3: an unverified class stays `None`; only an exactly-one class is
@@ -563,6 +591,7 @@ fn push_fund_observations(
             cik: cik.to_owned(),
             series_id: Some(series_id),
             class_id,
+            exchange_from_sec,
         });
     }
 }
@@ -734,6 +763,11 @@ pub(crate) fn spawn_sec_sync(state: std::sync::Arc<crate::state::EngineState>) {
                             updated = summary.updated,
                             conflicted = summary.conflicted,
                             skipped_conflicted = summary.skipped_conflicted,
+                            retired_unexchanged_fund_conflicts = summary
+                                .retired_unexchanged_fund_conflicts,
+                            retired_same_cik_phantom_conflicts = summary
+                                .retired_same_cik_phantom_conflicts,
+                            conflicts_resolved = summary.conflicts_resolved,
                             demoted_dates = summary.demoted_dates,
                             revision = summary.revision,
                             changed = summary.changed,

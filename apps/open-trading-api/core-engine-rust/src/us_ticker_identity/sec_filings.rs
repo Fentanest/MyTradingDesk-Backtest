@@ -1178,7 +1178,7 @@ pub(crate) fn evaluate_form25_delisting(
 
 /// Exchange labels belonging to OTC / Pink Sheets venues are never proof of a
 /// national-exchange historical listing.
-fn is_otc_exchange_label(raw: &str) -> bool {
+pub(crate) fn is_otc_exchange_label(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     lower.is_empty()
         || lower.contains("otc")

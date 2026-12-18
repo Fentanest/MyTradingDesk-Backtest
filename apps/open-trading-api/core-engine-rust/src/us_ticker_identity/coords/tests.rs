@@ -991,6 +991,7 @@ fn bt155_stage2_r3_s2m1_same_exchange_reuse_has_no_conflict_quarantines_prior_ba
                 cik: "0005000002".into(),
                 series_id: None,
                 class_id: None,
+                exchange_from_sec: true,
             }],
             observed,
         )
@@ -1115,6 +1116,7 @@ fn bt155_stage2_r3_s2m1_cross_exchange_reuse_resolves_without_exchange_hint() {
                 cik: "0005000012".into(),
                 series_id: None,
                 class_id: None,
+                exchange_from_sec: true,
             }],
             observed,
         )
@@ -1158,6 +1160,7 @@ fn bt155_stage2_r3_s2m1_real_overlap_isolates_and_cert_before_floor_is_rejected(
         cik: "0005000022".into(),
         series_id: None,
         class_id: None,
+        exchange_from_sec: true,
     }];
     // ① Same day and earlier than valid_to must isolate both records.
     for observed_str in ["2025-06-10T15:00:00Z", "2025-06-05T15:00:00Z"] {

@@ -360,6 +360,7 @@ pub(crate) struct SecReconcileSummary {
     pub conflicted: usize,
     pub skipped_conflicted: usize,
     pub retired_unexchanged_fund_conflicts: usize,
+    pub retired_same_cik_phantom_conflicts: usize,
     pub conflicts_resolved: usize,
     pub demoted_dates: usize,
     pub revision: u64,
@@ -415,6 +416,9 @@ pub(crate) struct SecObservation {
     pub cik: String,
     pub series_id: Option<String>,
     pub class_id: Option<String>,
+    /// True when SEC confirmed an active national exchange for this row, false
+    /// when the exchange was only inferred from the local universe manifest.
+    pub exchange_from_sec: bool,
 }
 
 pub(crate) struct SecReconcileOutcome {
@@ -818,18 +822,25 @@ impl IdentityMapStore {
         observations: &[SecObservation],
         observed_at: DateTime<Utc>,
     ) -> Result<SecReconcileOutcome> {
-        self.reconcile_sec_with_retirements(observations, observed_at, &HashSet::new())
+        self.reconcile_sec_with_retirements(
+            observations,
+            observed_at,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
     }
 
     /// Reconcile SEC observations while safely retiring provisional un-exchanged
     /// fund rows whose security key is verified to hold zero stored candles on
     /// disk and whose `(symbol, exchange)` is actively claimed by a single
-    /// exchange-listed operating company.
+    /// exchange-listed operating company, plus same-CIK post-Form-25 phantom
+    /// conflicts whose security key holds zero stored candles on disk.
     pub(crate) fn reconcile_sec_with_retirements(
         &self,
         observations: &[SecObservation],
         observed_at: DateTime<Utc>,
         retirable_unexchanged_funds: &HashSet<UsSecurityKey>,
+        retirable_same_cik_phantoms: &HashSet<UsSecurityKey>,
     ) -> Result<SecReconcileOutcome> {
         let _lock = self.lock()?;
         let mut map = self.load()?;
@@ -848,6 +859,18 @@ impl IdentityMapStore {
                 retirable_unexchanged_funds,
             );
             summary.retired_unexchanged_fund_conflicts = retired;
+            if retired > 0 {
+                summary.conflicts_resolved += clear_non_overlapping_conflicts(&mut map);
+            }
+        }
+        if !retirable_same_cik_phantoms.is_empty() {
+            let retired = retire_same_cik_post_form25_phantoms(
+                &mut map,
+                observations,
+                retirable_same_cik_phantoms,
+                observed_date,
+            );
+            summary.retired_same_cik_phantom_conflicts = retired;
             if retired > 0 {
                 summary.conflicts_resolved += clear_non_overlapping_conflicts(&mut map);
             }
@@ -980,6 +1003,28 @@ impl IdentityMapStore {
                     }),
             );
             let targets_for_prior: Vec<usize> = targets.iter().copied().collect();
+            // Same-CIK post-Form-25 self-conflict prevention: when SEC left the
+            // exchange blank (manifest-only fallback, `exchange_from_sec ==
+            // false`) and the same CIK already has a closed proven Form 25
+            // equity record for this `(symbol, exchange)`, the row is a stale
+            // manifest echo, not a re-listing. Never spawn a phantom `g-002`.
+            // An explicit SEC national exchange still flows through unchanged.
+            if !observation.exchange_from_sec
+                && observation.series_id.is_none()
+                && candidates.is_empty()
+                && targets_for_prior.iter().any(|&index| {
+                    let record = &map.records[index];
+                    record.cik.as_deref() == Some(observation.cik.as_str())
+                        && record.series_id.is_none()
+                        && record.symbol == observation.symbol
+                        && record.exchange == observation.exchange
+                        && record.grade == AttributionGrade::FinalProven
+                        && record.valid_to_basis == Some(ValidToBasis::Form25Rule10d)
+                        && record.valid_to.is_some_and(|to| to < observed_date)
+                })
+            {
+                continue;
+            }
             let prior_floor = if candidates.is_empty()
                 && targets_for_prior.iter().all(|&index| {
                     let record = &map.records[index];
@@ -1101,6 +1146,7 @@ impl IdentityMapStore {
         summary.changed = summary.added
             + summary.updated
             + summary.retired_unexchanged_fund_conflicts
+            + summary.retired_same_cik_phantom_conflicts
             + summary.conflicts_resolved
             > 0
             || !conflicted_keys.is_empty();
@@ -1454,6 +1500,71 @@ fn retire_misattributed_unexchanged_funds(
                 && obs.series_id == record.series_id
         });
         if equity_obs_count == 1 && !fund_still_observed {
+            to_remove.insert(idx);
+        }
+    }
+    if to_remove.is_empty() {
+        return 0;
+    }
+    let mut idx = 0usize;
+    map.records.retain(|_| {
+        let keep = !to_remove.contains(&idx);
+        idx += 1;
+        keep
+    });
+    to_remove.len()
+}
+
+/// Retire already-persisted same-CIK post-Form-25 phantom conflicts (`g-002`)
+/// whose security key is verified to hold zero stored candles on disk. A
+/// phantom is eligible only when it is a provisional equity with no lifecycle
+/// boundaries, no evidence or aliases, a CIK, a closed same-CIK `FinalProven`
+/// `Form25Rule10d` sibling on the same `(symbol, exchange)`, and no active-SEC
+/// exchange confirmation in the current observations.
+fn retire_same_cik_post_form25_phantoms(
+    map: &mut IdentityMap,
+    observations: &[SecObservation],
+    retirable_same_cik_phantoms: &HashSet<UsSecurityKey>,
+    observed_date: NaiveDate,
+) -> usize {
+    let mut to_remove = HashSet::new();
+    for (idx, record) in map.records.iter().enumerate() {
+        if !retirable_same_cik_phantoms.contains(record.security_key()) {
+            continue;
+        }
+        if record.conflict_state != ConflictState::OverlappingAliasConflict
+            || record.series_id.is_some()
+            || record.grade != AttributionGrade::ProvisionalUnverified
+            || record.valid_from.is_some()
+            || record.valid_to.is_some()
+            || !record.evidence_urls.is_empty()
+            || !record.aliases.is_empty()
+            || record.cik.is_none()
+        {
+            continue;
+        }
+        let has_closed_same_cik_sibling =
+            map.records.iter().enumerate().any(|(other_idx, sibling)| {
+                other_idx != idx
+                    && sibling.cik == record.cik
+                    && sibling.symbol == record.symbol
+                    && sibling.exchange == record.exchange
+                    && sibling.series_id.is_none()
+                    && sibling.grade == AttributionGrade::FinalProven
+                    && sibling.valid_to_basis == Some(ValidToBasis::Form25Rule10d)
+                    && sibling.valid_to.is_some_and(|to| to < observed_date)
+            });
+        if !has_closed_same_cik_sibling {
+            continue;
+        }
+        let actively_confirmed_by_sec = observations.iter().any(|obs| {
+            obs.symbol == record.symbol
+                && obs.exchange == record.exchange
+                && Some(obs.cik.as_str()) == record.cik.as_deref()
+                && obs.series_id.is_none()
+                && obs.exchange_from_sec
+        });
+        if !actively_confirmed_by_sec {
             to_remove.insert(idx);
         }
     }

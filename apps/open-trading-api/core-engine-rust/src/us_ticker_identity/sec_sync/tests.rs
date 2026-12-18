@@ -5449,3 +5449,318 @@ async fn bt155_stage3_local_bulk_cache_rescan_populates_ixbrl_at_zero_http() {
     assert_eq!(std::fs::read(&cache_path).unwrap(), cached_zip);
     server.abort();
 }
+
+#[test]
+fn bt125_otc_row_never_falls_back_to_manifest_and_null_exchange_does_not_spawn_same_cik_phantom() {
+    use super::super::identity_map::{AttributionGrade, ValidToBasis};
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    write_universe(
+        &temp.0,
+        &[
+            ("HLSQ", "NAS"),
+            ("TWOD", "AMS"),
+            ("OTCQ", "NAS"),
+            ("PNKX", "NAS"),
+            ("AMZE", "NAS"),
+            ("CBOT", "NAS"),
+            ("TXSE", "NAS"),
+            ("NASX", "NAS"),
+            ("NYSX", "NYS"),
+            ("AMEX", "AMS"),
+        ],
+    );
+    let (mut exchange, funds) = listing_fixture(
+        &[
+            ("HLSQ", "1739174", "OTC"),
+            ("TWOD", "1465740", "OTCQB"),
+            ("OTCQ", "1880343", "OTCQX"),
+            ("PNKX", "1880344", "Pink"),
+            ("CBOT", "6000001", "CBOE"),
+            ("TXSE", "6000002", "TXSE"),
+            ("NASX", "6000003", "Nasdaq"),
+            ("NYSX", "6000004", "NYSE"),
+            ("AMEX", "6000005", "NYSE American"),
+        ],
+        DEFAULT_FUNDS,
+    );
+    exchange["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!([1880345u64, "Amze Corp", "AMZE", null]));
+    let snapshot = SecTickerSnapshot { exchange, funds };
+    let observations = sec_observations(root, &snapshot).unwrap();
+
+    for dropped in ["HLSQ", "TWOD", "OTCQ", "PNKX"] {
+        assert!(
+            !observations.iter().any(|obs| obs.symbol == dropped),
+            "explicit OTC-family row {dropped} must not fall back to the universe manifest"
+        );
+    }
+    let by_symbol = |symbol: &str| {
+        observations
+            .iter()
+            .find(|obs| obs.symbol == symbol)
+            .unwrap_or_else(|| panic!("missing observation for {symbol}"))
+    };
+    let amze = by_symbol("AMZE");
+    assert_eq!(amze.exchange, "NAS");
+    assert!(!amze.exchange_from_sec, "null SEC exchange is manifest-only");
+    assert_eq!(amze.cik, "0001880345");
+
+    for symbol in ["CBOT", "TXSE", "NASX"] {
+        let obs = by_symbol(symbol);
+        assert_eq!(obs.exchange, "NAS");
+        assert!(obs.exchange_from_sec, "{symbol} must be SEC-confirmed active");
+    }
+    let nysx = by_symbol("NYSX");
+    assert_eq!(nysx.exchange, "NYS");
+    assert!(nysx.exchange_from_sec);
+    let amex = by_symbol("AMEX");
+    assert_eq!(amex.exchange, "AMS");
+    assert!(amex.exchange_from_sec);
+
+    let store = IdentityMapStore::new(&coords::identity_dir(root));
+    let mut closed = IdentityRecord::new(
+        "AMZE",
+        "NAS",
+        Some("0001880345"),
+        None,
+        None,
+        1,
+    )
+    .unwrap();
+    closed.valid_from = None;
+    closed.valid_to = Some(NaiveDate::from_ymd_opt(2025, 6, 10).unwrap());
+    closed.valid_to_basis = Some(ValidToBasis::Form25Rule10d);
+    closed.validity_basis = ValidityBasis::SecFilingProven;
+    closed.grade = AttributionGrade::FinalProven;
+    closed.evidence_urls = vec!["https://example.test/amze-form25".into()];
+    let closed_key = closed.security_key().clone();
+    store.register(closed).unwrap();
+
+    let observed: DateTime<Utc> = "2025-12-01T15:00:00Z".parse().unwrap();
+    let amze_observations: Vec<_> = observations
+        .iter()
+        .filter(|obs| obs.symbol == "AMZE")
+        .cloned()
+        .collect();
+    assert_eq!(amze_observations.len(), 1);
+    let outcome = store.reconcile_sec(&amze_observations, observed).unwrap();
+    assert_eq!(outcome.summary.added, 0);
+    assert_eq!(outcome.summary.conflicted, 0);
+    assert!(!outcome.summary.changed);
+    let map = store.load().unwrap();
+    let amze_rows: Vec<_> = map
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "AMZE")
+        .collect();
+    assert_eq!(amze_rows.len(), 1);
+    assert_eq!(amze_rows[0].security_key(), &closed_key);
+    assert_eq!(amze_rows[0].conflict_state, ConflictState::None);
+
+    // Explicit SEC national-exchange confirmation for the same CIK is never
+    // silently ignored.
+    let outcome = store
+        .reconcile_sec(
+            &[SecObservation {
+                symbol: "AMZE".into(),
+                exchange: "NAS".into(),
+                cik: "0001880345".into(),
+                series_id: None,
+                class_id: None,
+                exchange_from_sec: true,
+            }],
+            observed,
+        )
+        .unwrap();
+    assert_eq!(outcome.summary.added, 1);
+    assert_eq!(outcome.summary.conflicted, 2);
+    let map = store.load().unwrap();
+    let amze_rows: Vec<_> = map
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "AMZE")
+        .collect();
+    assert_eq!(amze_rows.len(), 2);
+    assert!(amze_rows
+        .iter()
+        .all(|record| record.conflict_state == ConflictState::OverlappingAliasConflict));
+}
+
+#[test]
+fn bt125_retire_same_cik_post_form25_phantoms_heals_self_conflict_and_preserves_cross_cik_etf_and_disk_candles()
+{
+    use super::super::identity_map::{AttributionGrade, ValidToBasis};
+
+    fn closed_form25(
+        symbol: &str,
+        exchange: &str,
+        cik: &str,
+        valid_to: NaiveDate,
+    ) -> IdentityRecord {
+        let mut record = IdentityRecord::new(symbol, exchange, Some(cik), None, None, 1).unwrap();
+        record.valid_from = None;
+        record.valid_to = Some(valid_to);
+        record.valid_to_basis = Some(ValidToBasis::Form25Rule10d);
+        record.validity_basis = ValidityBasis::SecFilingProven;
+        record.grade = AttributionGrade::FinalProven;
+        record.conflict_state = ConflictState::OverlappingAliasConflict;
+        record.evidence_urls = vec![format!("https://example.test/{symbol}-form25")];
+        record
+    }
+
+    fn phantom(
+        symbol: &str,
+        exchange: &str,
+        cik: Option<&str>,
+        series: Option<&str>,
+        class: Option<&str>,
+        generation: u16,
+    ) -> IdentityRecord {
+        let mut record =
+            IdentityRecord::new(symbol, exchange, cik, series, class, generation).unwrap();
+        record.conflict_state = ConflictState::OverlappingAliasConflict;
+        record
+    }
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    write_universe(
+        &temp.0,
+        &[
+            ("AMZE", "NAS"),
+            ("HLSQ", "NAS"),
+            ("KEEPC", "NAS"),
+            ("MRVX", "NAS"),
+            ("NYSX", "NYS"),
+        ],
+    );
+    let store = IdentityMapStore::new(&coords::identity_dir(root));
+    let valid_to = NaiveDate::from_ymd_opt(2025, 6, 10).unwrap();
+    let keepc_phantom = phantom("KEEPC", "NAS", Some("0001439001"), None, None, 2);
+    let keepc_phantom_key = keepc_phantom.security_key().clone();
+
+    let mut map = store.load().unwrap();
+    for record in [
+        closed_form25("AMZE", "NAS", "0001880343", valid_to),
+        phantom("AMZE", "NAS", Some("0001880343"), None, None, 2),
+        closed_form25("HLSQ", "NAS", "0001739174", valid_to),
+        phantom("HLSQ", "NAS", Some("0001739174"), None, None, 2),
+        closed_form25("KEEPC", "NAS", "0001439001", valid_to),
+        keepc_phantom,
+        closed_form25("NYSX", "NYS", "0001500001", valid_to),
+        phantom("NYSX", "NYS", Some("0001500001"), None, None, 2),
+        phantom(
+            "MRVX",
+            "NAS",
+            Some("0001000001"),
+            Some("S000010001"),
+            Some("C000010001"),
+            1,
+        ),
+        phantom(
+            "MRVX",
+            "NAS",
+            Some("0001000002"),
+            Some("S000010002"),
+            Some("C000010002"),
+            1,
+        ),
+    ] {
+        map.push_record(record);
+    }
+    map.bump_revision().unwrap();
+    store.publish(&map).unwrap();
+
+    let keepc_csv = coords::by_id_csv_path(root, "D", &keepc_phantom_key).unwrap();
+    crate::backfill_util::create_parent(&keepc_csv).unwrap();
+    std::fs::write(&keepc_csv, b"ts,open,high,low,close,volume\n").unwrap();
+
+    let mut fund_rows = DEFAULT_FUNDS.to_vec();
+    fund_rows.push((1_000_001, "S000010001", "C000010001", "MRVX"));
+    fund_rows.push((1_000_002, "S000010002", "C000010002", "MRVX"));
+    let (mut exchange, funds) = listing_fixture(
+        &[
+            ("HLSQ", "1739174", "OTC"),
+            ("KEEPC", "1439001", "OTC"),
+            ("MRVX", "1000001", "Nasdaq"),
+            ("MRVX", "1000002", "Nasdaq"),
+            ("NYSX", "1500001", "NYSE"),
+        ],
+        &fund_rows,
+    );
+    exchange["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!([1880343u64, "Amze Corp", "AMZE", null]));
+    let snapshot = SecTickerSnapshot { exchange, funds };
+    let observed: DateTime<Utc> = "2025-12-01T15:00:00Z".parse().unwrap();
+    let summary =
+        crate::us_ticker_identity::reconcile_sec_snapshot(root, &snapshot, observed).unwrap();
+    assert_eq!(summary.retired_same_cik_phantom_conflicts, 2);
+    assert_eq!(summary.conflicts_resolved, 2);
+    assert!(summary.changed);
+
+    let after = store.load().unwrap();
+    let amze: Vec<_> = after
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "AMZE")
+        .collect();
+    assert_eq!(amze.len(), 1);
+    assert_eq!(amze[0].grade, AttributionGrade::FinalProven);
+    assert_eq!(amze[0].valid_to, Some(valid_to));
+    assert_eq!(amze[0].conflict_state, ConflictState::None);
+
+    let hlsq: Vec<_> = after
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "HLSQ")
+        .collect();
+    assert_eq!(hlsq.len(), 1);
+    assert_eq!(hlsq[0].conflict_state, ConflictState::None);
+
+    let keepc: Vec<_> = after
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "KEEPC")
+        .collect();
+    assert_eq!(keepc.len(), 2);
+    assert!(keepc
+        .iter()
+        .all(|record| record.conflict_state == ConflictState::OverlappingAliasConflict));
+
+    let nysx: Vec<_> = after
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "NYSX")
+        .collect();
+    assert_eq!(nysx.len(), 2);
+    assert!(nysx
+        .iter()
+        .all(|record| record.conflict_state == ConflictState::OverlappingAliasConflict));
+
+    let mrvx: Vec<_> = after
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "MRVX")
+        .collect();
+    assert_eq!(mrvx.len(), 2);
+    assert!(mrvx.iter().all(|record| record.series_id.is_some()));
+    assert!(mrvx
+        .iter()
+        .all(|record| record.conflict_state == ConflictState::OverlappingAliasConflict));
+}
+
+#[test]
+fn bt125_submissions_default_budget_is_100_total_and_60_historical() {
+    let opts = SecSubmissionsSyncOptions::default();
+    assert_eq!(opts.doc_budget, 100);
+    assert_eq!(opts.historical_doc_budget, 60);
+    assert_eq!(opts.incremental_cik_budget, 15);
+}
