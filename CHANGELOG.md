@@ -1,3 +1,7 @@
+## 미출고 — BT #162 3단계 provider-bad-rows summary HTTP TTL 캐시·singleflight (2026-12-18)
+
+- DeepSeek: `provider-bad-rows/summary` HTTP 경로(`summary_handler` → `summary_for_http_cached`)에 20초 TTL·최대 64개 엔트리 `SummaryCacheKey` 캐시와 `load_cached_incremental` 바깥 `SummaryCacheKey` 단위 singleflight를 추가했다. 캐시 엔트리는 값·좌표 수·삽입 시각·root별 무효화 epoch·`state.json`/`migration.json` `FileStamp`를 보관하고, 조회 시 필터 검증·등록 owner 기동 쓰기(`foreign_parser` 등) fail-closed 점검·TTL/epoch/스탬프 일치를 확인해 웜 히트에서는 재스캔과 파서 진입 없이 반환한다. `save`(mutate·record·record_conflict·recheck·정산 포함)와 `ensure_migrated`/`migrate` 성공 시 epoch를 즉시 올려 명시 무효화하고 디스크 스탬프 변경도 즉시 감지한다. `Err`와 `LAST_CONFIRMED_SUMMARY` 일시 `GenerationBusy` 폴백(`from_transient_fallback`)은 TTL 캐시에 저장하지 않으며 직접 `summary`/`summary_for_http` 검증 시맨틱은 유지한다. r2 보완 — 웜 TTL 히트에서 `owner.parse.try_lock()` 점유 검사를 제거해 파서가 일시 점유 중이어도 경합 없이 반환하고, `singleflight_http_summary` 리더 진입부에서 캐시 1회 재확인(double-check)으로 직전 리더 완료 직후 중복 스캔을 막는다. 회귀 시험 5건(`bt162_*`) 추가. `Refs #162`.
+
 ## 미출고 — BT #166 수집 현황 기대 좌표 만료 깜빡임 제거 (2026-12-18)
 
 - DeepSeek: `/backtest/markets/candle-store` 기대 좌표 배경 갱신을 고정 8초 `setInterval`에서 현재 스냅샷의 남은 15초 신선도 TTL(`15_000 - projection_age_ms - 경과`) 기반 적응형 스케줄(`expectedAutoRefreshDelayMs`, 만료 전 5초 여유·2~5초 클램프)로 바꿨다. 단발 `projection_stale`·일시 실패·만료 뒤에는 2초 이하로 신속 재확인하되 남은 TTL이 짧으면 더 앞당기고, 타이머 재스케줄이 진행 중 배경 요청을 abort하지 않으며 중복 배경 요청을 막는다. N7-§9-O 15초 만료 기준·잠금 계약은 그대로 보존하고, 단위 시험(TTL 표·실제 패널 가드 경로 파동·단발 stale 토글 0·지속 실패 배너/잠금)과 `bt166-status-stability.spec.ts` E2E(운영 실측 `projection_age_ms` 파동 1초 표본 토글 0줄, 지속 stale 만료 배너·버튼 잠금)를 추가했다. `Fixes #166`.
