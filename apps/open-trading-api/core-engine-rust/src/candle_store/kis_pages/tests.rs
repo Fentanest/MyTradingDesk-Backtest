@@ -15,7 +15,7 @@ fn unit2_prepare_pending_classifies_before_numeric_page_failure() {
         let pending=prepare_page_inner(root_str,&task,&cursor,200,&json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes())}),Some(root_str)).unwrap();
         assert!(pending.page.cursor_after.finished());
         let mut proof=pending.provider.clone();
-        let replay=classify_stock_page(root_str,"kis-page",&task,&cursor,&mut proof,true).unwrap();
+        let replay=classify_stock_page(root_str,"kis-page",&task,&cursor,&mut proof,true,None).unwrap();
         assert_eq!(replay.rows.len(),if all_bad {0} else {2});assert_eq!(replay.oldest(),Some(cursor.start));
         assert_eq!(std::fs::read_to_string(root.join(&proof.raw_response_ref)).unwrap(),raw);
         let unknown=json!({"rt_cd":"0","output2":[{"stck_bsop_date":"unknown","stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"1"}]}).to_string();
@@ -366,4 +366,114 @@ fn bt121_run_budget_resets_only_for_a_walk_that_stopped_at_the_cap() {
         assert!(!journal.reset_run_budget_for_resume());
         assert_eq!((journal.calls, journal.deadline_utc, journal.cursor.termination), (7, 1, termination));
     }
+}
+
+#[test]
+fn bt168_stage3_prepare_page_avoids_duplicate_persist_provider_proof() {
+    let root_dir = crate::test_temp::TestTempDir::new("bt168-stage3-proof-dedup");
+    let root = root_dir.to_path_buf();
+    std::fs::create_dir_all(&root).unwrap();
+    let root_str = root.to_str().unwrap();
+    crate::provider_bad_rows::tests::initialize(root_str);
+    let task = UpdateTask {
+        venue: "krx".into(),
+        code: "005930".into(),
+        period: "D".into(),
+        key: "fixture".into(),
+        catch_up: None,
+    };
+    let cursor = Cursor::new("D", "20030102", "20030104").unwrap();
+    let rows = (2..=4)
+        .map(|day| {
+            json!({
+                "stck_bsop_date": format!("2003010{day}"),
+                "stck_oprc": "100",
+                "stck_hgpr": "110",
+                "stck_lwpr": "90",
+                "stck_clpr": "105",
+                "acml_vol": "1"
+            })
+        })
+        .collect::<Vec<_>>();
+    let raw = json!({"rt_cd": "0", "output2": rows}).to_string();
+    let envelope = json!({
+        "raw_response": raw,
+        "response_sha256": crate::candle_csv::sha(raw.as_bytes())
+    });
+    crate::candle_provenance::reset_provenance_fsync_count();
+    crate::provider_bad_rows::ingestion::reset_classify_proof_persist_calls();
+    let pending =
+        prepare_page_inner(root_str, &task, &cursor, 200, &envelope, Some(root_str)).unwrap();
+    let prov_fsync = crate::candle_provenance::provenance_fsync_count();
+    eprintln!("BT168_STAGE3_PROV_FSYNC prepare_page={prov_fsync}");
+    assert_eq!(
+        crate::provider_bad_rows::ingestion::classify_proof_persist_calls(),
+        0,
+        "classify must reuse the pre-persisted proof document"
+    );
+    let proofs_dir = root.join("candle-ingestion/provider-proofs");
+    let mut documents = std::fs::read_dir(&proofs_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    documents.sort();
+    assert_eq!(
+        documents.len(),
+        2,
+        "only the pre and post provider-proof documents may exist: {documents:?}"
+    );
+    assert!(
+        documents
+            .iter()
+            .any(|name| name.to_string_lossy().contains(&pending.provider.response_hash)),
+        "{documents:?}"
+    );
+    assert_eq!(pending.page.provider_document_id.len(), 64);
+    assert_eq!(
+        prov_fsync, 4,
+        "pre+post immutable proof documents need exactly file+parent fsync each"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+
+    // A direct classify_stock_page caller has no pre-persisted document and
+    // must still persist and verify the provider proof itself.
+    let standalone_dir = crate::test_temp::TestTempDir::new("bt168-stage3-proof-standalone");
+    let standalone = standalone_dir.to_path_buf();
+    std::fs::create_dir_all(&standalone).unwrap();
+    let standalone_str = standalone.to_str().unwrap();
+    let raw = json!({"rt_cd": "0", "output2": rows}).to_string();
+    let mut proof = crate::candle_ingestion::ProviderProof {
+        provider: "kis".into(),
+        endpoint_tr: "FHKST03010100".into(),
+        response_hash: crate::candle_csv::sha(raw.as_bytes()),
+        raw_response: raw.clone(),
+        response_at: "2003-01-05T00:00:00Z".into(),
+        http_status: 200,
+        ..Default::default()
+    };
+    crate::provider_bad_rows::ingestion::reset_classify_proof_persist_calls();
+    let page =
+        classify_stock_page(standalone_str, "kis-page", &task, &cursor, &mut proof, false, None)
+            .unwrap();
+    assert_eq!(page.labels.len(), 3);
+    assert_eq!(
+        crate::provider_bad_rows::ingestion::classify_proof_persist_calls(),
+        1,
+        "standalone classify must persist its own proof"
+    );
+    assert_eq!(
+        std::fs::read_to_string(standalone.join(&proof.raw_response_ref)).unwrap(),
+        raw
+    );
+    let documents = std::fs::read_dir(standalone.join("candle-ingestion/provider-proofs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(documents.len(), 1);
+    let proof_bytes = std::fs::read(&documents[0]).unwrap();
+    let stored: crate::candle_ingestion::ProviderProof =
+        serde_json::from_slice(&proof_bytes).unwrap();
+    assert_eq!(stored.response_hash, proof.response_hash);
+    assert!(crate::candle_csv::sha(&proof_bytes).len() == 64);
+    std::fs::remove_dir_all(&standalone).unwrap();
 }

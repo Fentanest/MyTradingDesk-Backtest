@@ -30,9 +30,84 @@ pub(crate) mod tests;
 
 static LOCK: Mutex<()> = Mutex::new(());
 const SNAPSHOT_CACHE_CAPACITY: usize = 32;
-type SnapshotCache = HashMap<(String, Option<String>), Arc<Snapshot>>;
+type SnapshotKey = (String, Option<String>);
+type SnapshotCache = HashMap<SnapshotKey, Arc<Snapshot>>;
 static SNAPSHOT_CACHE: LazyLock<Mutex<SnapshotCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+struct DecodeFlight {
+    outcome: Mutex<Option<std::result::Result<Arc<Snapshot>, String>>>,
+    done: Condvar,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
+}
+impl Default for DecodeFlight {
+    fn default() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            done: Condvar::new(),
+            #[cfg(test)]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+static INFLIGHT_DECODE: LazyLock<Mutex<HashMap<SnapshotKey, Arc<DecodeFlight>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+struct DecodeFlightGuard {
+    key: SnapshotKey,
+    flight: Arc<DecodeFlight>,
+}
+impl DecodeFlightGuard {
+    fn complete(&self, result: std::result::Result<Arc<Snapshot>, String>) {
+        let mut outcome = self
+            .flight
+            .outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if outcome.is_none() {
+            *outcome = Some(result);
+        }
+    }
+}
+impl Drop for DecodeFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut outcome = self
+                .flight
+                .outcome
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if outcome.is_none() {
+                *outcome = Some(Err("badrow_decode_aborted".into()));
+            }
+        }
+        let mut inflight = INFLIGHT_DECODE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if inflight
+            .get(&self.key)
+            .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
+        {
+            inflight.remove(&self.key);
+        }
+        drop(inflight);
+        self.flight.done.notify_all();
+    }
+}
+#[cfg(test)]
+static DECODE_SNAPSHOT_CALLS: LazyLock<Mutex<HashMap<SnapshotKey, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
+static DECODE_LEADER_HOLD: LazyLock<Mutex<HashMap<SnapshotKey, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
+static DECODE_PANIC_ONCE: LazyLock<Mutex<HashMap<SnapshotKey, bool>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
+fn record_decode_snapshot_call(key: &SnapshotKey) {
+    if let Ok(mut counts) = DECODE_SNAPSHOT_CALLS.lock() {
+        *counts.entry(key.clone()).or_insert(0) += 1;
+    }
+}
 
 const CANONICAL_CACHE_CAPACITY: usize = 4096;
 type CanonicalCoordinate = (PathBuf, String);
@@ -569,6 +644,11 @@ fn decode_snapshot(body: &[u8], migration: Option<&[u8]>) -> Result<Snapshot> {
     #[cfg(test)]
     SNAPSHOT_VALIDATIONS.with(|count| count.set(count.get() + 1));
     let doc: Snapshot = serde_json::from_slice(body).context("badrow_state_malformed")?;
+    validate_snapshot(&doc, migration)?;
+    Ok(doc)
+}
+
+fn validate_snapshot(doc: &Snapshot, migration: Option<&[u8]>) -> Result<()> {
     ensure!(
         doc.schema_version == 2
             && doc.revision > 0
@@ -680,7 +760,7 @@ fn decode_snapshot(body: &[u8], migration: Option<&[u8]>) -> Result<Snapshot> {
         let m: SeedMigration = serde_json::from_slice(migration)?;
         ensure!(m == doc.seed_migration, "badrow_migration_mismatch");
     }
-    Ok(doc)
+    Ok(())
 }
 
 pub(super) fn load_cached(root: &str) -> Result<Arc<Snapshot>> {
@@ -701,7 +781,73 @@ pub(super) fn load_cached(root: &str) -> Result<Arc<Snapshot>> {
         return Ok(doc);
     }
 
-    let doc = Arc::new(decode_snapshot(&body, migration.as_deref())?);
+    let (flight, leader) = {
+        let mut inflight = INFLIGHT_DECODE
+            .lock()
+            .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+        if let Some(existing) = inflight.get(&key) {
+            (existing.clone(), false)
+        } else {
+            // A predecessor may have populated SNAPSHOT_CACHE just before
+            // releasing its flight slot.
+            let cached = SNAPSHOT_CACHE
+                .lock()
+                .map_err(|_| anyhow!("badrow_lock_unavailable"))?
+                .get(&key)
+                .cloned();
+            if let Some(doc) = cached {
+                return Ok(doc);
+            }
+            let flight = Arc::new(DecodeFlight::default());
+            inflight.insert(key.clone(), flight.clone());
+            (flight, true)
+        }
+    };
+    if !leader {
+        #[cfg(test)]
+        flight.waiters.fetch_add(1, Ordering::SeqCst);
+        let mut outcome = flight.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        while outcome.is_none() {
+            outcome = flight.done.wait(outcome).unwrap_or_else(|e| e.into_inner());
+        }
+        return match outcome.clone().expect("decode flight outcome set") {
+            Ok(doc) => Ok(doc),
+            Err(message) => Err(anyhow!(message)),
+        };
+    }
+    let guard = DecodeFlightGuard {
+        key: key.clone(),
+        flight: flight.clone(),
+    };
+    #[cfg(test)]
+    {
+        let want = DECODE_LEADER_HOLD
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).copied());
+        if let Some(want) = want {
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            while flight.waiters.load(Ordering::SeqCst) < want && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        record_decode_snapshot_call(&key);
+        let panic_once = DECODE_PANIC_ONCE
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&key))
+            .unwrap_or(false);
+        if panic_once {
+            panic!("bt168_stage3_injected_decode_panic");
+        }
+    }
+    let doc = match decode_snapshot(&body, migration.as_deref()) {
+        Ok(doc) => Arc::new(doc),
+        Err(error) => {
+            guard.complete(Err(error.to_string()));
+            return Err(error);
+        }
+    };
     let mut cache = SNAPSHOT_CACHE
         .lock()
         .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
@@ -710,13 +856,86 @@ pub(super) fn load_cached(root: &str) -> Result<Arc<Snapshot>> {
     cache.insert(key, Arc::clone(&doc));
     drop(cache);
     drop(retired);
+    guard.complete(Ok(Arc::clone(&doc)));
     Ok(doc)
 }
 
 fn save(root: &str, doc: &Snapshot) -> Result<()> {
-    crate::backfill_util::write_atomic(&path(root), &serde_json::to_string(doc)?)?;
+    let encoded = serde_json::to_string(doc)?;
+    crate::backfill_util::write_atomic(&path(root), &encoded)?;
     invalidate_http_summary_cache(root);
+    publish_saved_snapshot(root, doc, &encoded);
     Ok(())
+}
+
+/// Write-through for a completed save. Any failure in this best-effort
+/// publication only evicts the witness; it never turns a durable save into an
+/// error and never bypasses the migration contract checked by `decode_snapshot`.
+fn publish_saved_snapshot(root: &str, doc: &Snapshot, encoded: &str) {
+    let key = canonical_root_string(root);
+    let migration = match read_optional(&marker(root)) {
+        Ok(migration) => migration,
+        Err(_) => {
+            evict_snapshot_witness(&key);
+            return;
+        }
+    };
+    if validate_snapshot(doc, migration.as_deref()).is_err() {
+        evict_snapshot_witness(&key);
+        return;
+    }
+    let payload = Arc::new(doc.clone());
+    let body_sha = crate::candle_csv::sha(encoded.as_bytes());
+    let cache_key = (body_sha, migration.as_deref().map(crate::candle_csv::sha));
+    match SNAPSHOT_CACHE.lock() {
+        Ok(mut cache) => {
+            let retired = (cache.len() == SNAPSHOT_CACHE_CAPACITY
+                && !cache.contains_key(&cache_key))
+            .then(|| std::mem::take(&mut *cache));
+            cache.insert(cache_key, Arc::clone(&payload));
+            drop(cache);
+            drop(retired);
+        }
+        Err(_) => {
+            evict_snapshot_witness(&key);
+            return;
+        }
+    }
+    let (Ok(state_stamp), Ok(migration_stamp)) =
+        (FileStamp::read(&path(root)), FileStamp::read(&marker(root)))
+    else {
+        evict_snapshot_witness(&key);
+        return;
+    };
+    if !matches!(
+        &state_stamp,
+        FileStamp::Present { len, .. } if *len == encoded.len() as u64
+    ) {
+        evict_snapshot_witness(&key);
+        return;
+    }
+    let stable = FileStamp::read(&path(root)).ok().as_ref() == Some(&state_stamp)
+        && FileStamp::read(&marker(root)).ok().as_ref() == Some(&migration_stamp);
+    if !stable {
+        evict_snapshot_witness(&key);
+        return;
+    }
+    let verified_at = stamp_now_unix_secs(root);
+    let now = Utc::now();
+    let trusted = !state_stamp.racy(verified_at) && !migration_stamp.racy(verified_at);
+    if let Ok(mut map) = SNAPSHOT_WITNESS.lock() {
+        map.insert(
+            key,
+            SnapshotWitness {
+                state: state_stamp,
+                migration: migration_stamp,
+                trusted,
+                doc: payload,
+                full_verified_at_unix_secs: now.timestamp(),
+                full_verified_at: time(now),
+            },
+        );
+    }
 }
 fn event(
     doc: &mut Snapshot,
@@ -1648,7 +1867,7 @@ pub(crate) fn list(root: &str, f: &Filter) -> Result<Value> {
     validate_filter(f)?;
     let size = f.page_size.unwrap_or(50);
     let page = f.page.unwrap_or(1);
-    let doc = load_cached(root)?;
+    let doc = load_cached_witnessed(root)?;
     let items: Vec<_> = doc.items.values().filter(|i| matches(i, f)).collect();
     let mut lookup = CanonicalLookup::default();
     let view = items
@@ -2410,27 +2629,37 @@ fn canonical_root_string(root: &str) -> String {
         .unwrap_or_else(|_| root.to_owned())
 }
 
+fn evict_snapshot_witness(key: &str) {
+    if let Ok(mut map) = SNAPSHOT_WITNESS.lock() {
+        map.remove(key);
+    }
+}
+
 /// `state.json` / `migration.json` are re-read and re-hashed only when their
 /// stamps changed, were racy-clean, or the 300 s full verification came due.
 /// `force` (full `summary`) never reuses a witness but still records one.
 type SnapshotVerified = (Arc<Snapshot>, i64, String);
-fn load_cached_incremental(
+fn load_snapshot_witnessed(
     root: &str,
     verified_at: i64,
     now: DateTime<Utc>,
     force: bool,
 ) -> Result<SnapshotVerified> {
     let key = canonical_root_string(root);
-    #[cfg(test)]
-    {
-        *INCREMENTAL_LOAD_CALLS
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_insert(0) += 1;
-    }
-    let state = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
-    let migration = FileStamp::read(&marker(root))?;
+    let state = match FileStamp::read(&path(root)) {
+        Ok(state) => state,
+        Err(error) => {
+            evict_snapshot_witness(&key);
+            return Err(anyhow::Error::new(error).context("badrow_state_unavailable"));
+        }
+    };
+    let migration = match FileStamp::read(&marker(root)) {
+        Ok(migration) => migration,
+        Err(error) => {
+            evict_snapshot_witness(&key);
+            return Err(error.into());
+        }
+    };
     if let Some(w) = SNAPSHOT_WITNESS
         .lock()
         .map_err(|_| anyhow!("badrow_lock_unavailable"))?
@@ -2448,13 +2677,26 @@ fn load_cached_incremental(
     let doc = match load_cached(root) {
         Ok(doc) => doc,
         Err(error) => {
-            if let Ok(mut map) = SNAPSHOT_WITNESS.lock() {
-                map.remove(&key);
-            }
+            evict_snapshot_witness(&key);
             return Err(error);
         }
     };
-    let stable = FileStamp::read(&path(root))? == state && FileStamp::read(&marker(root))? == migration;
+    let stable = match (FileStamp::read(&path(root)), FileStamp::read(&marker(root))) {
+        (Ok(state_now), Ok(migration_now)) => {
+            state_now == state && migration_now == migration
+        }
+        (state_now, migration_now) => {
+            if let Err(error) = state_now {
+                evict_snapshot_witness(&key);
+                return Err(anyhow::Error::new(error).context("badrow_state_unavailable"));
+            }
+            if let Err(error) = migration_now {
+                evict_snapshot_witness(&key);
+                return Err(error.into());
+            }
+            false
+        }
+    };
     let full_verified_at = time(now);
     if stable {
         let trusted = !state.racy(verified_at) && !migration.racy(verified_at);
@@ -2474,6 +2716,33 @@ fn load_cached_incremental(
             );
     }
     Ok((doc, now.timestamp(), full_verified_at))
+}
+
+fn load_cached_incremental(
+    root: &str,
+    verified_at: i64,
+    now: DateTime<Utc>,
+    force: bool,
+) -> Result<SnapshotVerified> {
+    #[cfg(test)]
+    {
+        let key = canonical_root_string(root);
+        *INCREMENTAL_LOAD_CALLS
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert(0) += 1;
+    }
+    load_snapshot_witnessed(root, verified_at, now, force)
+}
+
+/// Witnessed reader for read-only snapshot callers (`list`, ingestion page
+/// snapshots, replay checks). Shares `SNAPSHOT_WITNESS` and the same racy-clean
+/// and 300 s full-verification rules as the HTTP incremental summary.
+pub(super) fn load_cached_witnessed(root: &str) -> Result<Arc<Snapshot>> {
+    let verified_at = stamp_now_unix_secs(root);
+    load_snapshot_witnessed(root, verified_at, Utc::now(), false)
+        .map(|(doc, _, _)| doc)
 }
 
 /// Everything sampled before a coordinate is (re)verified. A change in any of

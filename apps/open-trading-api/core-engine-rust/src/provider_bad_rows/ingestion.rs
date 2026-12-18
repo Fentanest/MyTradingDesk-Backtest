@@ -3,6 +3,16 @@
 use super::*;
 use crate::{candle::Candle, candle_ingestion::ProviderProof};
 tokio::task_local! {static REPLAY_RESPONSE:bool;}
+#[cfg(test)]
+thread_local! { static CLASSIFY_PROOF_PERSIST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(crate) fn reset_classify_proof_persist_calls() {
+    CLASSIFY_PROOF_PERSIST_CALLS.with(|count| count.set(0));
+}
+#[cfg(test)]
+pub(crate) fn classify_proof_persist_calls() -> usize {
+    CLASSIFY_PROOF_PERSIST_CALLS.with(|count| count.get())
+}
 pub(crate) async fn replay_scope<F: std::future::Future>(replay: bool, future: F) -> F::Output {
     REPLAY_RESPONSE.scope(replay, future).await
 }
@@ -87,7 +97,7 @@ enum PageSnapshot {
 impl PageSnapshot {
     fn optional(&mut self, root: &str) -> Option<&Arc<Snapshot>> {
         if matches!(self, Self::Unloaded) {
-            *self = match load_cached(root) {
+            *self = match load_cached_witnessed(root) {
                 Ok(doc) => Self::Loaded(doc),
                 Err(_) => Self::OptionalUnavailable,
             };
@@ -99,7 +109,7 @@ impl PageSnapshot {
     }
     fn required(&mut self, root: &str) -> Result<&Arc<Snapshot>> {
         if !matches!(self, Self::Loaded(_)) {
-            *self = Self::Loaded(load_cached(root)?);
+            *self = Self::Loaded(load_cached_witnessed(root)?);
         }
         match self {
             Self::Loaded(doc) => Ok(doc),
@@ -117,7 +127,7 @@ fn replayed_or_older(
     now: DateTime<Utc>,
     replay_page: bool,
 ) -> Result<bool> {
-    let doc = load_cached(root)?;
+    let doc = load_cached_witnessed(root)?;
     replayed_or_older_in(&doc, root, o, now, replay_page)
 }
 
@@ -204,6 +214,36 @@ pub(crate) fn classify_with_key(
     now: DateTime<Utc>,
     replay_page: bool,
 ) -> Result<Page> {
+    classify_with_key_persisted(
+        root,
+        request_id,
+        coordinate,
+        security_key,
+        proof,
+        bounds,
+        normalize,
+        now,
+        replay_page,
+        None,
+    )
+}
+
+/// [`classify_with_key`] with an already persisted pre-stage proof document.
+/// The caller must have just persisted `proof` for the same root and the
+/// content-addressed raw reference; otherwise the proof is persisted here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_with_key_persisted(
+    root: &str,
+    request_id: &str,
+    coordinate: &Coordinate<'_>,
+    security_key: Option<&str>,
+    proof: &mut ProviderProof,
+    bounds: Option<(i64, i64)>,
+    normalize: impl Fn(i64) -> Result<Option<i64>>,
+    now: DateTime<Utc>,
+    replay_page: bool,
+    pre_persisted_document_id: Option<&str>,
+) -> Result<Page> {
     let c = coordinate;
     // A `by-id` store refuses bad-row observations without a life key
     // (`canonical_path`). Refuse at record time too, so the error is reported
@@ -225,7 +265,23 @@ pub(crate) fn classify_with_key(
         ),
         "invalid_provider_coordinate"
     );
-    let document = crate::candle_ingestion::persist_provider_proof(root, request_id, proof)?;
+    let document = match pre_persisted_document_id {
+        Some(document_id)
+            if !document_id.is_empty()
+                && proof.raw_response_ref
+                    == format!(
+                        "candle-ingestion/provider-raw/{}.json",
+                        proof.response_hash
+                    ) =>
+        {
+            document_id.to_owned()
+        }
+        _ => {
+            #[cfg(test)]
+            CLASSIFY_PROOF_PERSIST_CALLS.with(|count| count.set(count.get() + 1));
+            crate::candle_ingestion::persist_provider_proof(root, request_id, proof)?
+        }
+    };
     let payload: Value = serde_json::from_str(&proof.raw_response)?;
     if let Some(code) = payload[if c.market == "kr" { "rt_cd" } else { "rsp_cd" }].as_str() {
         ensure!(
@@ -737,7 +793,7 @@ pub(crate) fn buckets_for_items(root: &str, ids: &[String]) -> Result<BTreeSet<S
     if ids.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let doc = load_cached(root)?;
+    let doc = load_cached_witnessed(root)?;
     ids.iter()
         .filter_map(|id| doc.items.get(id))
         .filter(|i| i.status != Status::ResolvedByProvider)
@@ -763,7 +819,7 @@ pub(crate) fn gaps_with_key(
     bounds: Option<(i64, i64)>,
     security_key: Option<&str>,
 ) -> Result<Gaps> {
-    let doc = load_cached(root)?;
+    let doc = load_cached_witnessed(root)?;
     let mut buckets = BTreeMap::<String, bool>::new();
     let mut out = Gaps::default();
     for item in doc

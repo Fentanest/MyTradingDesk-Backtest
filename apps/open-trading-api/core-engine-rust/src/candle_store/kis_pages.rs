@@ -599,7 +599,8 @@ pub(super) fn prepare_page_inner(
         end_proof: None,
         ..Default::default()
     };
-    crate::candle_ingestion::persist_provider_proof(proof_root, "kis-page", &mut proof)?;
+    let pre_document =
+        crate::candle_ingestion::persist_provider_proof(proof_root, "kis-page", &mut proof)?;
     let payload: Value = serde_json::from_str(raw)?;
     anyhow::ensure!(
         payload["rt_cd"].as_str() == Some("0"),
@@ -610,7 +611,15 @@ pub(super) fn prepare_page_inner(
         .context("KIS page output2 missing")?
         .len();
     let classified = if let Some(root)=operational_root.filter(|_|task.venue!="index/krx") {
-        Some(classify_stock_page(root, "kis-page", task, cursor, &mut proof, false)?)
+        Some(classify_stock_page(
+            root,
+            "kis-page",
+            task,
+            cursor,
+            &mut proof,
+            false,
+            (root == proof_root).then_some(pre_document.as_str()),
+        )?)
     } else { None };
     let mut rows = if let Some(page) = &classified { page.rows.clone() }
         else { parse_task_rows(task, &payload, cursor)? };
@@ -660,21 +669,22 @@ pub(super) fn prepare_page_inner(
 }
 
 fn classify_stock_page(root: &str, request_id: &str, task: &UpdateTask, cursor: &Cursor,
-    proof: &mut ProviderProof, replay_page:bool) -> Result<crate::provider_bad_rows::ingestion::Page> {
-    use crate::provider_bad_rows::ingestion::{classify, Coordinate};
-    classify(root, request_id, &Coordinate {market:"kr",venue:&task.venue,
+    proof: &mut ProviderProof, replay_page: bool,
+    pre_persisted_document_id: Option<&str>) -> Result<crate::provider_bad_rows::ingestion::Page> {
+    use crate::provider_bad_rows::ingestion::{classify_with_key_persisted, Coordinate};
+    classify_with_key_persisted(root, request_id, &Coordinate {market:"kr",venue:&task.venue,
         session:kis_market_code(&task.venue),symbol:&task.code,period:&task.period},
-        proof, Some((cursor.window_start,cursor.inner_end)), |ts| {
+        None, proof, Some((cursor.window_start,cursor.inner_end)), |ts| {
             if task.period != "1m" { return Ok(Some(ts)); }
             let mut row = vec![Candle::new(ts,1.,1.,1.,1.,0.)];
             normalize_minute_storage(&mut row,&task.venue)?;
             Ok(row.first().map(|r|r.ts))
-        }, Utc::now(), replay_page)
+        }, Utc::now(), replay_page, pre_persisted_document_id)
 }
 pub(crate) fn settle_request(root:&str,request:&crate::candle_ingestion::IngestionRequest,proof:&mut ProviderProof)->Result<()> {
     let cursor:Cursor=serde_json::from_str(&proof.cursor_before)?;
     let task=UpdateTask{venue:request.key.market.clone(),code:request.key.symbol.clone(),period:request.key.timeframe.clone(),key:request.request_id.clone(),catch_up:None};
-    let page=classify_stock_page(root,&request.request_id,&task,&cursor,proof,true)?;
+    let page=classify_stock_page(root,&request.request_id,&task,&cursor,proof,true,None)?;
     crate::provider_bad_rows::settlement::normal_stored(root,&page.labels,&request.request_id,&task.period,Utc::now())
 }
 
@@ -928,7 +938,7 @@ fn load_pending_page(
     // The journal keeps only the raw ref; classify's proof persistence verifies the bytes.
     pending.provider.raw_response = raw.clone();
     let classified = classify_stock_page(&state.data_root, "kis-page", task,
-        &pending.page.cursor_before, &mut pending.provider, true)?;
+        &pending.page.cursor_before, &mut pending.provider, true, None)?;
     anyhow::ensure!(!classified.unknown_date, "provider_row_date_unknown: pending range unverified");
     let bad_target = parse_target_date(target).is_some_and(|d| classified.labels.iter().any(|l|
         l.bad_item_id.is_some() && DateTime::from_timestamp(l.raw_timestamp,0).is_some_and(|t|t.date_naive()==d)));
@@ -1444,7 +1454,7 @@ pub(crate) async fn fetch_queue(
     state.candle_ingestion.reserve_badrow_call(&request.request_id,Utc::now())?;
     let mut pending = fetch(state, &task, &cursor, admission.as_ref()).await?;
     let classified = classify_stock_page(&state.data_root, &request.request_id, &task,
-        &cursor, &mut pending.provider, true)?;
+        &cursor, &mut pending.provider, true, None)?;
     if classified.unknown_date {
         return Err(anyhow!("provider_row_date_unknown: request range unverified").into());
     }
