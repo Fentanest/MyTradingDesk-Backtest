@@ -161,6 +161,9 @@ pub(crate) async fn yield_to_regular_update(lane: &str, root: &str, what: &str) 
 pub(crate) enum UpdateYieldReason {
     /// A later scheduled fire found this run's target date overdue.
     Superseded { by_venue: String, fire_date: chrono::NaiveDate, requested_at: String },
+    /// A later same-day venue fire (e.g. NXT 20:30 while KRX 20:10 runs) asked
+    /// the active campaign to checkpoint and yield so it can merge the new venue.
+    SameDayMerge { by_venue: String, fire_date: chrono::NaiveDate, requested_at: String },
     /// The run used up its per-slice item/time budget (US daily_retries, #67).
     SliceBudget { items_done: usize, elapsed_ms: u64 },
 }
@@ -170,6 +173,7 @@ impl UpdateYieldReason {
     pub(crate) fn stopped_because(&self) -> &'static str {
         match self {
             Self::Superseded { .. } => "superseded:next_scheduled_fire",
+            Self::SameDayMerge { .. } => "yielded:same_day_merge",
             Self::SliceBudget { .. } => "slice_budget",
         }
     }
@@ -376,6 +380,44 @@ pub(crate) fn request_overdue_takeover(
     outcome
 }
 
+/// BT #68: a later same-day venue fire asks the active same-day campaign to
+/// checkpoint and yield so the later fire can extend it with its venue. Venues
+/// already in the campaign, different target dates and an existing yield
+/// request never latch a new yield (and overdue takeovers are never downgraded).
+/// Only the cooperative yield latch changes: no overdue-takeover record is made.
+pub(crate) fn request_same_day_merge_yield(
+    lane: &str,
+    root: &str,
+    fire_date: chrono::NaiveDate,
+    by_venue: &str,
+    now_rfc3339: &str,
+    wake: Option<&tokio::sync::Notify>,
+) -> TakeoverRequest {
+    let outcome = with_lane(lane, root, |s| {
+        let Some(active) = s.active.as_mut() else { return TakeoverRequest::NoActiveRun };
+        if active.target_date != Some(fire_date)
+            || active.venues.iter().any(|v| v.eq_ignore_ascii_case(by_venue))
+        {
+            return TakeoverRequest::NotOverdue;
+        }
+        if active.yield_reason.is_some() {
+            return TakeoverRequest::AlreadyRequested;
+        }
+        active.yield_reason = Some(UpdateYieldReason::SameDayMerge {
+            by_venue: by_venue.to_string(),
+            fire_date,
+            requested_at: now_rfc3339.to_string(),
+        });
+        TakeoverRequest::Requested
+    });
+    if outcome == TakeoverRequest::Requested {
+        if let Some(wake) = wake {
+            wake.notify_waiters();
+        }
+    }
+    outcome
+}
+
 /// The new campaign that replaced a superseded/expired one has started.
 pub(crate) fn complete_takeover(lane: &str, root: &str, now_rfc3339: &str) {
     with_lane(lane, root, |s| {
@@ -427,10 +469,21 @@ pub(crate) fn clear_deferred_fire(lane: &str, root: &str, venue: &str) {
 
 pub(crate) fn scheduler_status(lane: &str, root: &str) -> serde_json::Value {
     with_lane(lane, root, |s| {
+        let yield_reason = s.active.as_ref().and_then(|a| a.yield_reason.as_ref());
         serde_json::json!({
             "last_deferred": s.last_deferred,
             "last_takeover": s.last_takeover,
-            "takeover_requested": s.active.as_ref().is_some_and(|a| a.yield_reason.is_some()),
+            // An overdue takeover (or a US slice-budget yield) stays distinct
+            // from a same-day venue merge yield so #131 takeover telemetry is
+            // not polluted by cooperative same-day merging (BT #68).
+            "takeover_requested": matches!(
+                yield_reason,
+                Some(UpdateYieldReason::Superseded { .. } | UpdateYieldReason::SliceBudget { .. })
+            ),
+            "merge_yield_requested": matches!(
+                yield_reason,
+                Some(UpdateYieldReason::SameDayMerge { .. })
+            ),
             "active_campaign_id": s.active.as_ref().map(|a| a.campaign_id.clone()).unwrap_or_default(),
             "active_target_date": s.active.as_ref().and_then(|a| a.target_date).map(|d| d.to_string()).unwrap_or_default(),
             "active_venues": s.active.as_ref().map(|a| a.venues.clone()).unwrap_or_default(),
@@ -825,6 +878,94 @@ mod tests {
             TakeoverRequest::Requested
         );
         assert!(equal.should_yield(0).is_some());
+    }
+
+    #[tokio::test]
+    async fn same_day_merge_yield_latches_for_new_venue_and_wakes_without_takeover_record() {
+        let root = "bt68-unit-merge-yield";
+        let d = |day| chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        let lease = UpdateRunLease::acquire("kr", root, "c1", Some(d(18)), &["krx".into()], None);
+
+        // A different target date or a venue already in the campaign never yields.
+        assert_eq!(
+            request_same_day_merge_yield("kr", root, d(19), "nxt", "t0", None),
+            TakeoverRequest::NotOverdue
+        );
+        assert_eq!(
+            request_same_day_merge_yield("kr", root, d(18), "krx", "t0", None),
+            TakeoverRequest::NotOverdue
+        );
+        assert_eq!(
+            request_same_day_merge_yield("kr", root, d(18), "KRX", "t0", None),
+            TakeoverRequest::NotOverdue,
+            "venue membership is case-insensitive"
+        );
+        assert_eq!(lease.should_yield(0), None);
+        assert!(scheduler_status("kr", root)["last_takeover"].is_null());
+
+        let wake = tokio::sync::Notify::new();
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        assert_eq!(
+            request_same_day_merge_yield("kr", root, d(18), "nxt", "t1", Some(&wake)),
+            TakeoverRequest::Requested
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), notified)
+            .await
+            .expect("merge yield wakes the active run");
+        let reason = lease.should_yield(0).expect("merge yield requested");
+        assert_eq!(
+            reason,
+            UpdateYieldReason::SameDayMerge {
+                by_venue: "nxt".into(),
+                fire_date: d(18),
+                requested_at: "t1".into(),
+            }
+        );
+        assert_eq!(reason.stopped_because(), "yielded:same_day_merge");
+        let status = scheduler_status("kr", root);
+        assert_eq!(status["takeover_requested"], false);
+        assert_eq!(status["merge_yield_requested"], true);
+        assert!(status["last_takeover"].is_null(), "no overdue takeover record");
+
+        // A repeat request is acknowledged without overwriting the latch.
+        assert_eq!(
+            request_same_day_merge_yield("kr", root, d(18), "nxt", "t2", None),
+            TakeoverRequest::AlreadyRequested
+        );
+        assert_eq!(lease.should_yield(0).unwrap(), reason);
+        drop(lease);
+        assert_eq!(
+            request_same_day_merge_yield("kr", root, d(18), "nxt", "t3", None),
+            TakeoverRequest::NoActiveRun
+        );
+        assert!(is_yield_requested("kr", root).is_none());
+        assert_eq!(scheduler_status("kr", root)["takeover_requested"], false);
+        assert_eq!(scheduler_status("kr", root)["merge_yield_requested"], false);
+    }
+
+    #[test]
+    fn same_day_merge_yield_never_downgrades_an_overdue_takeover() {
+        let root = "bt68-unit-merge-yield-superseded";
+        let d = |day| chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        let lease = UpdateRunLease::acquire("kr", root, "c2", Some(d(18)), &["krx".into()], None);
+        assert_eq!(
+            request_overdue_takeover("kr", root, d(19), false, "krx", "t1", None),
+            TakeoverRequest::Requested
+        );
+        assert_eq!(
+            request_same_day_merge_yield("kr", root, d(18), "nxt", "t2", None),
+            TakeoverRequest::AlreadyRequested
+        );
+        let reason = lease.should_yield(0).expect("overdue takeover remains");
+        assert!(matches!(&reason, UpdateYieldReason::Superseded { .. }));
+        assert_eq!(reason.stopped_because(), "superseded:next_scheduled_fire");
+        let status = scheduler_status("kr", root);
+        assert_eq!(status["takeover_requested"], true);
+        assert_eq!(status["merge_yield_requested"], false);
+        assert_eq!(status["last_takeover"]["requested_at"], "t1");
+        assert_eq!(status["last_takeover"]["by_venue"], "krx");
     }
 
     #[test]

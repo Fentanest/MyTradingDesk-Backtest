@@ -173,15 +173,18 @@ async fn bt131_same_day_running_campaign_not_preempted_and_deferral_visible_in_s
     krx_run.started.notified().await;
 
     let step = scheduled_fire_step(&state, "nxt", &d(), 0, fire(), kst(21, 0), (20, 30));
-    assert!(matches!(step, FireStep::Poll));
+    assert!(matches!(step, FireStep::WaitRelease));
     let status = sched(&root);
     assert_eq!(status["takeover_requested"], false, "a same-day run is never preempted");
-    assert_eq!(status["last_deferred"]["reason"], "gate_busy");
+    assert_eq!(status["merge_yield_requested"], true, "same-day venue merge yield");
+    assert!(status["last_takeover"].is_null(), "no overdue takeover record");
+    assert_eq!(status["last_deferred"]["reason"], "merging_same_day");
     assert_eq!(status["last_deferred"]["venue"], "nxt");
     krx_run.release.add_permits(1);
     released().await;
     let first = parallel_update::load(&root).unwrap();
-    assert!(first.stopped_because.starts_with("settled"), "{}", first.stopped_because);
+    assert_eq!(first.stopped_because, "yielded:same_day_merge");
+    assert!(!scheduled_run_finished(true, Some(&first), "krx", &d()));
 
     let mut e = Gx::new(None);
     let merged = run_update_with_executor(

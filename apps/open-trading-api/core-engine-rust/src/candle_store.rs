@@ -173,6 +173,16 @@ fn update_yield_reason(root: &str) -> Option<&'static str> {
     crate::backfill_util::is_yield_requested(UPDATE_LANE, root).map(|reason| reason.stopped_because())
 }
 
+/// BT #68: `stopped_because` text of a cooperative same-day venue merge yield.
+const SAME_DAY_MERGE_YIELD_REASON: &str = "yielded:same_day_merge";
+
+/// A cooperative yield that keeps queued work pending (an overdue takeover or
+/// a same-day venue merge), never a settled completion.
+fn is_yield_stop(stopped_because: &str) -> bool {
+    stopped_because.starts_with("superseded")
+        || stopped_because == SAME_DAY_MERGE_YIELD_REASON
+}
+
 pub(crate) mod collection_gate;
 pub(crate) mod common_engine;
 mod halt;
@@ -4800,7 +4810,7 @@ fn stop_update_preserving_progress(data_root: &str, progress: &mut UpdateProgres
     progress.running = false;
     progress.execution_settled = false;
     progress.coverage_complete = false;
-    if progress.stopped_because.starts_with("superseded") {
+    if is_yield_stop(&progress.stopped_because) {
         progress.retry_pending = true;
         progress.current.clear();
     }
@@ -5397,8 +5407,36 @@ fn update_period_rank(period: &str) -> u8 {
     }
 }
 
+/// Within daily (`D`) legs, keep the existing `krx -> nxt` priority.
+/// Within minute (`1m`) and period (`W`/`M`/`Y`) legs, run the smaller `nxt`
+/// venue (~601 symbols) before `krx` (~4,308 symbols) so a 16h+ `krx:1m`
+/// sweep cannot starve `nxt:1m` for the rest of the day (BT #68).
+fn update_venue_rank(period: &str, venue: &str) -> u8 {
+    let rank = update_period_rank(period);
+    let v = normalize_venue(venue);
+    if rank == 0 {
+        match v {
+            "krx" => 0,
+            "nxt" => 1,
+            _ => 2,
+        }
+    } else {
+        match v {
+            "nxt" => 0,
+            "krx" => 1,
+            _ => 2,
+        }
+    }
+}
+
 fn prioritize_daily_family(tasks: &mut [UpdateTask]) {
-    tasks.sort_by_key(|task| (update_period_rank(&task.period), task.key.clone()));
+    tasks.sort_by_key(|task| {
+        (
+            update_period_rank(&task.period),
+            update_venue_rank(&task.period, &task.venue),
+            task.key.clone(),
+        )
+    });
 }
 
 /// Order the frozen list, then hash that order. The denominator hash must cover
@@ -6544,6 +6582,7 @@ fn merge_same_day_venues(
         (
             u8::from(!settled.contains(&(task.venue.clone(), task.code.clone(), task.period.clone()))),
             update_period_rank(&task.period),
+            update_venue_rank(&task.period, &task.venue),
             task.key.clone(),
         )
     });
@@ -6798,7 +6837,12 @@ async fn run_update_admitted_with_origin<E: UpdateExecutor>(
                     ))
                 }))
             && requested_venues.iter().all(|venue| previous.venues.contains(venue)))
-        || breaker_resume;
+        || breaker_resume
+        // BT #68: a run that checkpointed a same-day merge yield resumes its
+        // settled prefix when its own venue fires again before the merge.
+        || (previous.stopped_because == SAME_DAY_MERGE_YIELD_REASON
+            && previous.target_date == fire_target
+            && requested_venues.iter().all(|venue| previous.venues.contains(venue)));
     // BT #68: a later venue's fire on the SAME trading day (KRX 20:10, then NXT
     // 20:30) must extend the day's campaign instead of replacing it. Replacing it
     // discarded the first venue's coordinates, failures and alerts from
@@ -7257,7 +7301,7 @@ async fn run_update_admitted_with_origin<E: UpdateExecutor>(
         if !progress.stopped_because.is_empty() {
             progress.running = false;
             progress.retry_pending = true;
-            if progress.stopped_because.starts_with("superseded") {
+            if is_yield_stop(&progress.stopped_because) {
                 progress.execution_settled = false;
                 progress.coverage_complete = false;
             }
@@ -7375,7 +7419,7 @@ async fn run_update_admitted_with_origin<E: UpdateExecutor>(
                     progress.running = false;
                     progress.execution_settled = false;
                     progress.coverage_complete = false;
-                    if progress.stopped_because.starts_with("superseded") {
+                    if is_yield_stop(&progress.stopped_because) {
                         progress.retry_pending = true;
                         progress.current.clear();
                     }
@@ -7404,7 +7448,7 @@ async fn run_update_admitted_with_origin<E: UpdateExecutor>(
         return Ok(progress);
     }
 
-    if progress.stopped_because.starts_with("superseded") {
+    if is_yield_stop(&progress.stopped_because) {
         stop_update_preserving_progress(data_root, &mut progress)?;
         return Ok(progress);
     }
@@ -8329,9 +8373,13 @@ fn scheduled_boot_fire(
     // BT #131: an expired running checkpoint (zombie) or one a later fire made
     // yield (`superseded`) leaves its date to the latest fire. Not venue-bound:
     // every venue's fire missed with it.
+    // BT #68: a same-day merge yield checkpoint must boot both the yielding
+    // venue and the later venue that asked it to merge.
+    let yielded_for_merge = progress.stopped_because == SAME_DAY_MERGE_YIELD_REASON;
     let superseded = progress.stopped_because.starts_with("superseded")
         || is_checkpoint_superseded_at(progress, now);
     if !superseded
+        && !yielded_for_merge
         && (progress.running || progress.stopped_because != "collectors_paused"
             || !progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(venue)))
     {
@@ -8460,22 +8508,40 @@ fn scheduled_fire_step(
     ) {
         return FireStep::Poll;
     }
-    // Only a run of an OLDER target date yields; a same-day run keeps the gate.
+    use crate::backfill_util::TakeoverRequest;
+    // An OLDER target date yields to the overdue takeover; a same-day run of
+    // another venue is asked to yield cooperatively so this fire can merge its
+    // venue into that campaign (BT #68). A venue already in the campaign never
+    // requests another yield.
     let takeover = crate::backfill_util::request_overdue_takeover(
         UPDATE_LANE, root, fire_date, false, venue, &at, Some(&wake),
     );
+    let merge_yield = if takeover == TakeoverRequest::NotOverdue {
+        crate::backfill_util::request_same_day_merge_yield(
+            UPDATE_LANE, root, fire_date, venue, &at, Some(&wake),
+        )
+    } else {
+        TakeoverRequest::NotOverdue
+    };
     if spawn_scheduled_update(state.clone(), venue.to_string(), periods.to_vec(), throttle_ms, fire_date) {
         tracing::info!("candle daily update for {venue}: scheduled run started");
         crate::backfill_util::clear_deferred_fire(UPDATE_LANE, root, venue);
         return FireStep::Poll;
     }
-    use crate::backfill_util::TakeoverRequest;
     if matches!(takeover, TakeoverRequest::Requested | TakeoverRequest::AlreadyRequested) {
         tracing::warn!(
             "candle daily update for {venue} ({fire_date}): overdue run asked to checkpoint and yield"
         );
         crate::backfill_util::record_deferred_fire(
             UPDATE_LANE, root, venue, fire_date, "preempting_overdue", &at,
+        );
+        FireStep::WaitRelease
+    } else if matches!(merge_yield, TakeoverRequest::Requested | TakeoverRequest::AlreadyRequested) {
+        tracing::info!(
+            "candle daily update for {venue} ({fire_date}): same-day run asked to checkpoint and yield for venue merge"
+        );
+        crate::backfill_util::record_deferred_fire(
+            UPDATE_LANE, root, venue, fire_date, "merging_same_day", &at,
         );
         FireStep::WaitRelease
     } else {
@@ -8533,7 +8599,7 @@ fn scheduled_run_finished(
         && result.is_some_and(|progress| {
             progress.stopped_because != "collectors_paused"
                 && progress.stopped_because != "provider_breaker"
-                && !progress.stopped_because.starts_with("superseded")
+                && !is_yield_stop(&progress.stopped_because)
                 && progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(venue))
                 && periods.iter().all(|period| progress.periods.contains(period))
         })
@@ -8604,6 +8670,7 @@ mod update_checkpoint_tests {
     mod bt147_b;
     mod genbusy;
     mod bt68_throughput;
+    mod bt68_same_day_merge_yield;
     mod bt131_takeover_boundary;
     mod bt139_boot_paused_resume;
     mod bt144_backfill_start_retry;
