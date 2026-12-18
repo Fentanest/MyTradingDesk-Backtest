@@ -270,7 +270,7 @@ fn backfill_hold_covered_by_candidate(state: &store::UpdateCoordinateState, c: &
     index_bucket_start(&c.period, start) <= index_bucket_start(&c.period, floor)
 }
 
-pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> Result<()> {
+pub(crate) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> Result<()> {
     let mut s: Settlement = read(path)?;
     if s.result != "pending" {
         return Ok(());
@@ -282,6 +282,9 @@ pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> R
         }
         return Ok(());
     }
+    // U10 applied replacement clears any full-history proof for KR and US
+    // by-id coordinates before the market-specific checkpoint settlement.
+    store::period_completion::invalidate_verified(root, &c.path())?;
     if c.is_us() {
         crate::us_candle_store::reset_coordinate_for_symbol(root,&c.path(),Some(&c.code))?;
         crate::candle_ingestion::reset_period_requests(root,&c.path())?;

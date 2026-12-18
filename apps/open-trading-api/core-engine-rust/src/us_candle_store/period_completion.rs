@@ -42,17 +42,42 @@ pub(super) fn plan(
     };
     let mut reads = 0usize;
     let mut symbols = BTreeSet::new();
+    let default_floor = date(DAILY_FLOOR_DATE).expect("history floor");
     for symbol in universe.hot.iter().chain(&universe.boundary_cold) {
         if !symbols.insert(symbol.symbol.clone()) {
             continue;
         }
         for tf in ["W", "M", "Y"] {
             reads += 1;
-            let stored = read_range(root, tf, &symbol.symbol, None, None);
-            let floor = stored.iter()
-                .filter_map(|c| chrono::DateTime::from_timestamp(c.ts, 0))
-                .map(|at| at.date_naive()).min()
-                .unwrap_or(date(DAILY_FLOOR_DATE).expect("history floor"));
+            let path = collection_csv_path(
+                root,
+                tf,
+                &symbol.symbol,
+                symbol.security_key.as_deref(),
+                default_floor,
+                target,
+            );
+            let mut floor = default_floor;
+            if let Some(path) = path.as_ref() {
+                let coordinate = crate::candle_wal::coordinate(root, path)?;
+                let receiving =
+                    match crate::candle_store::period_reset::receiving(root, &coordinate) {
+                        Ok(receiving) => receiving,
+                        Err(error) => {
+                            tracing::warn!(
+                                %coordinate,
+                                %error,
+                                "US period plan keeps full floor for reset coordinate"
+                            );
+                            true
+                        }
+                    };
+                if !receiving {
+                    floor = crate::candle_store::period_completion::csv_boundary_dates(path)
+                        .map(|(first, _)| first)
+                        .unwrap_or(default_floor);
+                }
+            }
             let timeframe = crate::candle_expectations::Timeframe::parse(tf)?;
             st.frozen_legs.push(UpdateLeg {
                 symbol: symbol.clone(),
@@ -353,14 +378,46 @@ pub(super) async fn collect(
     max_attempts: Option<u8>,
     now: Option<i64>,
 ) -> Result<UpdatePeriodOutcome> {
+    let planned_start = date(&plan.start).context("invalid US period plan start")?;
+    let target_date = date(target)
+        .or_else(|| date(&plan.end))
+        .context("invalid US period target")?;
+    let default_floor = date(DAILY_FLOOR_DATE).expect("history floor");
+    let csv_path = collection_csv_path(
+        &state.data_root,
+        period,
+        &sym.symbol,
+        sym.security_key.as_deref(),
+        planned_start,
+        target_date,
+    )
+    .ok_or_else(|| {
+        anyhow::anyhow!("us_by_id_coordinate_unresolved: {}/{}", sym.symbol, period)
+    })?;
+    let coordinate = crate::candle_wal::coordinate(&state.data_root, &csv_path)?;
+    let window = crate::candle_store::period_completion::resolve_period_fetch_window(
+        &state.data_root,
+        &coordinate,
+        &csv_path,
+        period,
+        planned_start,
+        target_date,
+        default_floor,
+    )?;
+    let first_date_before_write =
+        crate::candle_store::period_completion::csv_boundary_dates(&csv_path)
+            .map(|(first, _)| first);
+    let mut effective_plan = PeriodCompletion::for_range(window.start, window.end, period)?;
+    effective_plan.allowed = plan.allowed.clone();
+    effective_plan.missing = plan.missing.clone();
     let (guard, meter) = leg_guard(period, budget.walk_call_limit());
     let fetched = fetch_daily(
         state,
         DailyFetchRequest {
             sym,
             period,
-            sdate: &plan.start.replace('-', ""),
-            edate: &plan.end.replace('-', ""),
+            sdate: &effective_plan.start.replace('-', ""),
+            edate: &effective_plan.end.replace('-', ""),
             bucket_id,
             exact_target: target,
             max_pages: budget.page_limit(UPDATE_DAILY_MAX_PAGES),
@@ -373,20 +430,83 @@ pub(super) async fn collect(
     budget.spend_calls(meter.load(Ordering::Relaxed));
     let (fetch, _) = fetched?;
     let bars = to_store_candles(&fetch.candles);
-    // write_period performs the proof-settled logical-bucket comparison after
-    // attribution, so forming rows cannot become false basis mismatches later.
-    let write = write_period(&state.data_root, &sym.symbol, period, &bars, false);
-    let stored_rows = if bars.is_empty() || fetch.truncated {
+    // write_period_keyed performs the proof-settled logical-bucket comparison
+    // after attribution, so forming rows cannot become false basis mismatches
+    // later while preserving the coordinate's security_key isolation.
+    let write = write_period_keyed(
+        &state.data_root,
+        &sym.symbol,
+        sym.security_key.as_deref(),
+        Some(sym.exchange.as_str()),
+        period,
+        &bars,
+        false,
+    );
+    let written = if bars.is_empty() || fetch.truncated {
         // Preserve partial rows without awarding the enclosing attempt a
         // collection-complete receipt that recovery could misread as success.
-        crate::candle_wal::collection_scope(String::new(), write).await?
-    } else { write.await? };
-    let provider_gaps = provider_gaps_in_range(&state.data_root, &sym.symbol, period, &plan.start, &plan.end)?;
+        crate::candle_wal::collection_scope(String::new(), write).await
+    } else {
+        write.await
+    };
+    let (stored_rows, written_coordinate) = match written {
+        Ok(written) => written,
+        Err(error) => {
+            crate::candle_store::period_completion::invalidate_verified_on_basis_mismatch(
+                &state.data_root,
+                &coordinate,
+                period,
+                &error,
+            );
+            return Err(error);
+        }
+    };
+    let provider_gaps = provider_gaps_in_range(
+        &state.data_root,
+        &sym.symbol,
+        period,
+        &effective_plan.start,
+        &effective_plan.end,
+    )?;
     anyhow::ensure!(!bars.is_empty() || provider_gaps.unhandled + provider_gaps.excluded > 0,
         "ls_no_data_without_proof: empty period response");
     // A capped walk keeps received rows, but does not claim provider completion.
     anyhow::ensure!(!fetch.truncated, "period_range_incomplete: provider walk truncated");
-    let proof_ids = complete(&state.data_root, &sym.symbol, sym.security_key.as_deref(), period, plan)?;
+    let proof_ids = complete(
+        &state.data_root,
+        &sym.symbol,
+        sym.security_key.as_deref(),
+        period,
+        &effective_plan,
+    )?;
+    if !bars.is_empty()
+        && !fetch.truncated
+        && !window.incremental
+        && !proof_ids.is_empty()
+        && provider_gaps.unhandled + provider_gaps.excluded == 0
+    {
+        let floor = if window.receiving {
+            default_floor
+        } else {
+            first_date_before_write.unwrap_or(default_floor)
+        };
+        let expected_full_start = crate::candle_expectations::Timeframe::parse(period)?
+            .bounds(floor.min(target_date))?
+            .0;
+        if window.start <= expected_full_start {
+            let last_proof = proof_ids.last().map(String::as_str).unwrap_or("");
+            let proof_sha = crate::candle_csv::sha(proof_ids.join(",").as_bytes());
+            crate::candle_store::period_completion::record_verified(
+                &state.data_root,
+                &written_coordinate,
+                period,
+                &effective_plan.start.replace('-', ""),
+                &effective_plan.end.replace('-', ""),
+                last_proof,
+                &proof_sha,
+            )?;
+        }
+    }
     Ok(UpdatePeriodOutcome {
         provider_gaps,
         stored_rows,

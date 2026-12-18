@@ -2263,3 +2263,53 @@ async fn bt147_r3_leg_order_resume_keeps_order_and_position() {
     assert_eq!(p.frozen_work_ref, frozen);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn bt149_csv_boundary_dates_avoids_full_scan_on_large_period_csv() {
+    let root_dir = temp_data_root("bt149-csv-boundary");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let path = csv_path(&root, "krx", "W", "000001");
+    crate::backfill_util::create_parent(&path).unwrap();
+    let first = NaiveDate::from_ymd_opt(2012, 1, 2).unwrap();
+    let mut last = first;
+    let mut body = String::new();
+    for week in 0..640i64 {
+        let date = first + Duration::days(7 * week);
+        let ts = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        body.push_str(&crate::candle_csv::Row::legacy(Candle::new(ts, 1., 2., 0.5, 1.5, 10.)).encode());
+        last = date;
+    }
+    assert!(body.len() > 8192, "fixture must exceed one boundary chunk");
+    std::fs::write(&path, &body).unwrap();
+    period_completion::reset_csv_boundary_scan_stats();
+    assert_eq!(period_completion::csv_boundary_dates(&path), Some((first, last)));
+    let (bytes_read, lines_parsed) = period_completion::csv_boundary_scan_stats();
+    assert!(
+        bytes_read < body.len() as u64 && bytes_read <= 2 * 8192,
+        "large CSV boundary must read at most the prefix and 8KiB tail: bytes_read={bytes_read} file={}",
+        body.len()
+    );
+    assert!(
+        lines_parsed < 640,
+        "middle rows must not be parsed: lines_parsed={lines_parsed}"
+    );
+
+    // plan() uses the same O(1) boundary helper instead of a full CSV read.
+    period_completion::reset_csv_boundary_scan_stats();
+    let target = parse_target_date("2026-12-18").unwrap();
+    let mut tasks = [task("krx:000001:W")];
+    period_completion::plan(&root, &mut tasks, target, Utc::now()).unwrap();
+    let completion = tasks[0].catch_up.as_ref().expect("period plan");
+    let expected = PeriodCompletion::for_range(first, target, "W").unwrap();
+    assert_eq!(completion.start, expected.start);
+    assert_eq!(completion.end, expected.end);
+    let (plan_bytes, plan_lines) = period_completion::csv_boundary_scan_stats();
+    assert!(
+        plan_bytes < body.len() as u64 && plan_bytes <= 2 * 8192,
+        "plan must not scan the whole CSV: bytes={plan_bytes} file={}",
+        body.len()
+    );
+    assert!(plan_lines < 640, "plan parsed middle rows: {plan_lines}");
+    let _ = std::fs::remove_dir_all(root);
+}

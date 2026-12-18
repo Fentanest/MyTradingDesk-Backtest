@@ -540,6 +540,9 @@ fn retire_steps(root: &str, execution_id: &str, coordinates: &[String], service:
     Ok(())
 }
 fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
+    // KR/US by-id and index coordinates also hold period verification markers.
+    // Clear the proof before legacy 4-part checkpoint cleanup can early-return.
+    super::period_completion::invalidate_verified(root, c)?;
     let parts: Vec<_> = c.split('/').collect();
     if parts.len() != 4 {
         return Ok(());
@@ -547,7 +550,6 @@ fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
     let (venue, period, symbol) = (parts[1], parts[2], parts[3].trim_end_matches(".csv"));
     let key = completed_key(venue, symbol, period);
     super::remove_kis_backfill_checkpoint(root, &key);
-    super::period_completion::invalidate_verified(root, c)?;
     let checkpoint = parallel_update::checkpoint_lock(root);
     let _guard = checkpoint.lock().unwrap();
     if update_progress_path(root).try_exists()? {

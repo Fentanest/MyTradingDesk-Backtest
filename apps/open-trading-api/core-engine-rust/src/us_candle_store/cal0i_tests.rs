@@ -644,3 +644,841 @@ fn degate_period_completion_uses_stored_values_without_proof_or_wal() {
     std::fs::write(&path, "invalid,candle\n").unwrap();
     assert!(complete(&f.root, "S00000", None, "W", &plan).is_err());
 }
+
+// BT #149: common KR/US period verification marker, incremental overlap, and
+// by-id reset invalidation regressions.
+fn bt149_fixture(tag: &str, calendar_start: &str, calendar_end: &str) -> (Fixture, String) {
+    bt149_fixture_with_layout(tag, calendar_start, calendar_end, true)
+}
+
+fn bt149_fixture_with_layout(
+    tag: &str,
+    calendar_start: &str,
+    calendar_end: &str,
+    initialize_layout: bool,
+) -> (Fixture, String) {
+    let root = crate::test_temp::unique_path(&format!("bt149-{tag}"))
+        .to_string_lossy()
+        .into_owned();
+    std::fs::create_dir_all(&root).unwrap();
+    let owner = crate::series_ledger_store::test_owner(&root);
+    let mut entries = Vec::new();
+    let end = date(calendar_end).unwrap();
+    let mut d = date(calendar_start).unwrap();
+    while d <= end {
+        let day = d.format("%Y%m%d").to_string();
+        entries.push(MarketCalendarEntry {
+            market: "us".into(),
+            venue: "regular".into(),
+            date: day.clone(),
+            basis: String::new(),
+            state: if matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+                CalendarState::ConfirmedClosed
+            } else {
+                CalendarState::ConfirmedOpen
+            },
+            source: "bt149-offline".into(),
+            proof: CalendarProof {
+                official: None,
+                proof_id: format!("bt149:{day}"),
+                kind: "fixture".into(),
+                provider_record_refs: vec![],
+                raw_response_refs: vec![],
+                request_hashes: vec![],
+                response_hashes: vec![],
+                end_proofs: vec![],
+                source_refs: vec![],
+                source_row_hashes: vec![],
+            },
+            boundary_overrides: None,
+            holiday_observation: None,
+        });
+        d = d.succ_opt().unwrap();
+    }
+    let path = Path::new(&root).join("shared/market-calendar/market-ledger.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&MarketCalendarLedger {
+            schema_version: 2,
+            writer_revision: String::new(),
+            generated_at: String::new(),
+            entries,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    if initialize_layout {
+        crate::us_ticker_identity::coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+    }
+    if !crate::provider_bad_rows::path(&root).exists() {
+        crate::provider_bad_rows::tests::initialize(&root);
+    }
+    let root_for_test = root.clone();
+    (Fixture { root, _owner: owner }, root_for_test)
+}
+
+fn bt149_register_life(
+    root: &str,
+    symbol: &str,
+    cik: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> crate::us_ticker_identity::UsSecurityKey {
+    use crate::us_ticker_identity::identity_map::{
+        AttributionGrade, IdentityRecord, ValidityBasis,
+    };
+    let mut record = IdentityRecord::new(symbol, "NAS", Some(cik), None, None, 1).unwrap();
+    if from.is_some() || to.is_some() {
+        record.valid_from = from.and_then(date);
+        record.valid_to = to.and_then(date);
+        record.validity_basis = ValidityBasis::RegistryOverride;
+        record.grade = AttributionGrade::FinalProven;
+        record.evidence_urls = vec!["https://www.sec.gov/Archives/bt149".into()];
+    }
+    let key = record.security_key().clone();
+    crate::us_ticker_identity::IdentityMapStore::new(
+        &crate::us_ticker_identity::coords::identity_dir(root),
+    )
+    .register(record)
+    .unwrap();
+    key
+}
+
+fn bt149_symbol(symbol: &str, key: &crate::us_ticker_identity::UsSecurityKey) -> UsSymbol {
+    UsSymbol {
+        symbol: symbol.into(),
+        exchcd: "82".into(),
+        exchange: "NAS".into(),
+        active: true,
+        source: vec!["bt149".into()],
+        security_key: Some(key.as_str().to_owned()),
+        extra: BTreeMap::new(),
+    }
+}
+
+async fn bt149_seed_ls(
+    root: &str,
+    sym: &UsSymbol,
+    period: &str,
+    rows: &[(String, f64)],
+    sent_at: &str,
+) -> Result<usize> {
+    let bars: Vec<Candle> = rows.iter().map(|(d, close)| bar(d, *close)).collect();
+    crate::candle_provenance::scope(async {
+        let raw = "{\"rsp_cd\":\"00000\",\"g3204OutBlock1\":[]}".to_string();
+        crate::candle_provenance::capture(crate::candle_ingestion::ProviderProof {
+            provider: "ls".into(),
+            endpoint_tr: "g3204".into(),
+            request_date_start: "19850101".into(),
+            request_date_end: "20261231".into(),
+            request_hash: crate::candle_csv::sha(b"bt149-seed"),
+            response_hash: crate::candle_csv::sha(raw.as_bytes()),
+            raw_response: raw,
+            response_at: sent_at.into(),
+            http_status: 200,
+            ..Default::default()
+        });
+        write_period_keyed(
+            root,
+            &sym.symbol,
+            sym.security_key.as_deref(),
+            Some(sym.exchange.as_str()),
+            period,
+            &bars,
+            false,
+        )
+        .await
+        .map(|(rows, _)| rows)
+    })
+    .await
+}
+
+struct Bt149Ls {
+    url: String,
+    seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    rows: Arc<std::sync::Mutex<BTreeMap<String, Vec<(String, f64)>>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Bt149Ls {
+    fn set_rows(&self, gubun: &str, rows: Vec<(String, f64)>) {
+        self.rows.lock().unwrap().insert(gubun.into(), rows);
+    }
+    fn take_requests(&self) -> Vec<serde_json::Value> {
+        std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+}
+
+async fn bt149_ls_mock(
+    initial_rows: BTreeMap<String, Vec<(String, f64)>>,
+) -> Bt149Ls {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rows = Arc::new(std::sync::Mutex::new(initial_rows));
+    let sent_at = Arc::new(std::sync::Mutex::new("2026-12-26T00:00:00Z".to_string()));
+    let handler_seen = seen.clone();
+    let handler_rows = rows.clone();
+    let handler_sent = sent_at.clone();
+    let app = axum::Router::new().route(
+        "/v2/execute",
+        axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+            let (handler_seen, handler_rows, handler_sent) =
+                (handler_seen.clone(), handler_rows.clone(), handler_sent.clone());
+            async move {
+                handler_seen.lock().unwrap().push(request.clone());
+                if request["tr"] != "g3204" {
+                    let sent = handler_sent.lock().unwrap().clone();
+                    return axum::Json(serde_json::json!({
+                        "request_id": request["request_id"], "tr": request["tr"], "status": 200,
+                        "headers": {"tr_cont": "N", "tr_cont_key": ""},
+                        "payload": {"rsp_cd": "00000", "rsp_msg": "unused", "g3204OutBlock": {}, "g3204OutBlock1": []},
+                        "sent_at": sent, "attempts": 1, "result": "success",
+                        "outcome_unknown": false, "retryable": false, "error": null
+                    }));
+                }
+                let block = &request["body"]["g3204InBlock"];
+                let gubun = block["gubun"].as_str().unwrap_or("").to_string();
+                let sdate = block["sdate"].as_str().unwrap_or("").to_string();
+                let edate = block["edate"].as_str().unwrap_or("").to_string();
+                let cts_date = block["cts_date"].as_str().unwrap_or("").to_string();
+                let mut matched: Vec<(String, f64)> = handler_rows
+                    .lock()
+                    .unwrap()
+                    .get(&gubun)
+                    .cloned()
+                    .unwrap_or_default();
+                matched.retain(|(date, _)| {
+                    let date = date.replace('-', "");
+                    date.as_str() >= sdate.as_str()
+                        && date.as_str() <= edate.as_str()
+                        && (cts_date.is_empty() || date.as_str() < cts_date.as_str())
+                });
+                matched.sort_by(|a, b| b.0.replace('-', "").cmp(&a.0.replace('-', "")));
+                let has_more = matched.len() > 8;
+                let page: Vec<_> = matched.into_iter().take(8).collect();
+                let next_date = if has_more {
+                    page.last()
+                        .map(|(date, _)| date.replace('-', ""))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let out_rows: Vec<serde_json::Value> = page
+                    .iter()
+                    .map(|(date, close)| serde_json::json!({
+                        "date": date.replace('-', ""), "open": close, "high": close, "low": close,
+                        "close": close, "volume": "1", "amount": close
+                    }))
+                    .collect();
+                let headers = if has_more {
+                    serde_json::json!({"tr_cont": "Y", "tr_cont_key": ""})
+                } else {
+                    serde_json::json!({"tr_cont": "N", "tr_cont_key": ""})
+                };
+                let payload = serde_json::json!({
+                    "rsp_cd": "00000", "rsp_msg": "success",
+                    "g3204OutBlock": {
+                        "cts_date": next_date,
+                        "cts_info": if has_more { "next" } else { "" }
+                    },
+                    "g3204OutBlock1": out_rows
+                });
+                let sent = handler_sent.lock().unwrap().clone();
+                axum::Json(serde_json::json!({
+                    "request_id": request["request_id"], "tr": "g3204", "status": 200,
+                    "headers": headers, "payload": payload, "sent_at": sent,
+                    "attempts": 1, "result": "success", "outcome_unknown": false,
+                    "retryable": false, "error": null
+                }))
+            }
+        }),
+    );
+    let app = app.route(
+        "/v2/capabilities",
+        axum::routing::get(|| async {
+            axum::Json(serde_json::json!({
+                "key_pool": "v1",
+                "trs": {"g3204": {"healthy_keys": 1, "unique_keys": 1}}
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    Bt149Ls {
+        url: format!("http://{address}"),
+        seen,
+        rows,
+        server,
+    }
+}
+
+fn bt149_state(root: &str, url: &str) -> Arc<EngineState> {
+    Arc::new(EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(url)),
+        candle_ingestion: Arc::new(
+            crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+        ),
+        data_root: root.to_string(),
+        gateway_internal_url: "http://127.0.0.1:1".into(),
+        backtest_jobs: crate::backtester::JobStore::new(),
+    })
+}
+
+fn bt149_plan_leg(root: &str, sym: &UsSymbol, period: &str, target: &str) -> PeriodCompletion {
+    let mut st = UsUpdateState {
+        target_date: target.to_string(),
+        ..Default::default()
+    };
+    let universe = UpdatePlan {
+        hot: vec![sym.clone()],
+        retry: Vec::new(),
+        cold: Vec::new(),
+        boundary_cold: Vec::new(),
+        cold_total: 0,
+        rotation_days: 0,
+    };
+    plan(root, &universe, &mut st, at("2026-12-20T20:00:00Z")).unwrap();
+    st.frozen_legs
+        .into_iter()
+        .find(|leg| leg.period == period)
+        .and_then(|leg| leg.completion)
+        .expect("period leg completion")
+}
+
+async fn bt149_collect(
+    state: &Arc<EngineState>,
+    sym: &UsSymbol,
+    period: &str,
+    target: &str,
+    plan: &PeriodCompletion,
+) -> Result<UpdatePeriodOutcome> {
+    let mut budget = RunBudget::new(0);
+    let bucket_id = crate::candle_store::period_completion::bucket(&bar(target, 100.0), period)
+        .unwrap_or_else(|| target.to_string());
+    crate::candle_provenance::scope(async {
+        collect(
+            state,
+            sym,
+            period,
+            &bucket_id,
+            target,
+            plan,
+            &mut budget,
+            None,
+            None,
+        )
+        .await
+    })
+    .await
+}
+
+fn bt149_week_rows(first: &str, count: usize) -> Vec<(String, f64)> {
+    let start = date(first).unwrap();
+    (0..count)
+        .map(|week| {
+            (
+                (start + Duration::days(7 * week as i64))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+                100.0,
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn bt149_us_period_full_walk_records_marker_and_next_run_uses_3_bucket_overlap() {
+    let (_fixture, root) = bt149_fixture("full-walk", "2010-01-01", "2027-01-10");
+    let key = bt149_register_life(&root, "AAA", "0000000001", None, None);
+    let sym = bt149_symbol("AAA", &key);
+    let mut mock_rows = BTreeMap::new();
+    let w_all = bt149_week_rows("2026-08-07", 21);
+    let m_all: Vec<(String, f64)> = (1..=11)
+        .map(|month| (format!("2026-{month:02}-15"), 100.0))
+        .chain([
+            ("2026-12-18".to_string(), 100.0),
+            ("2026-12-25".to_string(), 100.0),
+        ])
+        .collect();
+    let y_all: Vec<(String, f64)> = (2016..=2025)
+        .map(|year| (format!("{year}-12-15"), 100.0))
+        .chain([
+            ("2026-12-18".to_string(), 100.0),
+            ("2026-12-25".to_string(), 100.0),
+        ])
+        .collect();
+    mock_rows.insert("3".into(), w_all.clone());
+    mock_rows.insert("4".into(), m_all.clone());
+    mock_rows.insert("5".into(), y_all.clone());
+    let mock = bt149_ls_mock(mock_rows).await;
+    let state = bt149_state(&root, &mock.url);
+    let target1 = "2026-12-18";
+    let target2 = "2026-12-25";
+    let seeded: [(&str, &[(String, f64)]); 3] = [
+        ("W", &w_all[..19]),
+        ("M", &m_all[..11]),
+        ("Y", &y_all[..10]),
+    ];
+    for (tf, rows) in seeded {
+        bt149_seed_ls(&root, &sym, tf, rows, "2026-12-26T00:00:00Z")
+            .await
+            .unwrap();
+    }
+    let seeded_w_last = w_all[18].0.as_str();
+    assert_eq!(seeded_w_last, "2026-12-11");
+    for tf in ["W", "M", "Y"] {
+        let coordinate = crate::us_ticker_identity::coords::by_id_store_ref(tf, &key).unwrap();
+        let full_plan = bt149_plan_leg(&root, &sym, tf, target1);
+        let expected_full = PeriodCompletion::for_range(
+            date(&full_plan.start).unwrap(),
+            date(target1).unwrap(),
+            tf,
+        )
+        .unwrap();
+        assert_eq!(full_plan.start, expected_full.start);
+        mock.take_requests();
+        let first = bt149_collect(&state, &sym, tf, target1, &full_plan).await.unwrap();
+        assert!(!first.proof_ids.is_empty(), "{tf} first walk proofs");
+        let first_requests = mock.take_requests();
+        assert!(first_requests.len() > 1, "{tf} full walk pages: {first_requests:?}");
+        assert_eq!(
+            first_requests[0]["body"]["g3204InBlock"]["sdate"],
+            full_plan.start.replace('-', ""),
+            "{tf} first full-walk sdate"
+        );
+        assert!(
+            crate::candle_store::period_completion::verified(&root, &coordinate, tf),
+            "{tf} full walk must record the shared marker"
+        );
+
+        let second_plan = bt149_plan_leg(&root, &sym, tf, target2);
+        assert_eq!(second_plan.start, full_plan.start, "{tf} plan keeps stored floor");
+        let by_id_path =
+            crate::us_ticker_identity::coords::by_id_csv_path(&root, tf, &key).unwrap();
+        let last_stored = crate::candle_store::period_completion::csv_boundary_dates(&by_id_path)
+            .unwrap()
+            .1;
+        let inc = crate::candle_store::period_completion::incremental_period_start(
+            tf,
+            last_stored,
+            date(target2).unwrap(),
+        )
+        .unwrap();
+        mock.take_requests();
+        let second = bt149_collect(&state, &sym, tf, target2, &second_plan).await.unwrap();
+        assert!(!second.proof_ids.is_empty(), "{tf} second walk proofs");
+        let second_requests = mock.take_requests();
+        assert!(
+            second_requests.len() < first_requests.len(),
+            "{tf} incremental walk must use fewer LS calls: first={} second={}",
+            first_requests.len(),
+            second_requests.len()
+        );
+        assert_eq!(
+            second_requests[0]["body"]["g3204InBlock"]["sdate"],
+            inc.format("%Y%m%d").to_string(),
+            "{tf} second walk must start 3 closed buckets before the last stored bucket"
+        );
+        assert_ne!(
+            second_requests[0]["body"]["g3204InBlock"]["sdate"],
+            full_plan.start.replace('-', ""),
+            "{tf} second walk must not restart at the full-history floor"
+        );
+    }
+    mock.server.abort();
+}
+
+#[tokio::test]
+async fn bt149_us_period_short_overlap_basis_mismatch_invalidates_marker_and_reverts_to_full_walk() {
+    for tf in ["W", "M"] {
+        let (fixture, root) = bt149_fixture(&format!("mismatch-{tf}"), "2025-01-01", "2027-01-10");
+        let key = bt149_register_life(&root, "AAA", "0000000002", None, None);
+        let sym = bt149_symbol("AAA", &key);
+        let coordinate = crate::us_ticker_identity::coords::by_id_store_ref(tf, &key).unwrap();
+        let (all_rows, changed_date, seeded_count): (Vec<(String, f64)>, &str, usize) =
+            if tf == "W" {
+                (bt149_week_rows("2026-08-07", 21), "2026-12-04", 16)
+            } else {
+                let rows: Vec<(String, f64)> = (1..=11)
+                    .map(|month| (format!("2026-{month:02}-15"), 100.0))
+                    .chain([
+                        ("2026-12-18".to_string(), 100.0),
+                        ("2026-12-25".to_string(), 100.0),
+                    ])
+                    .collect();
+                (rows, "2026-11-15", 11)
+            };
+        let gubun = crate::ls_rest::ls_period_gubun(tf);
+        let mut initial = BTreeMap::new();
+        initial.insert(gubun.to_string(), all_rows.clone());
+        let mock = bt149_ls_mock(initial).await;
+        let state = bt149_state(&root, &mock.url);
+        let target1 = "2026-12-18";
+        let target2 = "2026-12-25";
+        bt149_seed_ls(&root, &sym, tf, &all_rows[..seeded_count], "2026-12-26T00:00:00Z")
+            .await
+            .unwrap();
+
+        let plan1 = bt149_plan_leg(&root, &sym, tf, target1);
+        mock.take_requests();
+        bt149_collect(&state, &sym, tf, target1, &plan1).await.unwrap();
+        assert!(
+            crate::candle_store::period_completion::verified(&root, &coordinate, tf),
+            "{tf} initial full walk marker"
+        );
+        let marker = crate::candle_store::period_completion::verification_path(&root, &coordinate);
+        assert!(marker.exists());
+
+        let plan2 = bt149_plan_leg(&root, &sym, tf, target2);
+        let by_id_path =
+            crate::us_ticker_identity::coords::by_id_csv_path(&root, tf, &key).unwrap();
+        let last_stored = crate::candle_store::period_completion::csv_boundary_dates(&by_id_path)
+            .unwrap()
+            .1;
+        let inc = crate::candle_store::period_completion::incremental_period_start(
+            tf,
+            last_stored,
+            date(target2).unwrap(),
+        )
+        .unwrap();
+        let adjusted: Vec<(String, f64)> = all_rows
+            .iter()
+            .map(|(date, close)| {
+                if date == changed_date {
+                    (date.clone(), 50.0)
+                } else {
+                    (date.clone(), *close)
+                }
+            })
+            .collect();
+        mock.set_rows(gubun, adjusted);
+        mock.take_requests();
+        let error = bt149_collect(&state, &sym, tf, target2, &plan2)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("basis_mismatch"),
+            "{tf} changed closed overlap bucket must fail basis_mismatch: {error:#}"
+        );
+        let mismatch_requests = mock.take_requests();
+        assert!(!mismatch_requests.is_empty(), "{tf} mismatch request was sent");
+        assert_eq!(
+            mismatch_requests[0]["body"]["g3204InBlock"]["sdate"],
+            inc.format("%Y%m%d").to_string(),
+            "{tf} mismatch must come from the short 3-bucket overlap window"
+        );
+        assert!(
+            !crate::candle_store::period_completion::verified(&root, &coordinate, tf),
+            "{tf} basis_mismatch must clear the shared marker"
+        );
+        assert!(!marker.exists(), "{tf} marker file must be deleted");
+
+        mock.set_rows(gubun, all_rows.clone());
+        let plan3 = bt149_plan_leg(&root, &sym, tf, target2);
+        mock.take_requests();
+        bt149_collect(&state, &sym, tf, target2, &plan3).await.unwrap();
+        let recovery_requests = mock.take_requests();
+        assert_eq!(
+            recovery_requests[0]["body"]["g3204InBlock"]["sdate"],
+            plan3.start.replace('-', ""),
+            "{tf} next run after invalidation must walk from the full-history floor"
+        );
+        assert_eq!(
+            plan3.start,
+            PeriodCompletion::for_range(
+                date(&plan3.start).unwrap(),
+                date(target2).unwrap(),
+                tf
+            )
+            .unwrap()
+            .start
+        );
+        assert!(
+            crate::candle_store::period_completion::verified(&root, &coordinate, tf),
+            "{tf} full recovery walk rebuilds the marker"
+        );
+        mock.server.abort();
+        drop(fixture);
+    }
+}
+
+#[tokio::test]
+async fn bt149_us_period_by_id_security_key_isolation_and_reset_u10_invalidation() {
+    let (_fixture, root) = bt149_fixture("key-reset", "2020-01-01", "2027-01-10");
+    let key_a = bt149_register_life(
+        &root,
+        "AAA",
+        "0000000001",
+        Some("2020-01-01"),
+        Some("2021-12-31"),
+    );
+    let key_b = bt149_register_life(&root, "AAA", "0000000002", Some("2022-01-01"), None);
+    let sym_a = bt149_symbol("AAA", &key_a);
+    let sym_b = bt149_symbol("AAA", &key_b);
+    let coord_a = crate::us_ticker_identity::coords::by_id_store_ref("M", &key_a).unwrap();
+    let coord_b = crate::us_ticker_identity::coords::by_id_store_ref("M", &key_b).unwrap();
+    assert_ne!(coord_a, coord_b);
+
+    let rows_a: Vec<(String, f64)> = (1..=12)
+        .map(|month| (format!("2021-{month:02}-15"), 100.0))
+        .collect();
+    let rows_b: Vec<(String, f64)> = (1..=12)
+        .map(|month| (format!("2025-{month:02}-15"), 100.0))
+        .chain([("2026-12-18".to_string(), 100.0)])
+        .collect();
+    let mut both = BTreeMap::new();
+    both.insert(
+        "4".to_string(),
+        rows_a.iter().chain(rows_b.iter()).cloned().collect(),
+    );
+    let mock = bt149_ls_mock(both).await;
+    let state = bt149_state(&root, &mock.url);
+    bt149_seed_ls(&root, &sym_a, "M", &rows_a[..11], "2026-12-26T00:00:00Z")
+        .await
+        .unwrap();
+    bt149_seed_ls(&root, &sym_b, "M", &rows_b[..11], "2026-12-26T00:00:00Z")
+        .await
+        .unwrap();
+
+    let plan_a = bt149_plan_leg(&root, &sym_a, "M", "2021-12-31");
+    bt149_collect(&state, &sym_a, "M", "2021-12-31", &plan_a)
+        .await
+        .unwrap();
+    assert!(crate::candle_store::period_completion::verified(
+        &root, &coord_a, "M"
+    ));
+    assert!(!crate::candle_store::period_completion::verified(
+        &root, &coord_b, "M"
+    ));
+
+    mock.set_rows("4", rows_b.clone());
+    let plan_b = bt149_plan_leg(&root, &sym_b, "M", "2026-12-25");
+    mock.take_requests();
+    bt149_collect(&state, &sym_b, "M", "2026-12-25", &plan_b)
+        .await
+        .unwrap();
+    let b_requests = mock.take_requests();
+    assert_eq!(
+        b_requests[0]["body"]["g3204InBlock"]["sdate"], "20250101",
+        "another life's verified marker must not shorten this security_key's request"
+    );
+    assert!(crate::candle_store::period_completion::verified(
+        &root, &coord_b, "M"
+    ));
+    assert!(crate::candle_store::period_completion::verified(
+        &root, &coord_a, "M"
+    ));
+
+    crate::us_candle_store::reset_coordinate_for_symbol(&root, &coord_b, Some("AAA")).unwrap();
+    assert!(!crate::candle_store::period_completion::verified(
+        &root, &coord_b, "M"
+    ));
+    assert!(crate::candle_store::period_completion::verified(
+        &root, &coord_a, "M"
+    ));
+
+    crate::candle_store::period_completion::record_verified(
+        &root,
+        &coord_b,
+        "M",
+        "20250101",
+        "20261225",
+        "last",
+        &crate::candle_csv::sha(b"bt149-marker"),
+    )
+    .unwrap();
+    assert!(crate::candle_store::period_completion::verified(
+        &root, &coord_b, "M"
+    ));
+    let settlement = Path::new(&root).join("bt149-settlement.json");
+    std::fs::write(
+        &settlement,
+        serde_json::json!({
+            "manifest_sha256": "a".repeat(64),
+            "campaign_id": "",
+            "coordinate_revision": 0,
+            "basis": [],
+            "result": "pending"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let coordinate = crate::candle_store::kis_reimport::Coordinate {
+        venue: "us".into(),
+        period: "M".into(),
+        code: "AAA".into(),
+        start: "20250101".into(),
+        target: "20261225".into(),
+        path: Some(coord_b.clone()),
+    };
+    crate::candle_store::kis_reimport::operator::settle(
+        &root,
+        &settlement,
+        &coordinate,
+        "applied",
+    )
+    .unwrap();
+    assert!(!crate::candle_store::period_completion::verified(
+        &root, &coord_b, "M"
+    ));
+    assert!(crate::candle_store::period_completion::verified(
+        &root, &coord_a, "M"
+    ));
+
+    crate::candle_store::period_completion::record_verified(
+        &root,
+        &coord_b,
+        "M",
+        "20250101",
+        "20261225",
+        "last",
+        &crate::candle_csv::sha(b"bt149-marker-2"),
+    )
+    .unwrap();
+    assert!(crate::candle_store::period_completion::verified(
+        &root, &coord_b, "M"
+    ));
+    crate::candle_store::period_reset::reset(&root, "bt149-reset", &[coord_b.clone()]).unwrap();
+    assert!(
+        !crate::candle_store::period_completion::verified(&root, &coord_b, "M"),
+        "period_reset must clear the by-id period verification marker"
+    );
+    assert!(crate::candle_store::period_reset::receiving(&root, &coord_b).unwrap());
+    assert!(crate::candle_store::period_completion::verified(
+        &root, &coord_a, "M"
+    ));
+    assert!(!crate::candle_store::period_completion::is_full_history_verified(
+        &root, &coord_b, "M"
+    )
+    .unwrap());
+
+    let plan_receiving = bt149_plan_leg(&root, &sym_b, "M", "2026-12-25");
+    assert_eq!(plan_receiving.start, "1985-01-01");
+    mock.take_requests();
+    bt149_collect(&state, &sym_b, "M", "2026-12-25", &plan_receiving)
+        .await
+        .unwrap();
+    let receiving_requests = mock.take_requests();
+    assert_eq!(
+        receiving_requests[0]["body"]["g3204InBlock"]["sdate"], "19850101",
+        "receiving reset must request the full DAILY_FLOOR_DATE range"
+    );
+    mock.server.abort();
+    if let Some(name) = Path::new(&root).file_name().and_then(|name| name.to_str()) {
+        let _ = std::fs::remove_dir_all(
+            Path::new(&root).with_file_name(format!("{name}-kis-reimport")),
+        );
+    }
+}
+
+#[tokio::test]
+async fn bt149_us_period_empty_layout_records_marker_on_written_by_id_coordinate() {
+    use crate::us_ticker_identity::coords;
+    let (_fixture, root) =
+        bt149_fixture_with_layout("empty-layout", "2020-01-01", "2027-01-10", false);
+    assert!(matches!(
+        coords::detect_layout(&root).unwrap(),
+        coords::UsStoreLayout::Empty
+    ));
+    let store =
+        crate::us_ticker_identity::IdentityMapStore::new(&coords::identity_dir(&root));
+    store.initialize_from_registry().unwrap();
+    let map = store.load().unwrap();
+    let record = map
+        .records()
+        .iter()
+        .find(|record| record.symbol == "ACI" && record.valid_to.is_none())
+        .expect("registry ACI record");
+    let key = record.security_key().clone();
+    let exchange = record.exchange.clone();
+    let sym = UsSymbol {
+        symbol: record.symbol.clone(),
+        exchcd: if exchange == "NAS" { "82" } else { "81" }.into(),
+        exchange,
+        active: true,
+        source: vec!["bt149".into()],
+        security_key: Some(key.as_str().to_owned()),
+        extra: BTreeMap::new(),
+    };
+    // Seeding the identity map alone must not initialize the store layout.
+    assert!(matches!(
+        coords::detect_layout(&root).unwrap(),
+        coords::UsStoreLayout::Empty
+    ));
+    let rows: Vec<(String, f64)> = (1..=11)
+        .map(|month| (format!("2026-{month:02}-15"), 100.0))
+        .chain([
+            ("2026-12-18".to_string(), 100.0),
+            ("2026-12-25".to_string(), 100.0),
+        ])
+        .collect();
+    let mut initial = BTreeMap::new();
+    initial.insert("4".to_string(), rows);
+    let mock = bt149_ls_mock(initial).await;
+    let state = bt149_state(&root, &mock.url);
+    let target1 = "2026-12-18";
+    let target2 = "2026-12-25";
+
+    let plan1 = bt149_plan_leg(&root, &sym, "M", target1);
+    assert_eq!(plan1.start, "1985-01-01");
+    mock.take_requests();
+    bt149_collect(&state, &sym, "M", target1, &plan1)
+        .await
+        .unwrap();
+    let by_id_coord = coords::by_id_store_ref("M", &key).unwrap();
+    let legacy_coord = format!("candle-store/us/M/{}.csv", sym.symbol);
+    let legacy_marker =
+        crate::candle_store::period_completion::verification_path(&root, &legacy_coord);
+    assert!(
+        !legacy_marker.exists(),
+        "first write must not leave an orphan marker on the pre-write legacy coordinate"
+    );
+    assert!(!crate::candle_store::period_completion::verified(
+        &root, &legacy_coord, "M"
+    ));
+    assert!(
+        crate::candle_store::period_completion::verified(&root, &by_id_coord, "M"),
+        "verification marker must be recorded on the committed by-id coordinate"
+    );
+    let by_id_path = coords::by_id_csv_path(&root, "M", &key).unwrap();
+    assert!(by_id_path.exists());
+    assert!(!Path::new(&root).join(&legacy_coord).exists());
+    assert!(matches!(
+        coords::detect_layout(&root).unwrap(),
+        coords::UsStoreLayout::ByIdV1 { .. }
+    ));
+
+    let plan2 = bt149_plan_leg(&root, &sym, "M", target2);
+    assert_eq!(plan2.start, "2026-01-01");
+    let last_stored =
+        crate::candle_store::period_completion::csv_boundary_dates(&by_id_path)
+            .unwrap()
+            .1;
+    let inc = crate::candle_store::period_completion::incremental_period_start(
+        "M",
+        last_stored,
+        date(target2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inc.format("%Y-%m-%d").to_string(), "2026-09-01");
+    mock.take_requests();
+    bt149_collect(&state, &sym, "M", target2, &plan2)
+        .await
+        .unwrap();
+    let requests = mock.take_requests();
+    assert_eq!(
+        requests[0]["body"]["g3204InBlock"]["sdate"],
+        inc.format("%Y%m%d").to_string(),
+        "second run after empty-layout write must use the 3-bucket overlap window"
+    );
+    assert!(crate::candle_store::period_completion::verified(
+        &root, &by_id_coord, "M"
+    ));
+    mock.server.abort();
+}
