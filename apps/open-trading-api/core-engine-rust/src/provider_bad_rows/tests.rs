@@ -2903,3 +2903,310 @@ async fn bt142_list_detail_neighbors_http_absorb_transient_busy_and_fail_closed_
         assert_eq!(body["error"]["resumable"], true, "{route}: {body}");
     }
 }
+
+// ---- BT #162 stage3: HTTP summary short TTL cache + outer singleflight ----
+
+fn bt162_incremental_load_calls(root: &str) -> usize {
+    let key = std::fs::canonicalize(root)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    INCREMENTAL_LOAD_CALLS
+        .lock()
+        .unwrap()
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+}
+
+struct Bt162HttpHold(String);
+impl Bt162HttpHold {
+    fn new(root: &str, waiters: usize) -> Self {
+        let key = canonical_root_string(root);
+        HTTP_SUMMARY_LEADER_HOLD
+            .lock()
+            .unwrap()
+            .insert(key.clone(), waiters);
+        Self(key)
+    }
+}
+impl Drop for Bt162HttpHold {
+    fn drop(&mut self) {
+        HTTP_SUMMARY_LEADER_HOLD
+            .lock()
+            .unwrap()
+            .remove(&self.0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bt162_http_summary_warm_ttl_hit_is_fast_and_skips_scan() {
+    let env = bt129_env(3, 5);
+    let state = bt142_state(&env.root);
+    let call = |state: std::sync::Arc<crate::state::EngineState>| async move {
+        http::summary_handler(
+            axum::extract::State(state),
+            axum::extract::Query(Filter {
+                market: Some("us".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+    };
+    let (status, first) = call(state.clone()).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(bt129_counts(&env), (3, 0));
+    let before_compute = l9_compute_calls(&env.root);
+    let before_load = bt162_incremental_load_calls(&env.root);
+    let started = std::time::Instant::now();
+    let (status, second) = call(state.clone()).await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(second.0["unhandled_gap_count"], 3);
+    assert_eq!(second.0, first.0);
+    assert!(
+        elapsed < std::time::Duration::from_millis(50),
+        "warm TTL hit took {elapsed:?}"
+    );
+    assert_eq!(l9_compute_calls(&env.root), before_compute);
+    assert_eq!(bt162_incremental_load_calls(&env.root), before_load);
+    assert_eq!(bt129_counts(&env), (0, 3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bt162_http_summary_concurrent_burst_singleflight_scans_once() {
+    let env = bt129_env(2, 5);
+    let state = bt142_state(&env.root);
+    let _hold = Bt162HttpHold::new(&env.root, 3);
+    let before_compute = l9_compute_calls(&env.root);
+    let before_load = bt162_incremental_load_calls(&env.root);
+    let tasks: Vec<_> = (0..4)
+        .map(|_| {
+            let state = state.clone();
+            tokio::spawn(async move {
+                http::summary_handler(
+                    axum::extract::State(state),
+                    axum::extract::Query(Filter {
+                        market: Some("us".into()),
+                        ..Default::default()
+                    }),
+                )
+                .await
+            })
+        })
+        .collect();
+    let mut results = Vec::new();
+    for task in tasks {
+        let (status, body) = task.await.unwrap();
+        results.push((status, body.0));
+    }
+    assert_eq!(l9_compute_calls(&env.root) - before_compute, 1);
+    assert_eq!(
+        bt162_incremental_load_calls(&env.root) - before_load,
+        1,
+        "concurrent cold HTTP burst must run load_cached_incremental exactly once"
+    );
+    for (status, body) in &results {
+        assert_eq!(*status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["unhandled_gap_count"], 2);
+        assert_eq!(body, &results[0].1);
+    }
+}
+
+#[test]
+fn bt162_http_summary_cache_invalidates_on_mutation_record_and_state_stamp() {
+    let env = bt129_env(1, 5);
+    let first = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(first["unhandled_count"], 1);
+    assert_eq!(first["unhandled_gap_count"], 1);
+    assert_eq!(bt129_counts(&env), (1, 0));
+    let warm = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(warm, first);
+    assert_eq!(bt129_counts(&env), (0, 1));
+
+    // Explicit invalidation (no disk change) forces the next request to rescan.
+    let before_compute = l9_compute_calls(&env.root);
+    let before_load = bt162_incremental_load_calls(&env.root);
+    invalidate_http_summary_cache(&env.root);
+    let invalidated = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(invalidated, first);
+    assert_eq!(l9_compute_calls(&env.root) - before_compute, 1);
+    assert_eq!(bt162_incremental_load_calls(&env.root) - before_load, 1);
+
+    // Explicit invalidation through mutate().
+    let doc = load(&env.root).unwrap();
+    let item = doc
+        .items
+        .values()
+        .find(|item| item.observation.symbol == env.obs[0].symbol)
+        .unwrap()
+        .clone();
+    let mutation = Mutation {
+        items: vec![Selection {
+            id: item.id.clone(),
+            revision: item.revision,
+            raw_row_sha256: item.observation.raw_row_sha256.clone(),
+        }],
+        reason: "bt162 cache invalidation".into(),
+        ledger_request_id: "op-bt162-cache".into(),
+    };
+    let approved_at = env.now + Duration::seconds(1);
+    mutate(&env.root, "approve", &mutation, approved_at).unwrap();
+    let after_mutate = summary_for_http_cached(&env.root, &env.filter, approved_at).unwrap();
+    assert_eq!(after_mutate["approved_excluded_count"], 1);
+    assert_eq!(after_mutate["unhandled_count"], 0);
+    assert_ne!(after_mutate["revision"], first["revision"]);
+
+    // Explicit invalidation through record().
+    let new_obs = l9_us_bad_observation(&env.root, "BTNEW", "2026-09-02");
+    let recorded_at = env.now + Duration::seconds(2);
+    record(&env.root, new_obs.clone(), recorded_at).unwrap();
+    bt129_commit(&env.owner, &env.root, &new_obs, &[(1, 100.0)]);
+    let after_record = summary_for_http_cached(&env.root, &env.filter, recorded_at).unwrap();
+    assert_eq!(after_record["approved_excluded_count"], 1);
+    assert_eq!(after_record["unhandled_count"], 1);
+    assert_eq!(after_record["unhandled_gap_count"], 1);
+    assert_ne!(after_record["revision"], after_mutate["revision"]);
+
+    // Direct on-disk state.json change (bypassing save/epoch): stamp mismatch reloads.
+    let mut disk = load(&env.root).unwrap();
+    disk.revision += 1;
+    let bumped_revision = disk.revision;
+    crate::backfill_util::write_atomic(
+        &path(&env.root),
+        &serde_json::to_string(&disk).unwrap(),
+    )
+    .unwrap();
+    let after_disk =
+        summary_for_http_cached(&env.root, &env.filter, env.now + Duration::seconds(3)).unwrap();
+    assert_eq!(after_disk["revision"], bumped_revision);
+}
+
+#[test]
+fn bt162_http_summary_fail_closed_errors_and_transient_fallback_never_cached() {
+    // (a) Persistent GenerationBusy (held parser) on a cold root: fail closed, no error cache.
+    let env = bt129_env(1, 5);
+    let key = SummaryCacheKey::new(&env.root, &env.filter);
+    {
+        let _parse = env.owner.parse.lock().unwrap();
+        assert!(summary_for_http_cached(&env.root, &env.filter, env.now).is_err());
+        assert!(!HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key));
+        assert!(summary_for_http_cached(&env.root, &env.filter, env.now).is_err());
+        assert!(!HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key));
+    }
+    assert!(summary_for_http_cached(&env.root, &env.filter, env.now).is_ok());
+    assert!(HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key));
+
+    // (b) A warm entry also fails closed while the parser is occupied.
+    {
+        let _parse = env.owner.parse.lock().unwrap();
+        let error = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("parser occupied"),
+            "{error:#}"
+        );
+    }
+
+    // (c) Corrupt state.json invalidates by stamp and fails closed without caching the error.
+    let original_state = std::fs::read(path(&env.root)).unwrap();
+    std::fs::write(path(&env.root), b"{broken").unwrap();
+    assert!(summary_for_http_cached(&env.root, &env.filter, env.now).is_err());
+    assert!(!HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key));
+    assert!(summary_for_http_cached(&env.root, &env.filter, env.now).is_err());
+    assert!(!HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key));
+    std::fs::write(path(&env.root), &original_state).unwrap();
+    assert!(summary_for_http_cached(&env.root, &env.filter, env.now).is_ok());
+
+    // (d) Startup/foreign parser write defect fails closed both cold and warm.
+    let blocked = bt129_env(1, 5);
+    blocked
+        .owner
+        .block_startup_writes("foreign_parser: synthetic startup defect".into());
+    let error = summary_for_http_cached(&blocked.root, &blocked.filter, blocked.now).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("foreign_parser"),
+        "{error:#}"
+    );
+    assert!(!HTTP_SUMMARY_CACHE
+        .lock()
+        .unwrap()
+        .contains_key(&SummaryCacheKey::new(&blocked.root, &blocked.filter)));
+
+    let warm_blocked = bt129_env(1, 5);
+    summary_for_http_cached(&warm_blocked.root, &warm_blocked.filter, warm_blocked.now).unwrap();
+    warm_blocked
+        .owner
+        .block_startup_writes("foreign_parser: synthetic startup defect".into());
+    let error =
+        summary_for_http_cached(&warm_blocked.root, &warm_blocked.filter, warm_blocked.now)
+            .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("foreign_parser"),
+        "{error:#}"
+    );
+
+    // (e) LAST_CONFIRMED_SUMMARY transient fallback must not populate the 20s TTL cache.
+    let fallback_env = bt129_env(2, 5);
+    let confirmed =
+        summary(&fallback_env.root, &fallback_env.filter, fallback_env.now).unwrap();
+    let fallback_key = SummaryCacheKey::new(&fallback_env.root, &fallback_env.filter);
+    assert!(!HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&fallback_key));
+    let csv = canonical_path(&fallback_env.root, &fallback_env.obs[0]).unwrap();
+    let coord = crate::candle_wal::coordinate(&fallback_env.root, &csv).unwrap();
+    let active = fallback_env.owner.begin_active_commit(&coord);
+    fallback_env
+        .owner
+        .set_projection_pending(&coord, Some("projection_incomplete"));
+    let fallback =
+        summary_for_http_cached(&fallback_env.root, &fallback_env.filter, fallback_env.now)
+            .unwrap();
+    assert_eq!(fallback, confirmed);
+    assert!(
+        !HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&fallback_key),
+        "transient fallback must not fill the HTTP TTL cache"
+    );
+    drop(active);
+    fallback_env.owner.set_projection_pending(&coord, None);
+    let before = l9_compute_calls(&fallback_env.root);
+    let fresh =
+        summary_for_http_cached(&fallback_env.root, &fallback_env.filter, fallback_env.now)
+            .unwrap();
+    assert_eq!(fresh["unhandled_gap_count"], 2);
+    assert_eq!(
+        l9_compute_calls(&fallback_env.root) - before,
+        1,
+        "request after transient fallback must rescan, not reuse a cached fallback"
+    );
+    assert!(HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&fallback_key));
+}
+
+#[test]
+fn bt162_http_summary_ttl_expiry_rescans_without_sleep() {
+    let env = bt129_env(2, 5);
+    let first = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(first["unhandled_gap_count"], 2);
+    assert_eq!(bt129_counts(&env), (2, 0));
+    let hit = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(hit, first);
+    assert_eq!(bt129_counts(&env), (0, 2));
+    let before_compute = l9_compute_calls(&env.root);
+    let before_load = bt162_incremental_load_calls(&env.root);
+    expire_http_summary_cache_for_test(&env.root);
+    let rescanned = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(rescanned, first);
+    assert_eq!(
+        l9_compute_calls(&env.root) - before_compute,
+        1,
+        "expired TTL entry must recompute"
+    );
+    assert_eq!(
+        bt162_incremental_load_calls(&env.root) - before_load,
+        1,
+        "expired TTL entry must reload incremental summary"
+    );
+    assert_eq!(bt129_counts(&env), (0, 2));
+    let fresh_hit = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(fresh_hit, first);
+    assert_eq!(l9_compute_calls(&env.root) - before_compute, 1);
+    assert_eq!(bt129_counts(&env), (0, 2));
+}

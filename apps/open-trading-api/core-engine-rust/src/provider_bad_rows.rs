@@ -10,8 +10,11 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, LazyLock, Mutex},
-    time::SystemTime,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, LazyLock, Mutex,
+    },
+    time::{Instant, SystemTime},
 };
 
 mod contracts;
@@ -74,6 +77,42 @@ impl SummaryCacheKey {
 }
 static LAST_CONFIRMED_SUMMARY: LazyLock<Mutex<HashMap<SummaryCacheKey, Value>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const HTTP_SUMMARY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+const HTTP_SUMMARY_CACHE_CAPACITY: usize = 64;
+struct HttpSummaryCacheEntry {
+    value: Value,
+    coord_count: usize,
+    inserted_at: Instant,
+    invalidation_epoch: u64,
+    state_stamp: FileStamp,
+    migration_stamp: FileStamp,
+}
+static HTTP_SUMMARY_CACHE: LazyLock<Mutex<HashMap<SummaryCacheKey, HttpSummaryCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static HTTP_SUMMARY_EPOCHS: LazyLock<Mutex<HashMap<String, Arc<AtomicU64>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn http_summary_epoch(canonical_root: &str) -> u64 {
+    HTTP_SUMMARY_EPOCHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(canonical_root)
+        .map(|epoch| epoch.load(Ordering::SeqCst))
+        .unwrap_or(0)
+}
+
+pub(crate) fn invalidate_http_summary_cache(root: &str) {
+    let key = canonical_root_string(root);
+    let mut epochs = HTTP_SUMMARY_EPOCHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let epoch = epochs
+        .entry(key)
+        .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+        .clone();
+    epoch.fetch_add(1, Ordering::SeqCst);
+}
 
 #[cfg(test)]
 thread_local! {
@@ -675,7 +714,9 @@ pub(super) fn load_cached(root: &str) -> Result<Arc<Snapshot>> {
 }
 
 fn save(root: &str, doc: &Snapshot) -> Result<()> {
-    crate::backfill_util::write_atomic(&path(root), &serde_json::to_string(doc)?)
+    crate::backfill_util::write_atomic(&path(root), &serde_json::to_string(doc)?)?;
+    invalidate_http_summary_cache(root);
+    Ok(())
 }
 fn event(
     doc: &mut Snapshot,
@@ -705,10 +746,12 @@ pub(crate) fn ensure_migrated(root: &str) -> Result<()> {
         .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
     if path(root).try_exists()? {
         let doc = load(root)?;
-        return crate::candle_provenance::immutable(
+        crate::candle_provenance::immutable(
             &marker(root),
             &serde_json::to_string(&doc.seed_migration)?,
-        );
+        )?;
+        invalidate_http_summary_cache(root);
+        return Ok(());
     }
     ensure!(
         !marker(root).try_exists()?,
@@ -870,7 +913,9 @@ fn migrate(root: &str, seed_sha: &str, seed: &Value, now: DateTime<Utc>) -> Resu
         doc.items.insert(item.id.clone(), item);
     }
     save(root, &doc)?;
-    crate::candle_provenance::immutable(&marker(root), &serde_json::to_string(&doc.seed_migration)?)
+    crate::candle_provenance::immutable(&marker(root), &serde_json::to_string(&doc.seed_migration)?)?;
+    invalidate_http_summary_cache(root);
+    Ok(())
 }
 
 fn preserve_seed_raw(root: &str, o: &Observation) -> Result<()> {
@@ -1618,7 +1663,7 @@ pub(crate) fn list(root: &str, f: &Filter) -> Result<Value> {
 }
 /// Last field: true = full verification (`summary`), false = incremental (HTTP).
 type SummaryFlightKey = (SummaryCacheKey, u64, u64, bool);
-type SummaryFlightOutcome = std::result::Result<Value, Arc<anyhow::Error>>;
+type SummaryFlightOutcome = std::result::Result<(Value, usize), Arc<anyhow::Error>>;
 #[derive(Default)]
 struct SummaryFlight {
     outcome: Mutex<Option<SummaryFlightOutcome>>,
@@ -1632,8 +1677,111 @@ static INFLIGHT_SUMMARY: LazyLock<Mutex<HashMap<SummaryFlightKey, Arc<SummaryFli
 static SUMMARY_COMPUTE_CALLS: LazyLock<Mutex<HashMap<String, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 #[cfg(test)]
+static INCREMENTAL_LOAD_CALLS: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
 static SUMMARY_LEADER_HOLD: LazyLock<Mutex<HashMap<String, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Clone)]
+struct SummaryFinished {
+    value: Value,
+    coord_count: usize,
+    from_transient_fallback: bool,
+}
+struct HttpSummaryFlight {
+    outcome: Mutex<Option<std::result::Result<SummaryFinished, Arc<anyhow::Error>>>>,
+    done: Condvar,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
+}
+impl Default for HttpSummaryFlight {
+    fn default() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            done: Condvar::new(),
+            #[cfg(test)]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+static INFLIGHT_HTTP_SUMMARY: LazyLock<Mutex<HashMap<SummaryCacheKey, Arc<HttpSummaryFlight>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
+static HTTP_SUMMARY_LEADER_HOLD: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+struct HttpSummaryFlightGuard {
+    key: SummaryCacheKey,
+    flight: Arc<HttpSummaryFlight>,
+}
+impl Drop for HttpSummaryFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut outcome = self
+                .flight
+                .outcome
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if outcome.is_none() {
+                *outcome = Some(Err(Arc::new(anyhow!("summary_compute_aborted"))));
+            }
+        }
+        INFLIGHT_HTTP_SUMMARY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        self.flight.done.notify_all();
+    }
+}
+fn singleflight_http_summary(
+    key: SummaryCacheKey,
+    compute: impl FnOnce() -> Result<SummaryFinished>,
+) -> std::result::Result<SummaryFinished, Arc<anyhow::Error>> {
+    let (flight, leader) = {
+        let mut inflight = INFLIGHT_HTTP_SUMMARY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match inflight.get(&key) {
+            Some(existing) => (existing.clone(), false),
+            None => {
+                let flight = Arc::new(HttpSummaryFlight::default());
+                inflight.insert(key.clone(), flight.clone());
+                (flight, true)
+            }
+        }
+    };
+    if !leader {
+        #[cfg(test)]
+        flight.waiters.fetch_add(1, Ordering::SeqCst);
+        let mut outcome = flight.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        while outcome.is_none() {
+            outcome = flight.done.wait(outcome).unwrap_or_else(|e| e.into_inner());
+        }
+        return outcome.clone().expect("flight outcome set");
+    }
+    let guard = HttpSummaryFlightGuard {
+        key: key.clone(),
+        flight: flight.clone(),
+    };
+    #[cfg(test)]
+    {
+        let want = HTTP_SUMMARY_LEADER_HOLD
+            .lock()
+            .unwrap()
+            .get(&key.canonical_root)
+            .copied();
+        if let Some(want) = want {
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            while flight.waiters.load(Ordering::SeqCst) < want && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+    let result = compute().map_err(Arc::new);
+    *flight.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
+    drop(guard);
+    result
+}
 
 /// Error handed to followers of a failed flight; keeps the leader's message and chain.
 #[derive(Debug)]
@@ -1672,7 +1820,7 @@ impl Drop for SummaryFlightGuard {
 
 fn singleflight_summary(
     key: SummaryFlightKey,
-    compute: impl FnOnce() -> Result<Value>,
+    compute: impl FnOnce() -> Result<(Value, usize)>,
 ) -> SummaryFlightOutcome {
     let (flight, leader) = {
         let mut inflight = INFLIGHT_SUMMARY.lock().unwrap_or_else(|e| e.into_inner());
@@ -1725,14 +1873,163 @@ fn singleflight_summary(
 /// Full verification of every coordinate (never reads the incremental table);
 /// on success it records the verified witnesses so the next HTTP request hits.
 pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
-    summary_run(root, f, now, true)
+    summary_run(root, f, now, true).map(|finished| finished.value)
 }
 
+#[allow(dead_code)] // Direct verification path used by regression tests; HTTP goes through the TTL wrapper.
 pub(crate) fn summary_for_http(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
-    summary_run(root, f, now, false)
+    summary_run(root, f, now, false).map(|finished| finished.value)
 }
 
-fn summary_run(root: &str, f: &Filter, now: DateTime<Utc>, full: bool) -> Result<Value> {
+fn registered_http_summary_owner(
+    root: &str,
+) -> Result<Option<Arc<crate::series_ledger_store::StoreHandle>>> {
+    use crate::series_ledger_store::{ErrorKind as StoreErrorKind, StoreHandle};
+    match StoreHandle::for_registered_root(Path::new(root)) {
+        Ok(owner) => Ok(Some(owner)),
+        Err(e)
+            if e.kind == StoreErrorKind::OwnerMismatch && e.detail == "root is not registered" =>
+        {
+            Ok(None)
+        }
+        Err(e) if e.is_not_found() => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn http_summary_cache_lookup(
+    root: &str,
+    cache_key: &SummaryCacheKey,
+    owner: Option<&crate::series_ledger_store::StoreHandle>,
+) -> Result<Option<Value>> {
+    let epoch = http_summary_epoch(&cache_key.canonical_root);
+    let state_stamp = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
+    let migration_stamp = FileStamp::read(&marker(root))?;
+    let hit = {
+        let mut cache = HTTP_SUMMARY_CACHE
+            .lock()
+            .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+        match cache.get(cache_key) {
+            Some(entry)
+                if entry.inserted_at.elapsed() < HTTP_SUMMARY_CACHE_TTL
+                    && entry.invalidation_epoch == epoch
+                    && entry.state_stamp == state_stamp
+                    && entry.migration_stamp == migration_stamp =>
+            {
+                Some((entry.value.clone(), entry.coord_count))
+            }
+            Some(_) => {
+                cache.remove(cache_key);
+                None
+            }
+            None => None,
+        }
+    };
+    let Some((value, coord_count)) = hit else {
+        return Ok(None);
+    };
+    if let Some(owner) = owner {
+        if owner.parse.try_lock().is_err() {
+            return Err(crate::series_ledger_store::StoreError::new(
+                crate::series_ledger_store::ErrorKind::GenerationBusy,
+                "parser occupied",
+            )
+            .into());
+        }
+    }
+    #[cfg(test)]
+    {
+        if let Ok(mut counts) = SUMMARY_COUNTS.lock() {
+            counts.insert(cache_key.canonical_root.clone(), (0, coord_count));
+        }
+    }
+    #[cfg(not(test))]
+    let _ = coord_count;
+    Ok(Some(value))
+}
+
+fn store_http_summary_cache(
+    cache_key: SummaryCacheKey,
+    value: Value,
+    coord_count: usize,
+    invalidation_epoch: u64,
+    state_stamp: FileStamp,
+    migration_stamp: FileStamp,
+) {
+    let Ok(mut cache) = HTTP_SUMMARY_CACHE.lock() else {
+        return;
+    };
+    if cache.len() >= HTTP_SUMMARY_CACHE_CAPACITY && !cache.contains_key(&cache_key) {
+        cache.clear();
+    }
+    cache.insert(
+        cache_key,
+        HttpSummaryCacheEntry {
+            value,
+            coord_count,
+            inserted_at: Instant::now(),
+            invalidation_epoch,
+            state_stamp,
+            migration_stamp,
+        },
+    );
+}
+
+#[cfg(test)]
+fn expire_http_summary_cache_for_test(root: &str) {
+    let key = canonical_root_string(root);
+    let ttl = HTTP_SUMMARY_CACHE_TTL + std::time::Duration::from_secs(1);
+    let mut remove = Vec::new();
+    if let Ok(mut cache) = HTTP_SUMMARY_CACHE.lock() {
+        for (entry_key, entry) in cache.iter_mut() {
+            if entry_key.canonical_root == key {
+                match Instant::now().checked_sub(ttl) {
+                    Some(expired_at) => entry.inserted_at = expired_at,
+                    None => remove.push(entry_key.clone()),
+                }
+            }
+        }
+        for entry_key in remove {
+            cache.remove(&entry_key);
+        }
+    }
+}
+
+/// HTTP-only summary: short TTL cache + outer singleflight keyed by the filter.
+pub(crate) fn summary_for_http_cached(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
+    validate_filter(f)?;
+    let owner = registered_http_summary_owner(root)?;
+    if let Some(owner) = &owner {
+        owner.check_startup_write()?;
+    }
+    let cache_key = SummaryCacheKey::new(root, f);
+    if let Some(value) = http_summary_cache_lookup(root, &cache_key, owner.as_deref())? {
+        return Ok(value);
+    }
+    let outcome = singleflight_http_summary(cache_key.clone(), || {
+        let invalidation_epoch = http_summary_epoch(&cache_key.canonical_root);
+        let state_stamp = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
+        let migration_stamp = FileStamp::read(&marker(root))?;
+        let finished = summary_run(root, f, now, false)?;
+        if !finished.from_transient_fallback {
+            store_http_summary_cache(
+                cache_key.clone(),
+                finished.value.clone(),
+                finished.coord_count,
+                invalidation_epoch,
+                state_stamp,
+                migration_stamp,
+            );
+        }
+        Ok(finished)
+    });
+    match outcome {
+        Ok(finished) => Ok(finished.value),
+        Err(shared) => Err(anyhow::Error::new(SharedSummaryError(shared))),
+    }
+}
+
+fn summary_run(root: &str, f: &Filter, now: DateTime<Utc>, full: bool) -> Result<SummaryFinished> {
     validate_filter(f)?;
     let verified_at = stamp_now_unix_secs(root);
     let snapshot = load_cached_incremental(root, verified_at, now, full)?;
@@ -1745,9 +2042,9 @@ fn summary_run(root: &str, f: &Filter, now: DateTime<Utc>, full: bool) -> Result
     finish_summary(cache_key, outcome)
 }
 
-fn finish_summary(cache_key: SummaryCacheKey, outcome: SummaryFlightOutcome) -> Result<Value> {
+fn finish_summary(cache_key: SummaryCacheKey, outcome: SummaryFlightOutcome) -> Result<SummaryFinished> {
     match outcome {
-        Ok(value) => {
+        Ok((value, coord_count)) => {
             if let Ok(mut cache) = LAST_CONFIRMED_SUMMARY.lock() {
                 if cache.len() >= LAST_CONFIRMED_SUMMARY_CAPACITY && !cache.contains_key(&cache_key)
                 {
@@ -1755,7 +2052,11 @@ fn finish_summary(cache_key: SummaryCacheKey, outcome: SummaryFlightOutcome) -> 
                 }
                 cache.insert(cache_key, value.clone());
             }
-            Ok(value)
+            Ok(SummaryFinished {
+                value,
+                coord_count,
+                from_transient_fallback: false,
+            })
         }
         Err(shared) => {
             let error = anyhow::Error::new(SharedSummaryError(shared.clone()));
@@ -1766,7 +2067,11 @@ fn finish_summary(cache_key: SummaryCacheKey, outcome: SummaryFlightOutcome) -> 
                             error = %shared,
                             "provider-bad-rows summary transient contention; returning last confirmed summary"
                         );
-                        return Ok(confirmed.clone());
+                        return Ok(SummaryFinished {
+                            value: confirmed.clone(),
+                            coord_count: 0,
+                            from_transient_fallback: true,
+                        });
                     }
                 }
             }
@@ -2120,6 +2425,14 @@ fn load_cached_incremental(
     force: bool,
 ) -> Result<SnapshotVerified> {
     let key = canonical_root_string(root);
+    #[cfg(test)]
+    {
+        *INCREMENTAL_LOAD_CALLS
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_insert(0) += 1;
+    }
     let state = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
     let migration = FileStamp::read(&marker(root))?;
     if let Some(w) = SNAPSHOT_WITNESS
@@ -2327,9 +2640,10 @@ fn compute_summary_incremental(
     verified_at: i64,
     snapshot: &SnapshotVerified,
     full_mode: bool,
-) -> Result<Value> {
+) -> Result<(Value, usize)> {
     use crate::series_ledger_store::{ErrorKind as StoreErrorKind, StoreHandle, StoreSelection};
     let work = collect_coords(root, doc, f)?;
+    let coord_count = work.len();
     let canonical_root = canonical_root_string(root);
     let now_str = time(now);
 
@@ -2622,7 +2936,7 @@ fn compute_summary_incremental(
         .min_by_key(|(secs, _)| *secs)
         .map(|(_, s)| s.clone())
         .unwrap_or_default();
-    aggregate_summary(
+    let value = aggregate_summary(
         doc,
         f,
         now,
@@ -2640,5 +2954,6 @@ fn compute_summary_incremental(
             }))
         },
         root,
-    )
+    )?;
+    Ok((value, coord_count))
 }

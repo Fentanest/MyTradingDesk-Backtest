@@ -1,3 +1,7 @@
+## 미출고 — BT #162 3단계 provider-bad-rows summary HTTP TTL 캐시·singleflight (2026-12-18)
+
+- DeepSeek: `provider-bad-rows/summary` HTTP 경로(`summary_handler` → `summary_for_http_cached`)에 20초 TTL·최대 64개 엔트리 `SummaryCacheKey` 캐시와 `load_cached_incremental` 바깥 `SummaryCacheKey` 단위 singleflight를 추가했다. 캐시 엔트리는 값·좌표 수·삽입 시각·root별 무효화 epoch·`state.json`/`migration.json` `FileStamp`를 보관하고, 조회 시 필터 검증·등록 owner 기동 쓰기/파서 점유 fail-closed 점검·TTL/epoch/스탬프 일치를 확인해 웜 히트에서는 재스캔과 파서 진입 없이 반환한다. `save`(mutate·record·record_conflict·recheck·정산 포함)와 `ensure_migrated`/`migrate` 성공 시 epoch를 즉시 올려 명시 무효화하고 디스크 스탬프 변경도 즉시 감지한다. `Err`와 `LAST_CONFIRMED_SUMMARY` 일시 `GenerationBusy` 폴백(`from_transient_fallback`)은 TTL 캐시에 저장하지 않으며 직접 `summary`/`summary_for_http` 검증 시맨틱은 유지한다. 회귀 시험 5건(`bt162_*`) 추가. `Refs #162`.
+
 ## 미출고 — BT #170 미장 SEC CIK by-id 좌표 정산 심볼 해석 (2026-12-18)
 
 - DeepSeek: 미장 `by-id` 좌표의 SEC CIK·시리즈·클래스 키(`cik-...__s-...__c-...`)는 `UsSecurityKey::symbol()`이 `None`이라 U10 재적용 직후 정산(`operator::settle` → `us_candle_store::reset_coordinate`)이 `US reset by-id symbol unavailable`로 고착되던 결함을 고쳤다. `us_candle_store`에 공용 해석 헬퍼를 두어 키에 심볼이 없을 때만 정본 `us_ticker_identity` `IdentityMap`에서 정확히 `record.security_key() == key`인 레코드를 조회하고, 레코드·심볼 부재나 호출자 기대 심볼(`operator::settle`의 `c.code`) 불일치(대소문자 정규화 비교, 현재 심볼·증명 별칭 확인)는 추측 없이 fail-closed로 거부한다. `retire_coordinate`도 같은 헬퍼를 쓰고, by-id 정리에서는 `security_key`가 기록된 `daily_retries`·동결 레그·6분절 체크포인트 키를 다른 life와 구분해 보존한다. `operator::recover`는 `binding_alarm`으로 남은 기적용·미정산 상태에서 정산을 자동 재시도해 `settled`로 마감한다. 회귀 시험 3건(`bt170_*`) 추가. `Fixes #170`.
