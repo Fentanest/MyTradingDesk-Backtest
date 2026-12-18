@@ -1184,3 +1184,508 @@ async fn bt159_listing_validity_non_busy_error_fails_closed() {
     );
     DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
 }
+
+fn bt138_us_symbol(symbol: &str) -> UsSymbol {
+    UsSymbol {
+        security_key: None,
+        symbol: symbol.into(),
+        exchcd: "82".into(),
+        exchange: "NAS".into(),
+        active: true,
+        source: vec!["fixture".into()],
+        extra: BTreeMap::new(),
+    }
+}
+
+fn bt138_engine(root: &str) -> Arc<EngineState> {
+    Arc::new(EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")),
+        candle_ingestion: Arc::new(
+            crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+        ),
+        data_root: root.to_owned(),
+        gateway_internal_url: "http://127.0.0.1:1".into(),
+        backtest_jobs: crate::backtester::JobStore::new(),
+    })
+}
+
+fn bt138_empty_period_state(root: &str, campaign: &str) -> UsUpdateState {
+    let period_plan = target_plan(Vec::new());
+    let period_legs: Vec<UpdateLeg> = Vec::new();
+    UsUpdateState {
+        campaign_id: campaign.into(),
+        target_date: "2026-12-18".into(),
+        period_only: true,
+        running: true,
+        resume_pending: true,
+        stopped_because: "update_failed:GenerationBusy: parser occupied".into(),
+        frozen_work_ref: crate::candle_due::freeze_work(root, &(&period_plan, &period_legs))
+            .unwrap(),
+        denominator: Some(crate::candle_due::Denominator {
+            coordinates_count: 0,
+            coordinates_hash: crate::calendar_contract::hash(
+                &serde_json::to_vec(&period_legs).unwrap(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn bt138_daily_fixture(
+    root: &str,
+) -> (Vec<UpdateLeg>, usize, crate::candle_due::Denominator, String, String) {
+    crate::collection_targets::test_admit(root, &[], &["AAA"]);
+    let now = Utc::now();
+    let target = full_session_settled_date(now.timestamp());
+    let date = NaiveDate::parse_from_str(&target, "%Y-%m-%d").unwrap();
+    let row_date = daily_storage_settled_date(now.timestamp()).replace('-', "");
+    let plan = target_plan(vec![bt138_us_symbol("AAA")]);
+    let mut legs = build_update_legs_for_periods(
+        &plan,
+        date,
+        &plan.hot,
+        &["1m".into()],
+        now.timestamp(),
+    );
+    legs.retain(|leg| leg.symbol.symbol == "AAA" && matches!(leg.period.as_str(), "D" | "1m"));
+    legs.sort_by_key(|leg| leg.period != "D");
+    assert_eq!(legs.len(), 2, "{legs:?}");
+    let minute_start = legs.iter().position(|leg| leg.period == "1m").unwrap();
+    let denominator = crate::candle_due::Denominator {
+        coordinates_count: legs.len(),
+        coordinates_hash: crate::calendar_contract::hash(
+            &serde_json::to_vec(&legs).unwrap(),
+        ),
+        ..Default::default()
+    };
+    (legs, minute_start, denominator, target, row_date)
+}
+
+fn bt138_daily_state(
+    root: &str,
+    legs: &[UpdateLeg],
+    minute_start: usize,
+    target: &str,
+) -> UsUpdateState {
+    let plan = target_plan(vec![bt138_us_symbol("AAA")]);
+    let mut st = UsUpdateState {
+        campaign_id: "bt138-daily-campaign".into(),
+        target_date: target.to_owned(),
+        running: true,
+        resume_pending: true,
+        regular_zero_scope_checked: true,
+        frozen_work_ref: crate::candle_due::freeze_work(root, &(&plan, legs)).unwrap(),
+        denominator: Some(crate::candle_due::Denominator {
+            coordinates_count: legs.len(),
+            coordinates_hash: crate::calendar_contract::hash(
+                &serde_json::to_vec(legs).unwrap(),
+            ),
+            ..Default::default()
+        }),
+        next_leg: 0,
+        done: 1,
+        legs_total: legs.len(),
+        daily_retries: vec![UsDailyRetry {
+            symbol: "AAA".into(),
+            exchcd: "82".into(),
+            exchange: "NAS".into(),
+            trading_date: target.to_owned(),
+            attempts: 2,
+            retry_at: "2020-01-01T00:00:00Z".into(),
+            outcome: "error".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    st.journal.campaign = st.campaign_id.clone();
+    st.journal
+        .settled
+        .insert(incremental::key(&legs[minute_start]), true);
+    st
+}
+
+#[tokio::test]
+async fn bt138_us_period_resume_reconciles_provider_empty_and_runs_daily_despite_overdue_retries() {
+    let _serial = crate::test_update_gate::us().await;
+    let _progress = progress_test_guard();
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let dir = crate::test_temp::TestTempDir::new("bt138-period-resume");
+    let root = dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+
+    let p_sym = bt138_us_symbol("AAA");
+    let completion = || crate::candle_store::period_completion::PeriodCompletion {
+        calendar_start: None,
+        start: "2025-01-01".into(),
+        end: "2026-12-31".into(),
+        allowed: Default::default(),
+        missing: Default::default(),
+    };
+    let mut period_legs = Vec::new();
+    for period in ["W", "M"] {
+        period_legs.push(UpdateLeg {
+            symbol: p_sym.clone(),
+            period: period.into(),
+            security_key: None,
+            tier: UpdateTier::BoundaryCold,
+            daily_back_days: 0,
+            target_date: "2026-12-18".into(),
+            bucket_id: "2026-12-18".into(),
+            completion: Some(completion()),
+        });
+        let path = csv_path(&root, period, "AAA");
+        let mut row = crate::candle_csv::Row::legacy(Candle::new(
+            NaiveDate::from_ymd_opt(2026, 3, 2)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp(),
+            1.0,
+            2.0,
+            0.5,
+            1.5,
+            10.0,
+        ));
+        row.proof_id = "a".repeat(64);
+        row.source = "ls".into();
+        row.price_basis = "adjusted".into();
+        row.seal();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, row.encode()).unwrap();
+    }
+    let period_plan = target_plan(vec![p_sym]);
+    let mut period = UsUpdateState {
+        campaign_id: "bt138-period-campaign".into(),
+        target_date: "2026-12-18".into(),
+        period_only: true,
+        running: true,
+        resume_pending: true,
+        stopped_because: "update_failed:GenerationBusy: parser occupied".into(),
+        frozen_work_ref: crate::candle_due::freeze_work(&root, &(&period_plan, &period_legs))
+            .unwrap(),
+        denominator: Some(crate::candle_due::Denominator {
+            coordinates_count: period_legs.len(),
+            coordinates_hash: crate::calendar_contract::hash(
+                &serde_json::to_vec(&period_legs).unwrap(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for leg in &period_legs {
+        let mut item = incremental::fresh(&period, leg);
+        item.state.execution_state = crate::candle_store::UpdateExecutionState::Settled;
+        item.state.coverage_state = crate::candle_store::UpdateCoverageState::MissingTerminal;
+        item.state.last_error_class = "provider_empty".into();
+        item.state.last_error =
+            "ls_no_data_without_proof: no stored period rows in requested range".into();
+        item.state.was_isolated = true;
+        item.state.next_retry_at = Some("2026-03-20T00:00:00Z".into());
+        item.state.ls_attempts = 2;
+        period.isolated.insert(incremental::key(leg), item);
+    }
+    parallel_update::sync_isolated_summary(&mut period);
+    assert_eq!(period.unresolved_count, 2);
+    for leg in &period_legs {
+        let proofs = period_completion::verify_stored_complete(&root, leg).unwrap();
+        assert_eq!(proofs, vec!["a".repeat(64)]);
+        assert!(period.isolated.contains_key(&incremental::key(leg)));
+    }
+    save_update_state(&root, &period);
+
+    let (legs, minute_start, denominator, target, row_date) =
+        bt138_daily_fixture(&root);
+    let mut daily = bt138_daily_state(&root, &legs, minute_start, &target);
+    daily.denominator = Some(denominator);
+    save_update_state(&root, &daily);
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (url, server) = serve_d_rows(row_date, requests.clone()).await;
+    let mut state = bt138_engine(&root);
+    Arc::get_mut(&mut state).unwrap().ls_auth =
+        Some(crate::ls_rest::LsAuth::test_fixture_at(&url));
+    let now = Utc::now();
+    tokio::time::timeout(std::time::Duration::from_secs(20), run_daily_update(state, 17, now))
+        .await
+        .expect("daily update finishes");
+
+    let after_period = period_update_state(&root);
+    assert_eq!(after_period.rotation_window_seconds, 15);
+    assert!(!after_period.resume_pending, "{after_period:?}");
+    assert_eq!(after_period.stopped_because, "finished");
+    assert_eq!(after_period.unresolved_count, 0);
+    for leg in &period_legs {
+        let item = &after_period.isolated[&incremental::key(leg)];
+        assert_eq!(
+            item.state.coverage_state,
+            crate::candle_store::UpdateCoverageState::CompleteLs
+        );
+    }
+    assert_eq!(
+        requests.lock().unwrap().clone(),
+        vec!["AAA".to_string()],
+        "period reconcile promotes stored rows with zero provider calls; only daily D runs"
+    );
+    let after_daily = current_update_state(&root);
+    assert_eq!(
+        after_daily.journal.settled.get(&incremental::key(&legs[0])),
+        Some(&true)
+    );
+    assert!(after_daily.next_leg >= minute_start);
+    assert_eq!(after_daily.stopped_because, "finished");
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn bt138_us_period_busy_backoff_then_resume_and_24h_exhaustion_does_not_block_d() {
+    let _serial = crate::test_update_gate::us().await;
+    let _progress = progress_test_guard();
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let dir = crate::test_temp::TestTempDir::new("bt138-period-busy-backoff");
+    let root = dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    save_update_state(&root, &bt138_empty_period_state(&root, "bt138-busy-backoff"));
+    save_update_state(
+        &root,
+        &UsUpdateState {
+            stopped_because: "boundary_not_due".into(),
+            ..Default::default()
+        },
+    );
+    let state = bt138_engine(&root);
+    let handle = hold_parser_for(&root, 3000);
+    let result = period_completion::run_campaign(&state, 17).await;
+    let _ = handle.join();
+    assert!(result.is_err(), "parser hold must surface GenerationBusy");
+    assert!(
+        result
+            .as_ref()
+            .unwrap_err()
+            .chain()
+            .any(|cause| cause
+                .downcast_ref::<crate::series_ledger_store::StoreError>()
+                .is_some_and(|error| error.kind
+                    == crate::series_ledger_store::ErrorKind::GenerationBusy)),
+        "{result:?}"
+    );
+    let busy = period_update_state(&root);
+    assert_eq!(busy.daily_family_busy_retry_count, 1);
+    assert!(
+        busy.stopped_because
+            .starts_with("daily_family_pending:GenerationBusy"),
+        "{}",
+        busy.stopped_because
+    );
+    assert!(busy.resume_pending);
+    assert!(!busy.running);
+    assert!(!busy.daily_family_busy_since.is_empty());
+    let next_at = chrono::DateTime::parse_from_rfc3339(
+        busy.daily_family_busy_next_retry_at
+            .as_deref()
+            .expect("busy retry scheduled"),
+    )
+    .unwrap()
+    .with_timezone(&Utc);
+    let now_ts = Utc::now().timestamp();
+    assert!(!period_resume_due(&root, now_ts));
+    assert!(!period_resume_due(&root, next_at.timestamp() - 1));
+    assert!(period_resume_due(&root, next_at.timestamp() + 1));
+
+    // Re-entry during backoff is skipped without rewriting state.
+    let before = std::fs::read(native_update_path(&root, true)).unwrap();
+    super::run_period_after_daily(&state, 17).await;
+    assert_eq!(std::fs::read(native_update_path(&root, true)).unwrap(), before);
+
+    // Expiry (modeled by an elapsed due timestamp) resumes and clears Busy.
+    let mut due = period_update_state(&root);
+    due.daily_family_busy_next_retry_at = Some(retry_rfc3339(Utc::now().timestamp() - 1));
+    save_update_state(&root, &due);
+    assert!(period_resume_due(&root, Utc::now().timestamp()));
+    super::run_period_after_daily(&state, 17).await;
+    let resumed = period_update_state(&root);
+    assert!(!resumed.resume_pending);
+    assert!(resumed.execution_settled);
+    assert_eq!(resumed.daily_family_busy_retry_count, 0);
+    assert!(resumed.daily_family_busy_since.is_empty());
+    assert!(resumed.daily_family_busy_next_retry_at.is_none());
+
+    // 24h exhaustion fails closed in the period checkpoint; D still advances.
+    let dir2 = crate::test_temp::TestTempDir::new("bt138-period-busy-24h");
+    let root2 = dir2.as_str().to_owned();
+    let _owner2 = crate::series_ledger_store::test_owner(&root2);
+    let (legs, minute_start, denominator, target, row_date) =
+        bt138_daily_fixture(&root2);
+    let mut daily = bt138_daily_state(&root2, &legs, minute_start, &target);
+    daily.denominator = Some(denominator);
+    save_update_state(&root2, &daily);
+    let mut old = bt138_empty_period_state(&root2, "bt138-busy-24h");
+    old.daily_family_busy_retry_count = 1;
+    old.daily_family_busy_since =
+        retry_rfc3339(Utc::now().timestamp() - DAILY_FAMILY_BUSY_MAX_CONSECUTIVE_SECS - 1);
+    old.daily_family_busy_next_retry_at =
+        Some(retry_rfc3339(Utc::now().timestamp() - 1));
+    save_update_state(&root2, &old);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (url, server) = serve_d_rows(row_date, requests.clone()).await;
+    let mut state2 = bt138_engine(&root2);
+    Arc::get_mut(&mut state2).unwrap().ls_auth =
+        Some(crate::ls_rest::LsAuth::test_fixture_at(&url));
+    let parser = hold_parser_for(&root2, 1000);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        run_daily_update(state2.clone(), 17, Utc::now()),
+    )
+    .await
+    .expect("daily update finishes during exhausted period");
+    let _ = parser.join();
+    let exhausted = period_update_state(&root2);
+    assert!(
+        exhausted
+            .stopped_because
+            .starts_with("daily_family_busy_exhausted:"),
+        "{}",
+        exhausted.stopped_because
+    );
+    assert!(!exhausted.resume_pending);
+    assert!(!exhausted.running);
+    assert!(exhausted.daily_family_busy_next_retry_at.is_none());
+    assert!(!period_resume_due(&root2, Utc::now().timestamp()));
+    let mut daily_after = current_update_state(&root2);
+    assert_eq!(
+        daily_after.journal.settled.get(&incremental::key(&legs[0])),
+        Some(&true),
+        "exhausted period must not block the D lane: {}",
+        daily_after.stopped_because
+    );
+    assert!(daily_after.next_leg >= minute_start);
+    assert!(requests.lock().unwrap().iter().any(|s| s == "AAA"));
+    daily_after.daily_retries.clear();
+    save_update_state(&root2, &daily_after);
+    let starts = crate::backfill_util::test_watch_worker_starts(&root2);
+    let _ = daily_retry_tick(state2, 17, true, Utc::now());
+    assert!(starts.snapshot().get("us_update").is_none());
+    assert!(starts.snapshot().get("us_daily_retry").is_none());
+    assert!(!update_is_running());
+    wait_update_idle().await;
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn bt138_us_period_resume_respects_pause_and_shutdown_gates() {
+    let _serial = crate::test_update_gate::us().await;
+    let _progress = progress_test_guard();
+    let dir = crate::test_temp::TestTempDir::new("bt138-period-paused");
+    let root = dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    save_update_state(&root, &bt138_empty_period_state(&root, "bt138-paused"));
+    save_update_state(
+        &root,
+        &UsUpdateState {
+            stopped_because: "boundary_not_due".into(),
+            ..Default::default()
+        },
+    );
+    let state = bt138_engine(&root);
+    let before = std::fs::read(native_update_path(&root, true)).unwrap();
+    shutdown_gate::control(&root, "drain").unwrap();
+    assert!(!period_resume_due(&root, Utc::now().timestamp()));
+    super::run_period_after_daily(&state, 17).await;
+    assert_eq!(std::fs::read(native_update_path(&root, true)).unwrap(), before);
+    shutdown_gate::control(&root, "resume").unwrap();
+    assert!(period_resume_due(&root, Utc::now().timestamp()));
+    shutdown_gate::begin_shutdown(&root);
+    assert!(!period_resume_due(&root, Utc::now().timestamp()));
+    super::run_period_after_daily(&state, 17).await;
+    assert_eq!(std::fs::read(native_update_path(&root, true)).unwrap(), before);
+}
+
+#[tokio::test]
+async fn bt138_run_period_after_daily_resumes_period_lane_pending_and_window_exceeded_d_complete(
+) {
+    let _serial = crate::test_update_gate::us().await;
+    let _progress = progress_test_guard();
+    let dir = crate::test_temp::TestTempDir::new("bt138-period-after-daily");
+    let root = dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["AAA"]);
+    let plan = target_plan(vec![bt138_us_symbol("AAA")]);
+    let now = Utc::now();
+    let target = full_session_settled_date(now.timestamp());
+    let date = NaiveDate::parse_from_str(&target, "%Y-%m-%d").unwrap();
+    let mut daily_legs = build_update_legs_for_periods(
+        &plan,
+        date,
+        &plan.hot,
+        &["1m".into()],
+        now.timestamp(),
+    );
+    daily_legs.retain(|leg| leg.symbol.symbol == "AAA" && matches!(leg.period.as_str(), "D" | "1m"));
+    daily_legs.sort_by_key(|leg| leg.period != "D");
+    assert_eq!(daily_legs.len(), 2);
+    let minute_start = daily_legs.iter().position(|leg| leg.period == "1m").unwrap();
+    let denominator = crate::candle_due::Denominator {
+        coordinates_count: daily_legs.len(),
+        coordinates_hash: crate::calendar_contract::hash(
+            &serde_json::to_vec(&daily_legs).unwrap(),
+        ),
+        ..Default::default()
+    };
+    let frozen = crate::candle_due::freeze_work(&root, &(&plan, &daily_legs)).unwrap();
+    let state = bt138_engine(&root);
+
+    let daily_state = |stopped: &str, settled: bool, next_leg: usize| UsUpdateState {
+        campaign_id: "bt138-after-daily".into(),
+        target_date: target.clone(),
+        running: true,
+        resume_pending: true,
+        execution_settled: settled,
+        regular_zero_scope_checked: true,
+        frozen_work_ref: frozen.clone(),
+        denominator: Some(denominator.clone()),
+        next_leg,
+        legs_total: daily_legs.len(),
+        stopped_because: stopped.into(),
+        ..Default::default()
+    };
+
+    // period_lane_pending allows the period resume even though daily is not settled.
+    save_update_state(&root, &daily_state("period_lane_pending", false, 0));
+    save_update_state(&root, &bt138_empty_period_state(&root, "bt138-lane"));
+    super::run_period_after_daily(&state, 17).await;
+    let resumed = period_update_state(&root);
+    assert!(!resumed.resume_pending);
+    assert!(resumed.execution_settled);
+
+    // partial_failures with D incomplete must not resume the period lane.
+    save_update_state(&root, &daily_state("partial_failures", false, 0));
+    save_update_state(&root, &bt138_empty_period_state(&root, "bt138-partial"));
+    let before = std::fs::read(native_update_path(&root, true)).unwrap();
+    super::run_period_after_daily(&state, 17).await;
+    assert_eq!(std::fs::read(native_update_path(&root, true)).unwrap(), before);
+    assert!(period_update_state(&root).resume_pending);
+
+    // window_exceeded resumes only after the D lane is complete.
+    save_update_state(&root, &daily_state("window_exceeded", false, 0));
+    save_update_state(&root, &bt138_empty_period_state(&root, "bt138-window-pending"));
+    let before_window = std::fs::read(native_update_path(&root, true)).unwrap();
+    super::run_period_after_daily(&state, 17).await;
+    assert_eq!(
+        std::fs::read(native_update_path(&root, true)).unwrap(),
+        before_window
+    );
+    save_update_state(&root, &daily_state("window_exceeded", false, minute_start));
+    save_update_state(&root, &bt138_empty_period_state(&root, "bt138-window-ready"));
+    super::run_period_after_daily(&state, 17).await;
+    let window_resumed = period_update_state(&root);
+    assert!(!window_resumed.resume_pending);
+    assert!(window_resumed.execution_settled);
+}

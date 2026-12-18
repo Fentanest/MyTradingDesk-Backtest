@@ -555,11 +555,121 @@ pub(super) fn check_supplement(root: &str, leg: &UpdateLeg, incoming: &[Candle])
 /// Separate frozen period campaign, started only AFTER the D campaign settles.
 /// Its checkpoint/budget never replaces the D cursor, denominator or retries.
 /// A short slice yields to daily retry triggers; restart always dispatches D first.
+const PERIOD_SLICE_MIN_SECONDS: u64 = 15;
+const PERIOD_SLICE_MAX_SECONDS: u64 = 60;
+
+/// A due daily retry yields only briefly; overdue retries previously clamped
+/// the period slice deadline to zero and made every period start expire at once.
+fn period_slice_seconds(daily: &UsUpdateState, now_ts: i64) -> u64 {
+    let mut due = false;
+    let mut future: Option<i64> = None;
+    for retry in &daily.daily_retries {
+        let Ok(at) = chrono::DateTime::parse_from_rfc3339(&retry.retry_at) else {
+            continue;
+        };
+        let ts = at.timestamp();
+        if ts <= now_ts {
+            due = true;
+        } else {
+            future = Some(future.map_or(ts, |current| current.min(ts)));
+        }
+    }
+    if due {
+        return PERIOD_SLICE_MIN_SECONDS;
+    }
+    match future {
+        Some(at) => (at - now_ts).clamp(
+            PERIOD_SLICE_MIN_SECONDS as i64,
+            PERIOD_SLICE_MAX_SECONDS as i64,
+        ) as u64,
+        None => PERIOD_SLICE_MAX_SECONDS,
+    }
+}
+
+fn record_period_campaign_busy(state: &Arc<EngineState>, error: &str) -> Result<()> {
+    let root = &state.data_root;
+    let mut st = checked_update_state(root, true)?;
+    st.period_only = true;
+    let legs: Vec<UpdateLeg> = if st.frozen_work_ref.is_empty() {
+        Vec::new()
+    } else {
+        crate::candle_due::thaw_work::<(UpdatePlan, Vec<UpdateLeg>)>(root, &st.frozen_work_ref)
+            .map(|(_, legs)| legs)
+            .unwrap_or_default()
+    };
+    let now = Utc::now().timestamp();
+    let scheduled = record_daily_family_busy(&mut st, error, now, &legs);
+    st.running = false;
+    st.finished_at = Some(retry_rfc3339(now));
+    if scheduled {
+        st.resume_pending = true;
+    } else {
+        st.resume_pending = false;
+    }
+    save_update_state(root, &st);
+    Ok(())
+}
+
 pub(super) async fn run_campaign(state: &Arc<EngineState>, max_calls: u32) -> Result<()> {
+    run_campaign_with_admission(state, max_calls, false).await
+}
+
+/// Daily-lane interleave path: a held parser is a fast deferral recorded in
+/// the period checkpoint, never a blocking admission wait before D resumes.
+pub(super) async fn run_campaign_yield(state: &Arc<EngineState>, max_calls: u32) -> Result<()> {
+    run_campaign_with_admission(state, max_calls, true).await
+}
+
+async fn run_campaign_with_admission(
+    state: &Arc<EngineState>,
+    max_calls: u32,
+    fail_fast_busy: bool,
+) -> Result<()> {
+    if shutdown_gate::automatic_collection_paused(&state.data_root)
+        || shutdown_gate::is_shutting_down(&state.data_root)
+    {
+        return Ok(());
+    }
+    let result = run_campaign_inner(state, max_calls, fail_fast_busy).await;
+    if let Err(error) = &result {
+        if crate::candle_store::common_engine::is_generation_busy_error(error) {
+            if let Err(record_error) =
+                record_period_campaign_busy(state, &format!("{error:#}"))
+            {
+                tracing::warn!(
+                    "us period campaign Busy backoff checkpoint unavailable: {record_error:#}"
+                );
+            }
+        }
+    }
+    result
+}
+
+async fn run_campaign_inner(
+    state: &Arc<EngineState>,
+    max_calls: u32,
+    fail_fast_busy: bool,
+) -> Result<()> {
     let mut st = checked_update_state(&state.data_root, true)?;
+    if st.stopped_because.starts_with("daily_family_busy_exhausted") {
+        return Ok(());
+    }
+    let now = Utc::now();
+    let now_ts = now.timestamp();
+    if st.resume_pending
+        && st
+            .daily_family_busy_next_retry_at
+            .as_deref()
+            .is_some_and(|at| !retry_due_at(at, now_ts))
+    {
+        return Ok(());
+    }
     let daily = checked_update_state(&state.data_root, false)?;
-    let _permit =
-        crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await?;
+    let _permit = if fail_fast_busy {
+        crate::series_ledger_store::runtime_write(&state.data_root)?
+    } else {
+        crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await?
+    };
     drop(_permit);
     anyhow::ensure!(state.ls_auth.is_some(), "LS credentials absent");
     // Retire legacy collection entries once D has yielded. Corrupt legacy carry
@@ -567,8 +677,8 @@ pub(super) async fn run_campaign(state: &Arc<EngineState>, max_calls: u32) -> Re
     if let Err(error) = crate::weekend_period_queue::WeekendPeriodQueue::open(&state.data_root) {
         tracing::warn!("legacy US period queue retirement unavailable: {error:#}");
     }
-    let now = Utc::now();
     st.period_only = true;
+    st.stopped_because.clear();
     let legs = if st.resume_pending {
         let (_, legs): (UpdatePlan, Vec<UpdateLeg>) =
             crate::candle_due::thaw_work(&state.data_root, &st.frozen_work_ref)?;
@@ -621,20 +731,12 @@ pub(super) async fn run_campaign(state: &Arc<EngineState>, max_calls: u32) -> Re
     st.coverage_complete = false;
     st.legs_total = legs.len();
     st.budget_max = max_calls;
-    st.stopped_because.clear();
     st.finished_at = None;
     st.started_at = now.to_rfc3339();
     st.started_at_et = et_wall_clock(now.timestamp());
     // Yield before the next scheduled D retry, and at most once a minute. The
     // existing transport/walk deadline bounds a request already in flight.
-    let seconds = daily
-        .daily_retries
-        .iter()
-        .filter_map(|r| chrono::DateTime::parse_from_rfc3339(&r.retry_at).ok())
-        .map(|t| (t.timestamp() - now.timestamp()).max(0) as u64)
-        .min()
-        .unwrap_or(60)
-        .min(60);
+    let seconds = period_slice_seconds(&daily, now_ts);
     st.rotation_window_seconds = seconds;
     crate::backfill_util::write_atomic(
         &native_update_path(&state.data_root, true),
@@ -645,7 +747,7 @@ pub(super) async fn run_campaign(state: &Arc<EngineState>, max_calls: u32) -> Re
         regular_target: regular_daily_date(now.timestamp()),
         weekend_now: None,
     };
-    incremental::run(
+    let result = incremental::run(
         &state.data_root,
         &mut st,
         &legs,
@@ -653,7 +755,11 @@ pub(super) async fn run_campaign(state: &Arc<EngineState>, max_calls: u32) -> Re
         &mut RunBudget::new(max_calls),
         &incremental::Policy::production(seconds),
     )
-    .await
+    .await;
+    if result.is_ok() && clear_daily_family_busy(&mut st) {
+        save_update_state(&state.data_root, &st);
+    }
+    result
 }
 
 #[cfg(test)]
