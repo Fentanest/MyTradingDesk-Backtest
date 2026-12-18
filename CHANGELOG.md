@@ -1,6 +1,7 @@
 ## 미출고 — BT #138 후속 us_period `GenerationBusy` 재개·D 레인 기아·0초 슬라이스 수리 (2026-12-18)
 
 - DeepSeek: `_us_period_update.json` 이 `resume_pending=true`·`stopped_because="update_failed:GenerationBusy: ..."` 로 28시간 이상 남고 D 레그 독점·과거 `daily_retries` 의 0초 만료 때문에 `#138` 무호출 재확인과 `#149` W/M/Y 증분이 재개되지 못하던 결함을 고쳤다. `run_daily_update` 는 진행 중인 `us_period` 재개 기한(`period_resume_due`)이 있으면 멀티아워 D 레그 진입 전 유한 슬라이스를 실행하고, D 레그를 300초 단위로 나눠 15~60초 period 슬라이스와 번갈아 진행하고 재개 기한이 사라지면 기존 `Policy::unbounded()` 로 복귀한다. 선행·교차 period 오류는 `_us_period_update.json` 에만 기록하고 경고 뒤 D 레그를 막지 않으며, 재개 대상이 없으면 기존 D 우선 순서·`run_period_after_daily` 의 `execution_settled` 계약을 유지하고 `period_lane_pending`·D 완료 후 `window_exceeded` 만 추가 허용한다. `period_completion::run_campaign` 은 진입 시 일시정지·종료 가드, 기존 `stopped_because` 초기화, 과거 `daily_retries` 를 15초 하한(`PERIOD_SLICE_MIN_SECONDS`)으로 클램프한 슬라이스 창, 공용 `#159` 유한 지수 백오프·24시간 상한(`daily_family_busy_exhausted` 시 `resume_pending=false`)과 성공 시 `daily_family_busy_*` 정리를 적용하고, `daily_retry_tick` 도 `period_resume_due_from_summary` 로 백오프 중 반복 스핀을 막는다. 실패한 period 체크포인트의 잔류 `running=true` 도 정리한다. 회귀 시험 4건(`bt138_*`) 추가, `Refs #138`.
+- DeepSeek: r2 보완 — `bt138_us_period_busy_backoff_then_resume_and_24h_exhaustion_does_not_block_d` 가 과거 `daily_retries` 때문에 `daily_retry_tick` 의 일일 재시도 워커를 띄워 `UPDATE_RUNNING` 을 누수하던 시험 픽스처를 정리하고, `us_update`·`us_daily_retry` 미시작·`!update_is_running()`·종료 대기를 단언한다. `Refs #138`.
 
 ## 미출고 — BT #162 3단계 provider-bad-rows summary HTTP TTL 캐시·singleflight (2026-12-18)
 

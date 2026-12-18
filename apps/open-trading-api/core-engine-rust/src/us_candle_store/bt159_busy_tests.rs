@@ -1557,7 +1557,7 @@ async fn bt138_us_period_busy_backoff_then_resume_and_24h_exhaustion_does_not_bl
     assert!(!exhausted.running);
     assert!(exhausted.daily_family_busy_next_retry_at.is_none());
     assert!(!period_resume_due(&root2, Utc::now().timestamp()));
-    let daily_after = current_update_state(&root2);
+    let mut daily_after = current_update_state(&root2);
     assert_eq!(
         daily_after.journal.settled.get(&incremental::key(&legs[0])),
         Some(&true),
@@ -1566,9 +1566,14 @@ async fn bt138_us_period_busy_backoff_then_resume_and_24h_exhaustion_does_not_bl
     );
     assert!(daily_after.next_leg >= minute_start);
     assert!(requests.lock().unwrap().iter().any(|s| s == "AAA"));
+    daily_after.daily_retries.clear();
+    save_update_state(&root2, &daily_after);
     let starts = crate::backfill_util::test_watch_worker_starts(&root2);
     let _ = daily_retry_tick(state2, 17, true, Utc::now());
     assert!(starts.snapshot().get("us_update").is_none());
+    assert!(starts.snapshot().get("us_daily_retry").is_none());
+    assert!(!update_is_running());
+    wait_update_idle().await;
     DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
     server.abort();
     let _ = server.await;
