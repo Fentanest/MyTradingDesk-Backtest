@@ -565,6 +565,28 @@ pub(crate) fn evidence_stamp(file: &File) -> Result<EvidenceStamp> {
         m.ctime_nsec(),
     ))
 }
+/// No-follow path stamp for the fail-closed proof cache. Only a regular file
+/// (never a symlink) yields a stamp; missing/non-regular is `Ok(None)`.
+pub(crate) fn path_evidence_stamp(path: &Path) -> std::io::Result<Option<EvidenceStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    let m = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !m.file_type().is_file() {
+        return Ok(None);
+    }
+    Ok(Some((
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    )))
+}
 impl Evidence {
     pub fn new(h: &StoreHandle) -> Result<Self> {
         Ok(Self {
@@ -630,6 +652,26 @@ pub(crate) fn observed_open(
         Some(e) => e.borrow().open(path),
         None => open(&Path::new(root).join(path)),
     }
+}
+/// Hash one raw/proof path and return its no-follow lstat stamp only when the
+/// regular path identity stayed equal to the opened inode across the read.
+pub(crate) fn hash_observed_stamped(
+    root: &str,
+    path: &str,
+    source: Source,
+) -> Result<(String, Option<EvidenceStamp>)> {
+    let full = Path::new(root).join(path);
+    let file = open(&full)?;
+    let opened = evidence_stamp(&file)?;
+    let before = path_evidence_stamp(&full).ok().flatten().filter(|stamp| *stamp == opened);
+    let mut input = HashRead::new(file, source);
+    let mut b = [0; 64 * 1024];
+    while input.read(&mut b)? != 0 {}
+    let digest = input.digest();
+    let after_fd = evidence_stamp(&input.inner)?;
+    let after_path = path_evidence_stamp(&full).ok().flatten();
+    let stable = before.is_some() && after_fd == opened && after_path == Some(opened);
+    Ok((digest, stable.then_some(opened)))
 }
 pub(crate) fn hash_observed(
     root: &str,

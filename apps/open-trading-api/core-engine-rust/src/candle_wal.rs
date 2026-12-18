@@ -563,6 +563,9 @@ thread_local! {
     /// pre-frame meaning for the existing consumers.
     pub(crate) static AFTER_COMMIT_FAULT: std::cell::RefCell<Option<(PathBuf, StoreError)>> =
         const { std::cell::RefCell::new(None) };
+    pub(crate) static STAGE2_PRE_STAGE_HOOK:
+        std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
     static MERGE_RUNTIME_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1678,6 +1681,77 @@ fn commit_new_after_recovery_prepared<'a>(
     let _projection_timer = crate::us_candle_store::update_metrics::timer(
         crate::us_candle_store::update_metrics::Phase::CalendarProjection,
     );
+    struct PreStaged {
+        old_sha: Option<String>,
+        proof_ids: Vec<String>,
+    }
+    struct StagedTempGuard {
+        path: PathBuf,
+        keep: bool,
+    }
+    impl Drop for StagedTempGuard {
+        fn drop(&mut self) {
+            if !self.keep {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+    let mut staged_guard: Option<StagedTempGuard> = None;
+    // Stage the new CSV outside begin_active_commit and the hot projection
+    // slot: the caller still holds the per-CSV file lock, and the Drop guard
+    // removes the unpublished temp unless PREPARE becomes durable. Only an
+    // already existing parent directory is pre-staged so a rejected new
+    // coordinate never leaves an empty directory behind.
+    let prestaged = if path.parent().is_some_and(Path::exists) {
+        let pre = (|| -> Result<PreStaged> {
+            let mut staged = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            staged_guard = Some(StagedTempGuard {
+                path: tmp.clone(),
+                keep: false,
+            });
+            staged.write_all(body.as_bytes())?;
+            let mut checked = crate::candle_authority::Rows::open(root, &tmp, &new_sha)?;
+            verify_staged_csv_rows(&mut checked, rows)?;
+            crate::candle_integrity::validate_rows_or_quarantine(root, &c, rows)?;
+            anyhow::ensure!(
+                checked.actual_sha() == Some(new_sha.as_str()),
+                "temporary CSV hash mismatch"
+            );
+            sync_file(&staged)?;
+            drop(staged);
+            sync_parent(&tmp)?;
+            let old_sha = match &precomputed_old_sha {
+                Some(old_sha) => old_sha.clone(),
+                None => file_sha(path)?,
+            };
+            let proof_ids = rows
+                .iter()
+                .filter(|row| !row.proof_id.is_empty())
+                .map(|row| row.proof_id.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            Ok(PreStaged { old_sha, proof_ids })
+        })();
+        match pre {
+            Ok(pre) => {
+                #[cfg(test)]
+                STAGE2_PRE_STAGE_HOOK.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().take() {
+                        hook(&tmp);
+                    }
+                });
+                Some(pre)
+            }
+            Err(error) => {
+                return Err(error.context(format!(
+                    "projection failed for {c}, tx {tx}, committed={committed}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
     let active_commit = permit.handle().begin_active_commit(&c);
     let result = crate::series_ledger_store::writer::with_wal_image_projection(
         input.replace_image,
@@ -1695,29 +1769,39 @@ fn commit_new_after_recovery_prepared<'a>(
             );
             wal_started = true;
             crate::candle_provenance::immutable(&wal.with_extension("coordinate"), &c)?;
-            create_parent(&tmp)?;
-            let mut staged = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            staged.write_all(body.as_bytes())?;
-            let mut checked = crate::candle_authority::Rows::open(root, &tmp, &new_sha)?;
-            verify_staged_csv_rows(&mut checked, rows)?;
-            crate::candle_integrity::validate_rows_or_quarantine(root, &c, rows)?;
-            anyhow::ensure!(
-                checked.actual_sha() == Some(new_sha.as_str()),
-                "temporary CSV hash mismatch"
-            );
-            sync_file(&staged)?;
-            sync_parent(&tmp)?;
-            let old_sha = match precomputed_old_sha {
-                Some(old_sha) => old_sha,
-                None => file_sha(path)?,
+            let (old_sha, proof_ids) = if let Some(pre) = prestaged {
+                (pre.old_sha, pre.proof_ids)
+            } else {
+                create_parent(&tmp)?;
+                let mut staged = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+                staged_guard = Some(StagedTempGuard {
+                    path: tmp.clone(),
+                    keep: false,
+                });
+                staged.write_all(body.as_bytes())?;
+                let mut checked = crate::candle_authority::Rows::open(root, &tmp, &new_sha)?;
+                verify_staged_csv_rows(&mut checked, rows)?;
+                crate::candle_integrity::validate_rows_or_quarantine(root, &c, rows)?;
+                anyhow::ensure!(
+                    checked.actual_sha() == Some(new_sha.as_str()),
+                    "temporary CSV hash mismatch"
+                );
+                sync_file(&staged)?;
+                drop(staged);
+                sync_parent(&tmp)?;
+                let old_sha = match &precomputed_old_sha {
+                    Some(old_sha) => old_sha.clone(),
+                    None => file_sha(path)?,
+                };
+                let proof_ids = rows
+                    .iter()
+                    .filter(|row| !row.proof_id.is_empty())
+                    .map(|row| row.proof_id.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                (old_sha, proof_ids)
             };
-            let proof_ids = rows
-                .iter()
-                .filter(|row| !row.proof_id.is_empty())
-                .map(|row| row.proof_id.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
             permit.handle().check_startup_write()?;
             append(
                 &wal,
@@ -1731,6 +1815,11 @@ fn commit_new_after_recovery_prepared<'a>(
                     replace_image: input.replace_image,
                 },
             )?;
+            // PREPARE is durable: recovery now owns the temp file until the
+            // publish commits or aborts.
+            if let Some(guard) = staged_guard.as_mut() {
+                guard.keep = true;
+            }
             permit
                 .handle()
                 .set_projection_pending(&c, Some("projection_incomplete"));
@@ -6298,6 +6387,9 @@ mod tests {
         let r1 = proof_bytes(&raw1_path);
         let r2 = proof_bytes(&raw2_path);
 
+        // The 1-stage cold-cache invariant below is unchanged: clear the
+        // process-local proof cache that commit_new populated for proof1.
+        crate::candle_provenance::clear_verified_proof_cache_for_root(&root);
         let capture = crate::boot_recovery_metrics::Capture::start(false);
         {
             let permit = owner.try_new_write().unwrap();
@@ -6420,6 +6512,616 @@ mod tests {
             error.to_string().contains("canonical CSV hash mismatch"),
             "{error:#}"
         );
+    }
+
+    fn bt168_stage2_raw_path(root: &str, hash: &str) -> PathBuf {
+        Path::new(root)
+            .join("candle-ingestion/provider-raw")
+            .join(format!("{hash}.json"))
+    }
+
+    fn bt168_stage2_pages(
+        tag: &str,
+        raw_bytes: usize,
+        page_count: usize,
+    ) -> (Vec<ProviderProof>, Vec<String>) {
+        let mut pages = Vec::with_capacity(page_count);
+        let mut hashes = Vec::with_capacity(page_count);
+        for page_index in 0..page_count {
+            let raw = format!(
+                "{{\"rsp_cd\":\"00000\",\"tag\":\"{tag}\",\"page\":{page_index},\"pad\":\"{}\"}}",
+                "q".repeat(raw_bytes)
+            );
+            let proof = bt168_provider_proof(&raw, &format!("{tag}-{page_index}"));
+            hashes.push(proof.response_hash.clone());
+            pages.push(proof);
+        }
+        (pages, hashes)
+    }
+
+    #[test]
+    fn bt168_stage2_prestage_runs_outside_active_commit_and_hot_slot() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = series(&root);
+        let c = coordinate(&root, &path).unwrap();
+        let rows1 = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows1).unwrap();
+        }
+        let rows2 = crate::candle_provenance::attribute_with(
+            &root,
+            &c,
+            &[candle(DAY + 86_400, 101.0)],
+            "D",
+            vec![bt168_provider_proof(
+                r#"{"rsp_cd":"00000","fixture":"bt168-stage2-b3-2"}"#,
+                "b3-2",
+            )],
+        )
+        .unwrap();
+        let rows3 = crate::candle_provenance::attribute_with(
+            &root,
+            &c,
+            &[candle(DAY + 2 * 86_400, 102.0)],
+            "D",
+            vec![bt168_provider_proof(
+                r#"{"rsp_cd":"00000","fixture":"bt168-stage2-b3-3"}"#,
+                "b3-3",
+            )],
+        )
+        .unwrap();
+
+        // Occupy both global hot projection slots. The third writer's staged
+        // temp write/verify/fsync must still complete before waiting for a slot.
+        let holder1 = owner.try_new_write().unwrap();
+        let slot1 = holder1.begin_hot_projection().unwrap();
+        let holder2 = owner.try_new_write().unwrap();
+        let slot2 = holder2.begin_hot_projection().unwrap();
+        let probe = owner.try_new_write().unwrap();
+        let owner_for_hook = owner.clone();
+        let c_for_hook = c.clone();
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_hook = observed.clone();
+        STAGE2_PRE_STAGE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |tmp: &Path| {
+                assert!(
+                    !owner_for_hook.is_commit_active(&c_for_hook),
+                    "pre-stage must run before begin_active_commit"
+                );
+                assert!(tmp.exists(), "pre-staged temp must exist before commit");
+                assert_eq!(
+                    wal_fsync_count(),
+                    2,
+                    "staged temp file and parent fsync must finish in pre-stage"
+                );
+                let error = match probe.begin_hot_projection() {
+                    Ok(_slot) => panic!("both hot projection slots must remain occupied"),
+                    Err(error) => error,
+                };
+                assert_eq!(error.kind, ErrorKind::GenerationBusy, "{error:?}");
+                observed_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(slot1);
+                drop(slot2);
+            }));
+        });
+        reset_wal_fsync_count();
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                rows2.as_slice(),
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap();
+        }
+        assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 2);
+
+        // A pre-commit failure before before_publish (slot cap reached) must
+        // drop the pre-staged temp through StagedTempGuard.
+        let holder3 = owner.try_new_write().unwrap();
+        let slot3 = holder3.begin_hot_projection().unwrap();
+        let holder4 = owner.try_new_write().unwrap();
+        let slot4 = holder4.begin_hot_projection().unwrap();
+        let error = {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                rows3.as_slice(),
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap_err()
+        };
+        assert!(is_pre_commit_generation_busy(&error), "{error:#}");
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "pre-staged temp must be removed on pre-commit failure: {leftovers:?}"
+        );
+        assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 2);
+        drop(slot3);
+        drop(slot4);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                rows3.as_slice(),
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap();
+        }
+        assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn bt168_stage2_verified_proof_cache_warm_hit_and_tamper_fail_closed() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = series(&root);
+        let c = coordinate(&root, &path).unwrap();
+        let mut old_rows = Vec::new();
+        let mut old_proof_stats: Vec<(PathBuf, u64)> = Vec::new();
+        let mut old_raw_paths: Vec<Vec<PathBuf>> = Vec::new();
+        let mut old_raw_total = 0u64;
+        for i in 0..12i64 {
+            let (pages, hashes) =
+                bt168_stage2_pages(&format!("old{i}"), 48 * 1024, 3);
+            let rows = crate::candle_provenance::attribute_with(
+                &root,
+                &c,
+                &[candle(DAY + i * 86_400, 100.0 + i as f64)],
+                "D",
+                pages,
+            )
+            .unwrap();
+            let proof_path = crate::candle_provenance::path(&root, &rows[0].proof_id);
+            let proof_len = fs::metadata(&proof_path).unwrap().len();
+            old_proof_stats.push((proof_path, proof_len));
+            let raws: Vec<_> = hashes
+                .iter()
+                .map(|hash| bt168_stage2_raw_path(&root, hash))
+                .collect();
+            for raw in &raws {
+                old_raw_total += fs::metadata(raw).unwrap().len();
+            }
+            old_raw_paths.push(raws);
+            old_rows.extend(rows);
+        }
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &old_rows).unwrap();
+        }
+        let old_proof_total: u64 = old_proof_stats.iter().map(|(_, len)| *len).sum();
+        let next_rows = |day_offset: i64, close: f64, tag: &str, raw_bytes: usize| {
+            let (pages, hashes) = bt168_stage2_pages(tag, raw_bytes, 1);
+            let rows = crate::candle_provenance::attribute_with(
+                &root,
+                &c,
+                &[candle(DAY + day_offset * 86_400, close)],
+                "D",
+                pages,
+            )
+            .unwrap();
+            let proof_path = crate::candle_provenance::path(&root, &rows[0].proof_id);
+            let proof_len = fs::metadata(&proof_path).unwrap().len();
+            let raws: Vec<_> = hashes
+                .iter()
+                .map(|hash| bt168_stage2_raw_path(&root, hash))
+                .collect();
+            let raw_total: u64 = raws.iter().map(|raw| fs::metadata(raw).unwrap().len()).sum();
+            (rows, proof_path, proof_len, raws, raw_total)
+        };
+
+        // Cold cache: every historical proof/raw plus the new proof is read.
+        crate::candle_provenance::clear_verified_proof_cache_for_root(&root);
+        let (cold_rows, _cold_proof, cold_proof_len, _cold_raws, cold_raw_total) =
+            next_rows(12, 112.0, "cold", 1024);
+        let capture = crate::boot_recovery_metrics::Capture::start(false);
+        let started = Instant::now();
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                cold_rows.as_slice(),
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap();
+        }
+        let cold_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let cold_counts = capture.counts();
+        drop(capture);
+        let source = |source: crate::boot_recovery_metrics::Source| source as usize;
+        let cold_proof_read =
+            cold_counts.bytes[source(crate::boot_recovery_metrics::Source::Proof)];
+        let cold_raw_read = cold_counts.bytes[source(crate::boot_recovery_metrics::Source::Raw)];
+        assert_eq!(cold_proof_read, 2 * (old_proof_total + cold_proof_len));
+        assert_eq!(cold_raw_read, old_raw_total + cold_raw_total);
+
+        // Warm cache: only the new proof and its raw file are read.
+        let (warm_rows, _warm_proof, warm_proof_len, _warm_raws, warm_raw_total) =
+            next_rows(13, 113.0, "warm", 1024);
+        let capture = crate::boot_recovery_metrics::Capture::start(false);
+        let started = Instant::now();
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                warm_rows.as_slice(),
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap();
+        }
+        let warm_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let warm_counts = capture.counts();
+        drop(capture);
+        let warm_proof_read =
+            warm_counts.bytes[source(crate::boot_recovery_metrics::Source::Proof)];
+        let warm_raw_read = warm_counts.bytes[source(crate::boot_recovery_metrics::Source::Raw)];
+        eprintln!(
+            "BT168_STAGE2_PROOF_CACHE old_proofs=12 old_proof_bytes={old_proof_total} old_raw_bytes={old_raw_total} \
+             cold_ms={cold_ms:.3} cold_proof_read={cold_proof_read} cold_raw_read={cold_raw_read} \
+             warm_ms={warm_ms:.3} warm_proof_read={warm_proof_read} warm_raw_read={warm_raw_read} \
+             new_proof_len={warm_proof_len} new_raw_bytes={warm_raw_total}"
+        );
+        assert_eq!(
+            warm_proof_read, 2 * warm_proof_len,
+            "warm cache must not reread historical proofs"
+        );
+        assert_eq!(
+            warm_raw_read, warm_raw_total,
+            "warm cache must not reread historical provider raw"
+        );
+        assert!(warm_proof_read < cold_proof_read);
+        assert!(warm_raw_read < cold_raw_read);
+
+        // (a) Same-length 1-byte proof tamper must fail closed immediately.
+        let proof0_path = old_proof_stats[0].0.clone();
+        let original_proof0 = fs::read(&proof0_path).unwrap();
+        let (tamper_proof_rows, _, _, _, _) = next_rows(14, 114.0, "tamper-proof", 256);
+        std::thread::sleep(Duration::from_millis(2));
+        let mut tampered_proof = original_proof0.clone();
+        let middle = tampered_proof.len() / 2;
+        tampered_proof[middle] ^= 1;
+        assert_eq!(tampered_proof.len(), original_proof0.len());
+        fs::write(&proof0_path, &tampered_proof).unwrap();
+        let error = {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                tamper_proof_rows.as_slice(),
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap_err()
+        };
+        assert!(
+            format!("{error:#}").contains("proof_id mismatch"),
+            "{error:#}"
+        );
+        owner.set_projection_pending(&c, None);
+        fs::write(&proof0_path, &original_proof0).unwrap();
+
+        // (b) Same-length 1-byte provider raw tamper must fail closed too.
+        let raw1_path = old_raw_paths[1][0].clone();
+        let original_raw1 = fs::read(&raw1_path).unwrap();
+        let (tamper_raw_rows, _, _, _, _) = next_rows(15, 115.0, "tamper-raw", 256);
+        std::thread::sleep(Duration::from_millis(2));
+        let mut tampered_raw = original_raw1.clone();
+        let middle = tampered_raw.len() / 2;
+        tampered_raw[middle] ^= 1;
+        assert_eq!(tampered_raw.len(), original_raw1.len());
+        fs::write(&raw1_path, &tampered_raw).unwrap();
+        let error = {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                tamper_raw_rows.as_slice(),
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap_err()
+        };
+        assert!(
+            format!("{error:#}").contains("provider raw hash mismatch"),
+            "{error:#}"
+        );
+        owner.set_projection_pending(&c, None);
+        fs::write(&raw1_path, &original_raw1).unwrap();
+
+        // (c) Boot/authority verification and release evidence never consult
+        // the warm cache; both stream every proof and raw from disk.
+        let stored = crate::candle_csv::read(&path).unwrap();
+        let all_proof_bytes = old_proof_total + cold_proof_len + warm_proof_len;
+        let all_raw_bytes = old_raw_total + cold_raw_total + warm_raw_total;
+        let capture = crate::boot_recovery_metrics::Capture::start(false);
+        crate::candle_authority::verify(
+            &root,
+            &c,
+            &mut crate::candle_authority::Rows::Slice(&stored),
+            None,
+        )
+        .unwrap();
+        let verify_counts = capture.counts();
+        drop(capture);
+        let verify_proof_read =
+            verify_counts.bytes[source(crate::boot_recovery_metrics::Source::Proof)];
+        let verify_raw_read =
+            verify_counts.bytes[source(crate::boot_recovery_metrics::Source::Raw)];
+        assert!(verify_proof_read > 0);
+        assert_eq!(verify_proof_read, 2 * all_proof_bytes);
+        assert_eq!(verify_raw_read, all_raw_bytes);
+
+        let evidence =
+            std::cell::RefCell::new(crate::candle_authority::Evidence::new(owner.as_ref()).unwrap());
+        let capture = crate::boot_recovery_metrics::Capture::start(false);
+        crate::candle_authority::verify_observed(
+            &root,
+            &c,
+            &mut crate::candle_authority::Rows::Slice(&stored),
+            None,
+            |_, _| Ok(()),
+            Some(&evidence),
+        )
+        .unwrap();
+        let observed_counts = capture.counts();
+        drop(capture);
+        let observed_proof_read =
+            observed_counts.bytes[source(crate::boot_recovery_metrics::Source::Proof)];
+        let observed_raw_read =
+            observed_counts.bytes[source(crate::boot_recovery_metrics::Source::Raw)];
+        assert!(observed_proof_read > 0);
+        assert_eq!(observed_proof_read, 2 * all_proof_bytes);
+        assert_eq!(observed_raw_read, all_raw_bytes);
+        evidence.borrow().stable().unwrap();
+    }
+
+    #[test]
+    fn bt168_stage2_krx_finality_dedups_minute_proof_verification_per_call() {
+        use chrono::{Datelike, NaiveDate};
+        fn day(text: &str) -> NaiveDate {
+            NaiveDate::parse_from_str(text, "%Y%m%d").unwrap()
+        }
+        fn write_calendar(root: &str) {
+            let mut entries = Vec::new();
+            let mut date = day("20260831");
+            while date <= day("20260916") {
+                let text = date.format("%Y%m%d").to_string();
+                if date.weekday().number_from_monday() >= 6 {
+                    entries.push(
+                        crate::data_integrity_ledger::weekend_rules::make(
+                            "kr",
+                            "krx",
+                            &text,
+                            "20260801",
+                            "20261231",
+                        )
+                        .unwrap(),
+                    );
+                } else {
+                    entries.push(crate::candle_expectations::tests::ordinary(
+                        "kr", "krx", date,
+                    ));
+                }
+                date = date.succ_opt().unwrap();
+            }
+            let ledger = crate::data_integrity_ledger::MarketCalendarLedger {
+                schema_version: 2,
+                writer_revision: crate::data_integrity_ledger::HOLIDAY_WRITER_REVISION.into(),
+                generated_at: "2026-09-16T00:00:00Z".into(),
+                entries,
+            };
+            crate::data_integrity_ledger::write_market_ledger(
+                Path::new(root),
+                &ledger,
+                crate::calendar_contract::MAX_MARKET_BYTES,
+                crate::calendar_contract::MAX_MARKET_ENTRIES,
+            )
+            .unwrap();
+        }
+        fn witness_pages() -> Vec<ProviderProof> {
+            let mut pages = Vec::new();
+            for index in 0..2usize {
+                let raw = format!(
+                    "{{\"rsp_cd\":\"00000\",\"fixture\":\"bt168-krx-page-{index}\",\"pad\":\"{}\"}}",
+                    "m".repeat(4096)
+                );
+                pages.push(ProviderProof {
+                    provider: "ls".into(),
+                    endpoint_tr: "g3203".into(),
+                    request_date_start: "20260901".into(),
+                    request_date_end: "20260914".into(),
+                    request_hash: sha(format!("bt168-krx-req-{index}").as_bytes()),
+                    raw_response: raw.clone(),
+                    response_hash: sha(raw.as_bytes()),
+                    response_at: "2026-09-15T12:00:00Z".into(),
+                    end_proof: Some(EndProof::TrContN),
+                    ..Default::default()
+                });
+            }
+            pages
+        }
+        let dates = [
+            "20260901", "20260902", "20260903", "20260904", "20260907",
+            "20260908", "20260909", "20260910", "20260911", "20260914",
+        ];
+        let minute_coordinate = "candle-store/krx/1m/005930.csv";
+        let daily_coordinate = "candle-store/krx/D/005930.csv";
+        let open_ts = |date: NaiveDate| date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        let close_ts = |date: NaiveDate| open_ts(date) + 6 * 3600 + 30 * 60;
+        let witness_candle = |ts: i64| Candle::new(ts, 100.0, 101.0, 99.0, 100.0, 10.0);
+        let daily_pages = vec![ProviderProof {
+            provider: "kis".into(),
+            endpoint_tr: "FHKST03010100".into(),
+            response_at: "2026-09-15T12:00:00Z".into(),
+            ..Default::default()
+        }];
+        let daily_rows: Vec<Row> = dates
+            .iter()
+            .map(|text| {
+                let mut row = Row::legacy(candle(open_ts(day(text)), 100.0));
+                row.source = "kis".into();
+                row.price_basis = "provider_official".into();
+                row.seal();
+                row
+            })
+            .collect();
+
+        // Scenario 1: ten trading days share one minute witness proof.
+        let root_dir = crate::test_temp::TestTempDir::new("bt168-stage2-krx-dedup");
+        let root = root_dir.to_string_lossy().into_owned();
+        write_calendar(&root);
+        let mut witnesses = Vec::new();
+        for text in &dates {
+            let date = day(text);
+            witnesses.push(witness_candle(open_ts(date)));
+            witnesses.push(witness_candle(close_ts(date)));
+        }
+        let minute_rows = crate::candle_provenance::attribute_with(
+            &root,
+            minute_coordinate,
+            &witnesses,
+            "1m",
+            witness_pages(),
+        )
+        .unwrap();
+        let proof_path = crate::candle_provenance::path(&root, &minute_rows[0].proof_id);
+        let proof_bytes = fs::metadata(&proof_path).unwrap().len();
+        let raw_bytes: u64 = witness_pages()
+            .iter()
+            .map(|page| {
+                fs::metadata(bt168_stage2_raw_path(&root, &page.response_hash))
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        let minute_path = Path::new(&root).join(minute_coordinate);
+        fs::create_dir_all(minute_path.parent().unwrap()).unwrap();
+        let minute_body: String = minute_rows.iter().map(Row::encode).collect();
+        fs::write(&minute_path, minute_body).unwrap();
+        let capture = crate::boot_recovery_metrics::Capture::start(false);
+        let verdicts = crate::candle_wal::krx_finality::classify(
+            &root,
+            daily_coordinate,
+            "D",
+            &daily_rows,
+            &daily_pages,
+        )
+        .unwrap()
+        .unwrap();
+        let counts = capture.counts();
+        drop(capture);
+        let proof_read = counts.bytes[crate::boot_recovery_metrics::Source::Proof as usize];
+        let raw_read = counts.bytes[crate::boot_recovery_metrics::Source::Raw as usize];
+        eprintln!(
+            "BT168_STAGE2_KRX_FINALITY_DEDUP days={} unique_proofs=1 proof_bytes={proof_bytes} \
+             proof_read={proof_read} raw_bytes={raw_bytes} raw_read={raw_read}",
+            dates.len()
+        );
+        assert_eq!(proof_read, 2 * proof_bytes, "proof must be verified once per unique id");
+        assert_eq!(raw_read, raw_bytes, "raw must be verified once per unique id");
+        assert_eq!(verdicts.len(), dates.len());
+        assert!(verdicts.values().all(|v| *v));
+
+        // Scenario 2: one day's witness proof is corrupted; only that day fails.
+        let corrupt_dir = crate::test_temp::TestTempDir::new("bt168-stage2-krx-corrupt");
+        let corrupt_root = corrupt_dir.to_string_lossy().into_owned();
+        write_calendar(&corrupt_root);
+        let good_witnesses: Vec<_> = dates[..dates.len() - 1]
+            .iter()
+            .flat_map(|text| {
+                let date = day(text);
+                [witness_candle(open_ts(date)), witness_candle(close_ts(date))]
+            })
+            .collect();
+        let bad_date = day(dates[dates.len() - 1]);
+        let bad_witnesses = [
+            witness_candle(open_ts(bad_date)),
+            witness_candle(close_ts(bad_date)),
+        ];
+        let mut corrupt_rows = crate::candle_provenance::attribute_with(
+            &corrupt_root,
+            minute_coordinate,
+            &good_witnesses,
+            "1m",
+            witness_pages(),
+        )
+        .unwrap();
+        let bad_rows = crate::candle_provenance::attribute_with(
+            &corrupt_root,
+            minute_coordinate,
+            &bad_witnesses,
+            "1m",
+            witness_pages(),
+        )
+        .unwrap();
+        let bad_proof = crate::candle_provenance::path(&corrupt_root, &bad_rows[0].proof_id);
+        corrupt_rows.extend(bad_rows);
+        let corrupt_minute_path = Path::new(&corrupt_root).join(minute_coordinate);
+        fs::create_dir_all(corrupt_minute_path.parent().unwrap()).unwrap();
+        let corrupt_body: String = corrupt_rows.iter().map(Row::encode).collect();
+        fs::write(&corrupt_minute_path, corrupt_body).unwrap();
+        let mut bad_bytes = fs::read(&bad_proof).unwrap();
+        bad_bytes[0] ^= 1;
+        fs::write(&bad_proof, bad_bytes).unwrap();
+        let verdicts = crate::candle_wal::krx_finality::classify(
+            &corrupt_root,
+            daily_coordinate,
+            "D",
+            &daily_rows,
+            &daily_pages,
+        )
+        .unwrap()
+        .unwrap();
+        for (index, row) in daily_rows.iter().enumerate() {
+            let verdict = verdicts[&row.content_hash()];
+            if index == daily_rows.len() - 1 {
+                assert!(!verdict, "corrupted day must be held false");
+            } else {
+                assert!(verdict, "healthy day {index} must stay true");
+            }
+        }
     }
 }
 
