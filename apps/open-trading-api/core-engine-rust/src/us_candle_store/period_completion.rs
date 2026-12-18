@@ -442,15 +442,15 @@ pub(super) async fn collect(
         &bars,
         false,
     );
-    let stored_rows = if bars.is_empty() || fetch.truncated {
+    let written = if bars.is_empty() || fetch.truncated {
         // Preserve partial rows without awarding the enclosing attempt a
         // collection-complete receipt that recovery could misread as success.
         crate::candle_wal::collection_scope(String::new(), write).await
     } else {
         write.await
     };
-    let stored_rows = match stored_rows {
-        Ok(stored_rows) => stored_rows,
+    let (stored_rows, written_coordinate) = match written {
+        Ok(written) => written,
         Err(error) => {
             crate::candle_store::period_completion::invalidate_verified_on_basis_mismatch(
                 &state.data_root,
@@ -498,7 +498,7 @@ pub(super) async fn collect(
             let proof_sha = crate::candle_csv::sha(proof_ids.join(",").as_bytes());
             crate::candle_store::period_completion::record_verified(
                 &state.data_root,
-                &coordinate,
+                &written_coordinate,
                 period,
                 &effective_plan.start.replace('-', ""),
                 &effective_plan.end.replace('-', ""),

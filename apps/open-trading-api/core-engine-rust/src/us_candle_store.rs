@@ -1138,7 +1138,9 @@ async fn write_period(
     bars: &[Candle],
     replace: bool,
 ) -> Result<usize> {
-    write_period_keyed(root, symbol, None, None, period, bars, replace).await
+    write_period_keyed(root, symbol, None, None, period, bars, replace)
+        .await
+        .map(|(rows, _)| rows)
 }
 
 async fn write_period_keyed(
@@ -1149,11 +1151,11 @@ async fn write_period_keyed(
     period: &str,
     bars: &[Candle],
     replace: bool,
-) -> Result<usize> {
+) -> Result<(usize, String)> {
     let permit = crate::series_ledger_store::runtime_write_after_contention(root).await?;
     let resolved = writer_coordinate(root, period, symbol, security_key, exchange, bars)?;
-    let (path, coordinate) = (resolved.path, resolved.coordinate);
-    let filtered = crate::us_ticker_identity::filter(root, &coordinate, bars)?;
+    let (path, written_coordinate) = (resolved.path, resolved.coordinate);
+    let filtered = crate::us_ticker_identity::filter(root, &written_coordinate, bars)?;
     let bars = filtered.as_slice();
     let badrows=crate::provider_bad_rows::ingestion::captured_ls_with_key(
         root,symbol,period,resolved.security_key.as_deref())?;
@@ -1188,7 +1190,7 @@ async fn write_period_keyed(
         }
     }
     if replace { attributed.extend(protected);attributed.sort_by_key(|r|r.candle.ts);attributed.dedup_by_key(|r|r.candle.ts); }
-    if attributed.is_empty() && !bad_buckets.is_empty() {return Ok(old.len());}
+    if attributed.is_empty() && !bad_buckets.is_empty() {return Ok((old.len(), written_coordinate));}
     let count=crate::candle_wal::merge_runtime(
         &permit,
         root,
@@ -1202,7 +1204,7 @@ async fn write_period_keyed(
         },
     )?;
     crate::provider_bad_rows::settlement::normal_stored(root,&badrows.labels,"ls-writer",period,Utc::now())?;
-    Ok(count)
+    Ok((count, written_coordinate))
 }
 
 #[cfg(test)]

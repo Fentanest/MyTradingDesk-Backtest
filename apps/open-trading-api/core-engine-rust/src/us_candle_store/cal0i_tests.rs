@@ -648,6 +648,15 @@ fn degate_period_completion_uses_stored_values_without_proof_or_wal() {
 // BT #149: common KR/US period verification marker, incremental overlap, and
 // by-id reset invalidation regressions.
 fn bt149_fixture(tag: &str, calendar_start: &str, calendar_end: &str) -> (Fixture, String) {
+    bt149_fixture_with_layout(tag, calendar_start, calendar_end, true)
+}
+
+fn bt149_fixture_with_layout(
+    tag: &str,
+    calendar_start: &str,
+    calendar_end: &str,
+    initialize_layout: bool,
+) -> (Fixture, String) {
     let root = crate::test_temp::unique_path(&format!("bt149-{tag}"))
         .to_string_lossy()
         .into_owned();
@@ -699,7 +708,9 @@ fn bt149_fixture(tag: &str, calendar_start: &str, calendar_end: &str) -> (Fixtur
         .unwrap(),
     )
     .unwrap();
-    crate::us_ticker_identity::coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+    if initialize_layout {
+        crate::us_ticker_identity::coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+    }
     if !crate::provider_bad_rows::path(&root).exists() {
         crate::provider_bad_rows::tests::initialize(&root);
     }
@@ -778,6 +789,7 @@ async fn bt149_seed_ls(
             false,
         )
         .await
+        .map(|(rows, _)| rows)
     })
     .await
 }
@@ -1363,4 +1375,110 @@ async fn bt149_us_period_by_id_security_key_isolation_and_reset_u10_invalidation
             Path::new(&root).with_file_name(format!("{name}-kis-reimport")),
         );
     }
+}
+
+#[tokio::test]
+async fn bt149_us_period_empty_layout_records_marker_on_written_by_id_coordinate() {
+    use crate::us_ticker_identity::coords;
+    let (_fixture, root) =
+        bt149_fixture_with_layout("empty-layout", "2020-01-01", "2027-01-10", false);
+    assert!(matches!(
+        coords::detect_layout(&root).unwrap(),
+        coords::UsStoreLayout::Empty
+    ));
+    let store =
+        crate::us_ticker_identity::IdentityMapStore::new(&coords::identity_dir(&root));
+    store.initialize_from_registry().unwrap();
+    let map = store.load().unwrap();
+    let record = map
+        .records()
+        .iter()
+        .find(|record| record.symbol == "ACI" && record.valid_to.is_none())
+        .expect("registry ACI record");
+    let key = record.security_key().clone();
+    let exchange = record.exchange.clone();
+    let sym = UsSymbol {
+        symbol: record.symbol.clone(),
+        exchcd: if exchange == "NAS" { "82" } else { "81" }.into(),
+        exchange,
+        active: true,
+        source: vec!["bt149".into()],
+        security_key: Some(key.as_str().to_owned()),
+        extra: BTreeMap::new(),
+    };
+    // Seeding the identity map alone must not initialize the store layout.
+    assert!(matches!(
+        coords::detect_layout(&root).unwrap(),
+        coords::UsStoreLayout::Empty
+    ));
+    let rows: Vec<(String, f64)> = (1..=11)
+        .map(|month| (format!("2026-{month:02}-15"), 100.0))
+        .chain([
+            ("2026-12-18".to_string(), 100.0),
+            ("2026-12-25".to_string(), 100.0),
+        ])
+        .collect();
+    let mut initial = BTreeMap::new();
+    initial.insert("4".to_string(), rows);
+    let mock = bt149_ls_mock(initial).await;
+    let state = bt149_state(&root, &mock.url);
+    let target1 = "2026-12-18";
+    let target2 = "2026-12-25";
+
+    let plan1 = bt149_plan_leg(&root, &sym, "M", target1);
+    assert_eq!(plan1.start, "1985-01-01");
+    mock.take_requests();
+    bt149_collect(&state, &sym, "M", target1, &plan1)
+        .await
+        .unwrap();
+    let by_id_coord = coords::by_id_store_ref("M", &key).unwrap();
+    let legacy_coord = format!("candle-store/us/M/{}.csv", sym.symbol);
+    let legacy_marker =
+        crate::candle_store::period_completion::verification_path(&root, &legacy_coord);
+    assert!(
+        !legacy_marker.exists(),
+        "first write must not leave an orphan marker on the pre-write legacy coordinate"
+    );
+    assert!(!crate::candle_store::period_completion::verified(
+        &root, &legacy_coord, "M"
+    ));
+    assert!(
+        crate::candle_store::period_completion::verified(&root, &by_id_coord, "M"),
+        "verification marker must be recorded on the committed by-id coordinate"
+    );
+    let by_id_path = coords::by_id_csv_path(&root, "M", &key).unwrap();
+    assert!(by_id_path.exists());
+    assert!(!Path::new(&root).join(&legacy_coord).exists());
+    assert!(matches!(
+        coords::detect_layout(&root).unwrap(),
+        coords::UsStoreLayout::ByIdV1 { .. }
+    ));
+
+    let plan2 = bt149_plan_leg(&root, &sym, "M", target2);
+    assert_eq!(plan2.start, "2026-01-01");
+    let last_stored =
+        crate::candle_store::period_completion::csv_boundary_dates(&by_id_path)
+            .unwrap()
+            .1;
+    let inc = crate::candle_store::period_completion::incremental_period_start(
+        "M",
+        last_stored,
+        date(target2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inc.format("%Y-%m-%d").to_string(), "2026-09-01");
+    mock.take_requests();
+    bt149_collect(&state, &sym, "M", target2, &plan2)
+        .await
+        .unwrap();
+    let requests = mock.take_requests();
+    assert_eq!(
+        requests[0]["body"]["g3204InBlock"]["sdate"],
+        inc.format("%Y%m%d").to_string(),
+        "second run after empty-layout write must use the 3-bucket overlap window"
+    );
+    assert!(crate::candle_store::period_completion::verified(
+        &root, &by_id_coord, "M"
+    ));
+    mock.server.abort();
 }
