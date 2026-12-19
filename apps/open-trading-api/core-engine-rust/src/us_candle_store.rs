@@ -5797,6 +5797,36 @@ fn save_update_state(data_root: &str, st: &UsUpdateState) {
     })
 }
 
+/// BT-UI-12: a resumed slice keeps the campaign's original `started_at` so
+/// cumulative throughput stays honest. Checkpoints a previous resume
+/// overwrote recover the earlier frozen denominator instant.
+pub(crate) fn preserve_campaign_started_at(
+    st: &mut UsUpdateState,
+    resuming: bool,
+    now: chrono::DateTime<Utc>,
+) {
+    if !resuming || st.started_at.is_empty() {
+        st.started_at = now.to_rfc3339();
+        st.started_at_et = et_wall_clock(now.timestamp());
+        return;
+    }
+    let Some(frozen_at) = st
+        .denominator
+        .as_ref()
+        .and_then(|d| chrono::DateTime::parse_from_rfc3339(&d.frozen_at).ok())
+        .map(|at| at.with_timezone(&Utc))
+    else {
+        return;
+    };
+    let started = chrono::DateTime::parse_from_rfc3339(&st.started_at)
+        .ok()
+        .map(|at| at.with_timezone(&Utc));
+    if started.is_none_or(|started| frozen_at < started) {
+        st.started_at = frozen_at.to_rfc3339();
+        st.started_at_et = et_wall_clock(frozen_at.timestamp());
+    }
+}
+
 const DAILY_RETRY_ET_SLOTS: [(u32, u32); 7] = [
     (16, 5),
     (16, 15),
@@ -6377,9 +6407,8 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     let previous_stop = st.stopped_because.clone();
     let previous_errors = st.errors;
     st.running = false;
-    st.started_at = started.to_rfc3339();
-    st.started_at_et = et_wall_clock(now);
-    st.updated_at = st.started_at.clone();
+    preserve_campaign_started_at(&mut st, resuming, started);
+    st.updated_at = started.to_rfc3339();
     st.finished_at = None;
     st.budget_max = max_calls;
     st.budget_left = max_calls as i64;
@@ -6461,6 +6490,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                 previous.running = false;
                 previous.execution_settled = true;
                 previous.stopped_because = "target_already_complete".into();
+                parallel_update::sync_isolated_summary(&mut previous);
                 save_update_state(&state.data_root, &previous);
                 return;
             }
@@ -6651,6 +6681,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         &state.data_root,
         crate::backfill_util::StartupTask::UsUpdate,
     );
+    parallel_update::sync_isolated_summary(&mut st);
     save_update_state(&state.data_root, &st);
 
     // 요구 4 — **시작 로그**. 종전에는 완료 로그만 있어서 "언제 시작했나 / 시작은
@@ -7359,6 +7390,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
         return;
     }
     st.daily_retry_running = true;
+    parallel_update::sync_isolated_summary(&mut st);
     save_update_state(&state.data_root, &st);
     let budget = RunBudget::new(max_calls);
     let limited = budget.limited;
@@ -8597,6 +8629,7 @@ fn revive_exhausted_busy_daily_retries(data_root: &str, now: i64) -> Result<u32>
     st.daily_busy_revival_done = true;
     st.daily_busy_revived_count = revived;
     st.daily_busy_revived_at = retry_rfc3339(now);
+    parallel_update::sync_isolated_summary(&mut st);
     save_update_state(data_root, &st);
     tracing::info!(
         event = "us_daily_busy_revival",
@@ -14067,7 +14100,9 @@ fn scrub_retired_progress(root: &str, p: &mut UsProgress) -> Result<()> {
 fn scrub_retired_update(root: &str, st: &mut UsUpdateState) -> Result<()> {
     let retired = crate::candle_trash::retired_symbols(root, &st.started_at)?;
     let keep = |key: &str| !checkpoint_symbol(key).is_some_and(|symbol| retired.contains(symbol));
+    let isolated_before = st.isolated.len();
     st.isolated.retain(|_,i| !retired.contains(&i.leg.symbol.symbol));
+    let isolated_changed = st.isolated.len() != isolated_before;
     if st.inflight.as_ref().is_some_and(|i| retired.contains(&i.leg.symbol.symbol)) { st.inflight = None; }
     st.period_exhausted.retain(|k,_| keep(k));
     st.journal.settled.retain(|k,_| keep(k)); st.daily_retries.retain(|r| !retired.contains(&r.symbol));
@@ -14084,6 +14119,9 @@ fn scrub_retired_update(root: &str, st: &mut UsUpdateState) -> Result<()> {
             st.next_leg=0; parallel_update::project(st,&legs); st.legs_total=legs.len();
             st.frozen_plan=Some(plan); st.frozen_legs=legs;
         }
+    }
+    if isolated_changed {
+        parallel_update::sync_isolated_summary(st);
     }
     Ok(())
 }
@@ -14293,6 +14331,7 @@ fn reset_coordinate_impl(
             st.next_leg=0;parallel_update::project(&mut st,&legs);
         }
         parallel_update::retire_coordinate_journals(root,&st,&symbol,Some(period.as_str()))?;
+        parallel_update::sync_isolated_summary(&mut st);
         crate::backfill_util::write_atomic(&native_update_path(root,periods),&serde_json::to_string(&st)?)?;
     }
     Ok(())
@@ -14989,5 +15028,260 @@ mod bt170_tests {
         assert!(!parallel_update::load(root, false).unwrap().isolated.contains_key(&id));
         let error = reset_coordinate_for_symbol(root, &fallback_coordinate, Some("EWY")).unwrap_err();
         assert!(error.to_string().contains("US reset by-id"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod bt_ui_tests {
+    use super::*;
+    use crate::candle_store::{UpdateCoverageState, UpdateExecutionState};
+
+    fn bt_ui_leg(symbol: &str) -> UpdateLeg {
+        UpdateLeg {
+            symbol: UsSymbol {
+                security_key: None,
+                symbol: symbol.into(),
+                exchcd: "82".into(),
+                exchange: "NAS".into(),
+                active: true,
+                source: vec!["fixture".into()],
+                extra: BTreeMap::new(),
+            },
+            period: "D".into(),
+            security_key: None,
+            tier: UpdateTier::Hot,
+            daily_back_days: 1,
+            target_date: "2026-09-04".into(),
+            bucket_id: "D:2026-09-04".into(),
+            completion: None,
+        }
+    }
+
+    fn bt_ui_item(symbol: &str, tier: UpdateTier, coverage: UpdateCoverageState) -> incremental::Isolation {
+        let mut leg = bt_ui_leg(symbol);
+        leg.tier = tier;
+        let mut st = UsUpdateState::default();
+        st.campaign_id = "bt-ui-01".into();
+        let mut item = incremental::fresh(&st, &leg);
+        item.state.campaign_id = "bt-ui-01".into();
+        item.state.execution_state = UpdateExecutionState::Settled;
+        item.state.coverage_state = coverage;
+        if !coverage.is_complete() {
+            item.state.last_error_class = "provider_transient".into();
+        }
+        item.state.was_isolated = true;
+        item
+    }
+
+    fn bt_ui_basis_item(symbol: &str, coverage: UpdateCoverageState) -> incremental::Isolation {
+        let mut item = bt_ui_item(symbol, UpdateTier::Hot, coverage);
+        item.state.basis_change = Some(crate::basis_change::BasisChange {
+            detected_at: "2026-09-04T01:00:00Z".into(),
+            reference_bucket: Some("2026-09-04".into()),
+            ratio: Some(0.99),
+            issue_kind: Some("basis_other".into()),
+        });
+        item.state.last_error_class = "basis_mismatch".into();
+        item
+    }
+
+    fn bt_ui_state(
+        root: &str,
+        symbols: &[&str],
+        items: Vec<incremental::Isolation>,
+        unresolved_count: usize,
+    ) -> UsUpdateState {
+        let legs: Vec<UpdateLeg> = symbols.iter().map(|s| bt_ui_leg(s)).collect();
+        let plan = UpdatePlan {
+            hot: Vec::new(),
+            retry: Vec::new(),
+            cold: Vec::new(),
+            boundary_cold: Vec::new(),
+            cold_total: 0,
+            rotation_days: 0,
+        };
+        let manifest = serde_json::to_string(&(&plan, &legs)).unwrap();
+        let reference = crate::calendar_contract::hash(manifest.as_bytes());
+        let dir = Path::new(root).join("candle-store/update-campaigns");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{reference}.json")), manifest).unwrap();
+        let mut st = UsUpdateState::default();
+        st.campaign_id = "bt-ui-01".into();
+        st.target_date = "2026-09-04".into();
+        st.started_at = "2026-09-04T01:00:00Z".into();
+        st.started_at_et = et_wall_clock(1_788_480_000);
+        st.updated_at = "2026-09-04T10:00:00+09:00".into();
+        st.legs_total = legs.len();
+        st.next_leg = 0;
+        st.done = 0;
+        st.unresolved_count = unresolved_count;
+        st.denominator = Some(crate::candle_due::Denominator {
+            frozen_at: "2026-09-04T01:00:00Z".into(),
+            universe_hash: "a".repeat(64),
+            roster_hashes: BTreeMap::new(),
+            listing_validity_hash: "b".repeat(64),
+            coordinates_hash: crate::calendar_contract::hash(
+                &serde_json::to_vec(&legs).unwrap(),
+            ),
+            coordinates_count: legs.len(),
+        });
+        st.frozen_work_ref = reference;
+        for item in items {
+            st.isolated.insert(incremental::key(&item.leg), item);
+        }
+        st
+    }
+
+    fn bt_ui_write_direct(root: &str, st: &UsUpdateState) {
+        crate::backfill_util::write_atomic(
+            &native_update_path(root, false),
+            &serde_json::to_string(st).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn bt_ui_summary(root: &str) -> serde_json::Value {
+        crate::ingestion_observability::campaign_summary_for_test(root, "us_incremental")
+    }
+
+    fn bt_ui_retire_symbol(root: &str, symbol: &str) {
+        let directory = Path::new(root).join("shared/candle-trash");
+        std::fs::create_dir_all(&directory).unwrap();
+        let record = serde_json::json!({
+            "id": format!("bt-ui-01-{symbol}"),
+            "market": "us",
+            "symbol": symbol,
+            "coordinates": [],
+            "deleted_at": "2026-09-05T00:00:00Z",
+            "expires_at": "2026-09-12T00:00:00Z",
+            "retired_at": "2026-09-05T00:00:00Z",
+            "state": "deleted"
+        });
+        std::fs::write(
+            directory.join(format!("us-{symbol}.json")),
+            record.to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn bt_ui_01_reset_and_retire_keep_unresolved_count_synced_for_observability() {
+        let dir = crate::test_temp::TestTempDir::new("bt-ui-01");
+        let root = dir.to_str().unwrap();
+        let _owner = crate::series_ledger_store::test_owner(root);
+
+        // ① Ordinary reset removes one unresolved isolated item; observability
+        // must see the refreshed count and remain available (fail-closed intact).
+        let state = bt_ui_state(
+            root,
+            &["AAPL", "MSFT"],
+            vec![
+                bt_ui_item("AAPL", UpdateTier::Hot, UpdateCoverageState::MissingRetryable),
+                bt_ui_item("MSFT", UpdateTier::Hot, UpdateCoverageState::MissingRetryable),
+            ],
+            2,
+        );
+        bt_ui_write_direct(root, &state);
+        assert_eq!(bt_ui_summary(root)["availability"], "available");
+        reset_coordinate(root, "candle-store/us/D/AAPL.csv").unwrap();
+        let after = checked_update_state(root, false).unwrap();
+        assert_eq!(after.isolated.len(), 1);
+        assert_eq!(after.unresolved_count, 1);
+        let summary = bt_ui_summary(root);
+        assert_eq!(summary["availability"], "available", "{summary}");
+        assert!(summary["reason"].is_null(), "{summary}");
+
+        // ① Period reset preserving a basis item makes it unresolved; the
+        // summary count must still match the retained isolated entries.
+        let state = bt_ui_state(
+            root,
+            &["AAPL", "MSFT"],
+            vec![
+                bt_ui_basis_item("AAPL", UpdateCoverageState::CompleteLs),
+                bt_ui_item("MSFT", UpdateTier::Hot, UpdateCoverageState::MissingRetryable),
+            ],
+            1,
+        );
+        bt_ui_write_direct(root, &state);
+        assert_eq!(bt_ui_summary(root)["availability"], "available");
+        reset_coordinate_preserving_basis(root, "candle-store/us/D/AAPL.csv").unwrap();
+        let after = checked_update_state(root, false).unwrap();
+        let preserved = after
+            .isolated
+            .values()
+            .find(|item| item.leg.symbol.symbol == "AAPL")
+            .expect("basis item preserved");
+        assert_eq!(preserved.state.last_error_class, "period_reset_receiving");
+        assert_eq!(after.unresolved_count, 2);
+        let summary = bt_ui_summary(root);
+        assert_eq!(summary["availability"], "available", "{summary}");
+
+        // ② Retiring an unresolved symbol scrubs isolated and syncs the count.
+        let state = bt_ui_state(
+            root,
+            &["AAPL", "MSFT"],
+            vec![
+                bt_ui_item("AAPL", UpdateTier::Hot, UpdateCoverageState::MissingRetryable),
+                bt_ui_item("MSFT", UpdateTier::Hot, UpdateCoverageState::MissingRetryable),
+            ],
+            2,
+        );
+        bt_ui_write_direct(root, &state);
+        bt_ui_retire_symbol(root, "AAPL");
+        retire_coordinate(root, "candle-store/us/D/AAPL.csv").unwrap();
+        let after = checked_update_state(root, false).unwrap();
+        assert_eq!(after.isolated.len(), 1);
+        assert_eq!(after.isolated.values().next().unwrap().leg.symbol.symbol, "MSFT");
+        assert_eq!(after.unresolved_count, 1);
+        let summary = bt_ui_summary(root);
+        assert_eq!(summary["availability"], "available", "{summary}");
+
+        // ③ save_update_state preserves an un-scrubbed input round-trip, while
+        // the production daily-retry persistence entry point refreshes stale
+        // unresolved_count/failed_cold from the isolated ledger so
+        // ingestion_observability is available again.
+        let dir3 = crate::test_temp::TestTempDir::new("bt-ui-01-daily-retry");
+        let root3 = dir3.to_str().unwrap();
+        let _owner3 = crate::series_ledger_store::test_owner(root3);
+        let mut state = bt_ui_state(
+            root3,
+            &["AAPL", "MSFT"],
+            vec![bt_ui_item(
+                "MSFT",
+                UpdateTier::Cold,
+                UpdateCoverageState::MissingRetryable,
+            )],
+            99,
+        );
+        state.failed_cold = vec!["STALE".into()];
+        save_update_state(root3, &state);
+        let preserved = checked_update_state(root3, false).unwrap();
+        assert_eq!(preserved.unresolved_count, 99);
+        assert_eq!(preserved.failed_cold, vec!["STALE"]);
+        revive_exhausted_busy_daily_retries(root3, Utc::now().timestamp()).unwrap();
+        let after = checked_update_state(root3, false).unwrap();
+        assert_eq!(after.unresolved_count, 1);
+        assert_eq!(after.failed_cold, vec!["MSFT"]);
+        let summary = bt_ui_summary(root3);
+        assert_eq!(summary["availability"], "available", "{summary}");
+
+        // ④ A directly corrupted on-disk count is still rejected closed.
+        let mut state = bt_ui_state(
+            root,
+            &["AAPL", "MSFT"],
+            vec![bt_ui_item(
+                "AAPL",
+                UpdateTier::Hot,
+                UpdateCoverageState::MissingRetryable,
+            )],
+            1,
+        );
+        bt_ui_write_direct(root, &state);
+        assert_eq!(bt_ui_summary(root)["availability"], "available");
+        state.unresolved_count = 7;
+        bt_ui_write_direct(root, &state);
+        let corrupted = bt_ui_summary(root);
+        assert_ne!(corrupted["availability"], "available", "{corrupted}");
+        assert_eq!(corrupted["reason"], "inconsistent_checkpoint", "{corrupted}");
     }
 }

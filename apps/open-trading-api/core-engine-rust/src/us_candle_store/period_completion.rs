@@ -606,6 +606,7 @@ fn record_period_campaign_busy(state: &Arc<EngineState>, error: &str) -> Result<
     } else {
         st.resume_pending = false;
     }
+    super::parallel_update::sync_isolated_summary(&mut st);
     save_update_state(root, &st);
     Ok(())
 }
@@ -679,7 +680,8 @@ async fn run_campaign_inner(
     }
     st.period_only = true;
     st.stopped_because.clear();
-    let legs = if st.resume_pending {
+    let resuming = st.resume_pending;
+    let legs = if resuming {
         let (_, legs): (UpdatePlan, Vec<UpdateLeg>) =
             crate::candle_due::thaw_work(&state.data_root, &st.frozen_work_ref)?;
         let denominator = st
@@ -732,8 +734,8 @@ async fn run_campaign_inner(
     st.legs_total = legs.len();
     st.budget_max = max_calls;
     st.finished_at = None;
-    st.started_at = now.to_rfc3339();
-    st.started_at_et = et_wall_clock(now.timestamp());
+    super::preserve_campaign_started_at(&mut st, resuming, now);
+    st.updated_at = now.to_rfc3339();
     // Yield before the next scheduled D retry, and at most once a minute. The
     // existing transport/walk deadline bounds a request already in flight.
     let seconds = period_slice_seconds(&daily, now_ts);
@@ -757,6 +759,7 @@ async fn run_campaign_inner(
     )
     .await;
     if result.is_ok() && clear_daily_family_busy(&mut st) {
+        super::parallel_update::sync_isolated_summary(&mut st);
         save_update_state(&state.data_root, &st);
     }
     result
