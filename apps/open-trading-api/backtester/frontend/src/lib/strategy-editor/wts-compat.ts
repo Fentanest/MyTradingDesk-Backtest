@@ -11,6 +11,13 @@ export interface WtsCompatibilityView {
 }
 
 const none: WtsCompatibilityIssue[] = [];
+const ISSUE_TEXT: Record<string, string> = {
+  WTS_SIGNAL_TIMEFRAME_UNSPECIFIED: "신호 주기 미지정 — 기본값(일봉)으로 판정합니다. 워치봇에서 신호 주기를 지정하세요.",
+};
+/** 사용자에게 보여 줄 한국어 설명. 원문 code/path 는 보조 기술 정보로만 남긴다. */
+export function wtsIssueText(issue: WtsCompatibilityIssue): string {
+  return ISSUE_TEXT[issue.code] ?? issue.message;
+}
 
 /** What the editor shows for one check result. An unreachable check is never presented as compatible. */
 export function wtsCompatibilityView(check: StrategyCheckResult | null, checking: boolean): WtsCompatibilityView {

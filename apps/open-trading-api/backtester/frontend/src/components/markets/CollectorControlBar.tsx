@@ -18,9 +18,9 @@ export function CollectorControlBar({ hasToken, collectors, fresh, busy, summary
   return <div style={{ display: "grid", gap: 8 }}>
     <div style={row}>
       <b>{summary.label}</b>
-      <button className="ds-btn" disabled={!summary.canDrain} onClick={() => onDrain()}>수집 일시 정지</button>
-      <button className="ds-btn" disabled={!summary.canResume} onClick={() => setConfirming(true)}>수집 재개</button>
-      <button className="ds-btn" disabled={!hasToken || busy} onClick={() => onRefresh()}>상태 다시 확인</button>
+      <button className="ds-btn ds-btn--secondary" disabled={!summary.canDrain} onClick={() => onDrain()}>수집 일시 정지</button>
+      <button className="ds-btn ds-btn--secondary" disabled={!summary.canResume} onClick={() => setConfirming(true)}>수집 재개</button>
+      <button className="ds-btn ds-btn--secondary" disabled={!hasToken || busy} onClick={() => onRefresh()}>상태 다시 확인</button>
     </div>
     {summary.pausedBanner ? <p role="status" className="ds-muted" style={{ margin: 0 }}>{summary.pausedBanner}</p> : null}
     {confirming ? <div role="alertdialog" aria-label="수집 재개 확인" className="ds-card" style={{ padding: 12, display: "grid", gap: 8 }}>
@@ -28,7 +28,7 @@ export function CollectorControlBar({ hasToken, collectors, fresh, busy, summary
       <span className="ds-muted">정지가 풀리며 대기 중인 수집이 시작됩니다.</span>
       <div style={row}>
         <button className="ds-btn ds-btn--primary" disabled={!summary.canResume} onClick={() => { setConfirming(false); onResume(); }}>확인하고 재개</button>
-        <button className="ds-btn" onClick={() => setConfirming(false)}>취소</button>
+        <button className="ds-btn ds-btn--secondary" onClick={() => setConfirming(false)}>취소</button>
       </div>
     </div> : null}
   </div>;

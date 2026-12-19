@@ -87,8 +87,8 @@ export function TimeframeProgressTable() {
     <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
       <h2 style={{ margin: 0, fontSize: 16 }}>주기별 수집 진행률</h2>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        {FILTERS.map(([value, label]) => <button key={value} className="ds-btn ds-btn--sm" aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
-        <button className="ds-btn ds-btn--sm" onClick={() => void load()}>새로고침</button>
+        {FILTERS.map(([value, label]) => <button key={value} className={`ds-btn ds-btn--sm ${filter === value ? "ds-btn--primary" : "ds-btn--secondary"}`} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
+        <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => void load()}>새로고침</button>
       </div>
     </div>
     <TimeframeProgressView data={data} filter={filter} error={error} />
