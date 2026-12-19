@@ -1748,7 +1748,30 @@ fn campaign(root: &str, owner: &str, manifests: &ManifestCache) -> Result<Arc<Bl
     }
     summary["issue_counts"] = json!(issue_counts);
     summary["issue_counts_by_timeframe"] = json!(issue_counts_by_timeframe);
-    summary["started_at"] = optional_time(raw.get("started_at"))?;
+    let mut started_at = optional_time(raw.get("started_at"))?;
+    if !kr {
+        // BT-UI-12: a resumed US checkpoint previously overwrote `started_at`
+        // with the current slice start. The frozen campaign instant is the
+        // honest cumulative window; malformed `started_at` already failed above.
+        if let Some(frozen_at) = raw
+            .get("denominator")
+            .and_then(|d| d.get("frozen_at"))
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|at| at.with_timezone(&Utc))
+        {
+            let reported = started_at
+                .as_str()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|at| at.with_timezone(&Utc));
+            if reported.is_none_or(|reported| frozen_at < reported) {
+                started_at = json!(
+                    frozen_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                );
+            }
+        }
+    }
+    summary["started_at"] = started_at;
     summary["finished_at"] = optional_time(raw.get("finished_at"))?;
     summary["retry_pending"] = if kr {
         match raw.get("retry_pending") {
@@ -5394,5 +5417,54 @@ mod n7s9 {
             }),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn bt_ui_12_us_observability_uses_earlier_frozen_at_for_resumed_campaign_started_at() {
+        let root = Root::new();
+        let frozen_at = "2026-12-11T17:10:31.586Z";
+        let mut us = fixture(&root, false);
+        us["unresolved_count"] = json!(0);
+        us["isolated"] = json!({});
+        us["started_at"] = json!("2026-12-19T09:52:02.737Z");
+        us["finished_at"] = json!("2026-12-19T09:52:33.332Z");
+        us["updated_at"] = json!("2026-12-19T09:52:33.332Z");
+        us["next_leg"] = json!(1);
+        us["done"] = json!(0);
+        us["denominator"]["frozen_at"] = json!(frozen_at);
+        let period_path = root.0.join("candle-store/_us_period_update.json");
+        std::fs::write(&period_path, us.to_string()).unwrap();
+        let period = campaign_summary_for_test(root.str(), "us_period_incremental");
+        assert_eq!(period["availability"], "available", "{period}");
+        assert_eq!(period["started_at"], frozen_at, "{period}");
+        assert_eq!(period["finished_at"], "2026-12-19T09:52:33.332Z");
+
+        // The US daily owner applies the same honest campaign window.
+        save(&root, false, &us);
+        let daily = campaign_summary_for_test(root.str(), "us_incremental");
+        assert_eq!(daily["availability"], "available", "{daily}");
+        assert_eq!(daily["started_at"], frozen_at, "{daily}");
+
+        // A genuinely earlier started_at is preserved, not replaced.
+        us["started_at"] = json!("2026-12-01T00:00:00Z");
+        std::fs::write(&period_path, us.to_string()).unwrap();
+        let earlier = campaign_summary_for_test(root.str(), "us_period_incremental");
+        assert_eq!(earlier["availability"], "available", "{earlier}");
+        assert_eq!(earlier["started_at"], "2026-12-01T00:00:00.000Z");
+
+        // KR keeps its reported value even when later than frozen_at.
+        let mut kr = fixture(&root, true);
+        kr["started_at"] = json!("2026-12-19T09:52:02.737Z");
+        save(&root, true, &kr);
+        let kr_summary = campaign_summary_for_test(root.str(), "kr_incremental");
+        assert_eq!(kr_summary["availability"], "available", "{kr_summary}");
+        assert_eq!(kr_summary["started_at"], "2026-12-19T09:52:02.737Z");
+
+        // Malformed started_at still fails closed rather than being masked.
+        us["started_at"] = json!("not-a-time");
+        std::fs::write(&period_path, us.to_string()).unwrap();
+        let malformed = campaign_summary_for_test(root.str(), "us_period_incremental");
+        assert_eq!(malformed["availability"], "invalid");
+        assert_eq!(malformed["reason"], "inconsistent_checkpoint");
     }
 }

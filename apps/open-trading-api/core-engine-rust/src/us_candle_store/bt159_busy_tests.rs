@@ -1689,3 +1689,148 @@ async fn bt138_run_period_after_daily_resumes_period_lane_pending_and_window_exc
     assert!(!window_resumed.resume_pending);
     assert!(window_resumed.execution_settled);
 }
+
+fn bt_ui_12_time(value: &str) -> chrono::DateTime<Utc> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+fn bt_ui_12_empty_resume_state(
+    root: &str,
+    campaign: &str,
+    period_only: bool,
+    started_at: String,
+    frozen_at: String,
+) -> UsUpdateState {
+    let plan = target_plan(Vec::new());
+    let legs: Vec<UpdateLeg> = Vec::new();
+    let mut st = UsUpdateState {
+        campaign_id: campaign.into(),
+        target_date: full_session_settled_date(Utc::now().timestamp()),
+        period_only,
+        running: true,
+        resume_pending: true,
+        regular_zero_scope_checked: true,
+        frozen_work_ref: crate::candle_due::freeze_work(root, &(&plan, &legs)).unwrap(),
+        denominator: Some(crate::candle_due::Denominator {
+            frozen_at,
+            coordinates_count: legs.len(),
+            coordinates_hash: crate::calendar_contract::hash(
+                &serde_json::to_vec(&legs).unwrap(),
+            ),
+            ..Default::default()
+        }),
+        started_at_et: et_wall_clock(bt_ui_12_time(&started_at).timestamp()),
+        started_at: started_at.clone(),
+        updated_at: started_at,
+        ..Default::default()
+    };
+    st.journal.campaign = st.campaign_id.clone();
+    st
+}
+
+fn bt_ui_12_assert_updated_recently(updated_at: &str, run_started: chrono::DateTime<Utc>, old: &str) {
+    let updated = bt_ui_12_time(updated_at);
+    assert_ne!(updated_at, old, "updated_at must not stay at the old campaign start");
+    assert!(
+        updated >= run_started - chrono::Duration::seconds(1)
+            && updated <= Utc::now() + chrono::Duration::seconds(1),
+        "updated_at must be this invocation's time: {updated_at}"
+    );
+}
+
+#[tokio::test]
+async fn bt_ui_12_us_period_and_daily_resume_preserve_campaign_started_at() {
+    let _serial = crate::test_update_gate::us().await;
+    let _progress = progress_test_guard();
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let now = Utc::now();
+    let frozen = now - chrono::Duration::days(8);
+    let slice = now - chrono::Duration::seconds(30);
+
+    // us_period: a resumed slice keeps the original campaign start, and an old
+    // overwritten checkpoint recovers it from denominator.frozen_at.
+    for (tag, started_at, expected_start) in [
+        (
+            "bt-ui-12-period-preserve",
+            frozen.to_rfc3339(),
+            frozen,
+        ),
+        ("bt-ui-12-period-recover", slice.to_rfc3339(), frozen),
+    ] {
+        let dir = crate::test_temp::TestTempDir::new(tag);
+        let root = dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        save_update_state(
+            &root,
+            &UsUpdateState {
+                stopped_because: "boundary_not_due".into(),
+                ..Default::default()
+            },
+        );
+        let state = bt_ui_12_empty_resume_state(
+            &root,
+            tag,
+            true,
+            started_at.clone(),
+            frozen.to_rfc3339(),
+        );
+        save_update_state(&root, &state);
+        let run_started = Utc::now();
+        let engine = bt138_engine(&root);
+        period_completion::run_campaign(&engine, 17)
+            .await
+            .unwrap();
+        let after = period_update_state(&root);
+        assert_eq!(
+            bt_ui_12_time(&after.started_at),
+            expected_start,
+            "{tag}: started_at must stay the campaign start"
+        );
+        assert_eq!(
+            after.started_at_et,
+            et_wall_clock(expected_start.timestamp()),
+            "{tag}: started_at_et must follow the campaign start"
+        );
+        bt_ui_12_assert_updated_recently(&after.updated_at, run_started, &started_at);
+        assert!(!after.resume_pending, "{tag}: {}", after.stopped_because);
+    }
+
+    // us_daily: the same contract, and updated_at must use this invocation's
+    // time rather than the preserved started_at.
+    for (tag, started_at, expected_start) in [
+        ("bt-ui-12-daily-preserve", frozen.to_rfc3339(), frozen),
+        ("bt-ui-12-daily-recover", slice.to_rfc3339(), frozen),
+    ] {
+        let dir = crate::test_temp::TestTempDir::new(tag);
+        let root = dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let state = bt_ui_12_empty_resume_state(
+            &root,
+            tag,
+            false,
+            started_at.clone(),
+            frozen.to_rfc3339(),
+        );
+        save_update_state(&root, &state);
+        let run_started = Utc::now();
+        let engine = bt138_engine(&root);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            run_daily_update(engine, 17, run_started),
+        )
+        .await
+        .expect("daily resume finishes");
+        let after = current_update_state(&root);
+        assert_eq!(
+            bt_ui_12_time(&after.started_at),
+            expected_start,
+            "{tag}: started_at must stay the campaign start"
+        );
+        let expected_et = et_wall_clock(expected_start.timestamp());
+        assert_eq!(after.started_at_et, expected_et, "{tag}");
+        bt_ui_12_assert_updated_recently(&after.updated_at, run_started, &started_at);
+    }
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+}
