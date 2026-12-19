@@ -539,6 +539,7 @@ fn read_cache_reuses_validated_snapshot_and_buckets_until_files_change() {
     };
     let first_coordinate = Filter { symbol: Some(a.symbol.clone()), ..Default::default() };
 
+    clear_snapshot_cache_entry(&f.root);
     SNAPSHOT_VALIDATIONS.with(|count| count.set(0));
     CANONICAL_HASHES.with(|count| count.set(0));
     CANONICAL_VALIDATIONS.with(|count| count.set(0));
@@ -594,6 +595,7 @@ fn read_cache_reuses_validated_snapshot_and_buckets_until_files_change() {
 
     let d = observed(&f, "2026-10-22", "D");
     record(&f.root, d, f.now).unwrap();
+    clear_snapshot_cache_entry(&f.root);
     SNAPSHOT_VALIDATIONS.with(|count| count.set(0));
     let updated = summary(&f.root, &filter, f.now).unwrap();
     assert_eq!(updated["revision"], cold_summary["revision"].as_u64().unwrap() + 1);
@@ -2266,6 +2268,21 @@ fn bt118_proof(rows: Vec<Value>, at: DateTime<Utc>) -> crate::candle_ingestion::
 const BT118_COORDINATE: ingestion::Coordinate<'static> =
     ingestion::Coordinate { market: "kr", venue: "krx", session: "J", symbol: "005930", period: "D" };
 
+/// Drop only this root's current content-addressed entry so tests that
+/// intentionally assert a cold `decode_snapshot` miss stay deterministic
+/// after `save` started write-through caching.
+fn clear_snapshot_cache_entry(root: &str) {
+    let Ok(body) = std::fs::read(path(root)) else {
+        return;
+    };
+    let migration = std::fs::read(marker(root)).ok();
+    let key = (
+        crate::candle_csv::sha(&body),
+        migration.as_deref().map(crate::candle_csv::sha),
+    );
+    SNAPSHOT_CACHE.lock().unwrap().remove(&key);
+}
+
 /// Pads event history (still schema-valid) until state.json is production sized.
 fn bt118_pad_state(root: &str, min_bytes: usize) -> usize {
     let mut doc = load(root).unwrap();
@@ -2286,6 +2303,7 @@ fn bt118_production_scale_500_row_page_against_3_2mb_state_avoids_per_row_repars
     let f = Fixture::new();
     let size = bt118_pad_state(&f.root, 3_300_000);
     assert!(size >= 3_200_000, "state.json is {size} bytes");
+    clear_snapshot_cache_entry(&f.root);
     let start = NaiveDate::from_ymd_opt(2003, 1, 1).unwrap();
     let rows = (0..500).map(|n| bt118_kr_day(&(start + Duration::days(n)).format("%Y%m%d").to_string(), "100")).collect::<Vec<_>>();
     for (run, validations) in [(0, 1), (1, 0)] {
@@ -3218,4 +3236,228 @@ fn bt162_http_summary_ttl_expiry_rescans_without_sleep() {
     assert_eq!(fresh_hit, first);
     assert_eq!(l9_compute_calls(&env.root) - before_compute, 1);
     assert_eq!(bt129_counts(&env), (0, 2));
+}
+
+// ---- BT #168 stage3: witnessed snapshot load, write-through, decode singleflight ----
+
+fn bt168_snapshot_key(root: &str) -> (String, Option<String>) {
+    let body = std::fs::read(path(root)).unwrap();
+    let migration = std::fs::read(marker(root)).ok();
+    (
+        crate::candle_csv::sha(&body),
+        migration.as_deref().map(crate::candle_csv::sha),
+    )
+}
+
+fn bt168_decode_calls(key: &(String, Option<String>)) -> usize {
+    DECODE_SNAPSHOT_CALLS
+        .lock()
+        .unwrap()
+        .get(key)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[test]
+fn bt168_stage3_witnessed_load_detects_one_byte_tamper_including_racy_window() {
+    let f = Fixture::new();
+    let canonical = canonical_root_string(&f.root);
+    TEST_STAMP_NOW_OFFSETS
+        .lock()
+        .unwrap()
+        .insert(canonical.clone(), -100);
+
+    // (1) Racy window: the freshly saved stamp is not trusted, so an external
+    // one-byte same-length rewrite must fail closed immediately.
+    load_cached_witnessed(&f.root).unwrap();
+    assert!(
+        !SNAPSHOT_WITNESS.lock().unwrap()[&canonical].trusted,
+        "verified_at behind the file must not be trusted"
+    );
+    let original = std::fs::read(path(&f.root)).unwrap();
+    let needle = b"\"schema_version\":2";
+    let pos = original
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .unwrap()
+        + needle.len()
+        - 1;
+    let mut tampered = original.clone();
+    tampered[pos] = b'3';
+    assert_eq!(tampered.len(), original.len());
+    std::fs::write(path(&f.root), &tampered).unwrap();
+    let error = load_cached_witnessed(&f.root).unwrap_err();
+    assert!(
+        error.to_string().contains("badrow_state_version"),
+        "{error:#}"
+    );
+    assert!(!SNAPSHOT_WITNESS.lock().unwrap().contains_key(&canonical));
+
+    // (2)+(3) After the one-second racy window passes, the witness is trusted:
+    // unchanged loads do zero full reads/decodes, while an external one-byte
+    // rewrite still fails closed via the changed stamp.
+    std::fs::write(path(&f.root), &original).unwrap();
+    TEST_STAMP_NOW_OFFSETS
+        .lock()
+        .unwrap()
+        .insert(canonical.clone(), 100);
+    let revision = load_cached_witnessed(&f.root).unwrap().revision;
+    assert!(SNAPSHOT_WITNESS.lock().unwrap()[&canonical].trusted);
+    SNAPSHOT_LOAD_CACHED_CALLS.with(|count| count.set(0));
+    for _ in 0..3 {
+        let doc = load_cached_witnessed(&f.root).unwrap();
+        assert_eq!(doc.revision, revision);
+    }
+    assert_eq!(
+        SNAPSHOT_LOAD_CACHED_CALLS.with(|count| count.get()),
+        0,
+        "trusted unchanged witness must not call load_cached"
+    );
+
+    let before = FileStamp::read(&path(&f.root)).unwrap();
+    std::fs::write(path(&f.root), &tampered).unwrap();
+    let mut after = FileStamp::read(&path(&f.root)).unwrap();
+    if after == before {
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(path(&f.root), &tampered).unwrap();
+        after = FileStamp::read(&path(&f.root)).unwrap();
+    }
+    assert!(after != before);
+    let error = load_cached_witnessed(&f.root).unwrap_err();
+    assert!(
+        error.to_string().contains("badrow_state_version"),
+        "{error:#}"
+    );
+    assert!(!SNAPSHOT_WITNESS.lock().unwrap().contains_key(&canonical));
+}
+
+#[test]
+fn bt168_stage3_save_write_through_skips_decode_on_immediate_load() {
+    let f = Fixture::new();
+    let canonical = canonical_root_string(&f.root);
+    TEST_STAMP_NOW_OFFSETS
+        .lock()
+        .unwrap()
+        .insert(canonical, -100);
+    let mut doc = load(&f.root).unwrap();
+    doc.revision += 1;
+    let expected = doc.revision;
+    save(&f.root, &doc).unwrap();
+    let key = bt168_snapshot_key(&f.root);
+    assert!(
+        SNAPSHOT_CACHE.lock().unwrap().contains_key(&key),
+        "save must write through the exact encoded body/migration key"
+    );
+    let before_calls = bt168_decode_calls(&key);
+    SNAPSHOT_LOAD_CACHED_CALLS.with(|count| count.set(0));
+    let loaded = load_cached_witnessed(&f.root).unwrap();
+    assert_eq!(loaded.revision, expected);
+    assert_eq!(
+        SNAPSHOT_LOAD_CACHED_CALLS.with(|count| count.get()),
+        1,
+        "racy witness must still re-read and hash the body"
+    );
+    assert_eq!(
+        bt168_decode_calls(&key),
+        before_calls,
+        "write-through hit must not decode the snapshot again"
+    );
+}
+
+#[test]
+fn bt168_stage3_load_cached_decode_singleflight_and_error_wakeup() {
+    let f = Fixture::new();
+    let root = f.root.clone();
+    let key = bt168_snapshot_key(&root);
+    let cold = |key: &(String, Option<String>)| {
+        SNAPSHOT_CACHE.lock().unwrap().remove(key);
+        DECODE_SNAPSHOT_CALLS.lock().unwrap().remove(key);
+    };
+
+    // (1) Four concurrent cold misses run decode_snapshot exactly once.
+    cold(&key);
+    DECODE_LEADER_HOLD.lock().unwrap().insert(key.clone(), 3);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                load_cached(&root).map(|doc| doc.revision)
+            })
+        })
+        .collect();
+    let mut revisions = Vec::new();
+    for handle in handles {
+        revisions.push(handle.join().unwrap().unwrap());
+    }
+    DECODE_LEADER_HOLD.lock().unwrap().remove(&key);
+    assert_eq!(bt168_decode_calls(&key), 1);
+    assert!(revisions.windows(2).all(|pair| pair[0] == pair[1]));
+
+    // (2a) Leader decode error wakes every waiter without deadlock, and a
+    // later call can retry.
+    let original = std::fs::read(path(&root)).unwrap();
+    std::fs::write(path(&root), b"{not json").unwrap();
+    let broken_key = bt168_snapshot_key(&root);
+    cold(&broken_key);
+    DECODE_LEADER_HOLD
+        .lock()
+        .unwrap()
+        .insert(broken_key.clone(), 3);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                load_cached(&root).is_err()
+            })
+        })
+        .collect();
+    for handle in handles {
+        assert!(handle.join().unwrap());
+    }
+    DECODE_LEADER_HOLD.lock().unwrap().remove(&broken_key);
+    assert_eq!(bt168_decode_calls(&broken_key), 1);
+    std::fs::write(path(&root), &original).unwrap();
+    cold(&key);
+    assert!(load_cached(&root).is_ok());
+    assert_eq!(bt168_decode_calls(&key), 1);
+
+    // (2b) Leader panic is converted into a waiter error by the RAII guard;
+    // retry succeeds once the flight is removed.
+    cold(&key);
+    DECODE_PANIC_ONCE.lock().unwrap().insert(key.clone(), true);
+    DECODE_LEADER_HOLD.lock().unwrap().insert(key.clone(), 3);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    load_cached(&root).map(|doc| doc.revision)
+                }))
+            })
+        })
+        .collect();
+    let mut panicked = 0;
+    let mut errors = 0;
+    for handle in handles {
+        match handle.join().unwrap() {
+            Err(_) => panicked += 1,
+            Ok(Err(_)) => errors += 1,
+            Ok(Ok(_)) => panic!("panicking leader must not return success"),
+        }
+    }
+    DECODE_LEADER_HOLD.lock().unwrap().remove(&key);
+    DECODE_PANIC_ONCE.lock().unwrap().remove(&key);
+    assert_eq!((panicked, errors), (1, 3));
+    assert!(!INFLIGHT_DECODE.lock().unwrap().contains_key(&key));
+    let retried = load_cached(&root).unwrap();
+    assert_eq!(retried.revision, load(&root).unwrap().revision);
 }

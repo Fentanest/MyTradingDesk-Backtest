@@ -1595,8 +1595,8 @@ pub fn commit_new<'a>(
     input.admit()?;
     let c = coordinate(root, path)?;
     permit.check_coordinate(Path::new(root), &c)?;
-    ensure_new_wal_ready(permit, root, &c)?;
-    commit_new_after_recovery(permit, root, path, input)
+    let ready = ensure_new_wal_ready_with_previous(permit, root, &c)?;
+    commit_new_after_recovery(permit, root, path, input, ready.previous_applied_tx)
 }
 
 // Both callers settle the existing transaction while owning the CSV lock,
@@ -1606,8 +1606,17 @@ fn commit_new_after_recovery<'a>(
     root: &str,
     path: &Path,
     rows: impl Into<WriteInput<'a, Row>>,
+    previous_applied_tx: Option<String>,
 ) -> Result<usize> {
-    commit_new_after_recovery_prepared(permit, root, path, rows, None, None)
+    commit_new_after_recovery_prepared(
+        permit,
+        root,
+        path,
+        rows,
+        None,
+        None,
+        previous_applied_tx,
+    )
 }
 
 fn verify_staged_csv_rows(
@@ -1633,6 +1642,7 @@ fn commit_new_after_recovery_prepared<'a>(
     rows: impl Into<WriteInput<'a, Row>>,
     precomputed_old_sha: Option<Option<String>>,
     preverified: Option<&BTreeMap<i64, Row>>,
+    previous_applied_tx: Option<String>,
 ) -> Result<usize> {
     // Must precede even the immutable coordinate descriptor, not only CSV temp.
     let input = rows.into();
@@ -1862,6 +1872,16 @@ fn commit_new_after_recovery_prepared<'a>(
     append(&wal, &Record::Applied { tx_id: tx.clone() })?;
     permit.handle().set_projection_pending(&c, None);
     drop(active_commit);
+    if let Some(previous) = previous_applied_tx.as_deref() {
+        if previous != tx
+            && crate::series_ledger_store::paths::components(previous)
+                .is_ok_and(|parts| parts.len() == 1)
+        {
+            let _ = fs::remove_file(
+                directory(root).join(format!("{previous}.settled.json")),
+            );
+        }
+    }
     if commit.metrics.new_coordinate {
         // The transaction is already durable. Report cleanup failure without
         // reporting a failed commit or reopening the coordinate's pending gate.
@@ -1929,9 +1949,26 @@ struct DeferredWalCheck {
     new_sha: String,
     proof_ids: Vec<String>,
 }
+#[derive(Default)]
+struct NewWalReady {
+    deferred: Option<DeferredWalCheck>,
+    previous_applied_tx: Option<String>,
+}
 
-fn ensure_new_wal_ready(permit: &NewWritePermit, root: &str, coordinate: &str) -> Result<()> {
+fn ensure_new_wal_ready(
+    permit: &NewWritePermit,
+    root: &str,
+    coordinate: &str,
+) -> Result<()> {
     ensure_new_wal_ready_inner(permit, root, coordinate, false).map(|_| ())
+}
+
+fn ensure_new_wal_ready_with_previous(
+    permit: &NewWritePermit,
+    root: &str,
+    coordinate: &str,
+) -> Result<NewWalReady> {
+    ensure_new_wal_ready_inner(permit, root, coordinate, false)
 }
 
 /// `merge_runtime` reads and verifies the canonical CSV immediately under the
@@ -1942,7 +1979,7 @@ fn ensure_new_wal_ready_for_merge(
     permit: &NewWritePermit,
     root: &str,
     coordinate: &str,
-) -> Result<Option<DeferredWalCheck>> {
+) -> Result<NewWalReady> {
     ensure_new_wal_ready_inner(permit, root, coordinate, true)
 }
 
@@ -1951,15 +1988,16 @@ fn ensure_new_wal_ready_inner(
     root: &str,
     coordinate: &str,
     defer_applied: bool,
-) -> Result<Option<DeferredWalCheck>> {
+) -> Result<NewWalReady> {
     let wal = wal_path(root, coordinate);
     crate::candle_store::period_reset::check_ready(root, coordinate)?;
     if !wal.try_exists()? && !permit.handle().projection_pending(coordinate) {
         let current = current_recovery_view(permit)?;
         check_transaction_data(root, coordinate, current.as_ref().unwrap_or(permit.view()))?;
-        return Ok(None);
+        return Ok(NewWalReady::default());
     }
     let mut deferred = None;
+    let mut previous_applied_tx = None;
     let projection = recover_new_coordinate_inner(
         root,
         coordinate,
@@ -1971,9 +2009,13 @@ fn ensure_new_wal_ready_inner(
         } else {
             None
         },
+        Some(&mut previous_applied_tx),
     )?;
     match projection {
-        ProjectionCheck::Satisfied => Ok(deferred),
+        ProjectionCheck::Satisfied => Ok(NewWalReady {
+            deferred,
+            previous_applied_tx,
+        }),
         status => bail!(
             "physical-v2 projection pending for {coordinate}: {status:?}; new PREPARE refused"
         ),
@@ -2646,7 +2688,10 @@ pub fn merge_runtime<'a>(
                     .check_coordinate(Path::new(root), &c)
                     .map_err(Into::into),
             )?;
-            let deferred = tag_pre_commit_busy(ensure_new_wal_ready_for_merge(
+            let NewWalReady {
+                deferred,
+                previous_applied_tx,
+            } = tag_pre_commit_busy(ensure_new_wal_ready_for_merge(
                 new_permit,
                 root,
                 &c,
@@ -2676,6 +2721,7 @@ pub fn merge_runtime<'a>(
                 image,
                 merged.old_sha,
                 Some(&merged.verified_old),
+                previous_applied_tx,
             )
         }
     }
@@ -5703,7 +5749,7 @@ mod tests {
         let _csv = lock.try_lock().unwrap();
         let next = proof_rows(&root, &path, "ls", &[candle(DAY + 86_400, 101.0)]);
         let _parser = owner.parse.lock().unwrap();
-        let error = commit_new_after_recovery(&permit, &root, &path, &next).unwrap_err();
+        let error = commit_new_after_recovery(&permit, &root, &path, &next, None).unwrap_err();
         let chain = format!("{error:#}");
         assert!(
             !chain.contains("recovery_conflict"),
@@ -7123,6 +7169,94 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn bt168_stage3_retires_superseded_settled_receipt_after_applied() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = series(&root);
+        let c = coordinate(&root, &path).unwrap();
+        let rows1 = proof_rows(&root, &path, "kis", &[candle(DAY, 100.0)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows1).unwrap();
+        }
+        let (tx1, _) = test_committed_receipt(&root, &c);
+        let first_settled = directory(&root).join(format!("{tx1}.settled.json"));
+        assert!(first_settled.try_exists().unwrap());
+
+        let rows2 = proof_rows(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY, 100.0), candle(DAY + 86_400, 101.0)],
+        );
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            merge_runtime(
+                &RuntimeWritePermit::New(permit),
+                &root,
+                &path,
+                rows2.as_slice(),
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap();
+        }
+        let (tx2, _) = test_committed_receipt(&root, &c);
+        assert_ne!(tx1, tx2);
+        assert!(
+            !first_settled.try_exists().unwrap(),
+            "superseded settled receipt {tx1} must be retired"
+        );
+        let second_settled = directory(&root).join(format!("{tx2}.settled.json"));
+        assert!(second_settled.try_exists().unwrap());
+
+        let report = crate::candle_audit::inspect(
+            &owner,
+            &c,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        assert_eq!(
+            report.outcome,
+            crate::candle_audit::Outcome::Verified,
+            "{report:?}"
+        );
+        {
+            let permit = owner.try_new_write().unwrap();
+            assert!(test_startup_settled(&root, &c, &permit).unwrap());
+        }
+        let proof_id = rows2.last().unwrap().proof_id.clone();
+        let settled = normal_row_settlement(&root, &path, &proof_id)
+            .unwrap()
+            .expect("settled correction binding");
+        assert_eq!(settled.0, tx2);
+        assert_eq!(
+            settled.1,
+            Some(sha(&fs::read(&second_settled).unwrap()))
+        );
+
+        let rows3 = proof_rows(&root, &path, "kis", &[candle(DAY + 2 * 86_400, 102.0)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows3).unwrap();
+        }
+        let (tx3, _) = test_committed_receipt(&root, &c);
+        assert!(
+            !second_settled.try_exists().unwrap(),
+            "commit_new path must retire the previous receipt {tx2}"
+        );
+        assert!(directory(&root)
+            .join(format!("{tx3}.settled.json"))
+            .try_exists()
+            .unwrap());
+    }
+
 }
 
 /// Distinguish IO/admission failures from actual framing/CSV/proof conflicts.
@@ -7475,7 +7609,7 @@ fn recover_new_coordinate(
     wal: &Path,
     latch_busy_pending: bool,
 ) -> Result<ProjectionCheck> {
-    recover_new_coordinate_inner(root, c, permit, wal, latch_busy_pending, None)
+    recover_new_coordinate_inner(root, c, permit, wal, latch_busy_pending, None, None)
 }
 
 fn recover_new_coordinate_inner(
@@ -7485,6 +7619,7 @@ fn recover_new_coordinate_inner(
     wal: &Path,
     latch_busy_pending: bool,
     mut deferred: Option<&mut Option<DeferredWalCheck>>,
+    mut previous_applied_tx: Option<&mut Option<String>>,
 ) -> Result<ProjectionCheck> {
     crate::candle_store::period_reset::check_ready(root, c)?;
     validate_recovery_scope(root, c, permit, wal)?;
@@ -7495,7 +7630,15 @@ fn recover_new_coordinate_inner(
         }
         let fresh = current.as_ref().unwrap_or(permit.view());
         let slot = deferred.as_mut().map(|slot| &mut **slot);
-        new_projection_from_wal_inner(root, c, fresh, wal, Some(permit), slot)
+        new_projection_from_wal_inner(
+            root,
+            c,
+            fresh,
+            wal,
+            Some(permit),
+            slot,
+            previous_applied_tx.as_deref_mut(),
+        )
     });
     // A redo may have revoked global admission (ACTIVE durability, owner, etc.).
     // Never downgrade that failure to a coordinate-local projection failure.
@@ -7566,7 +7709,7 @@ pub(crate) fn new_projection(root: &str, c: &str, view: &ReadView) -> Result<Pro
     if view.handle().projection_pending(c) {
         return Ok(ProjectionCheck::MissingOrStaleReceipt);
     }
-    new_projection_from_wal_inner(root, c, view, &wal_path(root, c), None, None)
+    new_projection_from_wal_inner(root, c, view, &wal_path(root, c), None, None, None)
 }
 fn new_projection_from_wal(
     root: &str,
@@ -7575,7 +7718,7 @@ fn new_projection_from_wal(
     observed: &Path,
     redo: Option<&NewWritePermit>,
 ) -> Result<ProjectionCheck> {
-    new_projection_from_wal_inner(root, c, view, observed, redo, None)
+    new_projection_from_wal_inner(root, c, view, observed, redo, None, None)
 }
 fn new_projection_from_wal_inner(
     root: &str,
@@ -7584,6 +7727,7 @@ fn new_projection_from_wal_inner(
     observed: &Path,
     redo: Option<&NewWritePermit>,
     mut deferred: Option<&mut Option<DeferredWalCheck>>,
+    mut previous_applied_tx: Option<&mut Option<String>>,
 ) -> Result<ProjectionCheck> {
     let _measurement = crate::boot_recovery_metrics::Validation::start();
     crate::boot_recovery_metrics::full_attempted();
@@ -7601,7 +7745,7 @@ fn new_projection_from_wal_inner(
         startup::Decoded::Missing => return Ok(ProjectionCheck::MissingOrStaleReceipt),
         startup::Decoded::Conflict => return Ok(ProjectionCheck::EvidenceConflict),
     };
-    let startup::Transaction { prepare, committed, applied, replacement_aborted, memory: _prepare_memory, .. } = *state;
+    let startup::Transaction { prepare, committed, applied, replacement_aborted, last_applied_tx, memory: _prepare_memory, .. } = *state;
     let Some(Record::Prepare {
         tx_id,
         coordinate: stored,
@@ -7636,11 +7780,13 @@ fn new_projection_from_wal_inner(
         }
     } else { new_sha.clone() };
     if replacement_aborted {
-        return Ok(if old_sha.as_deref() == Some(actual_sha.as_str()) {
-            ProjectionCheck::Satisfied
-        } else {
-            ProjectionCheck::EvidenceConflict
-        });
+        if old_sha.as_deref() == Some(actual_sha.as_str()) {
+            if let Some(slot) = previous_applied_tx.as_deref_mut() {
+                *slot = last_applied_tx;
+            }
+            return Ok(ProjectionCheck::Satisfied);
+        }
+        return Ok(ProjectionCheck::EvidenceConflict);
     }
     if !committed && old_sha.as_deref() == Some(actual_sha.as_str()) && actual_sha != new_sha {
         // Full replacement only: rename did not happen. Validate the prepared
@@ -7660,6 +7806,9 @@ fn new_projection_from_wal_inner(
         append(observed, &Record::Abort { tx_id })?;
         fs::remove_file(temp)?;
         sync_parent(&path)?;
+        if let Some(slot) = previous_applied_tx.as_deref_mut() {
+            *slot = last_applied_tx;
+        }
         return Ok(ProjectionCheck::Satisfied);
     }
     if actual_sha != new_sha {
@@ -7714,6 +7863,9 @@ fn new_projection_from_wal_inner(
         terminalize_new_projection(root, c, observed, &tx_id, row_count, permit)?;
         crate::boot_recovery_metrics::redo_applied();
         tracing::info!(coordinate=c, %tx_id, epoch=%commit.epoch, "new coordinate intent applied");
+        if let Some(slot) = previous_applied_tx.as_deref_mut() {
+            *slot = Some(tx_id);
+        }
         return Ok(ProjectionCheck::Satisfied);
     }
     let coordinate = view.coordinate(c)?;
@@ -7743,6 +7895,11 @@ fn new_projection_from_wal_inner(
                     new_sha: new_sha.clone(),
                     proof_ids: proof_ids.clone(),
                 });
+            }
+        }
+        if result == ProjectionCheck::Satisfied {
+            if let Some(slot) = previous_applied_tx.as_deref_mut() {
+                *slot = Some(tx_id.clone());
             }
         }
         return Ok(result);
@@ -7786,6 +7943,9 @@ fn new_projection_from_wal_inner(
         crate::boot_recovery_metrics::redo_applied();
     tracing::info!(coordinate=c, %tx_id, epoch=%commit.epoch,
         "M2 committed WAL redo settled and applied");
+    if let Some(slot) = previous_applied_tx.as_deref_mut() {
+        *slot = Some(tx_id);
+    }
     Ok(ProjectionCheck::Satisfied)
 }
 
@@ -8397,6 +8557,7 @@ mod bt122_historical_reader_tests {
             other => panic!("expected InvalidStore, got {other:?}"),
         }
     }
+
 }
 
 #[cfg(test)]

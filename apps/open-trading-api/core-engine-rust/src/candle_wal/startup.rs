@@ -10,6 +10,8 @@ pub(super) struct Transaction {
     pub applied: bool,
     pub replacement_aborted: bool,
     pub last_applied: bool,
+    /// Last transaction whose APPLIED terminal was accepted in this WAL scan.
+    pub last_applied_tx: Option<String>,
     pub memory: Option<(Ticket, Ticket)>,
 }
 pub(super) enum Decoded {
@@ -35,6 +37,7 @@ pub(super) fn decode_transaction(mut frames: frames::Frames) -> Result<Decoded> 
         applied: false,
         replacement_aborted: false,
         last_applied: false,
+        last_applied_tx: None,
         memory: None,
     };
     // A valid non-replacement ABORT clears prepare but still has frames.
@@ -69,7 +72,8 @@ pub(super) fn decode_transaction(mut frames: frames::Frames) -> Result<Decoded> 
                 match terminal {
                     Record::Commit { tx_id } if &tx_id == expected => state.committed = true,
                     Record::Applied { tx_id } if &tx_id == expected && state.committed => {
-                        state.applied = true
+                        state.applied = true;
+                        state.last_applied_tx = Some(tx_id);
                     }
                     Record::Abort { tx_id } if &tx_id == expected && !state.committed => {
                         state.replacement_aborted = matches!(
