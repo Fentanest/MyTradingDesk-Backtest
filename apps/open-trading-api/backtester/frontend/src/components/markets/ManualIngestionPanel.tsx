@@ -143,7 +143,7 @@ export function ManualIngestionPanel({ token }: { token: string }) {
       </fieldset>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         {actions.map(action => (
-          <button key={action} className="ds-btn" disabled={!token || busy} onClick={() => setPending(action)}>{ACTION_LABEL[action]}</button>
+          <button key={action} className="ds-btn ds-btn--secondary" disabled={!token || busy} onClick={() => setPending(action)}>{ACTION_LABEL[action]}</button>
         ))}
       </div>
       {pending ? (
@@ -151,7 +151,7 @@ export function ManualIngestionPanel({ token }: { token: string }) {
           <p style={{ margin: "0 0 8px" }}>「{ACTION_LABEL[pending]}」를 {market === "kr" ? "국내 주식" : "미국 주식"}에 실행합니다. 증권사 호출 한도를 사용합니다. 계속할까요?</p>
           <div style={{ display: "flex", gap: 8 }}>
             <button className="ds-btn ds-btn--primary" onClick={() => void run(pending)}>확인하고 실행</button>
-            <button className="ds-btn" onClick={() => setPending(null)}>취소</button>
+            <button className="ds-btn ds-btn--secondary" onClick={() => setPending(null)}>취소</button>
           </div>
         </div>
       ) : null}

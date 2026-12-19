@@ -444,6 +444,8 @@ function formatAppliedCosts(assumptions: NonNullable<BacktestResult["assumptions
 export default function BacktestPage() {
   // 데이터 (templates + strategies 합쳐서 중복 제거)
   const [allStrategies, setAllStrategies] = useState<Strategy[]>([]);
+  const strategiesRef = useRef<Strategy[]>([]);
+  strategiesRef.current = allStrategies;
   const [isLoading, setIsLoading] = useState(true);
   const [backendDown, setBackendDown] = useState(false);
 
@@ -685,6 +687,7 @@ export default function BacktestPage() {
   const anchorHighlightTimerRef = useRef<number | null>(null);
   const [highlightedAnchor, setHighlightedAnchor] = useState<string | null>(null);
   const resumedJobRef = useRef(false);
+  const pendingResultScrollRef = useRef(false);
 
   // 데이터 로드 (strategies API가 14개 전체 포함)
   useEffect(() => {
@@ -709,8 +712,29 @@ export default function BacktestPage() {
     restoredEndDatePending.current = true;
     endDateEdited.current = true;
     setEndDateHint("저장 결과의 종료일입니다. 현재 선택 종목의 확정 여부를 뜻하지 않습니다.");
-    setSelectedId(saved.strategy_id && saved.strategy_id !== "custom_yaml" ? saved.strategy_id : null);
-    setImportedYaml(input?.strategy_id ? null : input?.yaml_content ?? null);
+    const inputStrategyId = typeof input?.strategy_id === "string" && input.strategy_id && input.strategy_id !== "custom_yaml" ? input.strategy_id : null;
+    const resultStrategyId = typeof saved.strategy_id === "string" && saved.strategy_id && saved.strategy_id !== "custom_yaml" && !saved.strategy_id.startsWith("inline:") ? saved.strategy_id : null;
+    const strategyId = inputStrategyId ?? resultStrategyId;
+    const knownStrategyId = strategyId && strategiesRef.current.some(strategy => strategy.id === strategyId) ? strategyId : null;
+    const inlineYaml = input?.yaml_content ?? null;
+    if (knownStrategyId) {
+      setSelectedId(knownStrategyId);
+      setImportedYaml(null);
+      setHandoffName("");
+    } else if (strategyId && !inlineYaml) {
+      setSelectedId(strategyId);
+      setImportedYaml(null);
+      setHandoffName("");
+    } else if (inlineYaml) {
+      // 최근 실행에서 되살린 인라인 YAML 을 파일 업로드로 오인시키지 않는다.
+      setSelectedId(null);
+      setImportedYaml(inlineYaml);
+      setHandoffName(`최근 실행 전략: ${strategyText(saved.strategy_name) || "이름 미확인"}`);
+    } else {
+      setSelectedId(strategyId);
+      setImportedYaml(null);
+      setHandoffName("");
+    }
     setMarket(a?.market ?? "kr");
     setBenchmarkTarget(a?.benchmark_target ?? "auto");
     setVenue(a?.venue ?? "krx");
@@ -747,6 +771,18 @@ export default function BacktestPage() {
     setResult(saved);
     writeActiveBacktestJob(saved.run_id);
   }, []);
+
+  useEffect(() => {
+    if (!pendingResultScrollRef.current || isRunning) return;
+    if (result) {
+      pendingResultScrollRef.current = false;
+      window.requestAnimationFrame(() => {
+        (resultHeaderRef.current ?? resultSectionRef.current)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    } else if (error) {
+      pendingResultScrollRef.current = false;
+    }
+  }, [result, error, isRunning]);
 
   const jobAbortRef = useRef<AbortController | null>(null);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
@@ -891,7 +927,7 @@ export default function BacktestPage() {
 
   // 백테스트 실행
   const handleRun = useCallback(async () => {
-    const invalid = !selectedId && !importedYaml ? "전략을 선택하세요." : !selectedStocks.length ? "종목을 선택하세요." : !broker ? "증권사를 선택하세요." : !isValidInitialCapital(initialCapital) ? "초기 자본은 0보다 큰 숫자여야 합니다." : !startDate || !endDate ? "시작일과 종료일을 선택하세요." : startDate > endDate ? "시작일은 종료일보다 늦을 수 없습니다." : null;
+    const invalid = !selectedId && !importedYaml ? "전략을 선택하세요." : !selectedStocks.length ? "종목을 선택하세요." : !broker ? "거래 비용 기준(증권사)을 선택하세요." : !isValidInitialCapital(initialCapital) ? "초기 자본은 0보다 큰 숫자여야 합니다." : !startDate || !endDate ? "시작일과 종료일을 선택하세요." : startDate > endDate ? "시작일은 종료일보다 늦을 수 없습니다." : null;
     if (invalid) { setError(invalid); return; }
     jobAbortRef.current?.abort(); jobSeqRef.current += 1;
     setActiveJobId(null);
@@ -905,7 +941,7 @@ export default function BacktestPage() {
     setComparisonError(null);
 
     try {
-      if (!broker) throw new Error("증권사를 선택하세요");
+      if (!broker) throw new Error("거래 비용 기준(증권사)을 선택하세요.");
       const commission = costRateInput("수수료", commissionRate);
       // 미장 매도에는 거래세가 없다(서버가 SEC 를 적용).
       const tax = market === "kr" ? costRateInput("거래세", taxRate) : undefined;
@@ -1206,7 +1242,7 @@ export default function BacktestPage() {
         }`
       : error
         ? `마지막 실행 오류: ${error}`
-        : !broker ? "증권사를 선택하세요." : !endDate ? "종료일을 선택하세요." : "설정 후 바로 백테스트를 실행할 수 있습니다.";
+        : !broker ? "거래 비용 기준(증권사)을 선택하세요." : !endDate ? "종료일을 선택하세요." : "설정 후 바로 백테스트를 실행할 수 있습니다.";
 
   const scrollToSection = useCallback((target: HTMLDivElement | null) => {
     target?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1629,7 +1665,7 @@ export default function BacktestPage() {
             </h3>
             <div className="ds-stack">
               <div className="ds-field">
-                <label className="ds-label">증권사</label>
+                <label className="ds-label">거래 비용 기준 증권사</label>
                 <select
                   aria-label="증권사"
                   value={broker}
@@ -1645,7 +1681,7 @@ export default function BacktestPage() {
                   ))}
                 </select>
               </div>
-              {!broker && <p className="ds-hint ds-backtest-danger-text">실행 전에 증권사를 선택하세요.</p>}
+              {!broker && <p className="ds-hint ds-backtest-danger-text">실행 전에 거래 비용 기준(증권사)을 선택하세요.</p>}
               <div className="ds-grid-2">
                 <div className="ds-field">
                   <label className="ds-label">수수료 (%)</label>
@@ -1818,6 +1854,7 @@ export default function BacktestPage() {
           )}
         >
           <RecentBacktests currentRun={result?.run_id} busy={isRunning} onOpen={jobId => {
+            pendingResultScrollRef.current = true;
             const url = new URL(window.location.href);
             url.searchParams.set("run", jobId);
             window.history.replaceState(null, "", url);
@@ -1858,7 +1895,7 @@ export default function BacktestPage() {
                 <div className="ds-row ds-backtest-wrap ds-data-lg">
                   <span className="ds-prose-title">{strategyText(result.strategy_name)}</span>
                   {isLowConfidence && (
-                    <span className="ds-badge ds-badge--down" data-testid="backtest-result-low-confidence">⚠ 신뢰 낮음</span>
+                    <span className="ds-badge ds-badge--warning" data-testid="backtest-result-low-confidence">⚠ 신뢰 낮음</span>
                   )}
                   <span className="ds-caption">실행 번호 {result.run_id}</span>
                   {restoredWithoutInputs && <p className="ds-caption">이전 결과: 기록된 전략·기간·비용만 복원했습니다. 미기록 세부 입력은 실행 전 확인하세요.</p>}
@@ -1923,9 +1960,15 @@ export default function BacktestPage() {
                     </strong>
                   </div>
                   <ul className="ds-backtest-list ds-data-md">
-                    {result.data_warnings && result.data_warnings.map((warning) => (
-                      <li key={warning}>{warning}</li>
-                    ))}
+                    {result.data_warnings && result.data_warnings.map((warning) => {
+                      const friendly = ({
+                        us_identity_provisional_unverified: "미국 종목 상장·식별 이력이 임시 추정 상태여서 생존 편향이나 구간 오차가 있을 수 있습니다.",
+                        us_ticker_lifecycle_clipped: "미국 종목 상장·상폐 이력이 조회 기간 밖으로 잘려 생존 편향이나 구간 오차가 있을 수 있습니다.",
+                        us_historical_ticker_lifecycle_selected: "미국 종목의 과거 티커 이력을 기준으로 계산해 상장·상폐 시점에 차이가 있을 수 있습니다.",
+                        us_ticker_delisted_before_end_date: "미국 종목이 조회 기간 중 상장폐지되어 이후 구간 자료가 없을 수 있습니다.",
+                      } as Record<string, string>)[warning];
+                      return <li key={warning}>{friendly ?? warning}</li>;
+                    })}
                     {!result.data_warnings?.length && <li>구성 이력 읽기 실패</li>}
                   </ul>
                 </div>
@@ -2325,8 +2368,8 @@ export default function BacktestPage() {
                   />
                 </button>
                 {tradesOpen && (
-                  <div className="ds-backtest-table-scroll">
-                    <table className="ds-table">
+                  <div className="ds-table-scroll ds-backtest-table-scroll">
+                    <table className="ds-table ds-backtest-trades-table">
                       <thead>
                         <tr>
                           <th>{isDailyBacktestInterval(result.interval) ? "날짜" : "시간"}</th>
@@ -2372,9 +2415,9 @@ export default function BacktestPage() {
                     </table>
                     {tradesView.totalPages > 1 && (
                       <div className="ds-card-head" data-testid="backtest-trades-pager">
-                        <button type="button" className="ds-btn ds-btn--sm" disabled={tradesView.page === 0} onClick={() => setTradesPage(tradesView.page - 1)}>이전</button>
+                        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={tradesView.page === 0} onClick={() => setTradesPage(tradesView.page - 1)}>이전</button>
                         <span className="ds-caption">페이지 {tradesView.page + 1} / {tradesView.totalPages} ({tradesView.startIndex + 1}~{tradesView.endIndex} / {tradesView.total}건)</span>
-                        <button type="button" className="ds-btn ds-btn--sm" disabled={tradesView.page >= tradesView.totalPages - 1} onClick={() => setTradesPage(tradesView.page + 1)}>다음</button>
+                        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={tradesView.page >= tradesView.totalPages - 1} onClick={() => setTradesPage(tradesView.page + 1)}>다음</button>
                       </div>
                     )}
                   </div>

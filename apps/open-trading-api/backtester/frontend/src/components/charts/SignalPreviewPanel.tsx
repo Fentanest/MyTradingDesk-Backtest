@@ -39,15 +39,15 @@ export function SignalPreviewPanel({ yaml, disabled, initial, symbols }: Props) 
   }
 
   const ready = Boolean(symbol.trim() && start && end && yaml);
-  return <section className="se-stack" aria-label="차트 신호 미리보기">
+  return <section className="se-stack ds-signal-preview" aria-label="차트 신호 미리보기">
     <h2>차트 신호 미리보기</h2>
-    <div className="se-row">
-      <label>시장<select value={market} onChange={e => setMarket(e.target.value as PreviewMarket)}><option value="kr">국장</option><option value="us">미장</option></select></label>
-      <label>종목<input list="signal-preview-symbols" value={symbol} onChange={e => setSymbol(e.target.value)} /></label>
+    <div className="ds-row ds-signal-preview-fields">
+      <label className="ds-field"><span className="ds-label">시장</span><select className="ds-select" value={market} onChange={e => setMarket(e.target.value as PreviewMarket)}><option value="kr">국장</option><option value="us">미장</option></select></label>
+      <label className="ds-field"><span className="ds-label">종목</span><input className="ds-input" list="signal-preview-symbols" value={symbol} onChange={e => setSymbol(e.target.value)} /></label>
       {symbols && <datalist id="signal-preview-symbols">{symbols.map(s => <option key={s} value={s} />)}</datalist>}
-      <label>주기<select value={timeframe} onChange={e => setTimeframe(e.target.value)}>{TIMEFRAMES.map(t => <option key={t} value={t}>{t}</option>)}</select></label>
-      <label>시작일<input type="date" value={start} onChange={e => setStart(e.target.value)} /></label>
-      <label>종료일<input type="date" value={end} onChange={e => setEnd(e.target.value)} /></label>
+      <label className="ds-field"><span className="ds-label">주기</span><select className="ds-select" value={timeframe} onChange={e => setTimeframe(e.target.value)}>{TIMEFRAMES.map(t => <option key={t} value={t}>{t}</option>)}</select></label>
+      <label className="ds-field"><span className="ds-label">시작일</span><input className="ds-input" type="date" value={start} onChange={e => setStart(e.target.value)} /></label>
+      <label className="ds-field"><span className="ds-label">종료일</span><input className="ds-input" type="date" value={end} onChange={e => setEnd(e.target.value)} /></label>
       <button type="button" className="ds-btn ds-btn--secondary" disabled={disabled || busy || !ready} onClick={() => void run()}>{busy ? "계산 중…" : "미리보기 실행"}</button>
     </div>
     {error && <p role="alert" className="se-error">{error}</p>}

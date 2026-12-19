@@ -45,7 +45,7 @@ export function RecentBacktests({ currentRun, busy, onOpen }: {
         <p>{strategyText(job.strategy_name) || "백테스트"} · {stateLabel[job.state] ?? "처리 중"}</p>
         {job.state === "completed" && ((job.data_warnings_count ?? 0) > 0 || job.membership_ledger_unavailable) && (
           <div className="ds-row ds-backtest-wrap">
-            <span className="ds-badge ds-badge--down" data-testid="recent-backtest-low-confidence">⚠ 신뢰 낮음</span>
+            <span className="ds-badge ds-badge--warning" data-testid="recent-backtest-low-confidence">⚠ 신뢰 낮음</span>
             {job.membership_ledger_unavailable && <span className="ds-caption">상장 기간 기록 읽기 실패</span>}
           </div>
         )}

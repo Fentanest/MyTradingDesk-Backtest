@@ -9,8 +9,8 @@ export function CapacityProjectionCard({ market, projection, scenario }: { marke
   const summary = summarizeCapacityProjection(projection);
   if (!projection || !summary) return null;
   const { daily, minute, keys } = capacityRows(projection);
-  const badge = summary.severity === "ok" ? ["ds-badge--up", "예산 내"]
-    : summary.severity === "warn" ? ["ds-badge--muted", "1키 초과 · 2키 가능"] : ["ds-badge--down", "예산 초과"];
+  const badge = summary.severity === "ok" ? ["ds-badge--success", "예산 내"]
+    : summary.severity === "warn" ? ["ds-badge--warning", "1키 초과 · 2키 가능"] : ["ds-badge--danger", "예산 초과"];
   const range = (min?: number, max?: number) => min === max ? n(min) : `${n(min)}~${n(max)}`;
   return <section className="ds-stack" style={{ gap: 8 }} aria-label={`${market === "kr" ? "국장" : "미장"} 수집 용량 추정`} data-testid="capacity-projection">
     <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>

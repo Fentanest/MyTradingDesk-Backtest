@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { ApiError } from "@/lib/api/client";
 import { searchTargetSymbols } from "@/lib/api/collection-targets";
 import { candleMarketLabel, candlePeriodLabel } from "@/lib/api/ingestion-observability";
@@ -12,9 +12,15 @@ import {
 import { formatOperatorError } from "@/lib/api/system-status";
 import { filtersFromSearch, keepSelection, refreshList, resolveOpen, symbolQueryFor } from "@/lib/api/provider-bad-rows-view";
 import { statusTimestamp as fullTimestamp } from "@/lib/display";
+import { useSymbolNames } from "@/lib/use-symbol-names";
 
 const STATUS_LABEL: Record<string, string> = { detected_unhandled: "미처리", approved_excluded: "제외 확정", resolved_by_provider: "정정 저장 완료" };
-const FIELD_LABEL: Record<string, string> = { open: "시가", high: "고가", low: "저가", close: "종가", volume: "거래량" };
+const FIELD_LABEL: Record<string, string> = {
+  open: "시가", high: "고가", low: "저가", close: "종가", volume: "거래량",
+  // KIS 원문 필드 이름(예: stck_oprc)은 표시용으로만 한국어 이름에 매핑한다. 원문 JSON은 그대로 둔다.
+  stck_oprc: "시가", stck_hgpr: "고가", stck_lwpr: "저가", stck_clpr: "종가", stck_prpr: "현재가",
+  acml_vol: "거래량", cntg_vol: "거래량",
+};
 const KIND_LABEL: Record<string, string> = {
   nonpositive_timestamp: "시각 오류", timestamp_not_strictly_increasing: "시각 순서 오류", nonfinite_price: "가격 숫자 아님", nonpositive_price: "가격 0 이하",
   nonfinite_volume: "거래량 숫자 아님", negative_volume: "거래량 음수", ohlc_outside_range: "고가·저가 범위 위반",
@@ -43,7 +49,7 @@ const row = { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" } 
 const problemStyle = { background: "var(--ds-negative-soft, rgba(220,38,38,.15))", fontWeight: 700 } as const;
 
 /** Human summary such as `고가 504가 시가 4,700보다 낮음`. Only describes what the typed fields prove. */
-function problemText(item: PublicItem): string {
+export function problemText(item: PublicItem): string {
   const p = item.parsed_ohlcv;
   if (item.violation_kinds.includes("ohlc_outside_range") && p.high !== null && p.open !== null && p.close !== null && p.low !== null) {
     const others = [["시가", p.open], ["종가", p.close], ["저가", p.low]] as const;
@@ -53,7 +59,7 @@ function problemText(item: PublicItem): string {
     const bottom = lows.reduce((a, b) => b[1] < a[1] ? b : a);
     if (p.low > bottom[1]) return `저가 ${fmt(p.low)}가 ${bottom[0]} ${fmt(bottom[1])}보다 높음`;
   }
-  const fields = item.problem_fields.map(f => FIELD_LABEL[f] ?? f).join("·");
+  const fields = item.problem_fields.map(f => FIELD_LABEL[f] ?? FIELD_LABEL[f.toLowerCase()] ?? f).join("·");
   return [item.violation_kinds.map(kindText).join(", "), fields && `(${fields})`].filter(Boolean).join(" ");
 }
 
@@ -108,8 +114,7 @@ export function ProviderBadRowsPanel() {
   const [showMore, setShowMore] = useState(false);
   const lock = useRef(false);
   const draftSeq = useRef(0);
-  const names = useRef(new Map<string, string>());
-  const [nameStamp, setNameStamp] = useState(0);
+  const detailRef = useRef<HTMLElement | null>(null);
   const [symbolQuery, setSymbolQuery] = useState("");
   const [candidates, setCandidates] = useState<{ code: string; name: string }[]>([]);
   const [tick, setTick] = useState(0);
@@ -155,6 +160,12 @@ export function ProviderBadRowsPanel() {
     return () => ctl.abort();
   }, [tick, ready, filters, revision]);
 
+  useEffect(() => {
+    if (!openId) return;
+    const frame = window.requestAnimationFrame(() => detailRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    return () => window.cancelAnimationFrame(frame);
+  }, [openId]);
+
   const activeRequests = Array.from(new Set((list?.items ?? []).flatMap(i => i.refetch && (i.refetch.state === "queued" || i.refetch.state === "running") ? [i.refetch.request_id] : [])));
   const activeKey = activeRequests.join(",");
   useEffect(() => {
@@ -173,22 +184,9 @@ export function ProviderBadRowsPanel() {
     return () => { active = false; clearTimeout(timer); ctl.abort(); };
   }, [ready, activeKey, token]);
 
-  // Names come from the existing symbol catalog; a miss shows the code only.
-  const symbolsKey = (list?.items ?? []).map(i => `${i.market}:${i.symbol}`).join(",");
-  useEffect(() => {
-    let active = true;
-    void (async () => {
-      for (const key of new Set(symbolsKey ? symbolsKey.split(",") : [])) {
-        if (!active) return;
-        if (names.current.has(key)) continue;
-        const [m, code] = key.split(":");
-        try { const hit = (await searchTargetSymbols(m as "kr" | "us", code)).find(x => x.code.toUpperCase() === code.toUpperCase()); names.current.set(key, hit?.name ?? ""); if (active) setNameStamp(v => v + 1); }
-        catch { /* leave unnamed; retry on next list */ }
-      }
-    })();
-    return () => { active = false; };
-  }, [symbolsKey]);
-  const nameOf = (i: PublicItem) => { void nameStamp; return names.current.get(`${i.market}:${i.symbol}`) ?? ""; };
+  // Names come from the shared symbol catalog (module cache + in-flight dedup); a miss shows the code only.
+  const lookupName = useSymbolNames((list?.items ?? []).map(i => ({ market: i.market, code: i.symbol })));
+  const nameOf = (i: PublicItem) => lookupName(i.market, i.symbol);
 
   const picked = Object.values(selected);
   const first = picked[0];
@@ -238,7 +236,7 @@ export function ProviderBadRowsPanel() {
   const stale = summary && Date.now() - Date.parse(summary.checked_at) > 10 * 60 * 1000;
   const r = summary?.refetch;
 
-  const tile = (label: string, value: number, unit: string, sub?: string, tone?: "down" | "up") =>
+  const tile = (label: string, value: number, unit: string, sub?: string, tone?: "danger" | "success") =>
     <div className="ds-stat" key={label}>
       <span className="ds-stat-label">{label}</span>
       <span className="ds-stat-value" style={tone && value > 0 ? { color: `var(--ds-${tone})` } : undefined}>{value.toLocaleString("ko-KR")}<small style={{ fontSize: 13, fontWeight: 500 }}> {unit}</small></span>
@@ -248,12 +246,12 @@ export function ProviderBadRowsPanel() {
 
   return <div data-market={draft.market === "us" ? "us" : "kr"} style={{ maxWidth: 1200, margin: "0 auto", padding: 24, display: "flex", flexDirection: "column", gap: 16 }}>
     <header>
-      <div style={{ ...row, justifyContent: "space-between" }}><h1 style={{ margin: 0, fontSize: 24, fontWeight: 700 }}>잘못된 봉 처리</h1><Link className="ds-btn" href="/markets/candle-reimport">이력 다시 적재</Link></div>
+      <div style={{ ...row, justifyContent: "space-between" }}><h1 style={{ margin: 0, fontSize: 24, fontWeight: 700 }}>잘못된 봉 처리</h1><Link className="ds-btn ds-btn--secondary" href="/markets/candle-reimport">이력 다시 적재</Link></div>
       <p className="ds-muted" style={{ margin: "4px 0 0" }}>일·주·월·연봉과 분봉의 원문 오류를 확인합니다. 행을 선택해 예외 처리하거나 다시 받아볼 수 있습니다.</p>
     </header>
     <div style={{ ...row, justifyContent: "space-between" }}>
       <div role="tablist" aria-label="시장" style={row}>
-        {(["kr", "us"] as const).map(m => <button key={m} role="tab" aria-selected={filters.market === m} className={`ds-btn${filters.market === m ? " ds-btn--primary" : ""}`} onClick={() => setMarket(m)}>{m === "kr" ? "국내 주식" : "미국 주식"}</button>)}
+        {(["kr", "us"] as const).map(m => <button key={m} role="tab" aria-selected={filters.market === m} className={`ds-btn ${filters.market === m ? "ds-btn--primary" : "ds-btn--secondary"}`} onClick={() => setMarket(m)}>{m === "kr" ? "국내 주식" : "미국 주식"}</button>)}
       </div>
       <label style={{ ...row, flexWrap: "nowrap" }}><span className="ds-muted">운영자 토큰</span>
         <input className="ds-input" type="password" autoComplete="off" aria-label="공급자 오류 운영자 토큰" placeholder="처리·원문 열람 시 입력" value={token} onChange={e => setToken(e.target.value)} style={{ width: 240 }} />
@@ -265,10 +263,10 @@ export function ProviderBadRowsPanel() {
       {!summary && !summaryError && <p role="status">요약 불러오는 중…</p>}
       {summary && <>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 16 }}>
-          {tile("미처리 오류", summary.unhandled_count, "건", "아직 처리하지 않은 항목", "down")}
+          {tile("미처리 오류", summary.unhandled_count, "건", "아직 처리하지 않은 항목", "danger")}
           {tile("미처리 빈칸", summary.unhandled_gap_count, "곳", "봉이 없는 날짜·주기 수")}
           {tile("제외 확정", summary.approved_excluded_count, "건", `확정 결손 ${summary.approved_excluded_gap_count.toLocaleString("ko-KR")}곳`)}
-          {tile("정상화", summary.resolved_count, "건", "공급자 정정 저장 (현재 누계)", "up")}
+          {tile("정상화", summary.resolved_count, "건", "공급자 정정 저장 (현재 누계)", "success")}
           {summary.unknown_gap_count > 0 && tile("날짜 미확인", summary.unknown_gap_count, "건")}
         </div>
         <p className="ds-muted" style={{ margin: "12px 0 0" }}><small>확인 {statusTimestamp(summary.checked_at)} · 같은 빈칸에 여러 항목이 있을 수 있어 항목 수와 빈칸 수는 다릅니다.</small></p>
@@ -299,8 +297,8 @@ export function ProviderBadRowsPanel() {
         <label className="ds-stack" style={{ flex: "1 1 220px" }}>종목 (이름·코드)
           <input className="ds-input" value={symbolQuery} onChange={e => { setSymbolQuery(e.target.value); setCandidates([]); }} /></label>
         <button className="ds-btn ds-btn--primary" disabled={loading}>조회</button>
-        <button type="button" className="ds-btn" disabled={loading || busy} onClick={() => setRevision(v => v + 1)}>새로고침</button>
-        <button type="button" className="ds-btn" aria-expanded={showMore} onClick={() => setShowMore(v => !v)}>{showMore ? "접기" : "더 보기"}</button>
+        <button type="button" className="ds-btn ds-btn--secondary" disabled={loading || busy} onClick={() => setRevision(v => v + 1)}>새로고침</button>
+        <button type="button" className="ds-btn ds-btn--secondary" aria-expanded={showMore} onClick={() => setShowMore(v => !v)}>{showMore ? "접기" : "더 보기"}</button>
       </div>
       {showMore && <div style={{ ...row, alignItems: "flex-end", marginTop: 12 }}>
         <label className="ds-stack">오류 종류
@@ -321,7 +319,7 @@ export function ProviderBadRowsPanel() {
         <label className="ds-stack">종료일
           <input className="ds-input" type="date" value={draft.date_to ?? ""} onChange={e => setDraft({ ...draft, date_to: e.target.value || undefined })} /></label>
       </div>}
-      {candidates.length > 0 && <div role="group" aria-label="종목 후보" style={{ ...row, marginTop: 12 }}>{candidates.map(c => <button type="button" key={c.code} className="ds-btn ds-btn--sm" onClick={() => { setSymbolQuery(c.code); setCandidates([]); setFilters({ ...draft, symbol: c.code, page: 1 }); }}>{c.name} {c.code}</button>)}</div>}
+      {candidates.length > 0 && <div role="group" aria-label="종목 후보" style={{ ...row, marginTop: 12 }}>{candidates.map(c => <button type="button" key={c.code} className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => { setSymbolQuery(c.code); setCandidates([]); setFilters({ ...draft, symbol: c.code, page: 1 }); }}>{c.name} {c.code}</button>)}</div>}
     </form>
 
     {loading && <p role="status">불러오는 중…</p>}
@@ -335,9 +333,9 @@ export function ProviderBadRowsPanel() {
           <strong>선택 {picked.length}건{first?.date ? ` · ${first.date} · ${candlePeriodLabel(first.period)}` : ""}</strong>
           <input className="ds-input" aria-label="처리 사유" placeholder="사유 (필수, 1000자 이하)" value={reason} onChange={e => { setReason(e.target.value); setConfirm(null); }} style={{ flex: "1 1 240px" }} />
           <button className="ds-btn ds-btn--primary" disabled={!canAct("approve") || !reason.trim()} onClick={() => setConfirm("approve")}>예외 처리</button>
-          <button className="ds-btn" disabled={!canAct("revoke") || !reason.trim()} onClick={() => setConfirm("revoke")}>예외 취소</button>
-          <button className="ds-btn" disabled={!canAct("refetch") || !reason.trim()} onClick={() => setConfirm("refetch")}>다시 받아보기</button>
-          <button className="ds-btn ds-btn--sm" onClick={() => { setSelected({}); setConfirm(null); }}>선택 해제</button>
+          <button className="ds-btn ds-btn--secondary" disabled={!canAct("revoke") || !reason.trim()} onClick={() => setConfirm("revoke")}>예외 취소</button>
+          <button className="ds-btn ds-btn--secondary" disabled={!canAct("refetch") || !reason.trim()} onClick={() => setConfirm("refetch")}>다시 받아보기</button>
+          <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => { setSelected({}); setConfirm(null); }}>선택 해제</button>
         </div>
         {confirm && <div role="alertdialog" aria-label="처리 확인" className="ds-card ds-card--sunken" style={{ padding: 12, marginTop: 12 }}>
           <p>{confirm === "approve" ? "이 행은 저장하지 않고 결손으로 확정합니다." : confirm === "revoke" ? "제외 확정을 취소하고 미처리로 되돌립니다. 저장 데이터는 바뀌지 않습니다." : "공급자에서 해당 구간을 다시 받아 확인합니다. 값은 보정하지 않습니다."}</p>
@@ -345,7 +343,7 @@ export function ProviderBadRowsPanel() {
           <p>사유: {reason.trim()}</p>
           <div style={row}>
             <button className="ds-btn ds-btn--primary" disabled={busy} autoFocus onClick={() => void run(confirm)}>{busy ? "처리 중…" : "확인하고 실행"}</button>
-            <button className="ds-btn" disabled={busy} onClick={() => setConfirm(null)}>취소</button>
+            <button className="ds-btn ds-btn--secondary" disabled={busy} onClick={() => setConfirm(null)}>취소</button>
           </div>
         </div>}
         {!token && <p className="ds-muted" style={{ margin: "8px 0 0" }}>처리와 원문·이력 열람에는 운영자 토큰이 필요합니다.</p>}
@@ -368,27 +366,27 @@ export function ProviderBadRowsPanel() {
             <td title={`${item.venue} · 세션 ${item.session}`}><strong>{nameOf(item) || item.symbol}</strong><br /><small className="ds-muted">{nameOf(item) ? `${item.symbol} · ` : ""}{where}</small></td>
             <td style={{ fontVariantNumeric: "tabular-nums" }}>{item.date ?? "날짜 미확인"}{isMinutePeriod(item.period) && item.timestamp !== null ? <small className="ds-muted"><br />{marketTime(item.timestamp, item.market, false)}</small> : null}</td>
             <td><span style={{ fontWeight: 600 }}>{problemText(item)}</span><br /><small className="ds-muted">{impactText(item)}{item.conflict_count > 0 ? ` · 같은 시각 다른 원문 ${item.conflict_count}건 추가` : ""}</small></td>
-            <td><span className={`ds-badge ${item.status === "detected_unhandled" ? "ds-badge--down" : item.status === "resolved_by_provider" ? "ds-badge--up" : "ds-badge--muted"}`}>{STATUS_LABEL[item.status]}</span>{refetch && <><br /><small className="ds-muted">{refetch}</small></>}</td>
-            <td><button className="ds-btn ds-btn--sm" aria-expanded={openId === item.id} onClick={() => setOpenId(openId === item.id ? null : item.id)}>{openId === item.id ? "닫기" : "열기"}</button></td>
+            <td><span className={`ds-badge ${item.status === "detected_unhandled" ? "ds-badge--warning" : item.status === "resolved_by_provider" ? "ds-badge--success" : "ds-badge--muted"}`}>{STATUS_LABEL[item.status]}</span>{refetch && <><br /><small className="ds-muted">{refetch}</small></>}</td>
+            <td><button className="ds-btn ds-btn--secondary ds-btn--sm" aria-expanded={openId === item.id} onClick={() => setOpenId(openId === item.id ? null : item.id)}>{openId === item.id ? "닫기" : "열기"}</button></td>
           </tr>;
         })}</tbody>
       </table></div>}
       <div style={{ ...row, marginTop: 12 }}>
-        <button className="ds-btn" disabled={loading || list.page <= 1} onClick={() => setFilters({ ...filters, page: list.page - 1 })}>이전</button>
-        <button className="ds-btn" disabled={loading || list.page >= pages} onClick={() => setFilters({ ...filters, page: list.page + 1 })}>다음</button>
+        <button className="ds-btn ds-btn--secondary" disabled={loading || list.page <= 1} onClick={() => setFilters({ ...filters, page: list.page - 1 })}>이전</button>
+        <button className="ds-btn ds-btn--secondary" disabled={loading || list.page >= pages} onClick={() => setFilters({ ...filters, page: list.page + 1 })}>다음</button>
       </div>
     </section>}
 
     {openId && list && (() => {
       const open = resolveOpen(list, openId);
       return open
-        ? <DetailPanel key={openId} item={open} token={token} name={nameOf(open)} />
-        : <p role="status">열어 둔 항목이 현재 목록에 없습니다(상태가 바뀌었거나 다른 쪽으로 이동). <button className="ds-btn ds-btn--sm" onClick={() => setOpenId(null)}>닫기</button></p>;
+        ? <DetailPanel key={openId} item={open} token={token} name={nameOf(open)} detailRef={detailRef} />
+        : <p role="status">열어 둔 항목이 현재 목록에 없습니다(상태가 바뀌었거나 다른 쪽으로 이동). <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setOpenId(null)}>닫기</button></p>;
     })()}
   </div>;
 }
 
-function DetailPanel({ item, token, name }: { item: PublicItem; token: string; name: string }) {
+function DetailPanel({ item, token, name, detailRef }: { item: PublicItem; token: string; name: string; detailRef: RefObject<HTMLElement | null> }) {
   const [neighbors, setNeighbors] = useState<Neighbors | null>(null);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [history, setHistory] = useState<HistoryEvent[] | null>(null);
@@ -407,7 +405,7 @@ function DetailPanel({ item, token, name }: { item: PublicItem; token: string; n
   const line = (key: string, label: string, c: { ts: number; open: number; high: number; low: number; close: number; volume: number } | null) =>
     <tr key={key}><td>{label}</td><td>{c ? ts(c.ts) : item.date ?? "날짜 미확인"}</td>
       {(["open", "high", "low", "close", "volume"] as const).map(f => <td key={f} style={{ textAlign: "right", fontVariantNumeric: "tabular-nums", ...(!c && bad.has(f) ? problemStyle : {}) }}>{c ? c[f].toLocaleString("ko-KR") : `${fmt(item.parsed_ohlcv[f])}${bad.has(f) ? " ⚠" : ""}`}</td>)}</tr>;
-  return <section className="ds-card" style={{ padding: 16, marginTop: 16 }} aria-label="상세">
+  return <section ref={detailRef} className="ds-card" style={{ padding: 16, marginTop: 16 }} aria-label="상세">
     <h2>{name ? `${name} (${item.symbol})` : item.symbol} · {item.date ?? "날짜 미확인"} 상세</h2>
     <p className="ds-muted" title={`${item.venue} · 세션 ${item.session}`}><small>{venueLabel(item.venue)} · {item.market === "us" ? `${SESSION_LABEL[item.session] ?? item.session} · ` : ""}{candlePeriodLabel(item.period)}{minute && item.timestamp !== null ? ` · ${marketTime(item.timestamp, item.market)}` : ""}</small></p>
     <p><strong>{problemText(item)}</strong> — {impactText(item)}</p>

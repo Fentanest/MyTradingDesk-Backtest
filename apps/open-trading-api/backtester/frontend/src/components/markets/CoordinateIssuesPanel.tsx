@@ -157,23 +157,23 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
         </details>
       </div>
       {operatorToken ? <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-        <button className="ds-btn ds-btn--sm" disabled={busy || rowIds.length === 0} onClick={() => setSelected(new Set(rowIds.slice(0, MAX_BULK_RETRY)))}>현재 페이지 전체 선택</button>
-        <button className="ds-btn ds-btn--sm" disabled={busy || selected.size === 0} onClick={() => setSelected(new Set())}>선택 해제</button>
+        <button className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy || rowIds.length === 0} onClick={() => setSelected(new Set(rowIds.slice(0, MAX_BULK_RETRY)))}>현재 페이지 전체 선택</button>
+        <button className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy || selected.size === 0} onClick={() => setSelected(new Set())}>선택 해제</button>
         <button className="ds-btn ds-btn--sm ds-btn--primary" disabled={busy || selected.size === 0} onClick={() => setConfirming(true)}>선택 항목 일괄 재시도 ({selected.size}건)</button>
         <small className="ds-muted">한 번에 최대 {MAX_BULK_RETRY}건까지 순차 요청합니다.</small>
         {confirming ? <div role="alertdialog" aria-label="일괄 재시도 확인" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <span>선택한 {selected.size}건의 보류 항목을 순차 재수집 요청할까요?</span>
           <button className="ds-btn ds-btn--sm ds-btn--primary" onClick={() => void retryBulk()}>확인하고 실행</button>
-          <button className="ds-btn ds-btn--sm" onClick={() => setConfirming(false)}>취소</button>
+          <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setConfirming(false)}>취소</button>
         </div> : null}
         {progress ? <span role="status" aria-label="일괄 재시도 진행">
           {progress.running ? <progress max={progress.total} value={progress.processed} style={{ verticalAlign: "middle", marginRight: 6 }} /> : null}
           처리 {progress.processed} / {progress.total} · 접수 {progress.queued} · 건너뜀 {progress.skipped} · 실패 {progress.failed}{progress.cancelled ? ` · 중단 ${progress.cancelled}` : ""}
-          {progress.running ? <button className="ds-btn ds-btn--sm" style={{ marginLeft: 6 }} onClick={() => { cancelled.current = true; abort.current?.abort(); }}>중단</button> : null}
+          {progress.running ? <button className="ds-btn ds-btn--secondary ds-btn--sm" style={{ marginLeft: 6 }} onClick={() => { cancelled.current = true; abort.current?.abort(); }}>중단</button> : null}
         </span> : null}
       </div> : <p className="ds-muted" style={{ margin: 0 }}>재수집은 운영자 토큰 입력 후 사용할 수 있습니다.</p>}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-        {OWNERS.map(([value, label]) => <button key={value} className={`ds-btn ds-btn--sm${owner === value ? " ds-btn--primary" : ""}`} aria-pressed={owner === value} onClick={() => select(value, "")}>{label}</button>)}
+        {OWNERS.map(([value, label]) => <button key={value} className={`ds-btn ds-btn--sm ${owner === value ? "ds-btn--primary" : "ds-btn--secondary"}`} aria-pressed={owner === value} onClick={() => select(value, "")}>{label}</button>)}
         <select className="ds-select" aria-label="보류 항목 봉 주기" value={timeframe} onChange={event => setTimeframe(event.target.value)}>
           <option value="">모든 주기</option>{INGESTION_TIMEFRAMES.map(value => <option key={value} value={value}>{candlePeriodLabel(value)}</option>)}
         </select>
@@ -183,8 +183,8 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
         <div className="ds-stat-label" style={{ marginBottom: 6 }}>보류 사유 (건수 큰 순 · 눌러서 걸러 보기)</div>
         <div role="group" aria-label="보류 사유" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {counts ? <>
-            <button className={`ds-btn ds-btn--sm${kind === "" ? " ds-btn--primary" : ""}`} aria-pressed={kind === ""} onClick={() => select(owner, "")}>전체 보류 {totalHeld?.toLocaleString()}</button>
-            {chips.sort((a, b) => b[1] - a[1]).map(([name, n]) => <button key={name} className={`ds-btn ds-btn--sm${kind === name ? " ds-btn--primary" : ""}`} aria-pressed={kind === name} onClick={() => select(owner, name)}>{issueKindLabel(name)} {n.toLocaleString()}</button>)}
+            <button className={`ds-btn ds-btn--sm ${kind === "" ? "ds-btn--primary" : "ds-btn--secondary"}`} aria-pressed={kind === ""} onClick={() => select(owner, "")}>전체 보류 {totalHeld?.toLocaleString()}</button>
+            {chips.sort((a, b) => b[1] - a[1]).map(([name, n]) => <button key={name} className={`ds-btn ds-btn--sm ${kind === name ? "ds-btn--primary" : "ds-btn--secondary"}`} aria-pressed={kind === name} onClick={() => select(owner, name)}>{issueKindLabel(name)} {n.toLocaleString()}</button>)}
           </> : <span className="ds-muted">사유별 건수를 확인할 수 없습니다(요약 미제공 또는 일부 대상 제외).</span>}
         </div>
       </div>
@@ -205,12 +205,12 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
             <td>{attemptsText(row.attempts, row.owner)}</td>
             <td>{shortTime(row.last_seen_at)}</td>
             <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }} title={coordinateStateLabel(row.execution_state)}>{coordinateStateLabel(row.coverage_state)}</span></td>
-            {operatorToken ? <td><button className="ds-btn ds-btn--sm" disabled={busy} onClick={() => void retryOne(row)}>{singleBusy === id ? "요청 중" : "다시 수집"}</button>{result ? <><br /><span className={`ds-badge ${result.status === "queued" ? "ds-badge--muted" : "ds-negative"}`} style={{ whiteSpace: "normal" }} title={result.detail}>{STATUS_LABEL[result.status]}</span><br /><small className="ds-muted">{result.detail}</small></> : null}</td> : null}
+            {operatorToken ? <td><button className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy} onClick={() => void retryOne(row)}>{singleBusy === id ? "요청 중" : "다시 수집"}</button>{result ? <><br /><span className={`ds-badge ${result.status === "queued" ? "ds-badge--muted" : "ds-negative"}`} style={{ whiteSpace: "normal" }} title={result.detail}>{STATUS_LABEL[result.status]}</span><br /><small className="ds-muted">{result.detail}</small></> : null}</td> : null}
           </tr>;
         })}</tbody>
       </table></div>
       {page && page.rows.length === 0 && !loading ? <p className="ds-muted" style={{ margin: 0 }}>조건에 맞는 보류 항목이 없습니다.</p> : null}
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><button className="ds-btn" disabled={loading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void load(prev); }}>이전</button><button className="ds-btn" disabled={loading || !page?.next_cursor} onClick={() => { const from = cur.current; setTrail(t => [...t, from]); cur.current = page?.next_cursor ?? undefined; void load(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><button className="ds-btn ds-btn--secondary" disabled={loading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void load(prev); }}>이전</button><button className="ds-btn ds-btn--secondary" disabled={loading || !page?.next_cursor} onClick={() => { const from = cur.current; setTrail(t => [...t, from]); cur.current = page?.next_cursor ?? undefined; void load(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
     </section>
   );
 }

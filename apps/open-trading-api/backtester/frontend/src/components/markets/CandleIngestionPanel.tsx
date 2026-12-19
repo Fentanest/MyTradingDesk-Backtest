@@ -375,6 +375,7 @@ export function CandleIngestionPanel() {
   const sectionStyle = { padding: 16, marginTop: 14, display: "flex", flexDirection: "column", gap: 12 } as const;
   const tableStyle = { width: "100%", tableLayout: "fixed", overflowWrap: "anywhere" } as const;
   const maintenanceNotice = autoBasisReimportMaintenanceText(status?.autoBasisReimportMaintenance, clock || Date.now());
+  const summaryLoading = status === null && !summaryPoll.failed && summaryPoll.failureSincePerfMs === null;
   return (
       <div style={{ width: "100%", maxWidth: 1500, margin: "0 auto", padding: "clamp(12px, 3vw, 24px)" }}>
         <style>{".ing-table td, .ing-table th { white-space: normal; }"}</style>
@@ -383,12 +384,12 @@ export function CandleIngestionPanel() {
             <h1 style={{ margin: 0 }}>수집 현황</h1>
             <p className="ds-muted" style={{ margin: "4px 0 0" }}>수집 요청의 처리 내역과 저장 기록을 확인합니다. 요청이 끝나도 저장된 데이터에 누락이 있을 수 있습니다.</p>
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><Link href="/provider-bad-rows" className="ds-btn ds-btn--sm">잘못된 봉 처리</Link><Link href="/markets/candle-reimport" className="ds-btn ds-btn--sm">이력 다시 적재</Link></div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><Link href="/provider-bad-rows" className="ds-btn ds-btn--secondary ds-btn--sm">잘못된 봉 처리</Link><Link href="/markets/candle-reimport" className="ds-btn ds-btn--secondary ds-btn--sm">이력 다시 적재</Link></div>
         </header>
 
         {summaryPoll.failed && summaryPoll.pendingError ? <div className="ds-card ds-negative" role="alert" style={{ padding: 12, marginBottom: 14 }}>{summaryPoll.pendingError} · {lastSuccessLabel(summaryPoll.lastSuccessAtMs)}</div> : null}
 
-        <IngestionObservationCards observations={status} freshness={observationFreshness} />
+        <IngestionObservationCards observations={status} freshness={observationFreshness} loading={summaryLoading} />
 
         {maintenanceNotice ? <section className="ds-card" style={sectionStyle} role="status">
           <p style={secondary}>{maintenanceNotice.headline}</p>
@@ -414,8 +415,8 @@ export function CandleIngestionPanel() {
             <input className="ds-input" aria-label="운영자 토큰" type="password" autoComplete="off" value={operatorToken} onChange={event => setOperatorToken(event.target.value)} placeholder="목록 갱신·재수집용 운영자 토큰" />
           </label>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button className="ds-btn" disabled={!operatorToken || !!masterBusy} onClick={() => void refreshMaster("kr")}>{masterBusy === "kr" ? "국내 주식 목록 갱신 중" : "국내 주식 종목 목록 갱신"}</button>
-            <button className="ds-btn" disabled={!operatorToken || !!masterBusy} onClick={() => void refreshMaster("us")}>{masterBusy === "us" ? "미국 주식 목록 갱신 중" : "미국 주식 종목 목록 갱신"}</button>
+            <button className="ds-btn ds-btn--secondary" disabled={!operatorToken || !!masterBusy} onClick={() => void refreshMaster("kr")}>{masterBusy === "kr" ? "국내 주식 목록 갱신 중" : "국내 주식 종목 목록 갱신"}</button>
+            <button className="ds-btn ds-btn--secondary" disabled={!operatorToken || !!masterBusy} onClick={() => void refreshMaster("us")}>{masterBusy === "us" ? "미국 주식 목록 갱신 중" : "미국 주식 종목 목록 갱신"}</button>
           </div>
           <div role="status" aria-live="polite">
             {masterResults.kr ? <p style={secondary}>국내 주식: {masterResults.kr}</p> : null}
@@ -445,7 +446,7 @@ export function CandleIngestionPanel() {
             <select className="ds-select" aria-label="수집 항목 봉 주기" value={expectedTimeframe} onChange={event => setExpectedTimeframe(event.target.value)}>
               <option value="">모든 주기</option>{INGESTION_TIMEFRAMES.map(value => <option key={value} value={value}>{candlePeriodLabel(value)}</option>)}
             </select>
-            <button className="ds-btn" disabled={expectedLoading} onClick={() => void loadExpected()}>최신 상태 새로고침</button>
+            <button className="ds-btn ds-btn--secondary" disabled={expectedLoading} onClick={() => void loadExpected()}>최신 상태 새로고침</button>
           </div>
           {expectedNotice && <p role="status" style={secondary}>{expectedNotice}</p>}
           {expected?.authority === "campaign_scope_blocked" ? <p role="status" style={secondary}>수집이 막혀 있어 조회 대상이 아직 없습니다: {coordinateStateLabel(expected.reason ?? "campaign_scope_blocked")} · {expected.blocker_count ?? 0}건</p> : null}
@@ -454,7 +455,7 @@ export function CandleIngestionPanel() {
           <div role="status" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 12 }}>
             {tile("조회 대상", expected?.total)}{tile("자료 확인 완료", expected?.counts.certified)}{tile("미완료", expected?.counts.incomplete)}{tile("자료 확인 필요", expected?.counts.unavailable)}{tile("충돌", expected?.counts.conflict, expected?.counts.conflict ? "var(--ds-down)" : undefined)}
           </div>
-          {expectedUntrusted && expected ? <p className="ds-muted" style={secondary}>스냅샷 유효기간(15초)이 지나 재수집 버튼이 잠겼습니다.{expectedPoll.failed ? ` · ${lastSuccessLabel(expectedPoll.lastSuccessAtMs)}` : ""} <button className="ds-btn ds-btn--sm" disabled={expectedLoading} onClick={() => void loadExpected()}>지금 새로고침</button></p> : null}
+          {expectedUntrusted && expected ? <p className="ds-muted" style={secondary}>스냅샷 유효기간(15초)이 지나 재수집 버튼이 잠겼습니다.{expectedPoll.failed ? ` · ${lastSuccessLabel(expectedPoll.lastSuccessAtMs)}` : ""} <button className="ds-btn ds-btn--secondary ds-btn--sm" disabled={expectedLoading} onClick={() => void loadExpected()}>지금 새로고침</button></p> : null}
           <div className="ds-table-scroll"><table className="ds-table ing-table" style={tableStyle}>
             <thead><tr><th style={{ width: "26%" }}>수집 항목</th><th style={{ width: "22%" }}>진행 상태</th><th style={{ width: "26%" }}>저장 자료</th><th style={{ width: "26%" }}>재수집</th></tr></thead>
             <tbody>{expected?.rows.map(row => {
@@ -466,13 +467,13 @@ export function CandleIngestionPanel() {
                 <td>{(() => { const ev = expectedEvidencePresentation(row.evidence, expectedUntrusted); return <>{ev.scopeTooLarge ? <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setExpectedSymbol(row.identity.symbol)}>이 종목 자료 확인</button> : null}<span style={{ whiteSpace: "normal" }} className={`ds-badge ds-badge--${ev.tone}`}>{ev.badge}</span><br /><small className="ds-muted">{ev.note}</small></>; })()}</td>
                 <td>
                   {retry ? <div><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(retry.state)}</span>{retry.reason ? ` ${coordinateStateLabel(retry.reason)}` : ""}<br /><small className="ds-muted">{attemptsText(retry.attempts, row.retry.native_owner)}</small></div> : null}
-                  {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn ds-btn--sm" disabled={expectedLocked || !operatorToken || retryBusy === row.coordinate_id || Boolean(retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state))} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <small className="ds-muted">{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</small>}
+                  {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn ds-btn--secondary ds-btn--sm" disabled={expectedLocked || !operatorToken || retryBusy === row.coordinate_id || Boolean(retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state))} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <small className="ds-muted">{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</small>}
                   {retry?.not_before ? <small className="ds-muted"><br />다음 가능 {shortTime(retry.not_before, retry.not_before)}</small> : null}
                 </td>
               </tr>;
             })}</tbody>
           </table></div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><button className="ds-btn" disabled={expectedLoading || expTrail.length === 0} onClick={() => { const prev = expTrail[expTrail.length - 1]; setExpTrail(t => t.slice(0, -1)); expCur.current = prev; void loadExpected(prev); }}>이전</button><button className="ds-btn" disabled={expectedLoading || !expected?.next_cursor} onClick={() => { const from = expCur.current; setExpTrail(t => [...t, from]); expCur.current = expected?.next_cursor ?? undefined; void loadExpected(expected?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><button className="ds-btn ds-btn--secondary" disabled={expectedLoading || expTrail.length === 0} onClick={() => { const prev = expTrail[expTrail.length - 1]; setExpTrail(t => t.slice(0, -1)); expCur.current = prev; void loadExpected(prev); }}>이전</button><button className="ds-btn ds-btn--secondary" disabled={expectedLoading || !expected?.next_cursor} onClick={() => { const from = expCur.current; setExpTrail(t => [...t, from]); expCur.current = expected?.next_cursor ?? undefined; void loadExpected(expected?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
         </section>
 
         <section className="ds-card" style={sectionStyle}>
@@ -507,9 +508,9 @@ export function CandleIngestionPanel() {
             })}</tbody>
           </table></div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button className="ds-btn" disabled={detailLoading} onClick={() => void loadPage()}>처음부터 갱신</button>
-            <button className="ds-btn" disabled={detailLoading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void loadPage(prev); }}>이전</button>
-            <button className="ds-btn" disabled={detailLoading || !page?.next_cursor} onClick={() => { const from = cur.current; setTrail(t => [...t, from]); cur.current = page?.next_cursor ?? undefined; void loadPage(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button>
+            <button className="ds-btn ds-btn--secondary" disabled={detailLoading} onClick={() => void loadPage()}>처음부터 갱신</button>
+            <button className="ds-btn ds-btn--secondary" disabled={detailLoading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void loadPage(prev); }}>이전</button>
+            <button className="ds-btn ds-btn--secondary" disabled={detailLoading || !page?.next_cursor} onClick={() => { const from = cur.current; setTrail(t => [...t, from]); cur.current = page?.next_cursor ?? undefined; void loadPage(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button>
           </div>
         </section>
       </div>

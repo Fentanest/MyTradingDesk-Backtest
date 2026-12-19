@@ -43,8 +43,8 @@ function GridRow({ label, value, onChange, onRemove }: {
         <input className="ds-input ds-num" style={{ width: 72 }} aria-label={`${label} 최솟값`} placeholder="최솟값" value={range.min} onChange={e => setRange({ ...range, min: e.target.value })} />
         <input className="ds-input ds-num" style={{ width: 72 }} aria-label={`${label} 최댓값`} placeholder="최댓값" value={range.max} onChange={e => setRange({ ...range, max: e.target.value })} />
         <input className="ds-input ds-num" style={{ width: 72 }} aria-label={`${label} 간격`} placeholder="간격" value={range.step} onChange={e => setRange({ ...range, step: e.target.value })} />
-        <button type="button" className="ds-btn" onClick={fill}>범위로 채우기</button>
-        {onRemove ? <button type="button" className="ds-btn" onClick={onRemove}>제거</button> : null}
+        <button type="button" className="ds-btn ds-btn--secondary" onClick={fill}>범위로 채우기</button>
+        {onRemove ? <button type="button" className="ds-btn ds-btn--secondary" onClick={onRemove}>제거</button> : null}
       </div>
       {rangeError ? <p className="ds-hint" role="alert">{rangeError}</p> : null}
     </div>

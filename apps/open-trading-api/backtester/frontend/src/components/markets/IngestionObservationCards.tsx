@@ -8,7 +8,7 @@ import { shortDate, shortTime } from "../../lib/api/ingestion-display";
 import { campaignHealth, issueKindLabel, coordinateStateLabel, OBSERVATION_OWNERS, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
 import { initialOwnerStaleStability, lastSuccessLabel, stablePresentationPerfNow, stabilizeObservationOwners } from "../../lib/api/ingestion-stability";
 
-export function IngestionObservationCards({ observations, freshness }: { observations: ObservationView | null; freshness: ObservationFreshness }) {
+export function IngestionObservationCards({ observations, freshness, loading = false }: { observations: ObservationView | null; freshness: ObservationFreshness; loading?: boolean }) {
   const [clockMs, setClockMs] = useState(() => performance.now());
   const stabilityRef = useRef(initialOwnerStaleStability());
   const pending = freshness.pendingFailure === true && freshness.receivedAtMs !== null;
@@ -48,16 +48,34 @@ export function IngestionObservationCards({ observations, freshness }: { observa
     return () => { if (timer !== undefined) window.clearTimeout(timer); document.removeEventListener("visibilitychange", refresh); };
   }, [observations, freshness, clockMs, nowMs, graceExpiries]);
   const labels = { ectl: "요청 처리 이력", kr_incremental: "국내 주식", us_incremental: "미국 주식", us_period_incremental: "미국 주·월·년봉" };
+  const initialLoading = loading && observations === null && !failureVisible;
+  if (initialLoading) {
+    // 최초 응답을 기다리는 동안에는 자료 미제공/확인 필요 같은 오류 상태를 표시하지 않는다.
+    return <section aria-label="시세 데이터 수집 상태" style={{ marginTop: 14 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 10 }}>
+        <span className="ds-badge ds-badge--muted" style={{ flexShrink: 0, whiteSpace: "nowrap" }}>불러오는 중</span>
+        <span className="ds-muted">수집 현황을 불러오는 중입니다.</span>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(260px, 100%), 1fr))", gap: 12 }}>
+        {OBSERVATION_OWNERS.map(owner => <article className="ds-card" key={owner} aria-busy="true" style={{ padding: 16, minWidth: 0, display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <h3 style={{ margin: 0 }}>{labels[owner]}</h3>
+          </div>
+          <p className="ds-muted" style={{ margin: 0 }}>불러오는 중…</p>
+        </article>)}
+      </div>
+    </section>;
+  }
   const views = OBSERVATION_OWNERS.map(owner => {
     const block = observations?.[owner] ?? { status: "unavailable" as const };
     return { owner, block, view: stabilized.views[owner], health: campaignHealth(block, observations?.servedAt, freshness, nowMs) };
   });
   // 상태 배지는 화면 위 한 곳에만 둔다.
   const unknown = (x: typeof views[number]) => x.owner !== "ectl" && x.health.label === "상태 미확인" && x.view.label !== "관측 갱신 지연";
-  const overall = failureVisible || views.some(x => x.block.status !== "ok" || unknown(x)) ? { text: "확인 필요", cls: "ds-badge--down" }
-    : views.some(x => x.health.warning) ? { text: "지연", cls: "ds-badge--down" }
-    : views.some(x => x.view.label === "관측 갱신 지연") ? { text: "갱신 지연", cls: "ds-badge--muted" }
-    : { text: "정상", cls: "ds-badge--up" };
+  const overall = failureVisible || views.some(x => x.block.status !== "ok" || unknown(x)) ? { text: "확인 필요", cls: "ds-badge--danger" }
+    : views.some(x => x.health.warning) ? { text: "지연", cls: "ds-badge--warning" }
+    : views.some(x => x.view.label === "관측 갱신 지연") ? { text: "갱신 지연", cls: "ds-badge--warning" }
+    : { text: "정상", cls: "ds-badge--success" };
   const paused = views.some(x => x.health.label.startsWith("수집 일시 정지 중"));
   const row = (name: string, value: string, hint?: string) => <div style={{ padding: "3px 0" }}><div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", gap: "2px 8px" }}><dt className="ds-muted" style={{ flexShrink: 0, whiteSpace: "nowrap" }}>{name}</dt><dd style={{ margin: 0, marginLeft: "auto", minWidth: 0, textAlign: "right", wordBreak: "keep-all", overflowWrap: "break-word" }}>{value}</dd></div>{hint ? <small className="ds-muted">{hint}</small> : null}</div>;
   const tile = (name: string, value: string, tone?: string) => <div className="ds-stat" style={{ minWidth: 0 }}><div className="ds-stat-label">{name}</div><div className="ds-stat-value" style={tone ? { color: tone } : undefined}>{value}</div></div>;
@@ -81,7 +99,7 @@ export function IngestionObservationCards({ observations, freshness }: { observa
       return <article className="ds-card" key={owner} style={{ padding: 16, minWidth: 0, wordBreak: "keep-all", overflowWrap: "break-word", display: "flex", flexDirection: "column", gap: 12 }}>
         <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
           <h3 style={{ margin: 0, minWidth: 0 }}>{labels[owner]}</h3>
-          {stale ? null : <span className={`ds-badge ${view.complete ? "ds-badge--up" : "ds-badge--muted"}`} data-coverage-complete={view.complete} style={{ whiteSpace: "normal", maxWidth: "100%" }}>{view.label}</span>}
+          {stale ? null : <span className={`ds-badge ${view.complete ? "ds-badge--success" : "ds-badge--muted"}`} data-coverage-complete={view.complete} style={{ whiteSpace: "normal", maxWidth: "100%" }}>{view.label}</span>}
         </div>
         {block.status !== "ok" && block.legacyDiagnostics ? <p className="ds-muted" style={{ margin: 0 }}>{block.legacyDiagnostics}</p> : null}
         {owner === "ectl" ? <>

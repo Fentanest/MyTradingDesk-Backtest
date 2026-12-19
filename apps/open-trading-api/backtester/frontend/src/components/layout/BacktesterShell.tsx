@@ -5,7 +5,7 @@
  * WTS 전역 레일과 브로커 인증 설정은 이 프로젝트 화면에서 제외한다.
  */
 
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Database, LayoutGrid, Moon, Play, Sun } from "@/generated/frontend-shared/ui/icons";
@@ -37,6 +37,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   // 빌드 값(NEXT_PUBLIC_WTS_URL)이 없으면 현재 접속 호스트의 WTS 게이트웨이(8080)로 유도한다.
   const wtsUrl = useSyncExternalStore(subscribeNever, getWtsUrl, () => process.env.NEXT_PUBLIC_WTS_URL || "");
   const [unhandled, setUnhandled] = useState<number | undefined>();
+  const activeItemRef = useRef<HTMLAnchorElement | null>(null);
   useEffect(() => {
     let active = true; let timer: ReturnType<typeof setTimeout>;
     const load = async () => {
@@ -46,8 +47,12 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
     void load();
     return () => { active = false; clearTimeout(timer); };
   }, []);
-  const badge = (href: string) => href === "/provider-bad-rows" && unhandled ? <span className="ds-badge ds-badge--down" aria-label={`미처리 ${unhandled}건`}>{unhandled}</span> : null;
+  const badge = (href: string) => href === "/provider-bad-rows" && unhandled ? <span className="ds-badge ds-badge--warning" aria-label={`미처리 ${unhandled}건`}>{unhandled}</span> : null;
   const activeHref = strategiesPage ? "/strategies" : reimportPage ? "/markets/candle-reimport" : badRowsPage ? "/provider-bad-rows" : targetsPage ? "/collection-targets" : candlePage ? "/markets/candle-store" : "/backtest";
+  useEffect(() => {
+    // 360px 미만 좁은 화면에서도 활성 탭이 보이도록 안전하게 맞춘다.
+    activeItemRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }, [activeHref]);
 
   return (
     <div className="ds-root ds-global-frame" data-theme={theme} data-market="kr">
@@ -115,16 +120,16 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
         </footer>
       </div>
 
-      <nav className="ds-backtester-mobile-nav ds-m-nav" aria-label="모바일 주요 탐색" style={{ gridTemplateColumns: `repeat(${NAV_ITEMS.length}, minmax(88px, 1fr))`, overflowX: "auto" }}>
+      <nav className="ds-backtester-mobile-nav ds-m-nav" aria-label="모바일 주요 탐색">
         {NAV_ITEMS.map(item => {
           const active = item.href === activeHref;
-          return <Link key={item.href} href={item.href}
+          return <Link key={item.href} href={item.href} ref={active ? activeItemRef : undefined}
             className={`ds-backtester-mobile-nav-item ds-m-nav-item${active ? " is-active" : ""}`}
             aria-current={active ? "page" : undefined}>
             <span style={{ position: "relative", display: "inline-flex" }}>
               <item.icon className="ds-icon ds-icon--md" />
               {item.href === "/provider-bad-rows" && (unhandled ?? 0) > 0
-                ? <span className="ds-badge ds-badge--down" style={{ position: "absolute", top: -6, right: -10 }} aria-label={`미처리 ${unhandled}건`}>{unhandled}</span>
+                ? <span className="ds-badge ds-badge--warning ds-backtester-mobile-nav-badge" style={{ position: "absolute", top: -4, right: -6 }} aria-label={`미처리 ${unhandled}건`}>{unhandled}</span>
                 : null}
             </span>
             <span>{item.label}</span>
