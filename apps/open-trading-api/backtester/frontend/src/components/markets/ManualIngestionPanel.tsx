@@ -120,7 +120,7 @@ export function ManualIngestionPanel({ token }: { token: string }) {
       <h2 style={{ margin: 0 }}>수동 백필·증분 갱신</h2>
       <div role="tablist" style={{ display: "flex", gap: 8 }}>
         {(["kr", "us"] as const).map(value => (
-          <button key={value} role="tab" aria-selected={market === value} className={market === value ? "ds-btn ds-btn--primary" : "ds-btn"} onClick={() => setMarket(value)}>
+          <button key={value} role="tab" aria-selected={market === value} className={market === value ? "ds-btn ds-btn--primary" : "ds-btn ds-btn--secondary"} onClick={() => setMarket(value)}>
             {value === "kr" ? "국내 주식" : "미국 주식"}
           </button>
         ))}

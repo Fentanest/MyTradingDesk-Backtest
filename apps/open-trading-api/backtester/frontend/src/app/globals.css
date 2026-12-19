@@ -55,17 +55,17 @@ body {
 }
 
 /* BT-UI-07: 시장 등락색(--ds-up/--ds-down)과 무관한 상태 배지. KR/US 테마에서 같은 의미를 유지한다. */
-.ds-badge--success {
+.ds-badge.ds-badge--success {
   background: color-mix(in srgb, var(--ds-success) 12%, transparent);
   color: var(--ds-success);
   border-color: transparent;
 }
-.ds-badge--warning {
+.ds-badge.ds-badge--warning {
   background: color-mix(in srgb, var(--ds-warning) 12%, transparent);
   color: var(--ds-warning);
   border-color: transparent;
 }
-.ds-badge--danger {
+.ds-badge.ds-badge--danger {
   background: color-mix(in srgb, var(--ds-danger) 12%, transparent);
   color: var(--ds-danger);
   border-color: transparent;
@@ -278,6 +278,7 @@ body {
  * 세로 scroll owner다. window/body 스크롤을 다시 여는 안은 전역 레일 고정과
  * 모바일 100dvh 계약을 깨뜨려 기각했다. */
 .ds-backtester-main {
+  position: relative;
   flex: 1;
   min-width: 0;
   min-height: 0;
@@ -985,7 +986,7 @@ body {
 .se-page .se-list-item { width: 100%; min-width: 0; max-width: 100%; flex-direction: column; align-items: flex-start; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .se-list-item > span { max-width: 100%; }
 .se-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding-bottom: 16px; border-bottom: 1px solid var(--ds-hairline); }
-.se-fields { border: 0; min-width: 0; padding: 0; }
+.se-fields { position: relative; border: 0; min-width: 0; padding: 0; }
 .se-page label { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .se-page input:not([type=checkbox]), .se-page select, .se-page textarea { border: 1px solid var(--ds-hairline-strong); border-radius: 8px; padding: 10px; background: var(--ds-surface); color: var(--ds-ink); max-width: 100%; }
 .se-page .se-yaml { width: 100%; font-family: var(--ds-font-mono); font-size: 13px; }

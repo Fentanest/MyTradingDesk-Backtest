@@ -19,7 +19,7 @@
 import { consumeHandoff, sourceHash } from "@/lib/strategy-editor/handoff";
 import { parseYamlToBuilderState } from "@/lib/strategy-editor/document";
 import { StrategyCheckDetails, strategyCheckErrorSummary } from "@/components/backtest/StrategyCheckDetails";
-import { RuntimeParamInputs } from "@/components/strategy-editor/RuntimeParamInputs";
+import { RuntimeParamInputs, runtimeParamLabel } from "@/components/strategy-editor/RuntimeParamInputs";
 import { getStrategyYaml } from "@/lib/api/strategies";
 import { checkBacktest } from "@/lib/api/backtest";
 import {
@@ -1550,8 +1550,8 @@ export default function BacktestPage() {
                 <span className="ds-label">설정값 탐색 · 워크포워드</span>
                 <OptimizationControls
                   params={importedYaml
-                    ? yamlParamNames(importedYaml).map(name => ({ name, label: name }))
-                    : Object.entries(selectedStrategy?.params ?? {}).map(([name, definition]) => ({ name, label: definition.label || "설정값" }))}
+                    ? yamlParamNames(importedYaml).map(name => ({ name, label: runtimeParamLabel({ name }) }))
+                    : Object.entries(selectedStrategy?.params ?? {}).map(([name, definition]) => ({ name, label: runtimeParamLabel({ name, label: definition.label }) }))}
                   drafts={parameterGridDraft}
                   onDraftsChange={next => setParameterGridText(Object.keys(next).length ? JSON.stringify(next) : "")}
                   objective={optimizationObjective}

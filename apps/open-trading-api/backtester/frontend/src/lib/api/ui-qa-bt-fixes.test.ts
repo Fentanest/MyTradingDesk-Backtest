@@ -6,7 +6,10 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IngestionObservationCards } from "../../components/markets/IngestionObservationCards";
 import { problemText } from "../../components/markets/ProviderBadRowsPanel";
+import { OptimizationControls } from "../../components/backtest/OptimizationControls";
+import { runtimeParamLabel } from "../../components/strategy-editor/RuntimeParamInputs";
 import { decodeIngestionObservability } from "./ingestion-observability";
+import { expectedEvidencePresentation } from "./ingestion-controls";
 import type { PublicItem } from "./provider-bad-rows";
 
 const block = (extra = {}) => ({
@@ -75,8 +78,14 @@ test("BT-UI-05: initial summary load shows calm loading state, while failures/un
 test("BT-UI-07: semantic status badges use market-independent tokens, not direction colors", () => {
   const css = fs.readFileSync(new URL("../../app/globals.css", import.meta.url), "utf8");
   for (const [name, token] of [["success", "--ds-success"], ["warning", "--ds-warning"], ["danger", "--ds-danger"]] as const) {
-    assert.match(css, new RegExp(`\\.ds-badge--${name}\\s*\\{[^}]*var\\(${token}\\)`), name);
+    // primitives.css의 .ds-badge(0,1,0)를 이기려면 compound selector(0,2,0)여야 한다.
+    assert.match(css, new RegExp(`\\.ds-badge\\.ds-badge--${name}\\s*\\{[^}]*var\\(${token}\\)`), name);
   }
+  const evidence = expectedEvidencePresentation({
+    coverage_complete: true, coverage_state: "complete_ls", reason: null, validation: "verified",
+  }, false);
+  assert.equal(evidence.badge, "자료 있음");
+  assert.equal(evidence.tone, "success");
   const read = (rel: string) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
   const capacity = read("../../components/markets/CapacityProjectionCard.tsx");
   assert.match(capacity, /"ds-badge--success", "예산 내"/);
@@ -130,6 +139,54 @@ test("BT-UI-11: KIS raw field names are mapped only in the human problem summary
   } as unknown as PublicItem;
   assert.equal(problemText(item), "가격 0 이하 (시가·고가·저가·종가·현재가·거래량·거래량)");
   assert.deepEqual(item.problem_fields, fields, "raw problem field list is not mutated");
+});
+
+test("BT-UI-06: no button remains with bare ds-btn class without a variant", () => {
+  const root = new URL("../../", import.meta.url);
+  const files: string[] = [];
+  const walk = (dir: URL) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const child = new URL(entry.name, dir);
+      if (entry.isDirectory()) walk(new URL(`${entry.name}/`, dir));
+      else if (/\.(ts|tsx)$/.test(entry.name) && !/\.test\.(ts|tsx)$/.test(entry.name)) files.push(fs.readFileSync(child, "utf8"));
+    }
+  };
+  walk(root);
+  assert.ok(files.length > 0);
+  for (const source of files) {
+    assert.ok(!/"ds-btn"|'ds-btn'/.test(source), "bare ds-btn literal remains");
+  }
+  const manual = fs.readFileSync(new URL("../../components/markets/ManualIngestionPanel.tsx", import.meta.url), "utf8");
+  assert.match(manual, /market === value \? "ds-btn ds-btn--primary" : "ds-btn ds-btn--secondary"/);
+});
+
+test("BT-UI-09: backtester scroll container and strategy fieldset contain absolute sr-only legends", () => {
+  const css = fs.readFileSync(new URL("../../app/globals.css", import.meta.url), "utf8");
+  assert.match(css, /\.ds-backtester-main\s*\{[^}]*position:\s*relative/);
+  assert.match(css, /\.se-fields\s*\{[^}]*position:\s*relative/);
+  const editor = fs.readFileSync(new URL("../../components/strategy-editor/StrategyEditor.tsx", import.meta.url), "utf8");
+  assert.match(editor, /<fieldset[^>]*className="se-fields"><legend className="sr-only">/);
+});
+
+test("BT-UI-11: optimization controls show Korean parameter labels with key suffixes", () => {
+  const page = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.meta.url), "utf8");
+  assert.match(page, /yamlParamNames\(importedYaml\)\.map\(name => \(\{ name, label: runtimeParamLabel\(\{ name \}\) \}\)\)/);
+  assert.match(page, /Object\.entries\(selectedStrategy\?\.params \?\? \{\}\)\.map\(\(\[name, definition\]\) => \(\{ name, label: runtimeParamLabel\(\{ name, label: definition\.label \}\) \}\)\)/);
+  assert.ok(!page.includes("label: name"));
+  const html = renderToStaticMarkup(React.createElement(OptimizationControls, {
+    params: [
+      { name: "fast_period", label: runtimeParamLabel({ name: "fast_period" }) },
+      { name: "slow_period", label: runtimeParamLabel({ name: "slow_period" }) },
+    ],
+    drafts: {},
+    onDraftsChange: () => {},
+    objective: "sharpe",
+    onObjectiveChange: () => {},
+    walk: { mode: "off", folds: 3, oosRatioPct: 20 },
+    onWalkChange: () => {},
+  }));
+  assert.ok(html.includes("단기 이동평균 기간 (fast_period) 탐색 후보"));
+  assert.ok(html.includes("장기 이동평균 기간 (slow_period) 탐색 후보"));
 });
 
 test("BT-UI-04: mobile nav fits six tabs without 88px fixed columns and scrolls active item into view", () => {
