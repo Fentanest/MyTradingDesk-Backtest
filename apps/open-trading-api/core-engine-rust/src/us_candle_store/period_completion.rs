@@ -606,6 +606,7 @@ fn record_period_campaign_busy(state: &Arc<EngineState>, error: &str) -> Result<
     } else {
         st.resume_pending = false;
     }
+    super::parallel_update::sync_isolated_summary(&mut st);
     save_update_state(root, &st);
     Ok(())
 }
@@ -758,6 +759,7 @@ async fn run_campaign_inner(
     )
     .await;
     if result.is_ok() && clear_daily_family_busy(&mut st) {
+        super::parallel_update::sync_isolated_summary(&mut st);
         save_update_state(&state.data_root, &st);
     }
     result

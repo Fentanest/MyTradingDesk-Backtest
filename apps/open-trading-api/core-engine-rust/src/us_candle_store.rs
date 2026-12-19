@@ -5789,7 +5789,6 @@ fn save_update_state(data_root: &str, st: &UsUpdateState) {
     crate::candle_trash::checkpoint_scope(|| {
     let mut clean = st.clone();
     if let Err(e) = scrub_retired_update(data_root, &mut clean) { tracing::warn!("US checkpoint unavailable: {e}"); return; }
-    parallel_update::sync_isolated_summary(&mut clean);
     let st = &clean;
     if st.load_error.is_some() {
         return;
@@ -6491,6 +6490,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                 previous.running = false;
                 previous.execution_settled = true;
                 previous.stopped_because = "target_already_complete".into();
+                parallel_update::sync_isolated_summary(&mut previous);
                 save_update_state(&state.data_root, &previous);
                 return;
             }
@@ -6681,6 +6681,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         &state.data_root,
         crate::backfill_util::StartupTask::UsUpdate,
     );
+    parallel_update::sync_isolated_summary(&mut st);
     save_update_state(&state.data_root, &st);
 
     // 요구 4 — **시작 로그**. 종전에는 완료 로그만 있어서 "언제 시작했나 / 시작은
@@ -7389,6 +7390,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
         return;
     }
     st.daily_retry_running = true;
+    parallel_update::sync_isolated_summary(&mut st);
     save_update_state(&state.data_root, &st);
     let budget = RunBudget::new(max_calls);
     let limited = budget.limited;
@@ -8627,6 +8629,7 @@ fn revive_exhausted_busy_daily_retries(data_root: &str, now: i64) -> Result<u32>
     st.daily_busy_revival_done = true;
     st.daily_busy_revived_count = revived;
     st.daily_busy_revived_at = retry_rfc3339(now);
+    parallel_update::sync_isolated_summary(&mut st);
     save_update_state(data_root, &st);
     tracing::info!(
         event = "us_daily_busy_revival",
@@ -15233,10 +15236,15 @@ mod bt_ui_tests {
         let summary = bt_ui_summary(root);
         assert_eq!(summary["availability"], "available", "{summary}");
 
-        // ③ save_update_state rewrites stale unresolved_count/failed_cold from
-        // the isolated ledger for every persistence path (daily retry recovery).
+        // ③ save_update_state preserves an un-scrubbed input round-trip, while
+        // the production daily-retry persistence entry point refreshes stale
+        // unresolved_count/failed_cold from the isolated ledger so
+        // ingestion_observability is available again.
+        let dir3 = crate::test_temp::TestTempDir::new("bt-ui-01-daily-retry");
+        let root3 = dir3.to_str().unwrap();
+        let _owner3 = crate::series_ledger_store::test_owner(root3);
         let mut state = bt_ui_state(
-            root,
+            root3,
             &["AAPL", "MSFT"],
             vec![bt_ui_item(
                 "MSFT",
@@ -15246,11 +15254,15 @@ mod bt_ui_tests {
             99,
         );
         state.failed_cold = vec!["STALE".into()];
-        save_update_state(root, &state);
-        let after = checked_update_state(root, false).unwrap();
+        save_update_state(root3, &state);
+        let preserved = checked_update_state(root3, false).unwrap();
+        assert_eq!(preserved.unresolved_count, 99);
+        assert_eq!(preserved.failed_cold, vec!["STALE"]);
+        revive_exhausted_busy_daily_retries(root3, Utc::now().timestamp()).unwrap();
+        let after = checked_update_state(root3, false).unwrap();
         assert_eq!(after.unresolved_count, 1);
         assert_eq!(after.failed_cold, vec!["MSFT"]);
-        let summary = bt_ui_summary(root);
+        let summary = bt_ui_summary(root3);
         assert_eq!(summary["availability"], "available", "{summary}");
 
         // ④ A directly corrupted on-disk count is still rejected closed.
