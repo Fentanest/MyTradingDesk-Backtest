@@ -49,7 +49,9 @@ test("검증 범위 초과는 결손·미확인과 구분해 표시한다", () =
   assert.equal(big.scopeTooLarge, true);
   assert.equal(expectedEvidencePresentation(evidence({ coverage_state: "unavailable" }), false).badge, "자료 확인 필요");
   assert.equal(expectedEvidencePresentation(evidence({ reason: "verification_scope_too_large" }), true).badge, "미확인");
-  assert.equal(expectedEvidencePresentation(evidence({ coverage_complete: true, coverage_state: "complete_ls", validation: "verified" }), false).badge, "자료 있음");
+  const complete = expectedEvidencePresentation(evidence({ coverage_complete: true, coverage_state: "complete_ls", validation: "verified" }), false);
+  assert.equal(complete.badge, "자료 있음");
+  assert.equal(complete.tone, "success");
 });
 
 test("수집기 요약: 무토큰·정상·일시정지·재개 가능 조건", () => {

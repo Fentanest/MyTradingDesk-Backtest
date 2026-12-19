@@ -128,13 +128,13 @@ export function formatTxIdDisplay(txId: unknown, txIdReason: unknown): string {
 }
 
 export type EvidenceView = { coverage_complete: boolean; coverage_state: string; reason: string | null; validation: string };
-export type EvidencePresentation = { badge: string; tone: "up" | "muted"; note: string; scopeTooLarge: boolean };
+export type EvidencePresentation = { badge: string; tone: "success" | "muted"; note: string; scopeTooLarge: boolean };
 
 export function expectedEvidencePresentation(evidence: EvidenceView, untrusted: boolean): EvidencePresentation {
   const scopeTooLarge = evidence.reason === "verification_scope_too_large";
   if (untrusted) return { badge: "미확인", tone: "muted", note: "목록을 새로고침해 주세요", scopeTooLarge };
   if (scopeTooLarge) return { badge: "범위 초과 · 미검증", tone: "muted", note: "넓은 조회 범위로 디스크 대조를 생략했습니다(실제 결손 아님). 종목을 좁혀 확인하세요.", scopeTooLarge };
   const note = coordinateStateLabel(evidence.reason ?? evidence.validation);
-  if (evidence.coverage_complete) return { badge: "자료 있음", tone: "up", note, scopeTooLarge };
+  if (evidence.coverage_complete) return { badge: "자료 있음", tone: "success", note, scopeTooLarge };
   return { badge: evidence.coverage_state === "unavailable" ? "자료 확인 필요" : coordinateStateLabel(evidence.coverage_state), tone: "muted", note, scopeTooLarge };
 }
