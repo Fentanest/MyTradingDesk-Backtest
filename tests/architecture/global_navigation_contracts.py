@@ -46,8 +46,12 @@ def test_backtester_keeps_its_separate_sidebar_and_collection_mobile_nav():
     mobile = source[source.index('<nav className="ds-backtester-mobile-nav') : source.index("</nav>")]
     assert "NAV_ITEMS.map" in mobile
     assert "ds-backtester-mobile-nav-item ds-m-nav-item" in mobile
-    assert 'gridTemplateColumns: `repeat(${NAV_ITEMS.length}, minmax(88px, 1fr))`' in mobile
-    assert 'overflowX: "auto"' in mobile
+    # BT-UI-04: 390px 모바일 뷰포트에서 6탭이 잘리지 않도록 CSS 그리드(minmax(0, 1fr))와 가로 스크롤·활성 탭 보정 계약을 지킨다.
+    globals_css = _read(BACKTESTER / "app" / "globals.css")
+    mobile_css = globals_css[globals_css.index(".ds-backtester-shell .ds-backtester-mobile-nav {") :]
+    assert "grid-template-columns: repeat(6, minmax(0, 1fr));" in mobile_css
+    assert "overflow-x: auto;" in mobile_css
+    assert 'scrollIntoView({ inline: "nearest", block: "nearest" })' in source
 
 
 def test_remaining_operator_panels_and_clients_keep_tokens_out_of_storage():
