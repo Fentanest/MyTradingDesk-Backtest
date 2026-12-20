@@ -10,6 +10,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Database, LayoutGrid, Moon, Play, Sun } from "@/generated/frontend-shared/ui/icons";
 import { getUnhandledCount } from "@/lib/api/provider-bad-rows";
+import { formatMobileBadgeCount } from "@/lib/mobile-nav-badge";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
 
 const NAV_ITEMS = [
@@ -129,7 +130,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
             <span style={{ position: "relative", display: "inline-flex" }}>
               <item.icon className="ds-icon ds-icon--md" />
               {item.href === "/provider-bad-rows" && (unhandled ?? 0) > 0
-                ? <span className="ds-badge ds-badge--warning ds-backtester-mobile-nav-badge" style={{ position: "absolute", top: -4, right: -6 }} aria-label={`미처리 ${unhandled}건`}>{unhandled}</span>
+                ? <span className="ds-badge ds-badge--warning ds-backtester-mobile-nav-badge" style={{ position: "absolute", top: -7, right: -12 }} aria-label={`미처리 ${unhandled}건`}>{formatMobileBadgeCount(unhandled ?? 0)}</span>
                 : null}
             </span>
             <span>{item.label}</span>
