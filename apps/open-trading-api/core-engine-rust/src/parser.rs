@@ -703,9 +703,12 @@ pub fn validate(s: &KisStrategy) -> ValidationReport {
         }
         for c in node.all_conditions() {
             let rhs_free = matches!(c.operator.as_str(), "between" | "rising" | "falling");
-            if c.indicator.is_empty()
-                || c.operator.is_empty()
-                || (!rhs_free && c.compare_to.is_none() && c.value.is_none())
+            let has_candlestick =
+                c.candlestick.as_deref().is_some_and(|name| !name.trim().is_empty());
+            if !has_candlestick
+                && (c.indicator.is_empty()
+                    || c.operator.is_empty()
+                    || (!rhs_free && c.compare_to.is_none() && c.value.is_none()))
             {
                 errs.push(format!("{label}: incomplete condition {:?}", c));
             }
@@ -2066,5 +2069,55 @@ strategy:
                 panic!("runtime guard failed for curated template {template_id}: {err}")
             });
         }
+    }
+
+    #[test]
+    fn validate_accepts_candlestick_conditions_and_rejects_blank_ones() {
+        for pattern in ["hammer", "bullish_engulfing"] {
+            let yaml = format!(
+                r#"
+metadata:
+  name: "candle {pattern}"
+strategy:
+  id: candle_validate
+  candlesticks:
+    - {{id: {pattern}, alias: {pattern}}}
+  entry:
+    logic: AND
+    conditions:
+      - {{candlestick: {pattern}, signal: detected}}
+"#
+            );
+            let strategy = parse_yaml_str(&yaml).expect("parse");
+            let report = validate(&strategy);
+            assert!(report.valid, "{pattern}: {:?}", report.errors);
+        }
+        let blank = r#"
+metadata:
+  name: "blank candle"
+strategy:
+  id: candle_blank
+  entry:
+    logic: AND
+    conditions:
+      - {candlestick: "   ", signal: detected}
+"#;
+        let report = validate(&parse_yaml_str(blank).expect("parse"));
+        assert!(!report.valid);
+        assert!(
+            report.errors.iter().any(|error| error.contains("incomplete condition")),
+            "{:?}",
+            report.errors
+        );
+        let mut incomplete = parse_yaml_str(SAMPLE_YAML).expect("parse");
+        let condition = &mut incomplete.strategy.entry.as_mut().unwrap().conditions[0];
+        condition.indicator.clear();
+        let report = validate(&incomplete);
+        assert!(!report.valid);
+        assert!(
+            report.errors.iter().any(|error| error.contains("incomplete condition")),
+            "{:?}",
+            report.errors
+        );
     }
 }

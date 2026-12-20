@@ -140,7 +140,7 @@ fn resolve_strategy_sizing(
                     return 0;
                 };
                 let risk_per_share = unit_cost * stop_pct.clamp(0.01, 100.0) / 100.0;
-                if risk_per_share < 1.0 {
+                if !risk_per_share.is_finite() || risk_per_share <= 0.0 {
                     return 0;
                 }
                 risk_per_share
@@ -3560,6 +3560,43 @@ mod r3_ledger_tests {
         assert_eq!(buys[0].quantity, 81);
         assert!(buys[0].time.contains("2024-01-05"), "{}", buys[0].time);
         assert_eq!(out.risk.unwrap().max_drawdown_triggers, 1);
+    }
+
+    /// P1-20: US 주당 손절폭이 $1.00 미만이어도 RiskPct 수량을 계산하고, 0/음수/비유한 손절폭만 0주로 거절한다.
+    #[test]
+    fn risk_pct_sizes_us_stocks_below_one_dollar_risk_per_share() {
+        let rule = PositionSizingRule::RiskPct(1.0);
+        // US $50 × 1.0% = $0.50 risk/share; 1% of $10,000 = $100 → 200 shares.
+        assert_eq!(
+            resolve_strategy_sizing(rule, 10_000.0, 10_000.0, 50.0, 1_000, Some(1.0), None, None),
+            200
+        );
+        // US $50 × 1.5% = $0.75 risk/share; 1% of $10,000 = $100 → floor(133.33) = 133.
+        assert_eq!(
+            resolve_strategy_sizing(rule, 10_000.0, 10_000.0, 50.0, 1_000, Some(1.5), None, None),
+            133
+        );
+        // Non-positive or non-finite stop distance still refuses (0 shares).
+        for pct in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                resolve_strategy_sizing(
+                    rule,
+                    10_000.0,
+                    10_000.0,
+                    50.0,
+                    1_000,
+                    Some(pct),
+                    None,
+                    None
+                ),
+                0,
+                "{pct}"
+            );
+        }
+        assert_eq!(
+            resolve_strategy_sizing(rule, 10_000.0, 10_000.0, 50.0, 1_000, None, None, None),
+            0
+        );
     }
 
     /// `atr_risk` 와 `volatility_target`: 공용 고정자료 수식이 실제 체결 수량까지 닿고, 자료가 모자라면 진입하지 않는다.

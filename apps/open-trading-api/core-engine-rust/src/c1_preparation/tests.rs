@@ -1134,3 +1134,33 @@ mod minute_reproducibility {
         ).is_ok());
     }
 }
+
+#[test]
+fn c1_investor_flow_consecutive_days_requirements_are_registered() {
+    for id in ["foreign_net_buy", "inst_net_buy", "retail_net_buy"] {
+        let requirement = builder(id, "consecutive_days", &BTreeMap::new(), 0)
+            .unwrap_or_else(|error| panic!("{id} consecutive_days: {error:?}"));
+        assert_eq!(requirement.bars, 1, "{id}");
+    }
+    let yaml = r#"
+metadata:
+  name: investor flow consecutive
+strategy:
+  id: investor_flow_consecutive
+  indicators:
+    - {id: foreign_net_buy, alias: foreign_c, params: {period: 5}, output: consecutive_days}
+    - {id: inst_net_buy, alias: inst_c, params: {period: 5}, output: consecutive_days}
+    - {id: retail_net_buy, alias: retail_c, params: {period: 5}, output: consecutive_days}
+  entry:
+    logic: AND
+    conditions:
+      - {indicator: foreign_c, operator: greater_than, value: 0}
+"#;
+    let doc = crate::parser::parse_yaml_str(yaml).unwrap();
+    let plan = crate::graph_runtime::model::build_plan_from_strategy(&doc, &BTreeMap::new())
+        .unwrap()
+        .unwrap();
+    let requirements = super::preparation::strategy_requirements("1d", [None, None], Some(&plan))
+        .expect("consecutive_days must be accepted");
+    assert_eq!(requirements.series("self", "1d"), 5);
+}

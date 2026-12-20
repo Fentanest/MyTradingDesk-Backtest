@@ -2,8 +2,8 @@ use crate::{
     candle::Candle,
     graph_runtime::{
         interpreter::{
-            build_replay_indicator_cache, evaluate_graph_plan_with_prepared_cache, GraphOrderSize,
-            RuntimeGraphSignal,
+            build_replay_indicator_cache_with_state, evaluate_graph_plan_with_prepared_cache,
+            GraphOrderSize, RuntimeGraphSignal,
         },
         model::{RuntimeGraphPlan, RuntimeSeriesContext},
         state::{
@@ -92,6 +92,20 @@ pub fn replay_with_trace(
     candles: &[Candle],
     series_context: Option<&RuntimeSeriesContext>,
 ) -> Result<(ExecutePreviewOutcome, Vec<TracedSignal>), String> {
+    replay_with_trace_with_state(plan, symbol, candles, series_context, None)
+}
+
+/// Replay with the run's evaluation state (`__n2_session_timezone`,
+/// `__n2_market_session`, `__historical_replay`, `__historical_date_bars`).
+/// The state seeds `row.graph_state` for every bar and is also passed to the
+/// replay indicator cache so session-scoped indicators match the live run.
+pub fn replay_with_trace_with_state(
+    plan: &RuntimeGraphPlan,
+    symbol: &str,
+    candles: &[Candle],
+    series_context: Option<&RuntimeSeriesContext>,
+    initial_state: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+) -> Result<(ExecutePreviewOutcome, Vec<TracedSignal>), String> {
     let mut trace = Vec::new();
     let mut row = WatchBotStockRuntime {
         code: symbol.to_string(),
@@ -100,6 +114,11 @@ pub fn replay_with_trace(
         ..WatchBotStockRuntime::default()
     };
     seed_graph_state_defaults(&mut row, &plan.state_defaults);
+    if let Some(initial_state) = initial_state {
+        for (key, value) in initial_state {
+            row.graph_state.insert(key.clone(), value.clone());
+        }
+    }
 
     let mut last_signal = RuntimeGraphSignal {
         action: Action::Hold,
@@ -114,7 +133,12 @@ pub fn replay_with_trace(
     // full candle range up front; only prefix-dependent aliases (divergence
     // family) are recomputed per bar. See `build_replay_indicator_cache` for the
     // per-indicator identity proof (bar i still only observes data <= i).
-    let mut indicator_cache = build_replay_indicator_cache(plan, candles, series_context);
+    let mut indicator_cache = build_replay_indicator_cache_with_state(
+        plan,
+        candles,
+        series_context,
+        initial_state,
+    );
 
     for index in 0..candles.len() {
         let candle = candles[index];
@@ -142,7 +166,7 @@ pub fn replay_with_trace(
             history,
             series_context,
             &std::collections::BTreeMap::new(),
-            indicator_cache.for_prefix(plan, history, series_context),
+            indicator_cache.for_prefix_with_state(plan, history, series_context, initial_state),
         )?;
         if !signal.immediate_state_updates.is_empty() {
             apply_graph_state_updates(&mut row, &signal.immediate_state_updates);
@@ -189,6 +213,7 @@ mod tests {
     use serde_json::{Map, Value};
 
     use super::*;
+    use crate::graph_runtime::interpreter::build_replay_indicator_cache;
     use crate::graph_runtime::model::{build_plan, RuntimeGraphEdge, RuntimeGraphNode};
 
     fn sample_candle(ts: i64, close: f64) -> Candle {
