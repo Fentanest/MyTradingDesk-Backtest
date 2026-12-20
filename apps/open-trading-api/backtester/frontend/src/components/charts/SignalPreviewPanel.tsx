@@ -9,6 +9,7 @@ import {
   buildSignalPreviewRequest,
   resolveSignalPreviewInitial,
   resolveSignalPreviewSessionContext,
+  shouldAutoRunSignalPreview,
   signalPreviewSyncSignature,
   type SignalPreviewKrVenue,
   type SignalPreviewUsSession,
@@ -59,7 +60,13 @@ interface Props {
   showPeriodPresets?: boolean;
   /** 백테스트 거래 행 클릭 시 차트 구간 포커스. */
   focusRange?: SignalChartFocusRange | null;
+  /** 조건이 갖춰져 미리보기 요청을 보낼 수 있는지. false면 자동·수동 조회를 막고 안내만 보여준다. */
+  previewable?: boolean;
+  /** 미리보기 불가 시 보여줄 안내 문구. */
+  emptyMessage?: string;
 }
+
+const DEFAULT_EMPTY_PREVIEW_MESSAGE = "매수·매도 조건을 추가하면 여기에서 바로 차트 타점을 미리볼 수 있습니다.";
 
 function dateToYmd(date: Date): string {
   const raw = formatKstYmd(date);
@@ -92,6 +99,8 @@ export function SignalPreviewPanel({
   showQuickPicks = false,
   showPeriodPresets = false,
   focusRange,
+  previewable = true,
+  emptyMessage = DEFAULT_EMPTY_PREVIEW_MESSAGE,
 }: Props) {
   const initialValues = resolveSignalPreviewInitial(initial, symbols);
   const initialContext = resolveSignalPreviewSessionContext(initialValues.market, initialValues.venue, initialValues.session);
@@ -149,7 +158,7 @@ export function SignalPreviewPanel({
   const ready = Boolean(symbol.trim() && start && end && yaml);
 
   const run = useCallback(async () => {
-    if (!symbol.trim() || !start || !end || !yaml) return;
+    if (!previewable || !symbol.trim() || !start || !end || !yaml) return;
     const mine = ++seq.current;
     setBusy(true); setError("");
     try {
@@ -169,7 +178,16 @@ export function SignalPreviewPanel({
       setData(null);
       setError(e instanceof ApiError || e instanceof Error ? e.message : "미리보기를 만들지 못했습니다.");
     } finally { if (mine === seq.current) setBusy(false); }
-  }, [yaml, market, symbol, timeframe, start, end, krVenue, usSession]);
+  }, [previewable, yaml, market, symbol, timeframe, start, end, krVenue, usSession]);
+
+  useEffect(() => {
+    if (previewable) return;
+    // 미리보기 불가로 전환되면 이전 결과·오류를 지우고 진행 중 응답도 무시한다.
+    seq.current += 1;
+    setData(null);
+    setError("");
+    setBusy(false);
+  }, [previewable]);
 
   useEffect(() => {
     const focusSymbol = focusRange?.symbol?.trim();
@@ -180,10 +198,10 @@ export function SignalPreviewPanel({
 
   // 800ms debounce auto refresh while valid YAML changes (toggleable by onAutoRunChange).
   useEffect(() => {
-    if (!autoRun || disabled || !ready) return;
+    if (!shouldAutoRunSignalPreview({ autoRun, disabled, ready, previewable })) return;
     const timer = window.setTimeout(() => { void run(); }, autoDebounceMs);
     return () => window.clearTimeout(timer);
-  }, [autoRun, disabled, ready, run, autoDebounceMs]);
+  }, [autoRun, disabled, ready, previewable, run, autoDebounceMs]);
 
   const signalCounts = useMemo(() => {
     const signals = data?.signals ?? [];
@@ -272,9 +290,10 @@ export function SignalPreviewPanel({
       <label className="ds-field"><span className="ds-label">주기</span><select className="ds-select" value={timeframe} onChange={e => setTimeframe(e.target.value)}>{BACKTEST_INTERVAL_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
       <label className="ds-field"><span className="ds-label">시작일</span><input className="ds-input" type="date" value={start} onChange={e => setStart(e.target.value)} /></label>
       <label className="ds-field"><span className="ds-label">종료일</span><input className="ds-input" type="date" value={end} onChange={e => setEnd(e.target.value)} /></label>
-      <button type="button" className="ds-btn ds-btn--secondary" disabled={disabled || busy || !ready} onClick={() => void run()}>{busy ? "계산 중…" : "미리보기 실행"}</button>
+      <button type="button" className="ds-btn ds-btn--secondary" disabled={disabled || busy || !ready || !previewable} onClick={() => void run()}>{busy ? "계산 중…" : "미리보기 실행"}</button>
     </div>
-    {error && <p role="alert" className="se-error">{error}</p>}
-    {data && <PriceSignalChart data={data} focusRange={focusRange} />}
+    {!previewable && <p role="status" className="ds-caption ds-signal-preview-empty" data-testid="signal-preview-empty">{emptyMessage}</p>}
+    {previewable && error && <p role="alert" className="se-error">{error}</p>}
+    {previewable && data && <PriceSignalChart data={data} focusRange={focusRange} />}
   </section>;
 }

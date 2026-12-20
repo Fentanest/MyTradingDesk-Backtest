@@ -1574,7 +1574,7 @@ export default function BacktestPage() {
                   isImportActive={Boolean(importedYaml)}
                   className="ds-backtest-file-drop ds-backtest-file-drop--compact"
                 />
-                <span className="ds-backtest-yaml-import-label" aria-hidden="true">YAML 파일 불러오기 ↑</span>
+                <span className="ds-backtest-yaml-import-label" aria-hidden="true">YAML 불러오기</span>
               </div>
             </div>
             {isLoading ? (

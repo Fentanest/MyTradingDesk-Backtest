@@ -39,7 +39,7 @@ const SIDEBAR_GROUPS = [
     items: [
       { href: "/markets/candle-store", label: "데이터 현황", icon: BarChart3 },
       { href: "/collection-targets", label: "수집 종목 설정", icon: ListPlus },
-      { href: "/provider-bad-rows", label: "오류·누락 봉 점검", icon: AlertTriangle },
+      { href: "/provider-bad-rows", label: "오류·누락 봉", icon: AlertTriangle },
     ],
   },
 ] as const;

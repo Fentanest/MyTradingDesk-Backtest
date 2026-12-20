@@ -463,10 +463,12 @@ func getReimportCandleIngestion(d *Deps) fiber.Handler {
 	return getMaintenanceCandleIngestion(d, "reimport")
 }
 
+const reimportStatusTimeout = 15 * time.Second
+
 // Only the reimport status GET carries current approval metadata and runs. Keep mutation,
 // replay, run-detail and period-reset paths on callCoordinateRetryRust.
 func getReimportStatusRust(parent context.Context, target string) (int, []byte, error) {
-	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	ctx, cancel := context.WithTimeout(parent, reimportStatusTimeout)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {

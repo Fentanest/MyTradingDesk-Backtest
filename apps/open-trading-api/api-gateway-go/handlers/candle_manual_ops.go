@@ -6,6 +6,8 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -188,6 +190,60 @@ func manualProxy(c *fiber.Ctx, d *Deps, binding OperatorBinding, challengeID, ma
 	})
 }
 
+// manualRunsStatusResponseCap bounds the raw upstream status payload, which is much larger
+// than coordinate retry envelopes (update/status can carry 15+ MiB of coordinate arrays).
+// The gateway strips those arrays before relaying the summary, so this cap stays local to
+// the runs status path and does not raise coordinateRetryResponseCap.
+const manualRunsStatusResponseCap = 32 << 20
+
+var manualRunStatusSummaryFields = []string{
+	"running", "done", "total", "legs_total", "errors", "current_key", "current",
+	"updated_at", "last_update_at", "stopped_because", "last_error",
+	"startup_retry_pending", "startup_retry_attempts", "startup_retry_next_at",
+	"mode", "deepen_note", "deepen_bottomed", "deepen_partial_day", "deepen",
+	"status", "campaign_id", "target_date", "started_at", "finished_at", "elapsed_seconds",
+}
+
+// fetchManualRunStatusSummary reads one upstream run status and keeps only the scalar/deepen
+// metadata the backtester UI summarizes. Large coordinate/symbol arrays are dropped so the
+// gateway response stays small.
+func fetchManualRunStatusSummary(ctx context.Context, target string) (map[string]json.RawMessage, error) {
+	target = strings.TrimSpace(target)
+	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+		return nil, errors.New("manual run status upstream unavailable")
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, errors.New("manual run status upstream failed")
+	}
+	payload, err := io.ReadAll(io.LimitReader(response.Body, manualRunsStatusResponseCap+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(payload) > manualRunsStatusResponseCap {
+		return nil, errors.New("manual run status response too large")
+	}
+	var upstream map[string]json.RawMessage
+	if json.Unmarshal(payload, &upstream) != nil || upstream == nil {
+		return nil, errors.New("invalid manual run status response")
+	}
+	summary := make(map[string]json.RawMessage, len(manualRunStatusSummaryFields))
+	for _, key := range manualRunStatusSummaryFields {
+		if value, ok := upstream[key]; ok {
+			summary[key] = value
+		}
+	}
+	return summary, nil
+}
+
 func getManualRunsStatus(d *Deps) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		market, ok := manualMarket(c)
@@ -200,13 +256,13 @@ func getManualRunsStatus(d *Deps) fiber.Handler {
 		base := strings.TrimRight(d.RustEngine, "/") + "/api/candles/markets/" + market
 		ctx, cancel := context.WithTimeout(c.Context(), 15*time.Second)
 		defer cancel()
-		out := map[string]json.RawMessage{}
+		out := map[string]map[string]json.RawMessage{}
 		for _, name := range []string{"backfill", "update"} {
-			status, payload, err := callCoordinateRetryRust(ctx, http.MethodGet, base+"/"+name+"/status", nil)
-			if err != nil || status < 200 || status >= 300 || !json.Valid(payload) {
+			summary, err := fetchManualRunStatusSummary(ctx, base+"/"+name+"/status")
+			if err != nil {
 				return unavailable()
 			}
-			out[name] = payload
+			out[name] = summary
 		}
 		return c.JSON(fiber.Map{"market": market, "backfill": out["backfill"], "update": out["update"], "observed_at": time.Now().UTC().Format(time.RFC3339Nano)})
 	}

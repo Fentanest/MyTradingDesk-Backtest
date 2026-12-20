@@ -46,7 +46,7 @@ def test_backtester_keeps_its_separate_sidebar_and_collection_mobile_nav():
         ("/strategies", "전략 만들기"),
         ("/markets/candle-store", "데이터 현황"),
         ("/collection-targets", "수집 종목 설정"),
-        ("/provider-bad-rows", "오류·누락 봉 점검"),
+        ("/provider-bad-rows", "오류·누락 봉"),
     ):
         assert f'href: "{href}"' in source
         assert f'label: "{label}"' in source
