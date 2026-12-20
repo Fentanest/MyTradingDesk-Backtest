@@ -38,6 +38,13 @@ const FORBIDDEN_TEXT_PATTERNS = [
   { name: "ReferenceError", pattern: String.raw`\bReferenceError\b` },
   { name: "Internal Server Error", pattern: String.raw`Internal Server Error` },
   { name: "__next_error__", pattern: String.raw`__next_error__` },
+  { name: "운영자 토큰", pattern: String.raw`운영자 토큰` },
+  { name: "운영자 런북", pattern: String.raw`운영자 런북` },
+  { name: "비 SLA", pattern: String.raw`비 SLA` },
+  { name: "req/s", pattern: String.raw`req/s` },
+  { name: "후보 검사", pattern: String.raw`후보 검사` },
+  { name: "내부 저장 ID", pattern: String.raw`내부 저장 ID` },
+  { name: "self 1d", pattern: String.raw`self 1d` },
 ];
 
 const failures = [];
@@ -366,7 +373,7 @@ async function checkMobileNav(page, label, route) {
     fail(`mobile ${label}`, `${route}: mobile navigation not found`);
     return result;
   }
-  const expectedLabels = ["백테스트", "전략", "데이터", "오류 봉"];
+  const expectedLabels = ["전략", "백테스트", "종목", "데이터"];
   const observedLabels = geometry.items.map((item) => item.label);
   result.expectedLabels = expectedLabels;
   result.observedLabels = observedLabels;
@@ -436,7 +443,7 @@ async function checkMobileNav(page, label, route) {
     result.badgeOverlaps = overlaps;
     result.checks.badgeOverlap = badge.visible && overlaps.length === 0;
     if (!result.checks.badgeOverlap) {
-      fail(`mobile ${label}`, `${route}: 4th tab(오류 봉) badge overlap ${JSON.stringify(overlaps)}`);
+      fail(`mobile ${label}`, `${route}: 4th tab(데이터) badge overlap ${JSON.stringify(overlaps)}`);
     }
   } else {
     result.badgeOverlaps = [];
@@ -509,7 +516,7 @@ async function runRouteMatrix(browser) {
               : [];
             const auxLink = sidebar
               ? [...sidebar.querySelectorAll("a")].find((anchor) =>
-                  (anchor.textContent || "").includes("고급 데이터 정비"),
+                  (anchor.textContent || "").includes("실매매 화면으로"),
                 ) || null
               : null;
             const auxRect = auxLink?.getBoundingClientRect();
@@ -523,12 +530,22 @@ async function runRouteMatrix(browser) {
                 auxRect.width > 0 &&
                 auxRect.height > 0,
             );
+            const bareDsBtns = [...document.querySelectorAll(".ds-btn")].filter((element) => {
+              const className = String(element.className || "");
+              return !/\bds-btn--(primary|secondary|utility|ghost|danger)\b/.test(className);
+            });
             return {
               forbiddenMatches,
               theme,
               docOverflowPx,
               operatorTokenCount,
               passwordInputCount,
+              bareDsBtnCount: bareDsBtns.length,
+              bareDsBtnSamples: bareDsBtns.slice(0, 5).map((element) => ({
+                tag: element.tagName,
+                className: String(element.className || ""),
+                text: (element.textContent || "").trim().slice(0, 80),
+              })),
               sidebar: {
                 visible: sidebarVisible,
                 groups: sidebarGroups,
@@ -543,6 +560,8 @@ async function runRouteMatrix(browser) {
           result.docOverflowPx = metrics.docOverflowPx;
           result.operatorTokenCount = metrics.operatorTokenCount;
           result.passwordInputCount = metrics.passwordInputCount;
+          result.bareDsBtnCount = metrics.bareDsBtnCount;
+          result.bareDsBtnSamples = metrics.bareDsBtnSamples;
           result.sidebar = metrics.sidebar;
           result.consoleErrors = record.consoleErrors;
           result.pageErrors = record.pageErrors;
@@ -564,8 +583,11 @@ async function runRouteMatrix(browser) {
           if (metrics.passwordInputCount > 0) {
             fail(`route ${label}`, `password input count=${metrics.passwordInputCount}`);
           }
+          if (metrics.bareDsBtnCount > 0) {
+            fail(`route ${label}`, `bare .ds-btn without color modifier count=${metrics.bareDsBtnCount}: ${JSON.stringify(metrics.bareDsBtnSamples)}`);
+          }
           if (!profile.mobile) {
-            const expectedGroups = ["전략 · 시뮬레이션", "시세 데이터"];
+            const expectedGroups = ["만들고 검증하기", "데이터"];
             const hasExpectedGroups =
               metrics.sidebar.groups.length === expectedGroups.length &&
               expectedGroups.every((groupLabel) => metrics.sidebar.groups.includes(groupLabel));
@@ -577,7 +599,10 @@ async function runRouteMatrix(browser) {
               );
             }
             if (!metrics.sidebar.auxVisible) {
-              fail(`route ${label}`, "desktop sidebar 보조 링크(고급 데이터 정비) is not visible");
+              fail(`route ${label}`, "desktop sidebar 보조 링크(실매매 화면으로) is not visible");
+            }
+            if (!metrics.sidebar.auxHref) {
+              fail(`route ${label}`, "desktop sidebar 보조 링크(실매매 화면으로) has no href");
             }
           }
           if (profile.mobile) {
@@ -600,6 +625,91 @@ async function runRouteMatrix(browser) {
     }
   }
   return { routeResults, mobileResults };
+}
+
+async function runCollectionTargetsCheck(browser) {
+  const viewports = [
+    { id: "desktop-1440x900", width: 1440, height: 900 },
+    { id: "desktop-1280x800", width: 1280, height: 800 },
+  ];
+  const results = [];
+  for (const viewport of viewports) {
+    const context = await createContext(browser, { ...viewport, theme: "light", mobile: false });
+    const page = await newGuardedPage(context);
+    const record = attachObservers(page);
+    allConsoleErrors.push(record.consoleErrors);
+    allPageErrors.push(record.pageErrors);
+    allHttpErrors.push(record.httpErrors);
+    const label = `collection-targets [${viewport.id}]`;
+    const result = { viewport: viewport.id, ok: false };
+    try {
+      const response = await page.goto(`${BASE_URL}/backtest/collection-targets`, { waitUntil: "domcontentloaded", timeout: 30000 });
+      await waitForThemeHydration(page, "light");
+      await page.waitForSelector('input[role="combobox"], #symbol-omnibox', { state: "visible", timeout: 12000 });
+      await settlePage(page);
+      const metrics = await page.evaluate(() => {
+        const search = document.querySelector("#symbol-omnibox") || document.querySelector('input[role="combobox"]');
+        const rect = search?.getBoundingClientRect();
+        const style = search ? getComputedStyle(search) : null;
+        const searchVisible = Boolean(
+          search &&
+            rect &&
+            rect.width > 0 &&
+            rect.height > 0 &&
+            style &&
+            style.display !== "none" &&
+            style.visibility !== "hidden",
+        );
+        const disabledActionButtons = [...document.querySelectorAll("button:disabled")]
+          .filter((button) => /추가|제외/.test(button.textContent || ""))
+          .map((button) => ({
+            text: (button.textContent || "").trim().slice(0, 80),
+            className: String(button.className || ""),
+          }));
+        return {
+          searchVisible,
+          searchTop: rect ? rect.top : null,
+          searchHeight: rect ? rect.height : null,
+          searchBottom: rect ? rect.top + rect.height : null,
+          disabledActionButtons,
+        };
+      });
+      result.status = response ? response.status() : null;
+      result.search = {
+        visible: metrics.searchVisible,
+        top: metrics.searchTop,
+        height: metrics.searchHeight,
+        bottom: metrics.searchBottom,
+      };
+      result.disabledActionButtons = metrics.disabledActionButtons;
+      if (result.status !== 200) fail(label, `HTTP ${result.status}`);
+      if (!metrics.searchVisible) fail(label, "종목 검색창 not visible");
+      if (metrics.searchBottom === null || metrics.searchBottom > 440) {
+        fail(label, `종목 검색창 bottom=${metrics.searchBottom}px exceeds 440px`);
+      }
+      if (metrics.disabledActionButtons.length > 0) {
+        fail(label, `disabled 추가/제외 buttons on initial load: ${JSON.stringify(metrics.disabledActionButtons)}`);
+      }
+      result.ok =
+        result.status === 200 &&
+        metrics.searchVisible &&
+        metrics.searchBottom !== null &&
+        metrics.searchBottom <= 440 &&
+        metrics.disabledActionButtons.length === 0;
+    } catch (error) {
+      result.error = String(error?.message || error);
+      fail(label, result.error);
+    } finally {
+      pushObserverFailures(`collection-targets ${viewport.id}`, record);
+      result.consoleErrors = record.consoleErrors;
+      result.pageErrors = record.pageErrors;
+      result.httpErrors = record.httpErrors;
+      results.push(result);
+      await page.close().catch(() => {});
+      await context.close().catch(() => {});
+    }
+  }
+  return { ok: results.every((item) => item.ok), viewports: results };
 }
 
 async function readPreviewFields(page) {
@@ -671,7 +781,7 @@ async function readBacktestVerdict(page) {
     const headline = document.querySelector('[data-testid="backtest-verdict-headline"]');
     const detail = document.querySelector('[data-testid="backtest-verdict-detail"]');
     const grid = document.querySelector('[data-testid="backtest-kpi-grid"]');
-    const cards = grid ? [...grid.querySelectorAll(".ds-card.ds-backtest-stat-card")] : [];
+    const items = grid ? [...grid.querySelectorAll(".se-bt-kpi-item")] : [];
     const isVisible = (node) => {
       if (!node) return false;
       const rect = node.getBoundingClientRect();
@@ -682,11 +792,12 @@ async function readBacktestVerdict(page) {
       verdictVisible: isVisible(element),
       headline: headline?.textContent?.trim() || "",
       detail: detail?.textContent?.trim() || "",
-      kpiCount: cards.length,
-      visibleKpiCount: cards.filter(isVisible).length,
-      kpiItems: cards.map((card) => ({
-        label: card.querySelector(".ds-stat-label")?.textContent?.trim() || "",
-        value: card.querySelector(".ds-stat-value")?.textContent?.trim() || "",
+      kpiGridVisible: isVisible(grid),
+      kpiCount: items.length,
+      visibleKpiCount: items.filter(isVisible).length,
+      kpiItems: items.map((item) => ({
+        label: item.querySelector(".se-bt-kpi-label")?.textContent?.trim() || "",
+        value: item.querySelector(".se-bt-kpi-value")?.textContent?.trim() || "",
       })),
     };
   });
@@ -712,19 +823,26 @@ async function runBacktestChecks(browser) {
     await settlePage(page);
 
     // 2a. Screener drawer input clipping (10+ inputs after opening the real drawer).
-    const drawer = page.locator("details.ds-backtest-screener-drawer");
-    if ((await drawer.count()) === 0) {
-      fail("backtest screener", "screener drawer <details> not found");
+    const stockTrigger = page.locator('[data-popover="stock"] button.se-bt-popover-trigger').first();
+    if ((await stockTrigger.count()) === 0) {
+      fail("backtest screener", '[data-popover="stock"] trigger not found');
     } else {
-      const alreadyOpen = await drawer.evaluate((element) => element.open);
-      if (!alreadyOpen) {
-        await drawer.locator("summary").first().click();
-        result.screener.opened = true;
+      await stockTrigger.click();
+      await page.waitForSelector('[data-popover="stock"] [role="dialog"]', { state: "visible", timeout: 8000 });
+      const drawer = page.locator("details.ds-backtest-screener-drawer");
+      if ((await drawer.count()) === 0) {
+        fail("backtest screener", "screener drawer <details> not found");
       } else {
-        result.screener.opened = true;
+        const alreadyOpen = await drawer.evaluate((element) => element.open);
+        if (!alreadyOpen) {
+          await drawer.locator("summary").first().click();
+          result.screener.opened = true;
+        } else {
+          result.screener.opened = true;
+        }
+        await page.waitForSelector('[data-testid="backtest-screener-drawer"]', { state: "visible", timeout: 8000 });
+        await page.waitForTimeout(200);
       }
-      await page.waitForSelector('[data-testid="backtest-screener-drawer"]', { timeout: 8000 });
-      await page.waitForTimeout(200);
     }
     const screener = await page.evaluate(() => {
       const root = document.querySelector('[data-testid="backtest-screener-drawer"]');
@@ -781,8 +899,17 @@ async function runBacktestChecks(browser) {
     if (clipped.length > 0) {
       fail("backtest screener", `clipped inputs ${JSON.stringify(clipped)}`);
     }
+    await page.keyboard.press("Escape");
+    await page
+      .waitForFunction(() => !document.querySelector('[data-popover="stock"] [role="dialog"]'), { timeout: 5000 })
+      .catch(() => {});
+    const stockPopoverClosed = await page.evaluate(() => !document.querySelector('[data-popover="stock"] [role="dialog"]'));
+    result.screener.popoverClosed = stockPopoverClosed;
+    if (!stockPopoverClosed) {
+      fail("backtest screener", "stock popover did not close on Escape");
+    }
 
-    // 2b. Completed recent backtest KR <-> US verdict, 6 KPIs, and signal preview sync.
+    // 2b. Completed recent backtest KR <-> US verdict, 4 KPIs, and signal preview sync.
     const jobsPayload = await page.evaluate(async () => {
       const response = await fetch("/api/backtest/jobs");
       if (!response.ok) throw new Error(`jobs HTTP ${response.status}`);
@@ -802,9 +929,15 @@ async function runBacktestChecks(browser) {
     } else {
       guardState.allowSignalPreviewFixture = true;
       const clickJob = async (job, expectedMarket) => {
+        const historyTrigger = page.locator(".se-bt-history-wrap button.se-bt-popover-trigger").first();
+        await historyTrigger.waitFor({ state: "visible", timeout: 10000 });
+        if ((await historyTrigger.getAttribute("aria-expanded")) !== "true") {
+          await historyTrigger.click();
+        }
+        await page.waitForSelector('section[aria-label="최근 실행"]', { state: "visible", timeout: 10000 });
         const section = page.locator('section[aria-label="최근 실행"]');
         const row = section
-          .locator(".ds-row")
+          .locator(".se-bt-history-item")
           .filter({ hasText: String(job.symbols[0]) })
           .filter({ hasText: String(job.start_date) })
           .filter({ hasText: String(job.end_date) })
@@ -821,7 +954,7 @@ async function runBacktestChecks(browser) {
           endDate: String(job.end_date),
         };
         const observed = await waitForPreviewFields(page, expected, 20000);
-        const signalStepTab = page.locator('.se-result-tabs [role="tab"]').filter({ hasText: "캔들 타점" }).first();
+        const signalStepTab = page.locator('.se-bt-underline-tabs [role="tab"]').filter({ hasText: "타점 차트" }).first();
         if ((await signalStepTab.count()) > 0) await signalStepTab.click();
         await page
           .waitForFunction(
@@ -841,8 +974,9 @@ async function runBacktestChecks(browser) {
           verdict.verdictVisible &&
           verdict.headline.length > 0 &&
           verdict.detail.length > 0 &&
-          verdict.kpiCount === 6 &&
-          verdict.visibleKpiCount === 6 &&
+          verdict.kpiGridVisible &&
+          verdict.kpiCount === 4 &&
+          verdict.visibleKpiCount === 4 &&
           verdict.kpiItems.every((item) => item.label.length > 0 && item.value.length > 0);
         result.signalPreviewSync.steps.push({
           jobId: job.job_id,
@@ -879,11 +1013,11 @@ async function runBacktestChecks(browser) {
     }
 
     // 2c. Recharts equity SVG paths exist and carry no NaN coordinates.
-    const equityTab = page.locator('.se-result-tabs [role="tab"]').filter({ hasText: "자산 추이" }).first();
+    const equityTab = page.locator('.se-bt-underline-tabs [role="tab"]').filter({ hasText: "자산 곡선" }).first();
     if ((await equityTab.count()) > 0) {
       await equityTab.click();
     } else {
-      fail("backtest recharts", "자산 추이 result tab not found");
+      fail("backtest recharts", "자산 곡선 result tab not found");
     }
     await page
       .waitForFunction(
@@ -915,11 +1049,11 @@ async function runBacktestChecks(browser) {
     if (recharts.badCoords.length > 0) fail("backtest recharts", `NaN coordinates ${JSON.stringify(recharts.badCoords)}`);
 
     // 2d. PriceSignalChart canvas renders non-background pixels and >= 2 distinct colors.
-    const signalsTab = page.locator('.se-result-tabs [role="tab"]').filter({ hasText: "캔들 타점" }).first();
+    const signalsTab = page.locator('.se-bt-underline-tabs [role="tab"]').filter({ hasText: "타점 차트" }).first();
     if ((await signalsTab.count()) > 0) {
       await signalsTab.click();
     } else {
-      fail("backtest price signal chart", "캔들 타점 result tab not found");
+      fail("backtest price signal chart", "타점 차트 result tab not found");
     }
     const previewPanel = page.locator('[data-testid="backtest-signal-preview"]');
     if ((await previewPanel.count()) === 0) {
@@ -1052,7 +1186,7 @@ async function runStrategiesGraphChecks(browser) {
             rect.height > 0 &&
             style.display !== "none" &&
             style.visibility !== "hidden",
-          hasHeading: text.includes("이 전략은 이렇게 매매합니다"),
+          hasHeading: text.includes("요약:"),
           text: text.slice(0, 240),
         };
       });
@@ -1060,13 +1194,20 @@ async function runStrategiesGraphChecks(browser) {
       if (!intentSummary.visible || !intentSummary.hasHeading) {
         fail("strategies intent summary", JSON.stringify(intentSummary));
       }
-      const advancedToggle = page.locator(".se-advanced-toggle");
-      await advancedToggle.waitFor({ state: "visible", timeout: 8000 });
-      await advancedToggle.click();
-      await page.getByRole("button", { name: "노드·연결 그래프", exact: true }).click();
+      const advanced = page.locator("details.se-advanced").first();
+      await advanced.waitFor({ state: "attached", timeout: 8000 });
+      const advancedOpen = await advanced.evaluate((element) => element.open);
+      if (!advancedOpen) {
+        await advanced.locator("summary").first().click();
+      }
+      const structureButton = page.getByRole("button", { name: "구조도 보기", exact: true }).first();
+      await structureButton.waitFor({ state: "visible", timeout: 8000 });
+      await structureButton.click();
+      await page.waitForSelector("#strategy-stage-graph", { timeout: 8000 });
       const switchButton = page.getByRole("button", { name: "노드 편집으로 전환", exact: true });
-      await switchButton.waitFor({ state: "visible", timeout: 8000 });
-      await switchButton.click();
+      if ((await switchButton.count()) > 0 && (await switchButton.isVisible())) {
+        await switchButton.click();
+      }
       await page.waitForSelector('[data-testid="graph-canvas"] [role="application"][aria-label="전략 노드 그래프 캔버스"]', { timeout: 10000 });
       await page.waitForTimeout(500);
 
@@ -1109,7 +1250,7 @@ async function runStrategiesGraphChecks(browser) {
           const zoomLabel = toolbar
             ? [...toolbar.querySelectorAll("span")].find((span) => /%$/.test(span.textContent || ""))?.textContent?.trim() || ""
             : "";
-          const rawControls = [...document.querySelectorAll(".se-fields button, .se-fields select, .se-fields input, .se-fields textarea")]
+          const rawControls = [...document.querySelectorAll("#strategy-stage-graph button, #strategy-stage-graph select, #strategy-stage-graph input, #strategy-stage-graph textarea")]
             .filter((element) => !element.closest(".se-graph-port"))
             .filter((element) => {
               const tag = element.tagName;
@@ -1250,85 +1391,166 @@ async function runCandleStoreCheck(browser) {
   allHttpErrors.push(record.httpErrors);
   const result = {
     summaryStatuses: [],
-    staleLabelCount: null,
-    kpi: { cardCount: 0, titles: [], visibleCount: 0, gridVisible: false },
-    coverageMatrix: { visible: false, heading: "", tableCount: 0, rowCount: 0 },
+    quickCheck: { visible: false },
+    progressRows: { visible: false, rowCount: 0, markets: [], rowsVisible: false },
+    attention: { visible: false },
+    details: {
+      found: false,
+      initialOpen: null,
+      matrixVisibleAfterOpen: false,
+      heading: "",
+      tableCount: 0,
+      rowCount: 0,
+    },
     ok: false,
   };
   try {
+    const summaryResponsePromise = page
+      .waitForResponse(
+        (response) =>
+          response.url().includes("/api/candles/ingestion/summary") &&
+          response.request().method() === "GET",
+        { timeout: 20000 },
+      )
+      .catch(() => null);
     await page.goto(`${BASE_URL}/backtest/markets/candle-store`, { waitUntil: "domcontentloaded", timeout: 30000 });
     await waitForThemeHydration(page, "light");
-    await page.waitForResponse(
-      (response) => response.url().includes("/api/candles/ingestion/summary") && response.request().method() === "GET",
-      { timeout: 15000 },
-    ).catch(() => {});
-    await page.waitForFunction(
-      () => !document.body.innerText.includes("수집 현황을 불러오는 중입니다"),
-      { timeout: 10000 },
-    ).catch(() => {});
+    await summaryResponsePromise;
+    await page.waitForSelector('section[aria-label="종목 퀵 체크"]', { state: "visible", timeout: 15000 });
+    await page
+      .waitForFunction(
+        () =>
+          Boolean(document.querySelector('[aria-label="국내·미국 최신화 진행"] [data-market-row="kr"]')) &&
+          Boolean(document.querySelector('[aria-label="국내·미국 최신화 진행"] [data-market-row="us"]')),
+        { timeout: 15000 },
+      )
+      .catch(() => {});
     await settlePage(page);
-    await page.waitForFunction(
-      () => document.querySelectorAll('section[aria-label="시장 × 봉 주기 수집 현황"] tbody tr').length > 0,
-      { timeout: 10000 },
-    ).catch(() => {});
-    await page.waitForTimeout(600);
     result.summaryStatuses = record.httpResponses
       .filter((entry) => entry.url.includes("/api/candles/ingestion/summary"))
       .map((entry) => entry.status);
-    const ui = await page.evaluate(() => {
+
+    const initial = await page.evaluate(() => {
       const isVisible = (node) => {
         if (!node) return false;
         const rect = node.getBoundingClientRect();
         const style = getComputedStyle(node);
         return rect.width > 0 && rect.height > 0 && style.display !== "none" && style.visibility !== "hidden";
       };
-      const kpiGrid = document.querySelector('.mr-kpi-grid[aria-label="데이터 준비도 요약"]');
-      const cards = kpiGrid ? [...kpiGrid.querySelectorAll(".mr-kpi-card")] : [];
-      const matrix = document.querySelector('section[aria-label="시장 × 봉 주기 수집 현황"]');
-      const text = document.body?.innerText || "";
+      const quick = document.querySelector('section[aria-label="종목 퀵 체크"]');
+      const progress = document.querySelector('[aria-label="국내·미국 최신화 진행"]');
+      const progressRows = progress ? [...progress.querySelectorAll(".mr-progress-row")] : [];
+      const attention = document.querySelector('section[aria-label="확인이 필요해요"]');
+      const detailsSummary = [...document.querySelectorAll("details > summary")].find(
+        (node) => node.textContent?.trim() === "시장·주기별 상세",
+      );
+      const details = detailsSummary?.parentElement || null;
       return {
-        staleLabelCount: (text.match(/갱신 지연/g) || []).length,
-        kpi: {
-          cardCount: cards.length,
-          titles: cards.map((card) => card.querySelector(".mr-kpi-title")?.textContent?.trim() || ""),
-          visibleCount: cards.filter(isVisible).length,
-          gridVisible: isVisible(kpiGrid),
+        quickCheck: { visible: isVisible(quick) },
+        progressRows: {
+          visible: isVisible(progress),
+          rowCount: progressRows.length,
+          markets: progressRows.map((row) => row.getAttribute("data-market-row") || ""),
+          rowsVisible: progressRows.length === 2 && progressRows.every(isVisible),
         },
-        coverageMatrix: {
-          visible: isVisible(matrix),
-          heading: matrix?.querySelector("h2")?.textContent?.trim() || "",
-          tableCount: matrix ? matrix.querySelectorAll("table").length : 0,
-          rowCount: matrix ? matrix.querySelectorAll("tbody tr").length : 0,
+        attention: { visible: isVisible(attention) },
+        details: {
+          found: Boolean(details),
+          initialOpen: details ? details.open : null,
         },
       };
     });
-    result.staleLabelCount = ui.staleLabelCount;
-    result.kpi = ui.kpi;
-    result.coverageMatrix = ui.coverageMatrix;
-    const expectedKpiTitles = [
-      "정상 확보 (백테스트 가능)",
-      "현재 수집 진행 중",
-      "수집 보류·재시도 대기",
-      "차단된 이상치 봉",
-    ];
-    const kpiOk =
-      ui.kpi.gridVisible &&
-      ui.kpi.cardCount === 4 &&
-      ui.kpi.visibleCount === 4 &&
-      expectedKpiTitles.every((title, index) => ui.kpi.titles[index] === title);
-    const matrixOk =
-      ui.coverageMatrix.visible &&
-      ui.coverageMatrix.heading.includes("시장 × 봉 주기 수집 현황") &&
-      ui.coverageMatrix.tableCount > 0 &&
-      ui.coverageMatrix.rowCount > 0;
+    result.quickCheck = initial.quickCheck;
+    result.progressRows = initial.progressRows;
+    result.attention = initial.attention;
+    result.details.found = initial.details.found;
+    result.details.initialOpen = initial.details.initialOpen;
+
+    const progressRowsOk =
+      initial.progressRows.visible &&
+      initial.progressRows.rowCount === 2 &&
+      initial.progressRows.rowsVisible &&
+      ["kr", "us"].every((market) => initial.progressRows.markets.includes(market));
+    if (!initial.quickCheck.visible) {
+      fail("candle-store", 'section[aria-label="종목 퀵 체크"] is not visible');
+    }
+    if (!progressRowsOk) {
+      fail("candle-store", `KR/US progress rows invalid: ${JSON.stringify(initial.progressRows)}`);
+    }
+    if (!initial.attention.visible) {
+      fail("candle-store", 'section[aria-label="확인이 필요해요"] is not visible');
+    }
+    if (!initial.details.found) {
+      fail("candle-store", "시장·주기별 상세 details not found");
+    }
+    if (initial.details.found && initial.details.initialOpen !== false) {
+      fail("candle-store", `시장·주기별 상세 should start collapsed, open=${initial.details.initialOpen}`);
+    }
+
+    let after = { matrixVisible: false, heading: "", tableCount: 0, rowCount: 0 };
+    if (initial.details.found) {
+      await page.locator("details > summary").filter({ hasText: /^시장·주기별 상세$/ }).first().click();
+      await page
+        .waitForFunction(
+          () => {
+            const details = [...document.querySelectorAll("details > summary")].find(
+              (node) => node.textContent?.trim() === "시장·주기별 상세",
+            )?.parentElement;
+            const matrix = document.querySelector('section[aria-label="시장 × 봉 주기 수집 현황"]');
+            if (!details || !details.open || !matrix) return false;
+            const rect = matrix.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && matrix.querySelectorAll("tbody tr").length > 0;
+          },
+          { timeout: 12000 },
+        )
+        .catch(() => {});
+      after = await page.evaluate(() => {
+        const matrix = document.querySelector('section[aria-label="시장 × 봉 주기 수집 현황"]');
+        const rect = matrix?.getBoundingClientRect();
+        const style = matrix ? getComputedStyle(matrix) : null;
+        const visible = Boolean(
+          matrix &&
+            rect &&
+            rect.width > 0 &&
+            rect.height > 0 &&
+            style &&
+            style.display !== "none" &&
+            style.visibility !== "hidden",
+        );
+        return {
+          matrixVisible: visible,
+          heading: matrix?.querySelector("h2")?.textContent?.trim() || "",
+          tableCount: matrix ? matrix.querySelectorAll("table").length : 0,
+          rowCount: matrix ? matrix.querySelectorAll("tbody tr").length : 0,
+        };
+      });
+    }
+    result.details.matrixVisibleAfterOpen = after.matrixVisible;
+    result.details.heading = after.heading;
+    result.details.tableCount = after.tableCount;
+    result.details.rowCount = after.rowCount;
+
     const has200 = result.summaryStatuses.includes(200);
     const has503 = result.summaryStatuses.includes(503);
-    result.ok = has200 && !has503 && ui.staleLabelCount === 0 && kpiOk && matrixOk;
-    if (!has200) fail("candle-store", `ingestion/summary HTTP 200 not observed: ${JSON.stringify(result.summaryStatuses)}`);
-    if (has503) fail("candle-store", `ingestion/summary returned 503: ${JSON.stringify(result.summaryStatuses)}`);
-    if (ui.staleLabelCount !== 0) fail("candle-store", `visible 갱신 지연 count=${ui.staleLabelCount}`);
-    if (!kpiOk) fail("candle-store", `4 readiness KPIs mismatch: ${JSON.stringify(ui.kpi)}`);
-    if (!matrixOk) fail("candle-store", `coverage matrix missing: ${JSON.stringify(ui.coverageMatrix)}`);
+    if (!has200) {
+      fail("candle-store", `ingestion/summary HTTP 200 not observed: ${JSON.stringify(result.summaryStatuses)}`);
+    }
+    if (has503) {
+      fail("candle-store", `ingestion/summary returned 503: ${JSON.stringify(result.summaryStatuses)}`);
+    }
+    const matrixOk = after.matrixVisible && after.tableCount > 0 && after.rowCount > 0;
+    if (!matrixOk) {
+      fail("candle-store", `coverage matrix not shown after opening 시장·주기별 상세: ${JSON.stringify(after)}`);
+    }
+    result.ok =
+      has200 &&
+      !has503 &&
+      initial.quickCheck.visible &&
+      progressRowsOk &&
+      initial.attention.visible &&
+      initial.details.found &&
+      initial.details.initialOpen === false &&
+      matrixOk;
   } catch (error) {
     fail("candle-store", String(error?.message || error));
   } finally {
@@ -1349,27 +1571,69 @@ async function runProviderBadRowsCheck(browser) {
   allConsoleErrors.push(record.consoleErrors);
   allPageErrors.push(record.pageErrors);
   allHttpErrors.push(record.httpErrors);
-  const result = { listStatus: null, switchStatuses: [], rowCount: 0, activeTab: "", has502: false, ok: false };
+  const result = {
+    krListStatus: null,
+    dataStatusNav: { visible: false, tabCount: 0, labels: [] },
+    usListStatus: null,
+    switchStatuses: [],
+    activeMarketTab: "",
+    activeTopTab: "",
+    listSection: { visible: false, rowCount: 0, emptyText: "" },
+    rowCount: 0,
+    activeTab: "",
+    has502: false,
+    ok: false,
+  };
   try {
-    const initResponse = page.waitForResponse(
-      (response) => {
-        try {
-          const url = new URL(response.url());
-          return (
-            url.pathname.endsWith("/api/candles/provider-bad-rows") &&
-            url.searchParams.get("market") === "kr" &&
-            response.request().method() === "GET"
-          );
-        } catch {
-          return false;
-        }
-      },
-      { timeout: 15000 },
-    ).catch(() => {});
+    const initResponse = page
+      .waitForResponse(
+        (response) => {
+          try {
+            const url = new URL(response.url());
+            return (
+              url.pathname.endsWith("/api/candles/provider-bad-rows") &&
+              url.searchParams.get("market") === "kr" &&
+              response.request().method() === "GET"
+            );
+          } catch {
+            return false;
+          }
+        },
+        { timeout: 15000 },
+      )
+      .catch(() => null);
     await page.goto(`${BASE_URL}/backtest/provider-bad-rows`, { waitUntil: "domcontentloaded", timeout: 30000 });
-    await initResponse;
-    await page.waitForSelector('section[aria-label="오류 행 목록"] tbody tr', { timeout: 15000 });
+    const initialResponse = await initResponse;
+    result.krListStatus = initialResponse ? initialResponse.status() : null;
+    await page.waitForSelector('nav[aria-label="데이터 상태 보기"]', { state: "visible", timeout: 15000 });
+    await page.waitForSelector('[role="tablist"][aria-label="시장"]', { state: "visible", timeout: 15000 });
+    await page.waitForSelector('section[aria-label="오류 행 목록"]', { state: "attached", timeout: 15000 });
     await settlePage(page);
+    const nav = await page.evaluate(() => {
+      const navElement = document.querySelector('nav[aria-label="데이터 상태 보기"]');
+      const rect = navElement?.getBoundingClientRect();
+      const style = navElement ? getComputedStyle(navElement) : null;
+      const visible = Boolean(
+        navElement &&
+          rect &&
+          rect.width > 0 &&
+          rect.height > 0 &&
+          style &&
+          style.display !== "none" &&
+          style.visibility !== "hidden",
+      );
+      const tabs = navElement ? [...navElement.querySelectorAll('[role="tab"]')] : [];
+      return {
+        visible,
+        tabCount: tabs.length,
+        labels: tabs.map((tab) => tab.textContent?.trim() || ""),
+      };
+    });
+    result.dataStatusNav = nav;
+    if (!nav.visible) fail("provider-bad-rows", 'nav[aria-label="데이터 상태 보기"] not visible');
+    if (nav.tabCount !== 3) fail("provider-bad-rows", `데이터 상태 보기 tab count=${nav.tabCount}`);
+    if (result.krListStatus !== 200) fail("provider-bad-rows", `KR list HTTP ${result.krListStatus}`);
+
     const startIndex = record.httpResponses.length;
     const isUsListResponse = (entry) => {
       try {
@@ -1382,53 +1646,81 @@ async function runProviderBadRowsCheck(browser) {
         return false;
       }
     };
-    await page.getByRole("tab", { name: "미국 주식", exact: true }).click();
+    await page
+      .locator('[role="tablist"][aria-label="시장"]')
+      .getByRole("tab", { name: "미국 주식", exact: true })
+      .click();
     const deadline = Date.now() + 20000;
     let usListEntry = null;
-    let activeTabAfterClick = "";
+    let activeMarketTab = "";
     while (Date.now() < deadline) {
       usListEntry = record.httpResponses.slice(startIndex).find(isUsListResponse) || null;
-      activeTabAfterClick = await page
-        .locator('[role="tab"][aria-selected="true"]')
+      activeMarketTab = await page
+        .locator('[role="tablist"][aria-label="시장"] [role="tab"][aria-selected="true"]')
         .first()
         .textContent({ timeout: 2000 })
         .then((text) => text?.trim() || "")
         .catch(() => "");
-      if (usListEntry && activeTabAfterClick === "미국 주식") break;
+      if (usListEntry && activeMarketTab === "미국 주식") break;
       await page.waitForTimeout(120);
     }
     if (!usListEntry) {
       fail(
         "provider-bad-rows",
-        `US list response not observed after tab switch (activeTab=${activeTabAfterClick}, statuses=${JSON.stringify(record.httpResponses.slice(startIndex).map((entry) => ({ url: entry.url, status: entry.status })))})`,
+        `US list response not observed after tab switch (activeTab=${activeMarketTab}, statuses=${JSON.stringify(record.httpResponses.slice(startIndex).map((entry) => ({ url: entry.url, status: entry.status })))})`,
       );
     }
-    result.listStatus = usListEntry?.status ?? null;
-    await page.waitForFunction(
-      () => document.querySelectorAll('section[aria-label="오류 행 목록"] tbody tr').length > 0,
-      { timeout: 10000 },
-    ).catch(() => {});
-    await page.waitForTimeout(400);
-    const observed = await page.evaluate(() => ({
-      activeTab: document.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim() || "",
-      rowCount: document.querySelectorAll('section[aria-label="오류 행 목록"] tbody tr').length,
-    }));
-    result.activeTab = observed.activeTab;
-    result.rowCount = observed.rowCount;
+    result.usListStatus = usListEntry?.status ?? null;
     result.switchStatuses = record.httpResponses
       .slice(startIndex)
       .filter((entry) => entry.url.includes("/api/candles/provider-bad-rows"))
       .map((entry) => ({ url: entry.url, status: entry.status }));
     result.has502 = result.switchStatuses.some((entry) => entry.status === 502);
+    await page.waitForSelector('section[aria-label="오류 행 목록"]', { state: "visible", timeout: 10000 }).catch(() => {});
+    await page.waitForTimeout(400);
+    const observed = await page.evaluate(() => {
+      const isVisible = (node) => {
+        if (!node) return false;
+        const rect = node.getBoundingClientRect();
+        const style = getComputedStyle(node);
+        return rect.width > 0 && rect.height > 0 && style.display !== "none" && style.visibility !== "hidden";
+      };
+      const section = document.querySelector('section[aria-label="오류 행 목록"]');
+      return {
+        activeMarketTab:
+          document.querySelector('[role="tablist"][aria-label="시장"] [role="tab"][aria-selected="true"]')?.textContent?.trim() || "",
+        activeTopTab:
+          document.querySelector('nav[aria-label="데이터 상태 보기"] [role="tab"][aria-selected="true"]')?.textContent?.trim() || "",
+        listSectionVisible: isVisible(section),
+        rowCount: section ? section.querySelectorAll("tbody tr").length : 0,
+        emptyText: section?.querySelector(".mr-status-line")?.textContent?.trim() || "",
+      };
+    });
+    result.activeMarketTab = observed.activeMarketTab;
+    result.activeTab = observed.activeMarketTab;
+    result.activeTopTab = observed.activeTopTab;
+    result.rowCount = observed.rowCount;
+    result.listSection = {
+      visible: observed.listSectionVisible,
+      rowCount: observed.rowCount,
+      emptyText: observed.emptyText,
+    };
+    const listRenderedOk =
+      observed.listSectionVisible && (observed.rowCount > 0 || observed.emptyText.length > 0);
     result.ok =
-      result.listStatus === 200 &&
+      result.krListStatus === 200 &&
+      nav.visible &&
+      nav.tabCount === 3 &&
+      result.usListStatus === 200 &&
       !result.has502 &&
-      result.rowCount > 0 &&
-      result.activeTab === "미국 주식";
-    if (result.listStatus !== 200) fail("provider-bad-rows", `US list HTTP ${result.listStatus}`);
+      observed.activeMarketTab === "미국 주식" &&
+      listRenderedOk;
+    if (result.usListStatus !== 200) fail("provider-bad-rows", `US list HTTP ${result.usListStatus}`);
     if (result.has502) fail("provider-bad-rows", "502 observed after US tab switch");
-    if (result.rowCount <= 0) fail("provider-bad-rows", "no rendered rows after US tab switch");
-    if (result.activeTab !== "미국 주식") fail("provider-bad-rows", `active tab=${result.activeTab}`);
+    if (observed.activeMarketTab !== "미국 주식") fail("provider-bad-rows", `active market tab=${observed.activeMarketTab}`);
+    if (!listRenderedOk) {
+      fail("provider-bad-rows", `section[aria-label="오류 행 목록"] not rendered: ${JSON.stringify(result.listSection)}`);
+    }
   } catch (error) {
     fail("provider-bad-rows", String(error?.message || error));
   } finally {
@@ -1446,12 +1738,14 @@ async function main() {
   const { chromium } = loadPlaywright();
   const browser = await launchBrowser(chromium);
   let routeMatrix = { routeResults: [], mobileResults: [] };
+  let collectionTargets = null;
   let backtest = null;
   let strategiesGraph = [];
   let candleStore = null;
   let providerBadRows = null;
   try {
     routeMatrix = await runRouteMatrix(browser);
+    collectionTargets = await runCollectionTargetsCheck(browser);
     backtest = await runBacktestChecks(browser);
     strategiesGraph = await runStrategiesGraphChecks(browser);
     candleStore = await runCandleStoreCheck(browser);
@@ -1473,6 +1767,7 @@ async function main() {
     checks: {
       routes: routeMatrix.routeResults,
       mobileNav: routeMatrix.mobileResults,
+      collectionTargets,
       backtest,
       strategiesGraph,
       candleStore,
