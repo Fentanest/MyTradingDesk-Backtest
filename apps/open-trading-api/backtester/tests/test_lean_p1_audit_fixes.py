@@ -632,12 +632,19 @@ def test_p1_08_aux_series_custom_parent_source_child_has_no_one_bar_lag():
 @pytest.mark.parametrize("indicator_id", ["foreign_net_buy", "inst_net_buy", "retail_net_buy"])
 @pytest.mark.parametrize("output", ["value", "qty", "consecutive_days"])
 def test_p1_09_investor_flow_direct_codegen_is_valid_python_and_masked_nan(indicator_id, output):
+    from kis_backtest.core.indicator import INDICATOR_REGISTRY
+
     document = _indicator_document(indicator_id, {"period": 1}, output, alias="flow")
     generator, code = _generate(document)
     compile(code, f"<lean:{indicator_id}:{output}>", "exec")
     assert "']_qty" not in code and "']_consecutive" not in code
     assert "']_qty" not in generator._generate_indicator_init()[0]
     assert f"self.indicators[symbol]['flow'].Update" not in code
+    # Registry output templates themselves must expand into valid Python expressions.
+    tmpl = INDICATOR_REGISTRY[indicator_id].outputs[output]
+    compile(tmpl.replace("{name}", "self.indicators[symbol]['flow']"), f"<tmpl:{indicator_id}:{output}>", "eval")
+    # Investor flow indicators must never enter LEAN .Update() loops.
+    assert generator._get_tradebar_indicator_aliases() == ([], [])
 
     init_code, _ = generator._generate_indicator_init()
     stub = SimpleNamespace(indicators={"005930": {}}, prev_values={"005930": {}})
@@ -646,6 +653,13 @@ def test_p1_09_investor_flow_direct_codegen_is_valid_python_and_masked_nan(indic
     assert set(stored) == {"value", "qty", "consecutive_days"}
     bars = [SimpleNamespace(Time=i, Open=100.0, High=101.0, Low=99.0, Close=100.0, Volume=10.0)
             for i in range(3)]
+    # Execute the actual generated indicator-update section from OnData (must not call .Update() on dict/float).
+    ondata_update = _between_comments(code, "# 지표 업데이트", "# 워밍업 프리롤 구간")
+    for bar in bars:
+        exec(ondata_update, {
+            "self": stub, "symbol": "005930", "bar": bar, "price": bar.Close,
+            "math": math, "Decimal": Decimal, "TradeBar": lambda: SimpleNamespace(),
+        })
     _exec_custom_updates(generator, stub, bars)
     assert set(stub.indicators["005930"]["flow"]) == {"value", "qty", "consecutive_days"}
     assert all(math.isnan(v) for v in stub.indicators["005930"]["flow"].values())
