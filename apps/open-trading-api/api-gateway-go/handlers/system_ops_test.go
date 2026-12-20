@@ -851,3 +851,19 @@ func TestBTFeatStopRetainsOperatorChallengeBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestReimportStatusTimeoutAndNormalResponse(t *testing.T) {
+	if reimportStatusTimeout < 10*time.Second {
+		t.Fatalf("reimportStatusTimeout=%v, want >= 10s", reimportStatusTimeout)
+	}
+	payload := `{"current_approval_source":"operational","badrow_policy_version":1,"current_approval_revision":3,"current_approval_file_sha256":"` + strings.Repeat("a", 64) + `","current_approval_entry_count":2,"runs":[{"run_id":"fixed-run","unsettled_count":0}]}`
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, payload)
+	}))
+	defer core.Close()
+	status, body, err := getReimportStatusRust(context.Background(), core.URL+"/internal/candles/ingestion/reimport/status")
+	if err != nil || status != http.StatusOK || string(body) != payload {
+		t.Fatalf("status=%d err=%v body=%s", status, err, body)
+	}
+}

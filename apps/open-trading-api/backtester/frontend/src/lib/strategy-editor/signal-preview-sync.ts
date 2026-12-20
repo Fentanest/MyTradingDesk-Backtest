@@ -1,4 +1,6 @@
 import type { SignalPreviewRequest } from "../api/signal-preview";
+import type { BuilderAlgorithmState, BuilderConditionGroup } from "@/generated/frontend-shared/strategy/builder-types";
+import type { StrategyCheckResult } from "@/types/file";
 
 export type SignalPreviewMarket = "kr" | "us";
 export type SignalPreviewKrVenue = "krx" | "nxt" | "unified";
@@ -82,6 +84,49 @@ export function applySignalPreviewInitial(
     prev.venue !== next.venue ||
     prev.session !== next.session;
   return { state: changed ? next : prev, resetResult: changed };
+}
+
+function conditionGroupHasConditions(group: BuilderConditionGroup | undefined): boolean {
+  if (!group) return false;
+  if (group.conditions.length > 0) return true;
+  return (group.groups ?? []).some((child) => conditionGroupHasConditions(child));
+}
+
+export interface SignalPreviewCandidateState {
+  algorithm?: Pick<BuilderAlgorithmState, "builderMode" | "graph">;
+  entry?: BuilderConditionGroup;
+  exit?: BuilderConditionGroup;
+  trading?: BuilderConditionGroup;
+}
+
+/**
+ * 현재 편집 중인 전략이 신호 미리보기 요청으로 그래프 계획을 만들 수 있는지 판별한다.
+ * 초기 빈 `stage_builder`나 노드 없는 `algorithm_graph`는 백엔드에서 422(STRATEGY_NOT_GRAPH)가
+ * 나므로 미리보기를 호출하지 않는다.
+ */
+export function canPreviewStrategySignals(
+  state: SignalPreviewCandidateState,
+  check?: Pick<StrategyCheckResult, "document"> | null,
+): boolean {
+  if (check?.document?.valid === false) return false;
+  if (state.algorithm?.builderMode === "algorithm_graph") {
+    return (state.algorithm.graph?.nodes?.length ?? 0) > 0;
+  }
+  return (
+    conditionGroupHasConditions(state.entry) ||
+    conditionGroupHasConditions(state.exit) ||
+    conditionGroupHasConditions(state.trading)
+  );
+}
+
+/** 자동 갱신 조건(체크박스·비활성·입력 준비·미리보기 가능 여부)을 한 판정으로 모은다. */
+export function shouldAutoRunSignalPreview(input: {
+  autoRun: boolean;
+  disabled?: boolean;
+  ready: boolean;
+  previewable?: boolean;
+}): boolean {
+  return input.autoRun && !input.disabled && input.ready && input.previewable !== false;
 }
 
 /** 시장·거래소/세션 선택을 신호 미리보기 요청의 venue·session 코드로 정규화한다. */

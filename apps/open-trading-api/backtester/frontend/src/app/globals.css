@@ -1214,15 +1214,24 @@ body {
 .se-setup-card { padding: var(--ds-space-md); gap: var(--ds-space-sm); min-width: 0; }
 .se-setup-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--ds-space-sm); flex-wrap: wrap; padding: 0; border: 0; }
 .se-setup-card-head h2 { margin: 0; font-size: var(--ds-prose-title-size); }
-.ds-backtest-yaml-import { position: relative; display: inline-flex; align-items: center; min-height: 32px; min-width: 0; }
-.ds-backtest-file-drop--compact { min-height: 32px; height: 32px; padding: 0; border-style: solid; border-radius: var(--ds-radius-md); background: var(--ds-surface); overflow: hidden; }
-.ds-backtest-file-drop--compact .ds-backtest-drop-content { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+.ds-backtest-yaml-import {
+  position: relative; display: inline-flex; align-items: center; box-sizing: border-box;
+  min-height: 32px; min-width: 0; max-width: 100%;
+  border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-md);
+  background: var(--ds-surface); overflow: hidden;
+}
 .ds-backtest-yaml-import-label {
-  position: absolute; inset: 0; display: inline-flex; align-items: center; justify-content: center;
-  padding: 0 10px; border-radius: var(--ds-radius-md); pointer-events: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 30px; padding: 0 10px; box-sizing: border-box; pointer-events: none;
   font-size: var(--ds-data-sm-size); font-weight: 600; color: var(--ds-ink-secondary); white-space: nowrap;
 }
-.ds-backtest-file-drop--compact:hover { border-color: var(--ds-primary); }
+.ds-backtest-file-drop--compact {
+  position: absolute; inset: 0; width: 100%; box-sizing: border-box;
+  min-height: 30px; height: 100%; padding: 0; border: 0; border-radius: 0;
+  background: transparent; overflow: hidden;
+}
+.ds-backtest-file-drop--compact .ds-backtest-drop-content { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+.ds-backtest-yaml-import:hover { border-color: var(--ds-primary); }
 .ds-backtest-file-drop--compact .ds-backtest-drop-input { cursor: pointer; }
 .se-strategy-oneline { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .ds-backtest-support-line { padding: var(--ds-space-sm); }
@@ -1282,7 +1291,7 @@ body {
 
 .se-risk-controls--wrap { flex-wrap: wrap; }
 .ds-backtest-yaml-import:has(.ds-backtest-drop-icon.is-error) { height: auto; min-height: 48px; }
-.ds-backtest-yaml-import:has(.ds-backtest-drop-icon.is-error) .ds-backtest-file-drop--compact { height: auto; min-height: 48px; }
+.ds-backtest-yaml-import:has(.ds-backtest-drop-icon.is-error) .ds-backtest-file-drop--compact { position: static; width: auto; max-width: 100%; min-width: 0; height: auto; min-height: 46px; }
 .ds-backtest-yaml-import:has(.ds-backtest-drop-icon.is-error) .ds-backtest-file-drop--compact .ds-backtest-drop-content { position: static; opacity: 1; padding: 6px 10px; }
 .ds-backtest-yaml-import:has(.ds-backtest-drop-icon.is-error) .ds-backtest-yaml-import-label { display: none; }
 

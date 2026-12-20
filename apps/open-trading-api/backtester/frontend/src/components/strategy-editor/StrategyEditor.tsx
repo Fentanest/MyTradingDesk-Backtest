@@ -21,6 +21,7 @@ import { GraphEditor } from "./GraphEditor";
 import { DefinitionEditor } from "./DefinitionEditor";
 import { RuntimeParamInputs } from "./RuntimeParamInputs";
 import { SignalPreviewPanel } from "@/components/charts/SignalPreviewPanel";
+import { canPreviewStrategySignals } from "@/lib/strategy-editor/signal-preview-sync";
 import { strategyEditorDirty, strategyEditorStatusText } from "@/lib/strategy-editor/editor-status";
 import { strategySaveErrorMessage } from "@/lib/strategy-editor/save-error";
 import {
@@ -157,6 +158,7 @@ export function StrategyEditor() {
   }, [presets, templateFilter, templateQuery]);
   const graphMode = state.algorithm.builderMode === "algorithm_graph";
   const intentSummary = useMemo(() => summarizeStrategyIntent(state, check), [state, check]);
+  const canPreviewSignals = useMemo(() => canPreviewStrategySignals(state, check), [state, check]);
   const tradingActiveCount = useMemo(
     () => state.trading?.conditions.filter(condition => condition.stageAction && condition.stageAction.type !== "none").length ?? state.trading?.conditions.length ?? 0,
     [state.trading],
@@ -886,6 +888,7 @@ export function StrategyEditor() {
         <div className="se-card se-signal-card">
           <SignalPreviewPanel
             yaml={yaml}
+            previewable={canPreviewSignals}
             disabled={busy || draft !== null || Boolean(formError)}
             initial={previewInitial}
             autoRun={autoPreview}
