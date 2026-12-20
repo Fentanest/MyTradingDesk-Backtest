@@ -622,7 +622,7 @@ button.ds-global-rail-link {
 /* 단일가 구간 안내·에러 등 한 줄 주석 */
 .ds-ob-note {
   padding: var(--ds-space-xs) var(--ds-space-md);
-  font-size: var(--ds-text-sm);
+  font-size: var(--ds-data-sm-size);
   color: var(--ds-ink-muted);
   border-bottom: 1px solid var(--ds-hairline);
 }
