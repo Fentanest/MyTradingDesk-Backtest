@@ -1250,7 +1250,7 @@ async function runStrategiesGraphChecks(browser) {
           const zoomLabel = toolbar
             ? [...toolbar.querySelectorAll("span")].find((span) => /%$/.test(span.textContent || ""))?.textContent?.trim() || ""
             : "";
-          const rawControls = [...document.querySelectorAll(".se-fields button, .se-fields select, .se-fields input, .se-fields textarea")]
+          const rawControls = [...document.querySelectorAll("#strategy-stage-graph button, #strategy-stage-graph select, #strategy-stage-graph input, #strategy-stage-graph textarea")]
             .filter((element) => !element.closest(".se-graph-port"))
             .filter((element) => {
               const tag = element.tagName;
