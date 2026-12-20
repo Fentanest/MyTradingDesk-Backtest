@@ -318,6 +318,7 @@ async function checkMobileNav(page, label, route) {
       const rect = anchor.getBoundingClientRect();
       const labelSpan = anchor.lastElementChild?.getBoundingClientRect?.() || null;
       return {
+        label: anchor.lastElementChild?.textContent?.trim() || "",
         text: anchor.textContent?.trim() || "",
         left: rect.left,
         right: rect.right,
@@ -365,8 +366,18 @@ async function checkMobileNav(page, label, route) {
     fail(`mobile ${label}`, `${route}: mobile navigation not found`);
     return result;
   }
-  if (geometry.items.length !== 6) {
-    fail(`mobile ${label}`, `${route}: expected 6 nav tabs, found ${geometry.items.length}`);
+  const expectedLabels = ["백테스트", "전략", "데이터", "오류 봉"];
+  const observedLabels = geometry.items.map((item) => item.label);
+  result.expectedLabels = expectedLabels;
+  result.observedLabels = observedLabels;
+  if (geometry.items.length !== 4) {
+    fail(`mobile ${label}`, `${route}: expected 4 nav tabs, found ${geometry.items.length}`);
+  }
+  if (
+    observedLabels.length !== expectedLabels.length ||
+    expectedLabels.some((expectedLabel, index) => observedLabels[index] !== expectedLabel)
+  ) {
+    fail(`mobile ${label}`, `${route}: mobile tab labels mismatch: expected ${JSON.stringify(expectedLabels)}, got ${JSON.stringify(observedLabels)}`);
   }
   const tolerance = 0.75;
   const clippedItems = geometry.items
@@ -386,9 +397,13 @@ async function checkMobileNav(page, label, route) {
       return !(horizontalInside && textInside && noScroll);
     });
   result.clippedItems = clippedItems;
-  result.checks.itemsFit = geometry.items.length === 6 && clippedItems.length === 0;
+  result.checks.itemsFit =
+    geometry.items.length === 4 &&
+    observedLabels.length === expectedLabels.length &&
+    expectedLabels.every((expectedLabel, index) => observedLabels[index] === expectedLabel) &&
+    clippedItems.length === 0;
   if (!result.checks.itemsFit) {
-    fail(`mobile ${label}`, `${route}: clipped bottom tabs ${JSON.stringify(clippedItems.map((item) => item.text))}`);
+    fail(`mobile ${label}`, `${route}: clipped bottom tabs ${JSON.stringify(clippedItems.map((item) => item.label || item.text))}`);
   }
 
   result.checks.docOverflowZero = geometry.docOverflowPx <= 0;
@@ -421,7 +436,7 @@ async function checkMobileNav(page, label, route) {
     result.badgeOverlaps = overlaps;
     result.checks.badgeOverlap = badge.visible && overlaps.length === 0;
     if (!result.checks.badgeOverlap) {
-      fail(`mobile ${label}`, `${route}: 6th tab badge overlap ${JSON.stringify(overlaps)}`);
+      fail(`mobile ${label}`, `${route}: 4th tab(오류 봉) badge overlap ${JSON.stringify(overlaps)}`);
     }
   } else {
     result.badgeOverlaps = [];
@@ -473,12 +488,62 @@ async function runRouteMatrix(browser) {
             const frame = document.querySelector(".ds-global-frame");
             const theme = frame?.getAttribute("data-theme") || document.documentElement.getAttribute("data-theme");
             const docOverflowPx = document.documentElement.scrollWidth - document.documentElement.clientWidth;
-            return { forbiddenMatches, theme, docOverflowPx };
+            const operatorTokenCount = (text.match(/운영자 토큰/g) || []).length;
+            const passwordInputCount = document.querySelectorAll('input[type="password"]').length;
+            const sidebar = document.querySelector(".ds-backtester-sidebar");
+            const sidebarRect = sidebar?.getBoundingClientRect();
+            const sidebarStyle = sidebar ? getComputedStyle(sidebar) : null;
+            const sidebarVisible = Boolean(
+              sidebar &&
+                sidebarStyle &&
+                sidebarStyle.display !== "none" &&
+                sidebarStyle.visibility !== "hidden" &&
+                sidebarRect &&
+                sidebarRect.width > 0 &&
+                sidebarRect.height > 0,
+            );
+            const sidebarGroups = sidebar
+              ? [...sidebar.querySelectorAll(".ds-sidebar-group")]
+                  .map((element) => element.textContent?.trim() || "")
+                  .filter(Boolean)
+              : [];
+            const auxLink = sidebar
+              ? [...sidebar.querySelectorAll("a")].find((anchor) =>
+                  (anchor.textContent || "").includes("고급 데이터 정비"),
+                ) || null
+              : null;
+            const auxRect = auxLink?.getBoundingClientRect();
+            const auxStyle = auxLink ? getComputedStyle(auxLink) : null;
+            const auxVisible = Boolean(
+              auxLink &&
+                auxStyle &&
+                auxStyle.display !== "none" &&
+                auxStyle.visibility !== "hidden" &&
+                auxRect &&
+                auxRect.width > 0 &&
+                auxRect.height > 0,
+            );
+            return {
+              forbiddenMatches,
+              theme,
+              docOverflowPx,
+              operatorTokenCount,
+              passwordInputCount,
+              sidebar: {
+                visible: sidebarVisible,
+                groups: sidebarGroups,
+                auxVisible,
+                auxHref: auxLink?.getAttribute("href") || null,
+              },
+            };
           }, FORBIDDEN_TEXT_PATTERNS);
           result.status = response ? response.status() : null;
           result.theme = metrics.theme;
           result.forbiddenMatches = metrics.forbiddenMatches;
           result.docOverflowPx = metrics.docOverflowPx;
+          result.operatorTokenCount = metrics.operatorTokenCount;
+          result.passwordInputCount = metrics.passwordInputCount;
+          result.sidebar = metrics.sidebar;
           result.consoleErrors = record.consoleErrors;
           result.pageErrors = record.pageErrors;
           result.httpErrors = record.httpErrors;
@@ -492,6 +557,28 @@ async function runRouteMatrix(browser) {
           if (metrics.docOverflowPx > 0) fail(`route ${label} horizontal overflow`, `${metrics.docOverflowPx}px`);
           if (metrics.theme !== profile.theme) {
             fail(`route ${label} theme`, `expected ${profile.theme}, got ${metrics.theme}`);
+          }
+          if (metrics.operatorTokenCount > 0) {
+            fail(`route ${label}`, `운영자 토큰 text count=${metrics.operatorTokenCount}`);
+          }
+          if (metrics.passwordInputCount > 0) {
+            fail(`route ${label}`, `password input count=${metrics.passwordInputCount}`);
+          }
+          if (!profile.mobile) {
+            const expectedGroups = ["전략 · 시뮬레이션", "시세 데이터"];
+            const hasExpectedGroups =
+              metrics.sidebar.groups.length === expectedGroups.length &&
+              expectedGroups.every((groupLabel) => metrics.sidebar.groups.includes(groupLabel));
+            if (!metrics.sidebar.visible) fail(`route ${label}`, "desktop sidebar is not visible");
+            if (!hasExpectedGroups) {
+              fail(
+                `route ${label}`,
+                `sidebar groups mismatch: expected ${JSON.stringify(expectedGroups)}, got ${JSON.stringify(metrics.sidebar.groups)}`,
+              );
+            }
+            if (!metrics.sidebar.auxVisible) {
+              fail(`route ${label}`, "desktop sidebar 보조 링크(고급 데이터 정비) is not visible");
+            }
           }
           if (profile.mobile) {
             const mobile = await checkMobileNav(page, profile.id, route);
@@ -578,6 +665,33 @@ function contrastRatio(foreground, background) {
   return (hi + 0.05) / (lo + 0.05);
 }
 
+async function readBacktestVerdict(page) {
+  return page.evaluate(() => {
+    const element = document.querySelector('[data-testid="backtest-executive-verdict"]');
+    const headline = document.querySelector('[data-testid="backtest-verdict-headline"]');
+    const detail = document.querySelector('[data-testid="backtest-verdict-detail"]');
+    const grid = document.querySelector('[data-testid="backtest-kpi-grid"]');
+    const cards = grid ? [...grid.querySelectorAll(".ds-card.ds-backtest-stat-card")] : [];
+    const isVisible = (node) => {
+      if (!node) return false;
+      const rect = node.getBoundingClientRect();
+      const style = getComputedStyle(node);
+      return rect.width > 0 && rect.height > 0 && style.display !== "none" && style.visibility !== "hidden";
+    };
+    return {
+      verdictVisible: isVisible(element),
+      headline: headline?.textContent?.trim() || "",
+      detail: detail?.textContent?.trim() || "",
+      kpiCount: cards.length,
+      visibleKpiCount: cards.filter(isVisible).length,
+      kpiItems: cards.map((card) => ({
+        label: card.querySelector(".ds-stat-label")?.textContent?.trim() || "",
+        value: card.querySelector(".ds-stat-value")?.textContent?.trim() || "",
+      })),
+    };
+  });
+}
+
 async function runBacktestChecks(browser) {
   const context = await createContext(browser, { width: 1440, height: 900, theme: "light", mobile: false });
   const page = await newGuardedPage(context);
@@ -586,18 +700,34 @@ async function runBacktestChecks(browser) {
   allPageErrors.push(record.pageErrors);
   allHttpErrors.push(record.httpErrors);
   const result = {
-    screener: { inputCount: 0, clippedCount: 0, clipped: [] },
+    screener: { opened: false, inputCount: 0, clippedCount: 0, clipped: [] },
     signalPreviewSync: { steps: [], ok: false },
+    verdict: { steps: [], ok: false },
     recharts: { svgCount: 0, pathCount: 0, badCoords: [], ok: false },
     priceSignalChart: { canvasCount: 0, nonBackgroundPixels: 0, uniqueColors: 0, ok: false },
   };
   try {
     await page.goto(`${BASE_URL}/backtest/backtest`, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await waitForThemeHydration(page, "light");
     await settlePage(page);
 
-    // 2a. Screener input clipping (10+ inputs).
+    // 2a. Screener drawer input clipping (10+ inputs after opening the real drawer).
+    const drawer = page.locator("details.ds-backtest-screener-drawer");
+    if ((await drawer.count()) === 0) {
+      fail("backtest screener", "screener drawer <details> not found");
+    } else {
+      const alreadyOpen = await drawer.evaluate((element) => element.open);
+      if (!alreadyOpen) {
+        await drawer.locator("summary").first().click();
+        result.screener.opened = true;
+      } else {
+        result.screener.opened = true;
+      }
+      await page.waitForSelector('[data-testid="backtest-screener-drawer"]', { timeout: 8000 });
+      await page.waitForTimeout(200);
+    }
     const screener = await page.evaluate(() => {
-      const root = document.querySelector('[data-testid="universe-screener"]');
+      const root = document.querySelector('[data-testid="backtest-screener-drawer"]');
       if (!root) return { found: false, inputs: [] };
       const inputs = [...root.querySelectorAll("input, select")].map((el) => {
         el.scrollIntoView({ block: "center", inline: "center" });
@@ -641,7 +771,7 @@ async function runBacktestChecks(browser) {
     });
     result.screener.inputCount = screener.inputs.length;
     if (!screener.found) {
-      fail("backtest screener", "universe-screener panel not found");
+      fail("backtest screener", "ScreenerDrawer panel not found after opening drawer");
     } else if (screener.inputs.length < 10) {
       fail("backtest screener", `expected 10+ screener inputs, found ${screener.inputs.length}`);
     }
@@ -652,7 +782,7 @@ async function runBacktestChecks(browser) {
       fail("backtest screener", `clipped inputs ${JSON.stringify(clipped)}`);
     }
 
-    // 2b. Completed recent backtest KR <-> US signal preview synchronization.
+    // 2b. Completed recent backtest KR <-> US verdict, 6 KPIs, and signal preview sync.
     const jobsPayload = await page.evaluate(async () => {
       const response = await fetch("/api/backtest/jobs");
       if (!response.ok) throw new Error(`jobs HTTP ${response.status}`);
@@ -670,6 +800,7 @@ async function runBacktestChecks(browser) {
         `completed recent backtests missing KR/US (KR=${Boolean(krJob)}, US=${Boolean(usJob)})`,
       );
     } else {
+      guardState.allowSignalPreviewFixture = true;
       const clickJob = async (job, expectedMarket) => {
         const section = page.locator('section[aria-label="최근 실행"]');
         const row = section
@@ -681,7 +812,7 @@ async function runBacktestChecks(browser) {
         const button = row.getByRole("button", { name: "결과 보기", exact: true });
         await button.waitFor({ state: "visible", timeout: 10000 });
         await button.click();
-        await page.waitForSelector('[data-testid="backtest-signal-preview"]', { timeout: 20000 });
+        await page.waitForSelector('[data-testid="backtest-signal-preview"]', { state: "attached", timeout: 20000 });
         const expected = {
           market: expectedMarket,
           symbol: String(job.symbols[0]),
@@ -690,12 +821,42 @@ async function runBacktestChecks(browser) {
           endDate: String(job.end_date),
         };
         const observed = await waitForPreviewFields(page, expected, 20000);
+        const signalStepTab = page.locator('.se-result-tabs [role="tab"]').filter({ hasText: "캔들 타점" }).first();
+        if ((await signalStepTab.count()) > 0) await signalStepTab.click();
+        await page
+          .waitForFunction(
+            () => {
+              const panel = document.querySelector('[data-testid="backtest-signal-preview"]');
+              return Boolean(panel && panel.offsetParent !== null);
+            },
+            { timeout: 8000 },
+          )
+          .catch(() => {});
+        const previewVisible = await page.evaluate(() => {
+          const panel = document.querySelector('[data-testid="backtest-signal-preview"]');
+          return Boolean(panel && panel.offsetParent !== null);
+        });
+        const verdict = await readBacktestVerdict(page);
+        const verdictOk =
+          verdict.verdictVisible &&
+          verdict.headline.length > 0 &&
+          verdict.detail.length > 0 &&
+          verdict.kpiCount === 6 &&
+          verdict.visibleKpiCount === 6 &&
+          verdict.kpiItems.every((item) => item.label.length > 0 && item.value.length > 0);
         result.signalPreviewSync.steps.push({
           jobId: job.job_id,
           expectedMarket,
           expected,
           observed: observed.fields,
-          ok: observed.ok,
+          previewVisible,
+          ok: observed.ok && previewVisible,
+        });
+        result.verdict.steps.push({
+          jobId: job.job_id,
+          market: expectedMarket,
+          ok: verdictOk,
+          verdict,
         });
         if (!observed.ok) {
           fail(
@@ -703,17 +864,37 @@ async function runBacktestChecks(browser) {
             `${expectedMarket} ${job.job_id}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(observed.fields)}`,
           );
         }
+        if (!previewVisible) {
+          fail("backtest signal preview sync", `${expectedMarket} ${job.job_id}: signal preview panel is not visible`);
+        }
+        if (!verdictOk) {
+          fail("backtest verdict/KPI", `${expectedMarket} ${job.job_id}: ${JSON.stringify(verdict)}`);
+        }
       };
       await clickJob(krJob, "kr");
       await clickJob(usJob, "us");
       await clickJob(krJob, "kr");
       result.signalPreviewSync.ok = result.signalPreviewSync.steps.length === 3 && result.signalPreviewSync.steps.every((step) => step.ok);
+      result.verdict.ok = result.verdict.steps.length === 3 && result.verdict.steps.every((step) => step.ok);
     }
 
-    // 2c. Recharts SVG paths exist and carry no NaN coordinates.
+    // 2c. Recharts equity SVG paths exist and carry no NaN coordinates.
+    const equityTab = page.locator('.se-result-tabs [role="tab"]').filter({ hasText: "자산 추이" }).first();
+    if ((await equityTab.count()) > 0) {
+      await equityTab.click();
+    } else {
+      fail("backtest recharts", "자산 추이 result tab not found");
+    }
+    await page
+      .waitForFunction(
+        () => document.querySelectorAll('[role="tabpanel"]:not([hidden]) .recharts-wrapper svg path').length > 0,
+        { timeout: 12000 },
+      )
+      .catch(() => {});
+    await page.waitForTimeout(300);
     const recharts = await page.evaluate(() => {
-      const wrappers = [...document.querySelectorAll(".recharts-wrapper")];
-      const paths = [...document.querySelectorAll(".recharts-wrapper svg path")];
+      const wrappers = [...document.querySelectorAll('[role="tabpanel"]:not([hidden]) .recharts-wrapper')];
+      const paths = wrappers.flatMap((wrapper) => [...wrapper.querySelectorAll("svg path")]);
       const badCoords = [];
       for (const pathNode of paths) {
         const attributes = ["d", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "width", "height"];
@@ -733,94 +914,106 @@ async function runBacktestChecks(browser) {
     if (recharts.pathCount === 0) fail("backtest recharts", "no Recharts SVG paths found");
     if (recharts.badCoords.length > 0) fail("backtest recharts", `NaN coordinates ${JSON.stringify(recharts.badCoords)}`);
 
-    // 2d. PriceSignalChart canvas renders non-background pixels and multiple colors.
+    // 2d. PriceSignalChart canvas renders non-background pixels and >= 2 distinct colors.
+    const signalsTab = page.locator('.se-result-tabs [role="tab"]').filter({ hasText: "캔들 타점" }).first();
+    if ((await signalsTab.count()) > 0) {
+      await signalsTab.click();
+    } else {
+      fail("backtest price signal chart", "캔들 타점 result tab not found");
+    }
     const previewPanel = page.locator('[data-testid="backtest-signal-preview"]');
     if ((await previewPanel.count()) === 0) {
       fail("backtest price signal chart", "signal preview panel not visible");
     } else {
-      const runButton = previewPanel.getByRole("button", { name: "미리보기 실행", exact: true });
-      if (await runButton.isDisabled()) {
-        fail("backtest price signal chart", "미리보기 실행 button is disabled");
-      } else {
-        guardState.allowSignalPreviewFixture = true;
-        try {
+      await page.waitForTimeout(1200);
+      const hasVisibleCanvas = await page.evaluate(() => {
+        const panel = document.querySelector('[data-testid="backtest-signal-preview"]');
+        const figure = panel?.querySelector("figure");
+        const canvases = figure ? [...figure.querySelectorAll("canvas")] : [];
+        return canvases.some((canvas) => canvas.width > 0 && canvas.height > 0 && canvas.getBoundingClientRect().width > 0);
+      });
+      if (!hasVisibleCanvas) {
+        const runButton = previewPanel.getByRole("button", { name: "미리보기 실행", exact: true });
+        if ((await runButton.count()) > 0 && !(await runButton.isDisabled())) {
           await runButton.click();
-          await page.waitForFunction(
-            () => {
-              const panel = document.querySelector('[data-testid="backtest-signal-preview"]');
-              const figure = panel?.querySelector("figure");
-              return Boolean(figure && figure.querySelectorAll("canvas").length > 0);
-            },
-            { timeout: 12000 },
-          );
-          await page.waitForTimeout(900);
-          const pixels = await page.evaluate(() => {
-            const canvases = [...document.querySelectorAll('[data-testid="backtest-signal-preview"] canvas')];
-            let nonBackgroundPixels = 0;
-            let opaquePixels = 0;
-            const colors = new Set();
-            for (const canvas of canvases) {
-              const width = canvas.width;
-              const height = canvas.height;
-              if (!width || !height) continue;
-              let data;
-              try {
-                data = canvas.getContext("2d").getImageData(0, 0, width, height).data;
-              } catch {
-                continue;
-              }
-              const histogram = new Map();
-              for (let i = 0; i < data.length; i += 4) {
-                const alpha = data[i + 3];
-                if (alpha < 24) continue;
-                opaquePixels += 1;
-                const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
-                histogram.set(key, (histogram.get(key) || 0) + 1);
-              }
-              let dominant = -1;
-              let dominantCount = -1;
-              for (const [color, count] of histogram) {
-                if (count > dominantCount) {
-                  dominant = color;
-                  dominantCount = count;
-                }
-              }
-              for (const [color, count] of histogram) {
-                if (color !== dominant || histogram.size === 1) {
-                  colors.add(color);
-                  nonBackgroundPixels += color === dominant ? 0 : count;
-                }
+        }
+      }
+      try {
+        await page.waitForFunction(
+          () => {
+            const panel = document.querySelector('[data-testid="backtest-signal-preview"]');
+            const figure = panel?.querySelector("figure");
+            const canvases = figure ? [...figure.querySelectorAll("canvas")] : [];
+            return canvases.some((canvas) => canvas.width > 0 && canvas.height > 0 && canvas.getBoundingClientRect().width > 0);
+          },
+          { timeout: 12000 },
+        );
+        await page.waitForTimeout(900);
+        const pixels = await page.evaluate(() => {
+          const canvases = [...document.querySelectorAll('[data-testid="backtest-signal-preview"] canvas')];
+          let nonBackgroundPixels = 0;
+          let opaquePixels = 0;
+          const colors = new Set();
+          for (const canvas of canvases) {
+            const width = canvas.width;
+            const height = canvas.height;
+            if (!width || !height) continue;
+            let data;
+            try {
+              data = canvas.getContext("2d").getImageData(0, 0, width, height).data;
+            } catch {
+              continue;
+            }
+            const histogram = new Map();
+            for (let i = 0; i < data.length; i += 4) {
+              const alpha = data[i + 3];
+              if (alpha < 24) continue;
+              opaquePixels += 1;
+              const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+              histogram.set(key, (histogram.get(key) || 0) + 1);
+            }
+            let dominant = -1;
+            let dominantCount = -1;
+            for (const [color, count] of histogram) {
+              if (count > dominantCount) {
+                dominant = color;
+                dominantCount = count;
               }
             }
-            return {
-              canvasCount: canvases.length,
-              opaquePixels,
-              nonBackgroundPixels,
-              uniqueColors: colors.size,
-            };
-          });
-          result.priceSignalChart = {
-            ...pixels,
-            ok: pixels.canvasCount > 0 && pixels.nonBackgroundPixels > 0 && pixels.uniqueColors >= 2,
+            for (const [color, count] of histogram) {
+              if (color !== dominant || histogram.size === 1) {
+                colors.add(color);
+                nonBackgroundPixels += color === dominant ? 0 : count;
+              }
+            }
+          }
+          return {
+            canvasCount: canvases.length,
+            opaquePixels,
+            nonBackgroundPixels,
+            uniqueColors: colors.size,
           };
-          if (pixels.canvasCount === 0) fail("backtest price signal chart", "no <canvas> elements");
-          if (pixels.nonBackgroundPixels <= 0) fail("backtest price signal chart", "no non-background pixels");
-          if (pixels.uniqueColors < 2) {
-            fail("backtest price signal chart", `expected >= 2 distinct colors, got ${pixels.uniqueColors}`);
-          }
-          if (!result.priceSignalChart.ok) {
-            fail("backtest price signal chart", JSON.stringify(result.priceSignalChart));
-          }
-        } catch (error) {
-          fail("backtest price signal chart", String(error?.message || error));
-        } finally {
-          guardState.allowSignalPreviewFixture = false;
+        });
+        result.priceSignalChart = {
+          ...pixels,
+          ok: pixels.canvasCount > 0 && pixels.nonBackgroundPixels > 0 && pixels.uniqueColors >= 2,
+        };
+        if (pixels.canvasCount === 0) fail("backtest price signal chart", "no <canvas> elements");
+        if (pixels.nonBackgroundPixels <= 0) fail("backtest price signal chart", "no non-background pixels");
+        if (pixels.uniqueColors < 2) {
+          fail("backtest price signal chart", `expected >= 2 distinct colors, got ${pixels.uniqueColors}`);
         }
+        if (!result.priceSignalChart.ok) {
+          fail("backtest price signal chart", JSON.stringify(result.priceSignalChart));
+        }
+      } catch (error) {
+        fail("backtest price signal chart", String(error?.message || error));
       }
     }
   } catch (error) {
     fail("backtest checks", String(error?.message || error));
   } finally {
+    guardState.allowSignalPreviewFixture = false;
     pushObserverFailures("backtest page", record);
     result.consoleErrors = record.consoleErrors;
     result.pageErrors = record.pageErrors;
@@ -846,7 +1039,31 @@ async function runStrategiesGraphChecks(browser) {
       await page.goto(`${BASE_URL}/backtest/strategies`, { waitUntil: "domcontentloaded", timeout: 30000 });
       await waitForThemeHydration(page, theme);
       await settlePage(page);
-      await page.getByRole("button", { name: "노드·연결", exact: true }).click();
+      const intentSummary = await page.evaluate(() => {
+        const card = document.querySelector('[data-testid="strategy-intent-summary"]');
+        if (!card) return { present: false, visible: false, hasHeading: false, text: "" };
+        const rect = card.getBoundingClientRect();
+        const style = getComputedStyle(card);
+        const text = card.innerText || "";
+        return {
+          present: true,
+          visible:
+            rect.width > 0 &&
+            rect.height > 0 &&
+            style.display !== "none" &&
+            style.visibility !== "hidden",
+          hasHeading: text.includes("이 전략은 이렇게 매매합니다"),
+          text: text.slice(0, 240),
+        };
+      });
+      result.intentSummary = intentSummary;
+      if (!intentSummary.visible || !intentSummary.hasHeading) {
+        fail("strategies intent summary", JSON.stringify(intentSummary));
+      }
+      const advancedToggle = page.locator(".se-advanced-toggle");
+      await advancedToggle.waitFor({ state: "visible", timeout: 8000 });
+      await advancedToggle.click();
+      await page.getByRole("button", { name: "노드·연결 그래프", exact: true }).click();
       const switchButton = page.getByRole("button", { name: "노드 편집으로 전환", exact: true });
       await switchButton.waitFor({ state: "visible", timeout: 8000 });
       await switchButton.click();
@@ -984,6 +1201,8 @@ async function runStrategiesGraphChecks(browser) {
         fitCheck,
       };
       result.ok =
+        intentSummary.visible &&
+        intentSummary.hasHeading &&
         initialAllInside &&
         borderOk &&
         portsOk &&
@@ -993,6 +1212,9 @@ async function runStrategiesGraphChecks(browser) {
         fitButtonOk &&
         fitCheck.allInsideAfterFit &&
         fitCheck.changedOnZoom;
+      if (!intentSummary.visible || !intentSummary.hasHeading) {
+        fail(label, `strategy intent summary card missing: ${JSON.stringify(intentSummary)}`);
+      }
       if (!initialAllInside) fail(label, `initial nodes not all in canvas: ${JSON.stringify(initial.nodes)}`);
       if (!borderOk) fail(label, `borderLeftWidth not 6px: ${JSON.stringify(initial.nodes.map((node) => node.borderLeftWidth))}`);
       if (!portsOk) fail(label, `port size/shape mismatch: ${JSON.stringify(initial.ports)}`);
@@ -1026,9 +1248,16 @@ async function runCandleStoreCheck(browser) {
   allConsoleErrors.push(record.consoleErrors);
   allPageErrors.push(record.pageErrors);
   allHttpErrors.push(record.httpErrors);
-  const result = { summaryStatuses: [], staleLabelCount: null, ok: false };
+  const result = {
+    summaryStatuses: [],
+    staleLabelCount: null,
+    kpi: { cardCount: 0, titles: [], visibleCount: 0, gridVisible: false },
+    coverageMatrix: { visible: false, heading: "", tableCount: 0, rowCount: 0 },
+    ok: false,
+  };
   try {
     await page.goto(`${BASE_URL}/backtest/markets/candle-store`, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await waitForThemeHydration(page, "light");
     await page.waitForResponse(
       (response) => response.url().includes("/api/candles/ingestion/summary") && response.request().method() === "GET",
       { timeout: 15000 },
@@ -1038,21 +1267,68 @@ async function runCandleStoreCheck(browser) {
       { timeout: 10000 },
     ).catch(() => {});
     await settlePage(page);
+    await page.waitForFunction(
+      () => document.querySelectorAll('section[aria-label="시장 × 봉 주기 수집 현황"] tbody tr').length > 0,
+      { timeout: 10000 },
+    ).catch(() => {});
     await page.waitForTimeout(600);
     result.summaryStatuses = record.httpResponses
       .filter((entry) => entry.url.includes("/api/candles/ingestion/summary"))
       .map((entry) => entry.status);
-    const staleCount = await page.evaluate(() => {
+    const ui = await page.evaluate(() => {
+      const isVisible = (node) => {
+        if (!node) return false;
+        const rect = node.getBoundingClientRect();
+        const style = getComputedStyle(node);
+        return rect.width > 0 && rect.height > 0 && style.display !== "none" && style.visibility !== "hidden";
+      };
+      const kpiGrid = document.querySelector('.mr-kpi-grid[aria-label="데이터 준비도 요약"]');
+      const cards = kpiGrid ? [...kpiGrid.querySelectorAll(".mr-kpi-card")] : [];
+      const matrix = document.querySelector('section[aria-label="시장 × 봉 주기 수집 현황"]');
       const text = document.body?.innerText || "";
-      return (text.match(/갱신 지연/g) || []).length;
+      return {
+        staleLabelCount: (text.match(/갱신 지연/g) || []).length,
+        kpi: {
+          cardCount: cards.length,
+          titles: cards.map((card) => card.querySelector(".mr-kpi-title")?.textContent?.trim() || ""),
+          visibleCount: cards.filter(isVisible).length,
+          gridVisible: isVisible(kpiGrid),
+        },
+        coverageMatrix: {
+          visible: isVisible(matrix),
+          heading: matrix?.querySelector("h2")?.textContent?.trim() || "",
+          tableCount: matrix ? matrix.querySelectorAll("table").length : 0,
+          rowCount: matrix ? matrix.querySelectorAll("tbody tr").length : 0,
+        },
+      };
     });
-    result.staleLabelCount = staleCount;
+    result.staleLabelCount = ui.staleLabelCount;
+    result.kpi = ui.kpi;
+    result.coverageMatrix = ui.coverageMatrix;
+    const expectedKpiTitles = [
+      "정상 확보 (백테스트 가능)",
+      "현재 수집 진행 중",
+      "수집 보류·재시도 대기",
+      "차단된 이상치 봉",
+    ];
+    const kpiOk =
+      ui.kpi.gridVisible &&
+      ui.kpi.cardCount === 4 &&
+      ui.kpi.visibleCount === 4 &&
+      expectedKpiTitles.every((title, index) => ui.kpi.titles[index] === title);
+    const matrixOk =
+      ui.coverageMatrix.visible &&
+      ui.coverageMatrix.heading.includes("시장 × 봉 주기 수집 현황") &&
+      ui.coverageMatrix.tableCount > 0 &&
+      ui.coverageMatrix.rowCount > 0;
     const has200 = result.summaryStatuses.includes(200);
     const has503 = result.summaryStatuses.includes(503);
-    result.ok = has200 && !has503 && staleCount === 0;
+    result.ok = has200 && !has503 && ui.staleLabelCount === 0 && kpiOk && matrixOk;
     if (!has200) fail("candle-store", `ingestion/summary HTTP 200 not observed: ${JSON.stringify(result.summaryStatuses)}`);
     if (has503) fail("candle-store", `ingestion/summary returned 503: ${JSON.stringify(result.summaryStatuses)}`);
-    if (staleCount !== 0) fail("candle-store", `visible 갱신 지연 count=${staleCount}`);
+    if (ui.staleLabelCount !== 0) fail("candle-store", `visible 갱신 지연 count=${ui.staleLabelCount}`);
+    if (!kpiOk) fail("candle-store", `4 readiness KPIs mismatch: ${JSON.stringify(ui.kpi)}`);
+    if (!matrixOk) fail("candle-store", `coverage matrix missing: ${JSON.stringify(ui.coverageMatrix)}`);
   } catch (error) {
     fail("candle-store", String(error?.message || error));
   } finally {

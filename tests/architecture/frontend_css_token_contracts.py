@@ -18,7 +18,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BACKTESTER = ROOT / "apps" / "open-trading-api" / "backtester" / "frontend"
 SRC = BACKTESTER / "src"
-STYLESHEETS = (
+# Every checked-in stylesheet under src owns tokens for this app (globals,
+# generated shared primitives/tokens, and Wave redesign stylesheets).
+STYLESHEETS = tuple(sorted(SRC.rglob("*.css")))
+REQUIRED_STYLESHEETS = (
     SRC / "app" / "globals.css",
     SRC / "generated" / "frontend-shared" / "design" / "tokens.css",
     SRC / "generated" / "frontend-shared" / "design" / "primitives.css",
@@ -159,9 +162,11 @@ def _runtime_definitions() -> set[str]:
 
 
 def test_all_referenced_css_custom_properties_are_defined():
+    for required in REQUIRED_STYLESHEETS:
+        assert required.is_file(), f"missing stylesheet: {required.relative_to(ROOT)}"
+    assert STYLESHEETS, "expected at least one stylesheet under frontend src"
     defined: set[str] = set()
     for stylesheet in STYLESHEETS:
-        assert stylesheet.is_file(), f"missing stylesheet: {stylesheet.relative_to(ROOT)}"
         defined.update(_css_definitions(_read(stylesheet)))
     defined.update(_runtime_definitions())
 
