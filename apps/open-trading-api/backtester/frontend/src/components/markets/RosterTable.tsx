@@ -120,13 +120,15 @@ export function RosterTable({
               <tr key={row.code}>
                 <td className="mr-col-check">
                   {excluded ? null : (
-                    <input
-                      type="checkbox"
-                      aria-label={`${row.code} 선택`}
-                      checked={selected.includes(row.code)}
-                      disabled={busy}
-                      onChange={event => onSelect(row.code, event.target.checked)}
-                    />
+                    <label className="mr-checkbox-hit">
+                      <input
+                        type="checkbox"
+                        aria-label={`${row.code} 선택`}
+                        checked={selected.includes(row.code)}
+                        disabled={busy}
+                        onChange={event => onSelect(row.code, event.target.checked)}
+                      />
+                    </label>
                   )}
                 </td>
                 <td className="mr-col-name">

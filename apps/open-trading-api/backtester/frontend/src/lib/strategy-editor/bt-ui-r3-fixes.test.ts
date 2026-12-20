@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   GRAPH_FIT_MAX_ZOOM,
   GRAPH_FIT_MIN_ZOOM,
@@ -8,6 +10,8 @@ import {
   GRAPH_NODE_WIDTH,
   computeFitCanvas,
 } from "./graph-fit";
+import { GraphCanvas, autoLayout, computeFitViewport } from "../../components/strategy-editor/GraphCanvas";
+import type { BuilderAlgorithmEdge, BuilderAlgorithmNode } from "../../generated/frontend-shared/strategy/builder-types";
 import {
   applySignalPreviewInitial,
   resolveSignalPreviewInitial,
@@ -93,6 +97,73 @@ test("BT-UI-R3-02: computeFitCanvas는 넓은 노드 집합을 870x440 캔버스
   assert.deepEqual(computeFitCanvas([], viewportWidth, viewportHeight), { x: 0, y: 0, zoom: 1 });
   const tiny = computeFitCanvas(nodes, 100, 100);
   assert.equal(tiny.zoom, GRAPH_FIT_MIN_ZOOM);
+});
+
+test("FABLE-LIVE-02: computeFitViewport는 좁은 2컬럼 폭에서도 8개 노드를 모두 수용한다", () => {
+  const nodes = Array.from({ length: 8 }, (_, index) => ({
+    id: `node_${index}`,
+    kind: "condition" as const,
+    title: `노드 ${index}`,
+    position: { x: 0, y: 0 },
+    data: {},
+  })) as BuilderAlgorithmNode[];
+  const edges = Array.from({ length: 7 }, (_, index) => ({
+    id: `edge_${index}`,
+    source: `node_${index}`,
+    target: `node_${index + 1}`,
+    branch: "default" as const,
+  })) as BuilderAlgorithmEdge[];
+  const positions = autoLayout(nodes, edges);
+  const layouted = nodes.map((node) => ({ position: positions[node.id] ?? node.position }));
+  const viewportWidth = 520;
+  const viewportHeight = 360;
+  const fit = computeFitViewport(layouted, viewportWidth, viewportHeight);
+  assert.ok(fit.zoom >= 0.25 && fit.zoom <= 1, `zoom ${fit.zoom} within [0.25, 1]`);
+  assert.ok(fit.zoom < 1, "narrow viewport must shrink below 100%");
+  for (const node of layouted) {
+    const left = fit.x + node.position.x * fit.zoom;
+    const top = fit.y + node.position.y * fit.zoom;
+    assert.ok(left >= 0, `left ${left} inside canvas`);
+    assert.ok(top >= 0, `top ${top} inside canvas`);
+    assert.ok(left + GRAPH_NODE_WIDTH * fit.zoom <= viewportWidth + 1e-6, "right inside canvas");
+    assert.ok(top + GRAPH_NODE_HEIGHT * fit.zoom <= viewportHeight + 1e-6, "bottom inside canvas");
+  }
+  // 넓은 컨테이너에서는 기존 computeFitCanvas와 동일하다.
+  assert.deepEqual(computeFitViewport(layouted, 870, 440), computeFitCanvas(layouted, 870, 440));
+});
+
+test("FABLE-LIVE-02: GraphCanvas 툴바 배율 표시는 1개만 존재하고 ResizeObserver로 자동 맞춤한다", () => {
+  const markup = renderToStaticMarkup(React.createElement(GraphCanvas, {
+    nodes: [],
+    edges: [],
+    canvas: { x: 0, y: 0, zoom: 1 },
+    selectedNodeId: "",
+    selectedEdgeId: "",
+    onSelectNode: () => {},
+    onSelectEdge: () => {},
+    onMoveNode: () => {},
+    onCanvasChange: () => {},
+    onConnect: () => {},
+    onAutoLayout: () => {},
+  }));
+  const toolbarStart = markup.indexOf('role="toolbar"');
+  const toolbarEnd = markup.indexOf("</div>", toolbarStart);
+  assert.ok(toolbarStart >= 0 && toolbarEnd > toolbarStart, "toolbar markup exists");
+  const toolbar = markup.slice(toolbarStart, toolbarEnd);
+  const percentSpans = toolbar.match(/<span[^>]*>[^<]*%<\/span>/g) ?? [];
+  assert.equal(percentSpans.length, 1, `expected one percent span, got ${JSON.stringify(percentSpans)}`);
+  assert.match(percentSpans[0], /aria-live="polite"/);
+  assert.match(percentSpans[0], />100%<\/span>$/);
+  assert.ok(!/>\s*\d+%\s*<\/button>/.test(toolbar), "no separate duplicate percent button");
+  const buttons = toolbar.match(/<button\b[^>]*>/g) ?? [];
+  assert.ok(buttons.length > 0);
+  for (const tag of buttons) assert.match(tag, /class="[^"]*\bds-btn\b/, `button without ds-btn: ${tag}`);
+
+  const canvas = read("../../components/strategy-editor/GraphCanvas.tsx");
+  assert.match(canvas, /new ResizeObserver\(/);
+  assert.match(canvas, /typeof ResizeObserver !== "undefined"/);
+  assert.match(canvas, /userInteractedRef/);
+  assert.match(canvas, /computeFitViewport\(/);
 });
 
 test("BT-UI-R3-03: 결과 전환 시 SignalPreviewPanel 초기 상태가 KR → US → KR 로 동기화된다", () => {

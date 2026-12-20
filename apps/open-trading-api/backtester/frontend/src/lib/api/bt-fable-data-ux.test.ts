@@ -381,6 +381,24 @@ test("A-18/A-21/A-23: 저장 공간은 MB/GB로만 표시하고 삭제는 확인
   assert.ok(!roster.includes("정기 수집 진행은 수집 현황에서 확인"));
 });
 
+test("FABLE-LIVE-03: 받는 종목 체크박스는 44px 터치 래퍼 안의 18px 입력으로 렌더링된다", () => {
+  const roster = renderToStaticMarkup(React.createElement(RosterTable, {
+    market: "kr", mode: "all", targetsLoaded: true, loading: false, selected: [],
+    rows: [{ code: "005930" }], busy: false, filter: "all",
+    minuteRaw: () => true, onSelect: () => {}, onToggleMinute: () => {}, onRemove: () => {}, onExclude: () => {}, onInclude: () => {},
+  }));
+  assert.match(roster, /<label class="mr-checkbox-hit"><input[^>]*aria-label="005930 선택"/);
+  assert.ok(!roster.includes("style="), "RosterTable must not render inline styles");
+  const rosterSource = readComponent("RosterTable.tsx");
+  assert.ok(!rosterSource.includes("style={{"));
+  assert.ok(!/style=/.test(rosterSource));
+  const css = fs.readFileSync(new URL("../../components/markets/markets-redesign.css", import.meta.url), "utf8");
+  assert.match(css, /\.mr-checkbox-hit\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/);
+  assert.match(css, /\.mr-col-check\s*\{[^}]*width:\s*48px;/);
+  assert.match(css, /\.mr-checkbox-hit input\[type="checkbox"\]\s*\{[^}]*width:\s*18px;[^}]*height:\s*18px;[^}]*min-width:\s*18px;[^}]*min-height:\s*18px;[^}]*margin:\s*0;/);
+  assert.match(css, /\.mr-page \.mr-checkbox-hit input\[type="checkbox"\]\s*\{[^}]*width:\s*18px;[^}]*height:\s*18px;[^}]*min-width:\s*18px;[^}]*min-height:\s*18px;[^}]*margin:\s*0;/);
+});
+
 test("ActivityStrip 피드백: 미확인 재확인·부분 완료·다시 확인 버튼이 계약 문구를 쓴다", () => {
   const uncertain = renderToStaticMarkup(React.createElement(ActivityStrip, {
     busy: false, error: null, toast: null, partial: null,

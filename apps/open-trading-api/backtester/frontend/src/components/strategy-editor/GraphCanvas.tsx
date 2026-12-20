@@ -8,6 +8,9 @@ import type {
   BuilderAlgorithmNodeKind,
 } from "@/generated/frontend-shared/strategy/builder-types";
 import {
+  GRAPH_FIT_MAX_ZOOM,
+  GRAPH_FIT_MIN_ZOOM,
+  GRAPH_FIT_PADDING,
   GRAPH_NODE_HEIGHT,
   GRAPH_NODE_WIDTH,
   computeFitCanvas,
@@ -21,7 +24,7 @@ import type { BuilderIndicator, BuilderRuntimeParam } from "@/generated/frontend
 export const NODE_WIDTH = GRAPH_NODE_WIDTH;
 export const NODE_HEIGHT = GRAPH_NODE_HEIGHT;
 export { computeFitCanvas };
-const MIN_ZOOM = 0.3;
+const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 2;
 const DEFAULT_VIEWPORT = { width: 870, height: 440 };
 
@@ -67,6 +70,47 @@ export function autoLayout(nodes: BuilderAlgorithmNode[], edges: BuilderAlgorith
   return out;
 }
 
+export function computeFitViewport(
+  nodes: readonly { position: { x: number; y: number } }[],
+  viewportWidth: number,
+  viewportHeight: number,
+) {
+  const width = Math.max(1, viewportWidth);
+  const height = Math.max(1, viewportHeight);
+  const base = computeFitCanvas(nodes, width, height);
+  if (nodes.length === 0) return base;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const node of nodes) {
+    minX = Math.min(minX, node.position.x);
+    minY = Math.min(minY, node.position.y);
+    maxX = Math.max(maxX, node.position.x + NODE_WIDTH);
+    maxY = Math.max(maxY, node.position.y + NODE_HEIGHT);
+  }
+  const boxWidth = Math.max(1, maxX - minX);
+  const boxHeight = Math.max(1, maxY - minY);
+  const availableWidth = Math.max(1, width - GRAPH_FIT_PADDING * 2);
+  const availableHeight = Math.max(1, height - GRAPH_FIT_PADDING * 2);
+  const rawZoom = Math.min(
+    availableWidth / boxWidth,
+    availableHeight / boxHeight,
+    GRAPH_FIT_MAX_ZOOM,
+  );
+  if (rawZoom >= GRAPH_FIT_MIN_ZOOM) return base;
+  // 2컬럼처럼 좁은 컨테이너에서도 모든 노드가 들어오도록 0.25까지 허용한다.
+  const zoom = Math.min(
+    GRAPH_FIT_MAX_ZOOM,
+    Math.max(MIN_ZOOM, Math.floor(rawZoom * 100) / 100 || MIN_ZOOM),
+  );
+  return {
+    x: Math.round((width - boxWidth * zoom) / 2 - minX * zoom),
+    y: Math.round((height - boxHeight * zoom) / 2 - minY * zoom),
+    zoom,
+  };
+}
+
 export function GraphCanvas({
   nodes, edges, canvas, selectedNodeId, selectedEdgeId, fitScope = "", indicators = [], runtimeParams = [], onSelectNode, onSelectEdge, onMoveNode, onCanvasChange, onConnect, onAutoLayout,
 }: {
@@ -84,6 +128,13 @@ export function GraphCanvas({
   const dragRef = useRef<Drag | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const fittedKeyRef = useRef<string | null>(null);
+  const userInteractedRef = useRef(false);
+  const canvasRef = useRef(canvas);
+  canvasRef.current = canvas;
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
+  const onCanvasChangeRef = useRef(onCanvasChange);
+  onCanvasChangeRef.current = onCanvasChange;
   const zoom = canvas.zoom || 1;
   const pan = preview && "pan" in preview ? preview.pan : { x: canvas.x, y: canvas.y };
   const posOf = (n: BuilderAlgorithmNode): Point => (preview && "id" in preview && preview.id === n.id ? preview.position : n.position);
@@ -93,25 +144,58 @@ export function GraphCanvas({
     width: viewportRef.current?.clientWidth || DEFAULT_VIEWPORT.width,
     height: viewportRef.current?.clientHeight || DEFAULT_VIEWPORT.height,
   });
+  const measuredViewport = () => {
+    const width = viewportRef.current?.clientWidth ?? 0;
+    const height = viewportRef.current?.clientHeight ?? 0;
+    return width > 0 && height > 0 ? { width, height } : null;
+  };
+  const autoFit = (items: readonly BuilderAlgorithmNode[] = nodesRef.current) => {
+    const size = measuredViewport();
+    if (!size) return false;
+    const next = computeFitViewport(items, size.width, size.height);
+    const current = canvasRef.current;
+    if (
+      next.x === current.x &&
+      next.y === current.y &&
+      Math.abs(next.zoom - current.zoom) < 1e-9
+    ) return true;
+    canvasRef.current = next;
+    onCanvasChangeRef.current(next);
+    return true;
+  };
   const fitToView = (items: readonly BuilderAlgorithmNode[] = nodes) => {
     const { width, height } = measureViewport();
-    onCanvasChange(computeFitCanvas(items, width, height));
+    const next = computeFitViewport(items, width, height);
+    canvasRef.current = next;
+    onCanvasChangeRef.current(next);
   };
   const fitKey = `${fitScope}|${nodes.map((n) => n.id).join("|")}`;
 
   useEffect(() => {
     if (!nodes.length) { fittedKeyRef.current = ""; return; }
-    const firstMount = fittedKeyRef.current === null;
-    if (!firstMount && fittedKeyRef.current === fitKey) return;
-    // 다시 마운트된 경우 이미 사용자가 조정한 캔버스(기본값이 아님)는 보존한다.
-    const defaultCanvas = canvas.x === 0 && canvas.y === 0 && Math.abs(canvas.zoom - 0.92) < 1e-9;
+    if (fittedKeyRef.current === fitKey) return;
     fittedKeyRef.current = fitKey;
-    if (firstMount && !defaultCanvas) return;
-    const { width, height } = measureViewport();
-    onCanvasChange(computeFitCanvas(nodes, width, height));
+    userInteractedRef.current = false;
+    // 실제 측정 크기가 있으면 즉시 맞추고, 0이면 ResizeObserver가 첫 실측 시점에 맞춘다.
+    autoFit(nodes);
     // 노드 집합·문서가 처음 열리거나 바뀔 때만 맞춘다. 사용자의 패닝·줌·노드 이동은 fitKey를 바꾸지 않는다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fitKey]);
+
+  useEffect(() => {
+    if (typeof ResizeObserver !== "undefined") {
+      const el = viewportRef.current;
+      if (!el) return;
+      const observer = new ResizeObserver(() => {
+        if (userInteractedRef.current) return;
+        autoFit();
+      });
+      observer.observe(el);
+      if (!userInteractedRef.current) autoFit();
+      return () => observer.disconnect();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const begin = (d: Drag) => { dragRef.current = d; setDrag(d); };
   const onMove = (e: ReactPointerEvent) => {
@@ -122,6 +206,7 @@ export function GraphCanvas({
       d.moved = true;
       setPreview({ id: d.id, position: { x: Math.round(d.origin.x + dx / zoom), y: Math.round(d.origin.y + dy / zoom) } });
     } else {
+      userInteractedRef.current = true;
       setPreview({ pan: { x: Math.round(d.origin.x + dx), y: Math.round(d.origin.y + dy) } });
     }
   };
@@ -145,13 +230,14 @@ export function GraphCanvas({
 
   return <div className="se-stack" data-testid="graph-canvas">
     <div className="se-row" role="toolbar" aria-label="그래프 캔버스 도구">
-      <button type="button" className="ds-btn ds-btn--secondary" style={btn} aria-label="축소" onClick={() => setZoom(zoom - 0.1)}>-</button>
-      <button type="button" className="ds-btn ds-btn--secondary" style={btn} aria-label="확대" onClick={() => setZoom(zoom + 0.1)}>+</button>
-      <button type="button" className="ds-btn ds-btn--secondary" style={btn} aria-label="배율 100%" onClick={() => onCanvasChange({ ...canvas, zoom: 1 })}>100%</button>
-      <span aria-live="polite">{Math.round(zoom * 100)}%</span>
-      <button type="button" className="ds-btn ds-btn--secondary" style={btn} onClick={() => onCanvasChange({ ...canvas, x: 0, y: 0 })}>위치 초기화</button>
-      <button type="button" className="ds-btn ds-btn--secondary" style={btn} onClick={() => onAutoLayout(measureViewport())}>자동 정렬</button>
-      <button type="button" className="ds-btn ds-btn--secondary" style={btn} onClick={() => fitToView()}>전체 맞춤</button>
+      <button type="button" className="ds-btn ds-btn--secondary" style={btn} aria-label="축소" onClick={() => { userInteractedRef.current = true; setZoom(zoom - 0.1); }}>-</button>
+      <button type="button" className="ds-btn ds-btn--secondary" style={btn} aria-label="확대" onClick={() => { userInteractedRef.current = true; setZoom(zoom + 0.1); }}>+</button>
+      <button type="button" className="ds-btn ds-btn--secondary" style={btn} aria-label="배율 100%" title="100%로 초기화" onClick={() => { userInteractedRef.current = true; onCanvasChange({ ...canvas, zoom: 1 }); }}>
+        <span aria-live="polite">{Math.round(zoom * 100)}%</span>
+      </button>
+      <button type="button" className="ds-btn ds-btn--secondary" style={btn} onClick={() => { userInteractedRef.current = true; onCanvasChange({ ...canvas, x: 0, y: 0 }); }}>위치 초기화</button>
+      <button type="button" className="ds-btn ds-btn--secondary" style={btn} onClick={() => { userInteractedRef.current = false; onAutoLayout(measureViewport()); }}>자동 정렬</button>
+      <button type="button" className="ds-btn ds-btn--secondary" style={btn} onClick={() => { userInteractedRef.current = false; fitToView(); }}>전체 맞춤</button>
       {connectFrom && <span role="status">연결 대상 노드를 클릭하세요 (<button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setConnectFrom("")}>취소</button>)</span>}
     </div>
     <div style={{ display: "flex", flexWrap: "wrap", gap: 8, fontSize: 12 }} aria-label="범례">
