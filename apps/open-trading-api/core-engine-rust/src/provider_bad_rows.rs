@@ -1783,7 +1783,7 @@ fn public_item_with_lookup(root: &str, item: &Item, lookup: &mut CanonicalLookup
     Ok(value)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Filter {
     pub market: Option<String>,
@@ -1908,6 +1908,56 @@ struct SummaryFinished {
     coord_count: usize,
     from_transient_fallback: bool,
 }
+pub(crate) const HTTP_SUMMARY_STALE_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(2);
+#[cfg(test)]
+static HTTP_SUMMARY_STALE_WAIT_MS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
+static HTTP_SUMMARY_WORKER_DELAY_MS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn http_summary_stale_wait(canonical_root: &str) -> std::time::Duration {
+    #[cfg(test)]
+    {
+        if let Some(ms) = HTTP_SUMMARY_STALE_WAIT_MS
+            .lock()
+            .ok()
+            .and_then(|map| map.get(canonical_root).copied())
+        {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    let _ = canonical_root;
+    HTTP_SUMMARY_STALE_WAIT
+}
+
+#[cfg(test)]
+pub(crate) fn set_http_summary_stale_wait_for_test(root: &str, ms: u64) {
+    let key = canonical_root_string(root);
+    if ms == 2_000 {
+        HTTP_SUMMARY_STALE_WAIT_MS.lock().unwrap().remove(&key);
+    } else {
+        HTTP_SUMMARY_STALE_WAIT_MS
+            .lock()
+            .unwrap()
+            .insert(key, ms);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_http_summary_worker_delay_for_test(root: &str, ms: u64) {
+    let key = canonical_root_string(root);
+    if ms == 0 {
+        HTTP_SUMMARY_WORKER_DELAY_MS.lock().unwrap().remove(&key);
+    } else {
+        HTTP_SUMMARY_WORKER_DELAY_MS
+            .lock()
+            .unwrap()
+            .insert(key, ms);
+    }
+}
+
 struct HttpSummaryFlight {
     outcome: Mutex<Option<std::result::Result<SummaryFinished, Arc<anyhow::Error>>>>,
     done: Condvar,
@@ -1945,61 +1995,142 @@ impl Drop for HttpSummaryFlightGuard {
                 *outcome = Some(Err(Arc::new(anyhow!("summary_compute_aborted"))));
             }
         }
-        INFLIGHT_HTTP_SUMMARY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
-        self.flight.done.notify_all();
-    }
-}
-fn singleflight_http_summary(
-    key: SummaryCacheKey,
-    compute: impl FnOnce() -> Result<SummaryFinished>,
-) -> std::result::Result<SummaryFinished, Arc<anyhow::Error>> {
-    let (flight, leader) = {
         let mut inflight = INFLIGHT_HTTP_SUMMARY
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        match inflight.get(&key) {
-            Some(existing) => (existing.clone(), false),
-            None => {
-                let flight = Arc::new(HttpSummaryFlight::default());
-                inflight.insert(key.clone(), flight.clone());
-                (flight, true)
-            }
+        if inflight
+            .get(&self.key)
+            .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
+        {
+            inflight.remove(&self.key);
         }
-    };
-    if !leader {
-        #[cfg(test)]
-        flight.waiters.fetch_add(1, Ordering::SeqCst);
-        let mut outcome = flight.outcome.lock().unwrap_or_else(|e| e.into_inner());
-        while outcome.is_none() {
-            outcome = flight.done.wait(outcome).unwrap_or_else(|e| e.into_inner());
-        }
-        return outcome.clone().expect("flight outcome set");
+        drop(inflight);
+        self.flight.done.notify_all();
     }
-    let guard = HttpSummaryFlightGuard {
-        key: key.clone(),
-        flight: flight.clone(),
-    };
-    #[cfg(test)]
-    {
-        let want = HTTP_SUMMARY_LEADER_HOLD
+}
+
+fn is_transient_shared_summary(error: &anyhow::Error) -> bool {
+    is_transient_canonical_contention(error)
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<SharedSummaryError>()
+                .is_some_and(|shared| is_transient_canonical_contention(&shared.0))
+        })
+}
+
+/// Evict every summary projection rooted at `canonical_root` after a
+/// non-transient failure so the next call must recompute or fail closed.
+fn evict_root_summary_caches(canonical_root: &str) {
+    if let Ok(mut cache) = LAST_CONFIRMED_SUMMARY.lock() {
+        cache.retain(|key, _| key.canonical_root != canonical_root);
+    }
+    if let Ok(mut cache) = HTTP_SUMMARY_CACHE.lock() {
+        cache.retain(|key, _| key.canonical_root != canonical_root);
+    }
+    if let Ok(mut map) = SNAPSHOT_WITNESS.lock() {
+        map.remove(canonical_root);
+    }
+    if let Ok(mut map) = VERIFIED_SUMMARY_COORDS.lock() {
+        map.retain(|key, _| key.0 != canonical_root);
+    }
+}
+
+fn start_http_summary_flight(
+    root: String,
+    f: Filter,
+    now: DateTime<Utc>,
+    cache_key: SummaryCacheKey,
+    flight: Arc<HttpSummaryFlight>,
+) {
+    let thread_key = cache_key.clone();
+    let thread_flight = flight.clone();
+    let canonical_root = cache_key.canonical_root.clone();
+    let spawned = std::thread::Builder::new()
+        .name("badrow-summary-refresh".into())
+        .spawn(move || {
+            let guard = HttpSummaryFlightGuard {
+                key: thread_key.clone(),
+                flight: thread_flight.clone(),
+            };
+            #[cfg(test)]
+            {
+                let want = HTTP_SUMMARY_LEADER_HOLD
+                    .lock()
+                    .unwrap()
+                    .get(&thread_key.canonical_root)
+                    .copied();
+                if let Some(want) = want {
+                    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+                    while thread_flight.waiters.load(Ordering::SeqCst) < want
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                if let Some(delay_ms) = HTTP_SUMMARY_WORKER_DELAY_MS
+                    .lock()
+                    .unwrap()
+                    .get(&thread_key.canonical_root)
+                    .copied()
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+            }
+            let result = (|| -> Result<SummaryFinished> {
+                // Re-check once as flight leader: a predecessor may have
+                // populated the cache just before handing off the flight slot.
+                if let Some(value) = http_summary_cache_lookup(&root, &thread_key)? {
+                    return Ok(SummaryFinished {
+                        value,
+                        coord_count: 0,
+                        from_transient_fallback: false,
+                    });
+                }
+                let invalidation_epoch = http_summary_epoch(&thread_key.canonical_root);
+                let state_stamp =
+                    FileStamp::read(&path(&root)).context("badrow_state_unavailable")?;
+                let migration_stamp = FileStamp::read(&marker(&root))?;
+                let finished = summary_run(&root, &f, now, false)?;
+                if !finished.from_transient_fallback {
+                    store_http_summary_cache(
+                        thread_key.clone(),
+                        finished.value.clone(),
+                        finished.coord_count,
+                        invalidation_epoch,
+                        state_stamp,
+                        migration_stamp,
+                    );
+                }
+                Ok(finished)
+            })()
+            .map_err(Arc::new);
+            if let Err(error) = &result {
+                if !is_transient_shared_summary(error) {
+                    evict_root_summary_caches(&canonical_root);
+                }
+            }
+            *thread_flight
+                .outcome
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(result);
+            drop(guard);
+        });
+    if let Err(error) = spawned {
+        let mut inflight = INFLIGHT_HTTP_SUMMARY
             .lock()
-            .unwrap()
-            .get(&key.canonical_root)
-            .copied();
-        if let Some(want) = want {
-            let deadline = Instant::now() + std::time::Duration::from_secs(10);
-            while flight.waiters.load(Ordering::SeqCst) < want && Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            .unwrap_or_else(|e| e.into_inner());
+        if inflight
+            .get(&cache_key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &flight))
+        {
+            inflight.remove(&cache_key);
         }
+        drop(inflight);
+        *flight.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(Arc::new(anyhow!(
+            "summary_worker_spawn_failed: {error}"
+        ))));
+        flight.done.notify_all();
     }
-    let result = compute().map_err(Arc::new);
-    *flight.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
-    drop(guard);
-    result
 }
 
 /// Error handed to followers of a failed flight; keeps the leader's message and chain.
@@ -2120,6 +2251,15 @@ fn http_summary_cache_lookup(root: &str, cache_key: &SummaryCacheKey) -> Result<
     let epoch = http_summary_epoch(&cache_key.canonical_root);
     let state_stamp = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
     let migration_stamp = FileStamp::read(&marker(root))?;
+    http_summary_cache_lookup_stamped(cache_key, epoch, state_stamp, migration_stamp)
+}
+
+fn http_summary_cache_lookup_stamped(
+    cache_key: &SummaryCacheKey,
+    epoch: u64,
+    state_stamp: FileStamp,
+    migration_stamp: FileStamp,
+) -> Result<Option<Value>> {
     let hit = {
         let mut cache = HTTP_SUMMARY_CACHE
             .lock()
@@ -2201,47 +2341,113 @@ fn expire_http_summary_cache_for_test(root: &str) {
     }
 }
 
-/// HTTP-only summary: short TTL cache + outer singleflight keyed by the filter.
+/// HTTP-only summary: fail-closed preconditions, short TTL cache, and a
+/// background singleflight refresh. Cold callers wait for completion; warm
+/// callers with a confirmed summary wait at most `HTTP_SUMMARY_STALE_WAIT`
+/// and then return the last confirmed summary while the worker finishes.
 pub(crate) fn summary_for_http_cached(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
     validate_filter(f)?;
     let owner = registered_http_summary_owner(root)?;
     if let Some(owner) = &owner {
         owner.check_startup_write()?;
     }
+    let state_stamp = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
+    let migration_stamp = FileStamp::read(&marker(root))?;
     let cache_key = SummaryCacheKey::new(root, f);
-    if let Some(value) = http_summary_cache_lookup(root, &cache_key)? {
+    let epoch = http_summary_epoch(&cache_key.canonical_root);
+    if let Some(value) =
+        http_summary_cache_lookup_stamped(&cache_key, epoch, state_stamp.clone(), migration_stamp.clone())?
+    {
         return Ok(value);
     }
-    let outcome = singleflight_http_summary(cache_key.clone(), || {
-        // Re-check once as flight leader: a predecessor may have populated the
-        // cache just before handing off the flight slot.
-        if let Some(value) = http_summary_cache_lookup(root, &cache_key)? {
-            return Ok(SummaryFinished {
-                value,
-                coord_count: 0,
-                from_transient_fallback: false,
-            });
+    let (flight, leader) = {
+        let mut inflight = INFLIGHT_HTTP_SUMMARY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match inflight.get(&cache_key) {
+            Some(existing) => (existing.clone(), false),
+            None => {
+                let flight = Arc::new(HttpSummaryFlight::default());
+                inflight.insert(cache_key.clone(), flight.clone());
+                (flight, true)
+            }
         }
-        let invalidation_epoch = http_summary_epoch(&cache_key.canonical_root);
-        let state_stamp = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
-        let migration_stamp = FileStamp::read(&marker(root))?;
-        let finished = summary_run(root, f, now, false)?;
-        if !finished.from_transient_fallback {
-            store_http_summary_cache(
-                cache_key.clone(),
-                finished.value.clone(),
-                finished.coord_count,
-                invalidation_epoch,
-                state_stamp,
-                migration_stamp,
-            );
-        }
-        Ok(finished)
-    });
-    match outcome {
-        Ok(finished) => Ok(finished.value),
-        Err(shared) => Err(anyhow::Error::new(SharedSummaryError(shared))),
+    };
+    if !leader {
+        #[cfg(test)]
+        flight.waiters.fetch_add(1, Ordering::SeqCst);
     }
+    if leader {
+        start_http_summary_flight(root.to_owned(), f.clone(), now, cache_key.clone(), flight.clone());
+    }
+    let has_confirmed = LAST_CONFIRMED_SUMMARY
+        .lock()
+        .ok()
+        .is_some_and(|cache| cache.contains_key(&cache_key));
+    let state_exists = matches!(state_stamp, FileStamp::Present { .. });
+    let bounded = has_confirmed && state_exists;
+    let mut outcome = flight
+        .outcome
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if bounded {
+        let deadline = Instant::now() + http_summary_stale_wait(&cache_key.canonical_root);
+        while outcome.is_none() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, wait) = flight
+                .done
+                .wait_timeout(outcome, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            outcome = guard;
+            if wait.timed_out() {
+                break;
+            }
+        }
+    } else {
+        while outcome.is_none() {
+            outcome = flight
+                .done
+                .wait(outcome)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    if let Some(result) = outcome.clone() {
+        return result
+            .map(|finished| finished.value)
+            .map_err(|shared| anyhow::Error::new(SharedSummaryError(shared)));
+    }
+    drop(outcome);
+    // Bounded wait expired: serve the exact last confirmed summary checked_at
+    // and last_full_verified_at while the background worker finishes.
+    if let Some(confirmed) = LAST_CONFIRMED_SUMMARY
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&cache_key).cloned())
+    {
+        return Ok(confirmed);
+    }
+    // A concurrent non-transient failure evicted the confirmed value before
+    // the worker published its outcome; wait for that outcome to fail closed.
+    let mut outcome = flight
+        .outcome
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    while outcome.is_none() {
+        outcome = flight
+            .done
+            .wait(outcome)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    outcome
+        .clone()
+        .expect("flight outcome set")
+        .map(|finished| finished.value)
+        .map_err(|shared| anyhow::Error::new(SharedSummaryError(shared)))
 }
 
 fn summary_run(root: &str, f: &Filter, now: DateTime<Utc>, full: bool) -> Result<SummaryFinished> {
@@ -2581,6 +2787,37 @@ fn stamp_now_unix_secs(_root: &str) -> i64 {
 fn full_verify_expired(full_verified_at_unix_secs: i64, now: DateTime<Utc>) -> bool {
     let age = now.timestamp() - full_verified_at_unix_secs;
     !(0..SUMMARY_FULL_VERIFY_INTERVAL_SECS).contains(&age)
+}
+
+/// Deterministic per-coordinate full-verification interval in 180..=300 s.
+/// The 300 s ceiling is preserved (and every coordinate expires at 300 s),
+/// while the 6,928-coordinate startup warmup spreads re-verification across
+/// 120 s instead of expiring all coordinates on the same tick.
+fn summary_coord_verify_interval_secs(key: &SummaryCoordKey) -> i64 {
+    let digest = crate::candle_csv::sha(
+        format!(
+            "provider-bad-rows-verify-period-v1|29|{}|{}",
+            key.1, key.2
+        )
+        .as_bytes(),
+    );
+    let sample = u64::from_str_radix(&digest[..16], 16).unwrap_or(0);
+    180 + (sample % 121) as i64
+}
+
+fn summary_coord_full_verify_expired(
+    key: &SummaryCoordKey,
+    full_verified_at_unix_secs: i64,
+    now: DateTime<Utc>,
+) -> bool {
+    let age = now.timestamp() - full_verified_at_unix_secs;
+    if age < 0 || age >= SUMMARY_FULL_VERIFY_INTERVAL_SECS {
+        return true;
+    }
+    if age < 180 {
+        return false;
+    }
+    age >= summary_coord_verify_interval_secs(key)
 }
 
 type SummaryCoordKey = (String, String, String);
@@ -2987,7 +3224,7 @@ fn compute_summary_incremental(
         let mut witness_ok = false;
         if let Some(e) = &cached {
             witness_ok = e.trusted
-                && !full_verify_expired(e.full_verified_at_unix_secs, now)
+                && !summary_coord_full_verify_expired(&key, e.full_verified_at_unix_secs, now)
                 && commit_active == 0
                 && commit_seq == e.commit_seq
                 && e.ledger_epoch == epoch

@@ -3461,3 +3461,162 @@ fn bt168_stage3_load_cached_decode_singleflight_and_error_wakeup() {
     let retried = load_cached(&root).unwrap();
     assert_eq!(retried.revision, load(&root).unwrap().revision);
 }
+
+#[test]
+fn bt_ui_r2_3a_full_verify_intervals_are_bounded_and_staggered() {
+    let root = canonical_root_string("/tmp/bt-ui-r2-3a");
+    let verified = 1_700_000_000_i64;
+    let at = |age: i64| DateTime::from_timestamp(verified + age, 0).unwrap();
+    let mut intervals = Vec::new();
+    for i in 0..300 {
+        let key: SummaryCoordKey = (
+            root.clone(),
+            format!("candle-store/us/D/SYM{i:04}.csv"),
+            "D".to_string(),
+        );
+        let interval = summary_coord_verify_interval_secs(&key);
+        assert_eq!(interval, summary_coord_verify_interval_secs(&key));
+        assert!((180..=300).contains(&interval), "{interval}");
+        assert!(!summary_coord_full_verify_expired(&key, verified, at(0)));
+        assert!(!summary_coord_full_verify_expired(&key, verified, at(179)));
+        assert!(!summary_coord_full_verify_expired(&key, verified, at(interval - 1)));
+        assert!(summary_coord_full_verify_expired(&key, verified, at(interval)));
+        assert!(summary_coord_full_verify_expired(&key, verified, at(300)));
+        intervals.push(interval);
+    }
+    let min = *intervals.iter().min().unwrap();
+    let max = *intervals.iter().max().unwrap();
+    let unique: std::collections::BTreeSet<_> = intervals.iter().copied().collect();
+    assert!(min <= 200, "staggered intervals min={min}");
+    assert!(max >= 290, "staggered intervals max={max}");
+    assert!(unique.len() >= 80, "expected spread, got {} values", unique.len());
+}
+
+struct BtR2HttpHooks {
+    roots: Vec<String>,
+}
+impl BtR2HttpHooks {
+    fn new() -> Self {
+        Self { roots: Vec::new() }
+    }
+    fn stale_wait(&mut self, root: &str, ms: u64) {
+        set_http_summary_stale_wait_for_test(root, ms);
+        self.roots.push(canonical_root_string(root));
+    }
+    fn worker_delay(&mut self, root: &str, ms: u64) {
+        set_http_summary_worker_delay_for_test(root, ms);
+        if !self.roots.contains(&canonical_root_string(root)) {
+            self.roots.push(canonical_root_string(root));
+        }
+    }
+}
+impl Drop for BtR2HttpHooks {
+    fn drop(&mut self) {
+        for root in self.roots.drain(..) {
+            if let Ok(mut map) = HTTP_SUMMARY_STALE_WAIT_MS.lock() {
+                map.remove(&root);
+            }
+            if let Ok(mut map) = HTTP_SUMMARY_WORKER_DELAY_MS.lock() {
+                map.remove(&root);
+            }
+        }
+    }
+}
+
+#[test]
+fn bt_ui_r2_3b_http_summary_stale_wait_returns_confirmed_and_cold_start_waits() {
+    let mut hooks = BtR2HttpHooks::new();
+    let env = bt129_env(2, 5);
+    let confirmed = summary(&env.root, &env.filter, env.now).unwrap();
+    let key = SummaryCacheKey::new(&env.root, &env.filter);
+    assert!(LAST_CONFIRMED_SUMMARY.lock().unwrap().contains_key(&key));
+    assert!(!HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key));
+    hooks.stale_wait(&env.root, 30);
+    hooks.worker_delay(&env.root, 300);
+    let started = std::time::Instant::now();
+    let stale = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_millis(250), "{elapsed:?}");
+    assert_eq!(stale, confirmed);
+    assert_eq!(stale["checked_at"], confirmed["checked_at"]);
+    assert_eq!(stale["last_full_verified_at"], confirmed["last_full_verified_at"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key),
+        "background worker must finish and populate the HTTP cache"
+    );
+
+    // Cold start has no confirmed fallback: it must wait for completion even
+    // when the stale-wait window is much shorter than the worker delay.
+    let cold_env = bt129_env(1, 5);
+    let cold_key = SummaryCacheKey::new(&cold_env.root, &cold_env.filter);
+    assert!(!LAST_CONFIRMED_SUMMARY.lock().unwrap().contains_key(&cold_key));
+    hooks.stale_wait(&cold_env.root, 10);
+    hooks.worker_delay(&cold_env.root, 150);
+    let started = std::time::Instant::now();
+    let cold = summary_for_http_cached(&cold_env.root, &cold_env.filter, cold_env.now).unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(100));
+    assert_eq!(cold["unhandled_gap_count"], 1);
+    assert!(HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&cold_key));
+}
+
+#[test]
+fn bt_ui_r2_3b_non_transient_background_failure_evicts_root_caches() {
+    let mut hooks = BtR2HttpHooks::new();
+    let env = bt129_env(2, 5);
+    let confirmed = summary(&env.root, &env.filter, env.now).unwrap();
+    let key = SummaryCacheKey::new(&env.root, &env.filter);
+    let canonical = canonical_root_string(&env.root);
+    let warm = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(warm, confirmed);
+    assert!(LAST_CONFIRMED_SUMMARY.lock().unwrap().contains_key(&key));
+    assert!(HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key));
+    assert!(SNAPSHOT_WITNESS.lock().unwrap().contains_key(&canonical));
+    assert!(VERIFIED_SUMMARY_COORDS
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|entry| entry.0 == canonical));
+
+    hooks.stale_wait(&env.root, 20);
+    hooks.worker_delay(&env.root, 150);
+    std::fs::write(path(&env.root), b"{broken").unwrap();
+    let started = std::time::Instant::now();
+    let stale = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_millis(130));
+    assert_eq!(stale, confirmed);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let cleared = !LAST_CONFIRMED_SUMMARY.lock().unwrap().contains_key(&key)
+            && !HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key)
+            && !SNAPSHOT_WITNESS.lock().unwrap().contains_key(&canonical)
+            && !VERIFIED_SUMMARY_COORDS
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|entry| entry.0 == canonical);
+        if cleared || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!LAST_CONFIRMED_SUMMARY.lock().unwrap().contains_key(&key));
+    assert!(!HTTP_SUMMARY_CACHE.lock().unwrap().contains_key(&key));
+    assert!(!SNAPSHOT_WITNESS.lock().unwrap().contains_key(&canonical));
+    assert!(!VERIFIED_SUMMARY_COORDS
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|entry| entry.0 == canonical));
+    hooks.worker_delay(&env.root, 0);
+    hooks.stale_wait(&env.root, 2000);
+    let started = std::time::Instant::now();
+    assert!(summary_for_http_cached(&env.root, &env.filter, env.now).is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
