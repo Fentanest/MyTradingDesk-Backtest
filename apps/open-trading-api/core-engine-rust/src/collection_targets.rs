@@ -118,6 +118,12 @@ pub(crate) struct TargetSymbol {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ExcludedSymbol {
+    pub code: String,
+    pub excluded_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct CollectionTargets {
     pub version: u64,
     #[serde(default = "legacy_schema_version")]
@@ -130,6 +136,8 @@ pub(crate) struct CollectionTargets {
     pub symbol_minute_overrides: BTreeMap<String, bool>,
     pub mode: Mode,
     pub symbols: Vec<TargetSymbol>,
+    #[serde(default)]
+    pub excluded_symbols: Vec<ExcludedSymbol>,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrated_from: Option<String>,
@@ -151,6 +159,10 @@ impl CollectionTargets {
             .flatten()
             .map(String::as_str)
             .chain(market.default_minute_periods().iter().copied().filter(move |_| saved.is_none()))
+    }
+
+    pub(crate) fn is_excluded(&self, code: &str) -> bool {
+        self.excluded_symbols.iter().any(|row| row.code == code)
     }
 }
 
@@ -297,6 +309,9 @@ fn judge_membership(market: Market, doc: &CollectionTargets, known: &KnownSymbol
     if market == Market::Kr && crate::candle_store::is_ingestion_excluded(code) {
         return Admission::NotTarget;
     }
+    if doc.mode == Mode::All && doc.is_excluded(code) {
+        return Admission::NotTarget;
+    }
     if doc.mode == Mode::List && !doc.symbols.iter().any(|row| row.code == code) {
         return Admission::NotTarget;
     }
@@ -313,10 +328,45 @@ pub(crate) fn projection_targets(root: &str, market: Market) -> Result<BTreeSet<
     projection_targets_in_doc(root, market, &doc)
 }
 
+/// Read-only O(1) single-symbol projection check for stored-data queries.
+/// Mirrors `projection_targets` membership without building a market-wide set.
+pub(crate) fn is_effective_projection(root: &str, market: Market, code: &str) -> Result<bool> {
+    let doc = load(root, market)?;
+    let known = known_symbols(root, market).map_err(|e| anyhow!("{e:?}"))?;
+    Ok(judge_membership(market, &doc, &known, code) == Admission::Admitted)
+}
+
+/// Locked single-symbol effective membership check. Unreadable inputs fail
+/// closed as `Err`; invalid, out-of-target, excluded, or trashed codes are
+/// `Ok(false)`.
+pub(crate) fn is_effective(data_root: &str, market: Market, raw: &str) -> Result<bool> {
+    let _guard = lock()?;
+    let Some(code) = normalize_code(market, raw) else {
+        return Ok(false);
+    };
+    let doc = load(data_root, market)?;
+    let known = known_symbols(data_root, market).map_err(|error| match error {
+        TargetError::Unavailable(detail) => anyhow!("{detail}"),
+        other => anyhow!("{other:?}"),
+    })?;
+    match judge(data_root, market, &doc, &known, &code) {
+        Admission::Admitted => Ok(true),
+        Admission::NotTarget | Admission::Trashed => Ok(false),
+        Admission::Unknown(detail) => Err(anyhow!("{detail}")),
+    }
+}
+
 fn projection_targets_in_doc(root: &str, market: Market, doc: &CollectionTargets) -> Result<BTreeSet<String>> {
     let known = known_symbols(root, market).map_err(|e| anyhow!("{e:?}"))?;
-    let candidates: BTreeSet<_> = if doc.mode == Mode::All { known.keys().cloned().collect() }
-        else { doc.symbols.iter().filter(|s| known.contains_key(&s.code)).map(|s| s.code.clone()).collect() };
+    let candidates: BTreeSet<_> = if doc.mode == Mode::All {
+        known
+            .keys()
+            .filter(|code| !doc.is_excluded(code))
+            .cloned()
+            .collect()
+    } else {
+        doc.symbols.iter().filter(|s| known.contains_key(&s.code)).map(|s| s.code.clone()).collect()
+    };
     Ok(candidates.into_iter().filter(|code| market != Market::Kr || !crate::candle_store::is_ingestion_excluded(code)).collect())
 }
 
@@ -651,7 +701,7 @@ pub(crate) fn leg_removed(data_root: &str, market: Market, code: &str) -> Option
         }
     };
     let code = normalize_code(market, code)?;
-    let removed = (doc.mode == Mode::List && !doc.symbols.iter().any(|row| row.code == code))
+    let removed = !listed_or_all(&doc, &code)
         || crate::candle_trash::is_trashed(data_root, market, &code).unwrap_or(true);
     removed.then(|| {
         format!(
@@ -690,7 +740,10 @@ pub(crate) fn admit_equity_locked(
 /// 변경 뒤 문서 기준으로 그 종목이 여전히 대상인가(은퇴 판정용 — 마스터는 보지 않는다:
 /// 목록 변경이 대상에서 빼는 종목만 은퇴시키고, 마스터 밖 종목은 입구에서 이미 막힌다).
 pub(crate) fn listed_or_all(doc: &CollectionTargets, code: &str) -> bool {
-    doc.mode == Mode::All || doc.symbols.iter().any(|row| row.code == code)
+    match doc.mode {
+        Mode::All => !doc.is_excluded(code),
+        Mode::List => doc.symbols.iter().any(|row| row.code == code),
+    }
 }
 
 /// 이행 기록 — 파일이 없는 시장만 `mode:"all"` 로 만든다. 있는 파일은 건드리지
@@ -720,6 +773,7 @@ pub(crate) fn ensure_migrated(data_root: &str) -> Result<()> {
                 symbol_minute_overrides: BTreeMap::new(),
                 mode: Mode::All,
                 symbols: Vec::new(),
+                excluded_symbols: Vec::new(),
                 updated_at: now,
                 migrated_from: Some(market.migrated_from().to_string()),
             },
@@ -1150,6 +1204,95 @@ pub(crate) fn remove_symbol(
     Ok(doc)
 }
 
+/// `all` 모드에서 앞으로의 수집만 제외한다(목록 모드는 무관, 저장된 봉은 유지).
+/// 하나라도 거부되면 아무것도 쓰지 않는다.
+pub(crate) fn exclude_symbols(
+    data_root: &str,
+    market: Market,
+    codes: &[String],
+    retire: impl FnOnce(&CollectionTargets) -> Result<(), TargetError>,
+) -> Result<(CollectionTargets, Vec<String>, Vec<String>), TargetError> {
+    if codes.is_empty() {
+        return Err(TargetError::BadRequest("codes 가 비어 있음".into()));
+    }
+    let known = known_symbols(data_root, market)?;
+    let mut rejected = Vec::new();
+    let mut wanted = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in codes {
+        let Some(code) = normalize_code(market, raw) else {
+            rejected.push(json!({"code": raw, "reason": "형식 오류"}));
+            continue;
+        };
+        if market == Market::Kr && crate::candle_store::is_ingestion_excluded(&code) {
+            rejected.push(json!({"code": code, "reason": "수집 제외 종목"}));
+            continue;
+        }
+        if !known.contains_key(&code) {
+            let reason = match market {
+                Market::Kr => "국장 마스터에 없음",
+                Market::Us => "미장 매니페스트에 없음",
+            };
+            rejected.push(json!({"code": code, "reason": reason}));
+            continue;
+        }
+        if seen.insert(code.clone()) {
+            wanted.push(code);
+        }
+    }
+    if !rejected.is_empty() {
+        return Err(TargetError::Rejected(rejected));
+    }
+    let mut excluded = Vec::new();
+    let mut already = Vec::new();
+    let (doc, _) = mutate(
+        data_root,
+        market,
+        |doc| {
+            let now = now_rfc3339();
+            for code in wanted {
+                if doc.is_excluded(&code) {
+                    already.push(code);
+                    continue;
+                }
+                doc.excluded_symbols.push(ExcludedSymbol {
+                    code: code.clone(),
+                    excluded_at: now.clone(),
+                });
+                excluded.push(code);
+            }
+            Ok(!excluded.is_empty())
+        },
+        retire,
+    )?;
+    Ok((doc, excluded, already))
+}
+
+/// `all` 모드 제외 목록에서 빠른 재포함. 휴지통과는 독립이다.
+pub(crate) fn include_symbol(
+    data_root: &str,
+    market: Market,
+    raw: &str,
+    before_write: impl FnOnce(&CollectionTargets) -> Result<(), TargetError>,
+) -> Result<(CollectionTargets, String), TargetError> {
+    let code = normalize_code(market, raw)
+        .ok_or_else(|| TargetError::BadRequest("종목 코드 형식 오류".into()))?;
+    let (doc, _) = mutate(
+        data_root,
+        market,
+        |doc| {
+            let before = doc.excluded_symbols.len();
+            doc.excluded_symbols.retain(|row| row.code != code);
+            if doc.excluded_symbols.len() == before {
+                return Err(TargetError::NotListed(code.clone()));
+            }
+            Ok(true)
+        },
+        before_write,
+    )?;
+    Ok((doc, code))
+}
+
 // ---------------------------------------------------------------------------
 // 추가 즉시 적재·빼기 은퇴·종목별 진행(C2, PLAN-v0.3 §3.2)
 // ---------------------------------------------------------------------------
@@ -1323,6 +1466,11 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>(state: RouteState) -> Rou
             "/api/collection-targets/:market/symbols/:code",
             delete(remove_handler),
         )
+        .route("/api/collection-targets/:market/exclusions", post(exclude_handler))
+        .route(
+            "/api/collection-targets/:market/exclusions/:code",
+            delete(include_handler),
+        )
         .with_state(state)
 }
 
@@ -1463,10 +1611,12 @@ fn kr_capacity_projection(daily: usize, minute: usize, periods: &[&str]) -> Valu
     capacity_projection(Market::Kr, daily, minute, periods)
 }
 
-fn target_read_view(root: &str, market: Market) -> Result<(CollectionTargets, Value), TargetError> {
-    let _guard = lock().map_err(unavailable)?;
-    let doc = load(root, market).map_err(unavailable)?;
-    let codes = projection_targets_in_doc(root, market, &doc).map_err(unavailable)?;
+fn effective_view_for_doc(
+    root: &str,
+    market: Market,
+    doc: &CollectionTargets,
+) -> Result<(Vec<Value>, usize), TargetError> {
+    let codes = projection_targets_in_doc(root, market, doc).map_err(unavailable)?;
     let mut symbols = Vec::new();
     let mut effective_minute_count = 0;
     let has_minute_period = doc.minute_periods(market)
@@ -1474,9 +1624,26 @@ fn target_read_view(root: &str, market: Market) -> Result<(CollectionTargets, Va
     for code in &codes {
         if !crate::candle_trash::is_trashed(root, market, code).map_err(unavailable)? {
             symbols.push(json!({"code":code}));
-            effective_minute_count += usize::from(has_minute_period && is_minute_enabled_in_doc(&doc, market, code));
+            effective_minute_count += usize::from(has_minute_period && is_minute_enabled_in_doc(doc, market, code));
         }
     }
+    Ok((symbols, effective_minute_count))
+}
+
+fn capacity_projection_for_doc(
+    root: &str,
+    market: Market,
+    doc: &CollectionTargets,
+) -> Result<Value, TargetError> {
+    let (symbols, effective_minute_count) = effective_view_for_doc(root, market, doc)?;
+    let periods: Vec<&str> = doc.minute_periods(market).collect();
+    Ok(capacity_projection(market, symbols.len(), effective_minute_count, &periods))
+}
+
+fn target_read_view(root: &str, market: Market) -> Result<(CollectionTargets, Value), TargetError> {
+    let _guard = lock().map_err(unavailable)?;
+    let doc = load(root, market).map_err(unavailable)?;
+    let (symbols, effective_minute_count) = effective_view_for_doc(root, market, &doc)?;
     let call_budget_scenario = (market == Market::Us).then(|| json!({
         "symbols": 12000,
         "seven_period_calls_per_day_min": 84000,
@@ -1642,6 +1809,58 @@ async fn remove_handler(
     let retire = retire_hook(&state, market);
     match blocking(move || remove_symbol(&root, market, &code, retire)).await {
         Ok(doc) => ok_body(market, &doc, json!({})),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn exclude_handler(
+    State(state): State<RouteState>,
+    UrlPath(market): UrlPath<String>,
+    Json(body): Json<AddBody>,
+) -> (StatusCode, Json<Value>) {
+    let market = match parse_market(&market) {
+        Ok(market) => market,
+        Err(error) => return error.into_response(),
+    };
+    let root = state.data_root.clone();
+    let retire = retire_hook(&state, market);
+    match blocking(move || {
+        let (doc, excluded, already) = exclude_symbols(&root, market, &body.codes, retire)?;
+        let projection = capacity_projection_for_doc(&root, market, &doc)?;
+        Ok((doc, excluded, already, projection))
+    })
+    .await
+    {
+        Ok((doc, excluded, already, projection)) => ok_body(
+            market,
+            &doc,
+            json!({"excluded": excluded, "already": already, "capacity_projection": projection}),
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn include_handler(
+    State(state): State<RouteState>,
+    UrlPath((market, code)): UrlPath<(String, String)>,
+) -> (StatusCode, Json<Value>) {
+    let market = match parse_market(&market) {
+        Ok(market) => market,
+        Err(error) => return error.into_response(),
+    };
+    let root = state.data_root.clone();
+    match blocking(move || {
+        let (doc, included) = include_symbol(&root, market, &code, |_| Ok(()))?;
+        let projection = capacity_projection_for_doc(&root, market, &doc)?;
+        Ok((doc, included, projection))
+    })
+    .await
+    {
+        Ok((doc, included, projection)) => ok_body(
+            market,
+            &doc,
+            json!({"included": included, "capacity_projection": projection}),
+        ),
         Err(error) => error.into_response(),
     }
 }
@@ -2332,6 +2551,227 @@ mod tests {
         assert_eq!(view["symbols"][0]["requests"][0]["request_id"], third.as_str());
         assert_eq!(view["symbols"][1]["state"], "unknown");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_targets_without_exclusions_deserialize_and_serialize_empty_array() {
+        let root_dir = root("legacy-exclusions");
+        let root = root_dir.as_str().to_owned();
+        write_masters(&root);
+        for market in [Market::Kr, Market::Us] {
+            let file = path(&root, market);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let legacy = json!({"version": 3, "mode": "all", "symbols": [], "updated_at": "legacy"});
+            std::fs::write(&file, legacy.to_string()).unwrap();
+            let doc = load(&root, market).unwrap();
+            assert!(doc.excluded_symbols.is_empty());
+            let (_, Json(body)) = ok_body(market, &doc, json!({}));
+            assert_eq!(body["targets"]["excluded_symbols"], json!([]));
+            assert_eq!(std::fs::read(&file).unwrap(), legacy.to_string().into_bytes());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn all_mode_exclusions_retire_keep_csv_apply_everywhere_and_reinclude() {
+        use crate::candle_ingestion::{
+            CandleIngestionService, ControlScope, IngestionKey, RequestState,
+        };
+        let root_dir = root("all-exclusions");
+        let root = root_dir.as_str().to_owned();
+        let anchor = Path::new(&root).join("candle-store/us/D/SEED.csv");
+        std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+        std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
+        test_admit(&root, &["005930", "000660"], &["AAPL", "MSFT"]);
+        let csv = Path::new(&root).join("candle-store/us/D/AAPL.csv");
+        std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+        std::fs::write(&csv, "1788739200,1,2,1,2,3\n").unwrap();
+
+        let service = CandleIngestionService::open(&root).unwrap();
+        let key = |timeframe: &str| IngestionKey {
+            asset: "equity_us".into(),
+            market: "us".into(),
+            symbol: "AAPL".into(),
+            timeframe: timeframe.into(),
+            physical_id: None,
+            identity_map_revision: None,
+        };
+        let (running, _) = service.register(key("D"), TARGET_REQUEST_SOURCE).unwrap();
+        service
+            .start(&ControlScope { request_id: Some(running.clone()), ..Default::default() })
+            .unwrap();
+        assert_eq!(service.dispatch_next().unwrap().unwrap().request_id, running);
+        let (waiting, _) = service.register(key("W"), TARGET_REQUEST_SOURCE).unwrap();
+        let state_of = |id: &str| {
+            service.snapshot().into_iter().find(|request| request.request_id == id).unwrap()
+        };
+        assert_eq!(state_of(&running).state, RequestState::Running);
+        assert!(matches!(state_of(&waiting).state, RequestState::New | RequestState::Queued));
+
+        let (_, before_view) = target_read_view(&root, Market::Us).unwrap();
+        assert_eq!(before_view["effective_minute_count"], 2);
+        assert_eq!(before_view["capacity_projection"]["effective_daily_symbols"], 2);
+
+        let retire = |doc: &CollectionTargets| {
+            service
+                .retire_target_removed("equity_us", |code| listed_or_all(doc, code))
+                .map(|_| ())
+                .map_err(unavailable)
+        };
+        let before = load(&root, Market::Us).unwrap();
+        let (doc, excluded, already) =
+            exclude_symbols(&root, Market::Us, &[" aapl ".into(), "AAPL".into()], retire).unwrap();
+        assert_eq!(excluded, vec!["AAPL"]);
+        assert!(already.is_empty());
+        assert_eq!(doc.version, before.version + 1);
+        assert_eq!(doc.excluded_symbols.len(), 1);
+        assert_eq!(doc.excluded_symbols[0].code, "AAPL");
+        assert!(!doc.excluded_symbols[0].excluded_at.is_empty());
+        assert_eq!(state_of(&running).state, RequestState::Failed);
+        assert_eq!(state_of(&running).error.unwrap().error_class, "target_removed");
+        assert_eq!(state_of(&waiting).state, RequestState::Failed);
+        assert_eq!(state_of(&waiting).error.unwrap().error_class, "target_removed");
+        assert_eq!(std::fs::read_to_string(&csv).unwrap(), "1788739200,1,2,1,2,3\n");
+
+        let version = doc.version;
+        let (idempotent, again_excluded, again_already) =
+            exclude_symbols(&root, Market::Us, &["AAPL".into()], |_| Ok(())).unwrap();
+        assert!(again_excluded.is_empty());
+        assert_eq!(again_already, vec!["AAPL"]);
+        assert_eq!(idempotent.version, version);
+        assert_eq!(load(&root, Market::Us).unwrap(), idempotent);
+
+        let effective = effective_set(&root, Market::Us).unwrap();
+        assert!(!effective.codes.contains("AAPL"));
+        assert!(effective.codes.contains("MSFT"));
+        assert!(!is_effective(&root, Market::Us, "AAPL").unwrap());
+        assert!(is_effective(&root, Market::Us, "MSFT").unwrap());
+        assert!(!is_effective(&root, Market::Us, "../bad").unwrap());
+        assert!(!is_effective_projection(&root, Market::Us, "AAPL").unwrap());
+        assert!(is_effective_projection(&root, Market::Us, "MSFT").unwrap());
+        let projected = projection_targets(&root, Market::Us).unwrap();
+        assert!(!projected.contains("AAPL"));
+        assert!(projected.contains("MSFT"));
+        let (_, view) = target_read_view(&root, Market::Us).unwrap();
+        assert_eq!(view["effective_symbols"], json!([{"code": "MSFT"}]));
+        assert_eq!(view["effective_minute_count"], 1);
+        assert_eq!(view["capacity_projection"]["effective_daily_symbols"], 1);
+        assert_eq!(view["capacity_projection"]["effective_minute_symbols"], 1);
+        let projection = capacity_projection_for_doc(&root, Market::Us, &idempotent).unwrap();
+        assert_eq!(projection["effective_daily_symbols"], 1);
+        assert_eq!(projection["effective_minute_symbols"], 1);
+        assert!(leg_removed(&root, Market::Us, "AAPL")
+            .expect("excluded in all mode is removed")
+            .starts_with("collection_targets:"));
+        assert!(leg_removed(&root, Market::Us, "MSFT").is_none());
+
+        let (included_doc, included_code) =
+            include_symbol(&root, Market::Us, " aapl ", |_| Ok(())).unwrap();
+        assert_eq!(included_code, "AAPL");
+        assert_eq!(included_doc.version, idempotent.version + 1);
+        assert!(included_doc.excluded_symbols.is_empty());
+        assert_eq!(load(&root, Market::Us).unwrap(), included_doc);
+        let restored = effective_set(&root, Market::Us).unwrap();
+        assert!(restored.codes.contains("AAPL"));
+        assert!(is_effective(&root, Market::Us, "AAPL").unwrap());
+        assert!(is_effective_projection(&root, Market::Us, "AAPL").unwrap());
+        let (_, view) = target_read_view(&root, Market::Us).unwrap();
+        assert_eq!(view["capacity_projection"]["effective_daily_symbols"], 2);
+        assert_eq!(view["capacity_projection"]["effective_minute_symbols"], 2);
+        assert!(leg_removed(&root, Market::Us, "AAPL").is_none());
+        assert!(matches!(
+            include_symbol(&root, Market::Us, "AAPL", |_| Ok(())),
+            Err(TargetError::NotListed(code)) if code == "AAPL"
+        ));
+        assert!(matches!(
+            include_symbol(&root, Market::Us, "../bad", |_| Ok(())),
+            Err(TargetError::BadRequest(_))
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn list_mode_preserves_exclusions_and_reapplies_on_return_to_all() {
+        let root_dir = root("list-exclusions");
+        let root = root_dir.as_str().to_owned();
+        test_admit(&root, &["005930", "000660"], &[]);
+        let (excluded_doc, excluded, already) =
+            exclude_symbols(&root, Market::Kr, &["005930".into()], |_| Ok(())).unwrap();
+        assert_eq!(excluded, vec!["005930"]);
+        assert!(already.is_empty());
+        assert!(!is_effective(&root, Market::Kr, "005930").unwrap());
+
+        set_mode(&root, Market::Kr, Mode::List, |_| Ok(())).unwrap();
+        let listed = load(&root, Market::Kr).unwrap();
+        assert_eq!(listed.excluded_symbols, excluded_doc.excluded_symbols);
+        add_symbols(&root, Market::Kr, &["005930".into()]).unwrap();
+        let listed = load(&root, Market::Kr).unwrap();
+        assert_eq!(listed.excluded_symbols, excluded_doc.excluded_symbols);
+        assert!(listed_or_all(&listed, "005930"));
+        assert!(is_effective(&root, Market::Kr, "005930").unwrap());
+        assert!(is_effective_projection(&root, Market::Kr, "005930").unwrap());
+        assert!(projection_targets(&root, Market::Kr).unwrap().contains("005930"));
+        assert!(effective_set(&root, Market::Kr).unwrap().codes.contains("005930"));
+        let (_, view) = target_read_view(&root, Market::Kr).unwrap();
+        assert_eq!(view["effective_symbols"], json!([{"code": "005930"}]));
+        assert!(leg_removed(&root, Market::Kr, "005930").is_none());
+
+        set_mode(&root, Market::Kr, Mode::All, |_| Ok(())).unwrap();
+        let all = load(&root, Market::Kr).unwrap();
+        assert_eq!(all.excluded_symbols, excluded_doc.excluded_symbols);
+        assert!(!listed_or_all(&all, "005930"));
+        assert!(!is_effective(&root, Market::Kr, "005930").unwrap());
+        assert!(!is_effective_projection(&root, Market::Kr, "005930").unwrap());
+        assert!(!projection_targets(&root, Market::Kr).unwrap().contains("005930"));
+        let effective = effective_set(&root, Market::Kr).unwrap();
+        assert!(!effective.codes.contains("005930"));
+        assert!(effective.codes.contains("000660"));
+        let (_, view) = target_read_view(&root, Market::Kr).unwrap();
+        assert_eq!(view["effective_symbols"], json!([{"code": "000660"}]));
+        assert!(leg_removed(&root, Market::Kr, "005930")
+            .expect("reapplied exclusion")
+            .starts_with("collection_targets:"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exclusions_validate_codes_and_are_all_or_nothing() {
+        let root_dir = root("exclude-validation");
+        let root = root_dir.as_str().to_owned();
+        test_admit(&root, &["005930"], &["AAPL"]);
+        let before = load(&root, Market::Kr).unwrap();
+        match exclude_symbols(
+            &root,
+            Market::Kr,
+            &[
+                "005930".into(),
+                "008500".into(),
+                "999999".into(),
+                "bad code".into(),
+            ],
+            |_| Ok(()),
+        ) {
+            Err(TargetError::Rejected(rows)) => {
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0]["reason"], "수집 제외 종목");
+                assert_eq!(rows[1]["reason"], "국장 마스터에 없음");
+                assert_eq!(rows[2]["reason"], "형식 오류");
+            }
+            other => panic!("expected rejection: {other:?}"),
+        }
+        assert_eq!(load(&root, Market::Kr).unwrap(), before);
+        assert!(matches!(
+            exclude_symbols(&root, Market::Kr, &[], |_| Ok(())),
+            Err(TargetError::BadRequest(_))
+        ));
+        let us_before = load(&root, Market::Us).unwrap();
+        assert!(matches!(
+            exclude_symbols(&root, Market::Us, &["ZZZZ".into()], |_| Ok(())),
+            Err(TargetError::Rejected(rows))
+                if rows.len() == 1 && rows[0]["reason"] == "미장 매니페스트에 없음"
+        ));
+        assert_eq!(load(&root, Market::Us).unwrap(), us_before);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
 }

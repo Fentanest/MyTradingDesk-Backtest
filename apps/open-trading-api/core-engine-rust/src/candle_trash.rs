@@ -568,6 +568,8 @@ struct Page {
     #[serde(default)]
     offset: usize,
     limit: Option<usize>,
+    #[serde(default)]
+    symbol: Option<String>,
 }
 type ApiResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
 fn error(e: anyhow::Error, path_category: &'static str) -> (StatusCode, Json<Value>) {
@@ -685,6 +687,9 @@ async fn saved_handler(
 }
 
 fn saved_page(root: &str, market: Market, page: &Page) -> Result<Value> {
+    if let Some(raw) = page.symbol.as_deref() {
+        return saved_symbol_page(root, market, raw, page);
+    }
     let (rows, observed_at) = saved_rows(root, market)?;
     let targets = targets::projection_targets(root, market);
     let visible: Vec<_> = rows.iter().collect();
@@ -702,6 +707,100 @@ fn saved_page(root: &str, market: Market, page: &Page) -> Result<Value> {
             Ok(item)
         }).collect::<Result<_>>()?;
     Ok(json!({"total":visible.len(),"items":items,"data_observed_at":observed_at}))
+}
+
+/// O(1) single-symbol stored-data lookup: probes only the target symbol's
+/// coordinate paths without scanning any market-wide inventory.
+fn saved_symbol_page(root: &str, market: Market, raw: &str, page: &Page) -> Result<Value> {
+    let code = normalize_identity(market, raw).ok_or_else(|| invalid("invalid_symbol"))?;
+    let observed_at = Utc::now().to_rfc3339();
+    let mut coordinates: BTreeMap<String, u64> = BTreeMap::new();
+    let mut probe = |coordinate: String| -> Result<()> {
+        if validate_coordinate(&coordinate).is_err() {
+            return Ok(());
+        }
+        let path = Path::new(root).join(&coordinate);
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                coordinates.insert(coordinate, meta.len());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    };
+    if market == Market::Us && code.parse::<crate::us_ticker_identity::UsSecurityKey>().is_ok() {
+        let base = Path::new(root).join("candle-store/us/by-id");
+        match std::fs::read_dir(&base) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_dir() {
+                        continue;
+                    }
+                    let Some(timeframe) = entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    probe(format!("candle-store/us/by-id/{timeframe}/{code}.csv"))?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        for venue in equity_venues(market) {
+            let base = Path::new(root).join("candle-store").join(venue);
+            let entries = match std::fs::read_dir(&base) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(timeframe) = name.to_str() else {
+                    continue;
+                };
+                if timeframe == "by-id" {
+                    continue;
+                }
+                probe(format!("candle-store/{venue}/{timeframe}/{code}.csv"))?;
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for (coordinate, bytes) in &coordinates {
+        let segments: Vec<_> = coordinate.split('/').collect();
+        let timeframe = if segments.get(2) == Some(&"by-id") { 3 } else { 2 };
+        files.push(json!({
+            "coordinate": coordinate,
+            "timeframe": segments.get(timeframe),
+            "bytes": bytes,
+        }));
+    }
+    if files.is_empty() {
+        return Ok(json!({"total": 0, "items": [], "data_observed_at": observed_at}));
+    }
+    let limit = page.limit.unwrap_or(100).min(500);
+    let items: Vec<Value> = if page.offset == 0 && limit > 0 {
+        let files = saved_files(root, &files)?;
+        let collected = targets::is_effective_projection(root, market, &code).ok();
+        let mut item = json!({"symbol": code, "market": market.as_str(), "coordinates": files,
+            "collection_target": collected, "delete_allowed": true, "delete_reason": null});
+        if let Some(extra) = identity_projection(root, &code) {
+            if let Some(object) = item.as_object_mut() {
+                object.extend(extra);
+            }
+        }
+        vec![item]
+    } else {
+        Vec::new()
+    };
+    Ok(json!({"total": 1, "items": items, "data_observed_at": observed_at}))
 }
 
 type SavedRows = Arc<Vec<(String, Vec<Value>)>>;
@@ -1229,7 +1328,7 @@ mod tests {
                 coordinates: vec![], deleted_at: Utc::now(), expires_at: Utc::now() + Duration::days(7),
                 state: "trashed".into(), reason: None, retired_at: None, restored_at: None,
             }).unwrap();
-            let page = Page { offset: 0, limit: Some(1) };
+            let page = Page { offset: 0, limit: Some(1), symbol: None };
             let response = saved_page(root, market, &page).unwrap();
             assert_eq!(response["total"], 3);
             assert_eq!(response["items"].as_array().unwrap().len(), 1);
@@ -1245,7 +1344,7 @@ mod tests {
             let (cached, _) = saved_rows(root, market).unwrap();
             assert!(Arc::ptr_eq(&rows, &cached));
             // A selected unreadable CSV remains an error, never an empty range.
-            assert!(saved_page(root, market, &Page { offset: 2, limit: Some(1) }).is_err());
+            assert!(saved_page(root, market, &Page { offset: 2, limit: Some(1), symbol: None }).is_err());
             targets::set_mode(root, market, targets::Mode::List, |_| Ok(())).unwrap();
             let next = saved_page(root, market, &page).unwrap();
             assert_eq!(next["items"][0]["delete_allowed"], true);
@@ -1470,7 +1569,7 @@ mod tests {
         )
         .unwrap();
         invalidate_saved_rows(root, market);
-        let page = saved_page(root, market, &Page { offset: 0, limit: Some(50) }).unwrap();
+        let page = saved_page(root, market, &Page { offset: 0, limit: Some(50), symbol: None }).unwrap();
         let item = page["items"]
             .as_array()
             .unwrap()
@@ -1547,6 +1646,189 @@ mod tests {
         std::fs::write(stop, "{}").unwrap();
         assert!(gate::retirement_maintenance(root, Market::Us, "MSFT").is_ok());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_symbol_page_is_o1_accurate_and_matches_list_schema() {
+        use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+        let csv = "1792627200,10,12,9,11,100\n1792713600,11,13,10,12,200\n";
+
+        {
+            let root_dir = crate::test_temp::TestTempDir::new("saved-symbol-kr");
+            let root = root_dir.as_str();
+            targets::test_admit(root, &["005930", "000660"], &[]);
+            targets::exclude_symbols(root, Market::Kr, &["000660".into()], |_| Ok(())).unwrap();
+            let dir = Path::new(root).join("candle-store/krx/D");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("005930.csv"), csv).unwrap();
+            fs::write(dir.join("000660.csv"), csv).unwrap();
+            let unrelated = dir.join(OsStr::from_bytes(b"unrelated-\xff.csv"));
+            fs::write(&unrelated, csv).unwrap();
+            assert!(disk_inventory(root, Market::Kr).is_err());
+            let response = saved_page(
+                root,
+                Market::Kr,
+                &Page { offset: 0, limit: None, symbol: Some(" 005930 ".into()) },
+            )
+            .unwrap();
+            assert_eq!(response["total"], 1);
+            let item = &response["items"][0];
+            assert_eq!(item["symbol"], "005930");
+            assert_eq!(item["market"], "kr");
+            assert_eq!(item["collection_target"], true);
+            assert_eq!(item["coordinates"][0]["coordinate"], "candle-store/krx/D/005930.csv");
+            assert_eq!(item["coordinates"][0]["timeframe"], "D");
+            assert_eq!(
+                item["coordinates"][0]["range"],
+                json!({"from_ts": 1792627200_i64, "to_ts": 1792713600_i64})
+            );
+            let excluded = saved_page(
+                root,
+                Market::Kr,
+                &Page { offset: 0, limit: None, symbol: Some("000660".into()) },
+            )
+            .unwrap();
+            assert_eq!(excluded["items"][0]["collection_target"], false);
+            let missing = saved_page(
+                root,
+                Market::Kr,
+                &Page { offset: 0, limit: None, symbol: Some("111111".into()) },
+            )
+            .unwrap();
+            assert_eq!(missing["total"], 0);
+            assert_eq!(missing["items"], json!([]));
+            assert!(missing["data_observed_at"].as_str().is_some_and(|v| !v.is_empty()));
+
+            fs::remove_file(&unrelated).unwrap();
+            invalidate_saved_rows(root, Market::Kr);
+            let list = saved_page(
+                root,
+                Market::Kr,
+                &Page { offset: 0, limit: Some(50), symbol: None },
+            )
+            .unwrap();
+            let listed = list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["symbol"] == json!("005930"))
+                .unwrap();
+            assert_eq!(&response["items"][0], listed);
+            invalidate_saved_rows(root, Market::Kr);
+        }
+
+        {
+            let root_dir = crate::test_temp::TestTempDir::new("saved-symbol-us");
+            let root = root_dir.as_str();
+            targets::test_admit(root, &[], &["AAPL", "MSFT"]);
+            targets::exclude_symbols(root, Market::Us, &["MSFT".into()], |_| Ok(())).unwrap();
+            let dir = Path::new(root).join("candle-store/us/D");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("AAPL.csv"), csv).unwrap();
+            fs::write(dir.join("MSFT.csv"), csv).unwrap();
+            let unrelated = dir.join(OsStr::from_bytes(b"unrelated-\xff.csv"));
+            fs::write(&unrelated, csv).unwrap();
+            assert!(disk_inventory(root, Market::Us).is_err());
+            let response = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: None, symbol: Some(" aapl ".into()) },
+            )
+            .unwrap();
+            assert_eq!(response["total"], 1);
+            assert_eq!(response["items"][0]["symbol"], "AAPL");
+            assert_eq!(response["items"][0]["collection_target"], true);
+            let excluded = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: None, symbol: Some("MSFT".into()) },
+            )
+            .unwrap();
+            assert_eq!(excluded["items"][0]["collection_target"], false);
+            fs::remove_file(&unrelated).unwrap();
+            invalidate_saved_rows(root, Market::Us);
+            let list = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: Some(50), symbol: None },
+            )
+            .unwrap();
+            let listed = list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["symbol"] == json!("AAPL"))
+                .unwrap();
+            assert_eq!(&response["items"][0], listed);
+            invalidate_saved_rows(root, Market::Us);
+        }
+
+        {
+            let root_dir = crate::test_temp::TestTempDir::new("saved-symbol-byid");
+            let root = root_dir.as_str();
+            targets::test_admit(root, &[], &["GPRO"]);
+            let key = "cik-0001500435__sym-GPRO__g-001".to_string();
+            let dir = Path::new(root).join("candle-store/us/by-id/D");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{key}.csv")), csv).unwrap();
+            let unrelated = dir.join(OsStr::from_bytes(b"unrelated-\xff.csv"));
+            fs::write(&unrelated, csv).unwrap();
+            assert!(disk_inventory(root, Market::Us).is_err());
+            let response = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: None, symbol: Some(key.clone()) },
+            )
+            .unwrap();
+            assert_eq!(response["total"], 1);
+            let item = &response["items"][0];
+            assert_eq!(item["symbol"], key);
+            assert_eq!(item["market"], "us");
+            assert_eq!(
+                item["coordinates"][0]["coordinate"],
+                format!("candle-store/us/by-id/D/{key}.csv")
+            );
+            assert_eq!(item["coordinates"][0]["timeframe"], "D");
+            assert_eq!(item["collection_target"], false);
+            assert_eq!(item["delete_allowed"], true);
+            assert_eq!(item["delete_reason"], json!(null));
+            fs::remove_file(&unrelated).unwrap();
+            invalidate_saved_rows(root, Market::Us);
+            let list = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: Some(50), symbol: None },
+            )
+            .unwrap();
+            let listed = list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["symbol"] == json!(key))
+                .unwrap();
+            assert_eq!(item, listed);
+            invalidate_saved_rows(root, Market::Us);
+        }
+    }
+
+    #[test]
+    fn saved_symbol_page_rejects_invalid_symbols_with_400() {
+        let root_dir = crate::test_temp::TestTempDir::new("saved-symbol-invalid");
+        let root = root_dir.as_str();
+        let long = "A".repeat(17);
+        for market in [Market::Kr, Market::Us] {
+            for raw in ["", "   ", "../bad", long.as_str()] {
+                let err = saved_page(
+                    root,
+                    market,
+                    &Page { offset: 0, limit: None, symbol: Some(raw.to_string()) },
+                )
+                .unwrap_err();
+                let (status, Json(body)) = error(err, "candle_data/list");
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{market:?} {raw:?}");
+                assert_eq!(body["reason"], "invalid_symbol", "{market:?} {raw:?}");
+            }
+        }
     }
 }
 
