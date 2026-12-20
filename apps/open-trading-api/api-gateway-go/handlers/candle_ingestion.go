@@ -463,16 +463,23 @@ func RegisterCandleIngestion(g fiber.Router, d *Deps) {
 	g.Get("/dq/overseas-index/:symbol", privateOverseasIndexEvidence(d))
 }
 
-// RegisterCandleIngestionPublic exposes only status and registration. The E-CTL
-// start/pause/resume/restart methods remain core-process private in P4a.
+// RegisterCandleIngestionPublic exposes read-only observation/status routes and
+// registration. The E-CTL start/pause/resume/restart methods remain core-process
+// private in P4a. POST /registrations requires operator authentication
+// (RequireOperator), including same-origin cookie sessions with X-MTD-CSRF: 1;
+// the read-only GET routes stay unauthenticated.
 func RegisterCandleIngestionPublic(g fiber.Router, d *Deps) {
+	var control *OperatorControl
+	if d != nil {
+		control = d.Operator
+	}
 	for _, name := range []string{"summary", "timeframe-progress", "requests", "coordinates", "expected-coordinates"} {
 		g.Get("/"+name, ingestionObservationProxy(d, name))
 	}
 	g.Get("/status", func(c *fiber.Ctx) error {
 		return proxyToRust(c, d, fiber.MethodGet, "/api/candles/ingestion/status")
 	})
-	g.Post("/registrations", func(c *fiber.Ctx) error {
+	g.Post("/registrations", control.RequireOperator, func(c *fiber.Ctx) error {
 		return proxyToRust(c, d, fiber.MethodPost, "/api/candles/ingestion/registrations")
 	})
 }

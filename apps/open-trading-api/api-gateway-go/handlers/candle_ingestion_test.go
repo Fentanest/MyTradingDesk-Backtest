@@ -3,8 +3,10 @@ package handlers
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -685,5 +687,224 @@ func TestU10F6PublicPageFailureEvidence(t *testing.T) {
 	}
 	if response.StatusCode != 503 || response.Header.Get("Retry-After") != "17" || failure["http_status"] != float64(500) || failure["msg_cd"] != "EGW00201" || failure["classification"] != "http" || len(failure["body_sha256"].(string)) != 64 {
 		t.Fatalf("missing evidence: %v", payload)
+	}
+}
+
+func TestPublicCandleIngestionRegistrationsFailClosedWithoutOperator(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, `{"registered":true}`)
+	}))
+	defer upstream.Close()
+
+	for _, tc := range []struct {
+		name    string
+		deps    *Deps
+		headers map[string]string
+	}{
+		{
+			name: "nil operator",
+			deps: &Deps{RustEngine: upstream.URL},
+		},
+		{
+			name: "missing startup token",
+			deps: &Deps{
+				RustEngine: upstream.URL,
+				Operator:   NewOperatorControl(filepath.Join(t.TempDir(), "missing", "operator-token"), t.TempDir()),
+			},
+			headers: map[string]string{"Authorization": "Bearer " + testOperatorToken},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := fiber.New()
+			registerOperatorSessionRoutes(app.Group("/api/system"), tc.deps)
+			RegisterCandleIngestionPublic(app.Group("/api/candles/ingestion"), tc.deps)
+			response, body := doOpsSessionRequest(t, app, http.MethodPost, "/api/candles/ingestion/registrations", "localhost:8081",
+				[]byte(`{"asset":"equity_kr"}`), tc.headers)
+			if response.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("status=%d body=%s, want fail-closed 503", response.StatusCode, body)
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("upstream calls=%d, want 0", calls.Load())
+			}
+		})
+	}
+}
+
+func TestPublicCandleIngestionRegistrationsRejectUnauthenticatedAndInvalidCredentials(t *testing.T) {
+	withLocalAutoOpsMode(t)
+	control, _ := newTestOperatorControl(t)
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, `{"registered":true}`)
+	}))
+	defer upstream.Close()
+
+	deps := &Deps{Operator: control, RustEngine: upstream.URL}
+	app := fiber.New()
+	registerOperatorSessionRoutes(app.Group("/api/system"), deps)
+	RegisterCandleIngestionPublic(app.Group("/api/candles/ingestion"), deps)
+
+	tampered := "v1.9999999999." + strings.Repeat("0", 32) + "." + strings.Repeat("0", 64)
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"unauthenticated", nil},
+		{"invalid bearer", map[string]string{"Authorization": "Bearer " + strings.Repeat("b", 64)}},
+		{"malformed authorization", map[string]string{"Authorization": "Basic abc"}},
+		{"tampered cookie with csrf", map[string]string{
+			"Cookie":           operatorSessionCookieName + "=" + tampered,
+			operatorCSRFHeader: "1",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response, body := doOpsSessionRequest(t, app, http.MethodPost, "/api/candles/ingestion/registrations", "localhost:8081",
+				[]byte(`{"asset":"equity_kr"}`), tc.headers)
+			if response.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("status=%d body=%s, want 401", response.StatusCode, body)
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("upstream calls=%d, want 0", calls.Load())
+			}
+		})
+	}
+}
+
+func TestPublicCandleIngestionRegistrationsSessionRequiresCSRFAndSameOrigin(t *testing.T) {
+	withLocalAutoOpsMode(t)
+	control, _ := newTestOperatorControl(t)
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, `{"registered":true}`)
+	}))
+	defer upstream.Close()
+
+	deps := &Deps{Operator: control, RustEngine: upstream.URL}
+	app := fiber.New()
+	registerOperatorSessionRoutes(app.Group("/api/system"), deps)
+	RegisterCandleIngestionPublic(app.Group("/api/candles/ingestion"), deps)
+	cookie, _ := issueOpsSessionCookie(t, app, nil)
+	cookieHeader := operatorSessionCookieName + "=" + cookie.Value
+
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"missing csrf", map[string]string{"Cookie": cookieHeader}},
+		{"wrong csrf", map[string]string{"Cookie": cookieHeader, operatorCSRFHeader: "0"}},
+		{"cross-origin", map[string]string{
+			"Cookie":           cookieHeader,
+			operatorCSRFHeader: "1",
+			"Origin":           "https://evil.example",
+		}},
+		{"cross-site", map[string]string{
+			"Cookie":           cookieHeader,
+			operatorCSRFHeader: "1",
+			"Sec-Fetch-Site":   "cross-site",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response, body := doOpsSessionRequest(t, app, http.MethodPost, "/api/candles/ingestion/registrations", "localhost:8081",
+				[]byte(`{"asset":"equity_kr"}`), tc.headers)
+			if response.StatusCode != http.StatusForbidden {
+				t.Fatalf("status=%d body=%s, want 403", response.StatusCode, body)
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("upstream calls=%d, want 0", calls.Load())
+			}
+		})
+	}
+}
+
+func TestPublicCandleIngestionRegistrationsAllowBearerAndSameOriginSession(t *testing.T) {
+	withLocalAutoOpsMode(t)
+	control, _ := newTestOperatorControl(t)
+	const upstreamBody = `{"registered":true,"marker":"registration-response-preserved"}`
+	var calls atomic.Int32
+	var mu sync.Mutex
+	var gotBodies, gotMethods, gotPaths []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		calls.Add(1)
+		gotBodies = append(gotBodies, string(body))
+		gotMethods = append(gotMethods, r.Method)
+		gotPaths = append(gotPaths, r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, upstreamBody)
+	}))
+	defer upstream.Close()
+
+	deps := &Deps{Operator: control, RustEngine: upstream.URL}
+	app := fiber.New()
+	registerOperatorSessionRoutes(app.Group("/api/system"), deps)
+	RegisterCandleIngestionPublic(app.Group("/api/candles/ingestion"), deps)
+
+	bearerBody := []byte(`{"asset":"equity_kr","symbol":"005930"}`)
+	response, body := doOpsSessionRequest(t, app, http.MethodPost, "/api/candles/ingestion/registrations", "localhost:8081",
+		bearerBody, map[string]string{"Authorization": "Bearer " + testOperatorToken})
+	if response.StatusCode != http.StatusOK || string(body) != upstreamBody {
+		t.Fatalf("bearer status=%d body=%s, want 200 with preserved body", response.StatusCode, body)
+	}
+
+	cookie, _ := issueOpsSessionCookie(t, app, nil)
+	sessionBody := []byte(`{"asset":"equity_us","symbol":"AAPL"}`)
+	response, body = doOpsSessionRequest(t, app, http.MethodPost, "/api/candles/ingestion/registrations", "localhost:8081",
+		sessionBody, map[string]string{
+			"Cookie":           operatorSessionCookieName + "=" + cookie.Value,
+			operatorCSRFHeader: "1",
+			"Origin":           "http://localhost:8081",
+			"Sec-Fetch-Site":   "same-origin",
+		})
+	if response.StatusCode != http.StatusOK || string(body) != upstreamBody {
+		t.Fatalf("session status=%d body=%s, want 200 with preserved body", response.StatusCode, body)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls=%d, want 2", calls.Load())
+	}
+	wantBodies := []string{string(bearerBody), string(sessionBody)}
+	for i := range wantBodies {
+		if gotMethods[i] != http.MethodPost || gotPaths[i] != "/api/candles/ingestion/registrations" {
+			t.Fatalf("upstream request %d: %s %s", i, gotMethods[i], gotPaths[i])
+		}
+		if gotBodies[i] != wantBodies[i] {
+			t.Fatalf("upstream request %d body=%q, want %q", i, gotBodies[i], wantBodies[i])
+		}
+	}
+}
+
+func TestPublicCandleIngestionStatusStaysPubliclyReadable(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var calls atomic.Int32
+	var mu sync.Mutex
+	var gotMethod, gotPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls.Add(1)
+		gotMethod, gotPath = r.Method, r.URL.Path
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"status":"running"}`)
+	}))
+	defer upstream.Close()
+
+	deps := &Deps{Operator: control, RustEngine: upstream.URL}
+	app := fiber.New()
+	RegisterCandleIngestionPublic(app.Group("/api/candles/ingestion"), deps)
+	response, body := doOpsSessionRequest(t, app, http.MethodGet, "/api/candles/ingestion/status", "localhost:8081", nil, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%s, want unauthenticated 200", response.StatusCode, body)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls.Load() != 1 || gotMethod != http.MethodGet || gotPath != "/api/candles/ingestion/status" {
+		t.Fatalf("upstream calls=%d method=%s path=%s", calls.Load(), gotMethod, gotPath)
 	}
 }
