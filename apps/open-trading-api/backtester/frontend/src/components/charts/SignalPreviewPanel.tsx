@@ -1,7 +1,12 @@
 "use client";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiError } from "@/lib/api/client";
 import { previewStrategySignals, type PreviewMarket, type SignalPreviewResponse } from "@/lib/api/signal-preview";
+import {
+  applySignalPreviewInitial,
+  resolveSignalPreviewInitial,
+  signalPreviewSyncSignature,
+} from "@/lib/strategy-editor/signal-preview-sync";
 import { PriceSignalChart } from "./PriceSignalChart";
 
 const TIMEFRAMES = ["1d", "60m", "30m", "15m", "5m", "1m"] as const;
@@ -15,15 +20,40 @@ interface Props {
 
 /** 전략 편집기·백테스트 결과 공용 "차트 신호 미리보기" 패널. */
 export function SignalPreviewPanel({ yaml, disabled, initial, symbols }: Props) {
-  const [market, setMarket] = useState<PreviewMarket>(initial?.market ?? "kr");
-  const [symbol, setSymbol] = useState(initial?.symbol ?? symbols?.[0] ?? "");
-  const [timeframe, setTimeframe] = useState(initial?.timeframe ?? "1d");
-  const [start, setStart] = useState(initial?.startDate ?? "");
-  const [end, setEnd] = useState(initial?.endDate ?? "");
+  const initialValues = resolveSignalPreviewInitial(initial, symbols);
+  const initialKey = signalPreviewSyncSignature(initialValues);
+  const latestInitialRef = useRef(initialValues);
+  latestInitialRef.current = initialValues;
+  const appliedInitialKeyRef = useRef(initialKey);
+  const [market, setMarket] = useState<PreviewMarket>(initialValues.market);
+  const [symbol, setSymbol] = useState(initialValues.symbol);
+  const [timeframe, setTimeframe] = useState(initialValues.timeframe);
+  const [start, setStart] = useState(initialValues.startDate);
+  const [end, setEnd] = useState(initialValues.endDate);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [data, setData] = useState<SignalPreviewResponse | null>(null);
   const seq = useRef(0);
+
+  useEffect(() => {
+    if (appliedInitialKeyRef.current === initialKey) return;
+    appliedInitialKeyRef.current = initialKey;
+    const applied = applySignalPreviewInitial(
+      { market, symbol, timeframe, startDate: start, endDate: end },
+      latestInitialRef.current,
+    );
+    if (!applied.resetResult) return;
+    setMarket(applied.state.market);
+    setSymbol(applied.state.symbol);
+    setTimeframe(applied.state.timeframe);
+    setStart(applied.state.startDate);
+    setEnd(applied.state.endDate);
+    // 이전 결과·오류·진행 중 요청이 새 결과의 입력에 붙지 않게 무효화한다.
+    seq.current += 1;
+    setData(null);
+    setError("");
+    setBusy(false);
+  }, [initialKey, market, symbol, timeframe, start, end]);
 
   async function run() {
     const mine = ++seq.current;

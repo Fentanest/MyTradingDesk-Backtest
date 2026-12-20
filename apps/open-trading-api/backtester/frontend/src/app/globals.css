@@ -971,6 +971,13 @@ body {
   .ds-backtest-mobile-run-bar p { overflow-wrap: anywhere; }
   .ds-backtest-mobile-run-bar .ds-data-sm { max-height: 4.5em; overflow-y: auto; }
   .ds-backtester-topbar a { margin-left: auto; font-size: 12px; }
+  /* BT-UI-R3-04: 모바일에서 툴팁 최상단이 고정 상단 헤더 아래로 잘리지 않게 여백·스크롤을 둔다. */
+  .ds-backtest-equity-chart { margin-top: 280px; }
+  .ds-backtest-chart-tooltip {
+    max-height: min(220px, 55vh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
 }
 
 /* BT-QA4: keep management columns readable inside the existing scroll region. */
@@ -992,6 +999,9 @@ body {
 .se-page input:not([type=checkbox]), .se-page select, .se-page textarea { border: 1px solid var(--ds-hairline-strong); border-radius: 8px; padding: 10px; background: var(--ds-surface); color: var(--ds-ink); max-width: 100%; }
 .se-page .se-yaml { width: 100%; font-family: var(--ds-font-mono); font-size: 13px; }
 .se-page button { min-height: 40px; cursor: pointer; }
+.se-page .ds-btn--sm { min-height: 32px; }
+/* BT-UI-R3-02: 14px 그래프 연결 포트가 .se-page button 의 40px 최소 높이와 패딩에 찌그러지지 않게 한다. */
+.se-page .se-graph-port { min-height: 0; min-width: 0; padding: 0; }
 .se-page button:disabled { opacity: .5; cursor: wait; }
 .se-page fieldset:not(.se-fields) { padding: 12px; border: 1px solid var(--ds-hairline); border-radius: 8px; }
 .se-page .se-name-label { display: block; }
@@ -1047,11 +1057,12 @@ body {
     overflow-wrap: anywhere;
   }
   .ds-backtester-shell .ds-backtester-mobile-nav .ds-backtester-mobile-nav-badge {
-    top: -4px;
-    right: -6px;
+    top: -7px;
+    right: -12px;
     padding: 1px 4px;
     font-size: 9px;
     line-height: 1.2;
+    white-space: nowrap;
   }
 }
 @media (max-width: 359px) {

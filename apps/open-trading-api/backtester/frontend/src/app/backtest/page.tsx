@@ -2333,7 +2333,12 @@ export default function BacktestPage() {
 
           {result && activeYaml && !resultCollapsed && (
             <div className="ds-card" data-testid="backtest-signal-preview">
-              <SignalPreviewPanel yaml={activeYaml} symbols={selectedStocks} initial={{ market, symbol: selectedStocks[0], timeframe: interval, startDate, endDate }} />
+              <SignalPreviewPanel
+                key={`${result.run_id ?? ""}:${market}:${selectedStocks[0] ?? ""}:${interval}:${startDate}:${endDate}`}
+                yaml={activeYaml}
+                symbols={selectedStocks}
+                initial={{ market, symbol: selectedStocks[0], timeframe: interval, startDate, endDate }}
+              />
             </div>
           )}
           {/* 항상 존재하는 W5 거래 anchor: 결과 전에는 준비 상태, 거래 0건은
