@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -533,6 +534,286 @@ func TestU10CollectorsRequireBoundChallengeAndReplayOnlyReads(t *testing.T) {
 	binding.Scope.RequestID = "wrong-root"
 	if _, err := binding.normalized(); err == nil {
 		t.Fatal("unbound collector scope")
+	}
+}
+
+func TestOpsSessionLocalAutoCookieLifecycleAndTokenNeverExposed(t *testing.T) {
+	withLocalAutoOpsMode(t)
+	control, _ := newTestOperatorControl(t)
+	fixedNow := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	control.now = func() time.Time { return fixedNow }
+	var upstreamCalls atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"operation":"pause","affected":1,"request_ids":[],"state_authority":"e_ctl"}`)
+	}))
+	defer core.Close()
+	app := opsSessionTestApp(control, &Deps{RustEngine: core.URL, Operator: control})
+
+	var responseBodies []string
+	var setCookies []string
+	record := func(response *http.Response, body []byte) {
+		responseBodies = append(responseBodies, string(body))
+		setCookies = append(setCookies, response.Header.Values("Set-Cookie")...)
+	}
+
+	response, body := doOpsSessionRequest(t, app, http.MethodGet, "/api/system/ops-session", "localhost:8081", nil, nil)
+	record(response, body)
+	if response.StatusCode != http.StatusOK || response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET status=%d cache=%q body=%s", response.StatusCode, response.Header.Get("Cache-Control"), body)
+	}
+	payload := decodeOpsSessionJSON(t, body)
+	if payload["authenticated"] != false || payload["mode"] != operatorSessionModeLocalAuto {
+		t.Fatalf("unexpected unauthenticated GET payload: %#v", payload)
+	}
+	if _, exists := payload["expires_at"]; exists {
+		t.Fatalf("unauthenticated GET exposed expires_at: %#v", payload)
+	}
+	if len(response.Header.Values("Set-Cookie")) != 0 {
+		t.Fatalf("GET issued a cookie: %v", response.Header.Values("Set-Cookie"))
+	}
+
+	response, body = doOpsSessionRequest(t, app, http.MethodPost, "/api/system/ops-session", "localhost:8081", nil,
+		map[string]string{operatorCSRFHeader: "1"})
+	record(response, body)
+	if response.StatusCode != http.StatusOK || response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("POST status=%d cache=%q body=%s", response.StatusCode, response.Header.Get("Cache-Control"), body)
+	}
+	expectedExpires := fixedNow.Add(operatorSessionTTL).Format(time.RFC3339)
+	payload = decodeOpsSessionJSON(t, body)
+	if payload["authenticated"] != true || payload["mode"] != operatorSessionModeLocalAuto || payload["expires_at"] != expectedExpires {
+		t.Fatalf("unexpected session payload: %#v", payload)
+	}
+	cookie := sessionCookieFromResponse(t, response)
+	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/api" ||
+		cookie.MaxAge != int(operatorSessionTTL.Seconds()) || cookie.Secure {
+		t.Fatalf("unexpected cookie attributes: %#v", cookie)
+	}
+	if !opsSessionValuePattern.MatchString(cookie.Value) || strings.Contains(cookie.Value, testOperatorToken) {
+		t.Fatalf("unexpected session cookie value: %q", cookie.Value)
+	}
+	rawSetCookie := strings.Join(response.Header.Values("Set-Cookie"), "\n")
+	lowerSetCookie := strings.ToLower(rawSetCookie)
+	for _, needle := range []string{"httponly", "samesite=strict", "path=/api", "max-age=43200"} {
+		if !strings.Contains(lowerSetCookie, needle) {
+			t.Fatalf("Set-Cookie missing %q: %s", needle, rawSetCookie)
+		}
+	}
+	if strings.Contains(lowerSetCookie, "secure") {
+		t.Fatalf("plain HTTP session cookie was Secure: %s", rawSetCookie)
+	}
+
+	// Secure is set when TLS terminates in front of nginx.
+	for _, proto := range []string{"https", "HTTPS"} {
+		response, body = doOpsSessionRequest(t, app, http.MethodPost, "/api/system/ops-session", "localhost:8081", nil,
+			map[string]string{operatorCSRFHeader: "1", "X-Forwarded-Proto": proto})
+		record(response, body)
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("HTTPS POST status=%d body=%s", response.StatusCode, body)
+		}
+		secureCookie := sessionCookieFromResponse(t, response)
+		if !secureCookie.Secure || !strings.Contains(strings.ToLower(strings.Join(response.Header.Values("Set-Cookie"), "\n")), "secure") {
+			t.Fatalf("X-Forwarded-Proto=%q cookie was not Secure: %v", proto, response.Header.Values("Set-Cookie"))
+		}
+	}
+
+	response, body = doOpsSessionRequest(t, app, http.MethodGet, "/api/system/ops-session", "localhost:8081", nil,
+		cookieAuthHeaders(cookie.Value, false))
+	record(response, body)
+	payload = decodeOpsSessionJSON(t, body)
+	if response.StatusCode != http.StatusOK || payload["authenticated"] != true || payload["mode"] != operatorSessionModeLocalAuto || payload["expires_at"] != expectedExpires {
+		t.Fatalf("cookie GET status=%d body=%s", response.StatusCode, body)
+	}
+
+	binding := validOperatorBinding()
+	challengeBody, _ := json.Marshal(binding)
+	response, body = doOpsSessionRequest(t, app, http.MethodPost, "/api/system/ops/challenges", "localhost:8081", challengeBody,
+		cookieAuthHeaders(cookie.Value, true))
+	record(response, body)
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("cookie challenge status=%d body=%s", response.StatusCode, body)
+	}
+	challengeID, _ := decodeOpsSessionJSON(t, body)["challenge_id"].(string)
+	actionBody, _ := json.Marshal(operatorActionBody{
+		Scope: binding.Scope, IdempotencyKey: binding.IdempotencyKey, ChallengeID: challengeID,
+	})
+	response, body = doOpsSessionRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/pause", "localhost:8081", actionBody,
+		cookieAuthHeaders(cookie.Value, true))
+	record(response, body)
+	if response.StatusCode != http.StatusOK || upstreamCalls.Load() != 1 {
+		t.Fatalf("cookie mutation status=%d calls=%d body=%s", response.StatusCode, upstreamCalls.Load(), body)
+	}
+
+	paths, _ := filepath.Glob(filepath.Join(control.dataRoot, "audit", "operator-ledger-*.jsonl"))
+	if len(paths) != 1 {
+		t.Fatalf("unexpected audit ledgers: %v", paths)
+	}
+	ledger, err := os.ReadFile(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(ledger, []byte(`"phase":"intent"`)) || !bytes.Contains(ledger, []byte(`"phase":"result"`)) {
+		t.Fatalf("cookie mutation skipped durable ledger: %s", ledger)
+	}
+	if strings.Contains(string(ledger), testOperatorToken) || strings.Contains(string(ledger), cookie.Value) {
+		t.Fatalf("ledger leaked operator credentials: %s", ledger)
+	}
+	for _, text := range responseBodies {
+		if strings.Contains(text, testOperatorToken) {
+			t.Fatalf("response leaked raw operator token: %s", text)
+		}
+	}
+	for _, header := range setCookies {
+		if strings.Contains(header, testOperatorToken) {
+			t.Fatalf("Set-Cookie leaked raw operator token: %s", header)
+		}
+	}
+	if strings.Contains(cookie.Value, testOperatorToken) {
+		t.Fatal("cookie value leaked raw operator token")
+	}
+}
+
+func TestOpsSessionCookieKeepsRateLimitAndFsyncLedgerIdentity(t *testing.T) {
+	withLocalAutoOpsMode(t)
+	control, _ := newTestOperatorControl(t)
+	fixedNow := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	control.now = func() time.Time { return fixedNow }
+	var upstreamCalls atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"operation":"start","affected":0,"request_ids":[],"state_authority":"e_ctl"}`)
+	}))
+	defer core.Close()
+	app := opsSessionTestApp(control, &Deps{RustEngine: core.URL, Operator: control})
+	cookie, _ := issueOpsSessionCookie(t, app, nil)
+
+	for index := 0; index < 7; index++ {
+		binding := OperatorBinding{
+			OperationClass: "ingestion_start",
+			Scope:          OperatorScope{Asset: "equity_kr"},
+			IdempotencyKey: fmt.Sprintf("cookie-rate-%03d", index),
+		}
+		challengeBody, _ := json.Marshal(binding)
+		response, body := doOpsSessionRequest(t, app, http.MethodPost, "/api/system/ops/challenges", "localhost:8081", challengeBody,
+			cookieAuthHeaders(cookie.Value, true))
+		if response.StatusCode != http.StatusCreated {
+			t.Fatalf("challenge %d status=%d body=%s", index, response.StatusCode, body)
+		}
+		challengeID, _ := decodeOpsSessionJSON(t, body)["challenge_id"].(string)
+		actionBody, _ := json.Marshal(operatorActionBody{
+			Scope: binding.Scope, IdempotencyKey: binding.IdempotencyKey, ChallengeID: challengeID,
+		})
+		response, body = doOpsSessionRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/start", "localhost:8081", actionBody,
+			cookieAuthHeaders(cookie.Value, true))
+		if index < 6 && response.StatusCode != http.StatusOK {
+			t.Fatalf("allowed mutation %d status=%d body=%s", index, response.StatusCode, body)
+		}
+		if index == 6 {
+			payload := decodeOpsSessionJSON(t, body)
+			if response.StatusCode != http.StatusTooManyRequests || response.Header.Get("Retry-After") == "" || payload["retry_after"] == nil {
+				t.Fatalf("cookie auth bypassed rate limit: status=%d headers=%v body=%s", response.StatusCode, response.Header, body)
+			}
+		}
+	}
+	if upstreamCalls.Load() != 6 {
+		t.Fatalf("rate-limited request reached upstream: calls=%d", upstreamCalls.Load())
+	}
+	paths, _ := filepath.Glob(filepath.Join(control.dataRoot, "audit", "operator-ledger-*.jsonl"))
+	if len(paths) != 1 {
+		t.Fatalf("unexpected audit ledgers: %v", paths)
+	}
+	ledger, err := os.ReadFile(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := bytes.Count(ledger, []byte("\n")); lines != 12 {
+		t.Fatalf("ledger lines=%d want 12 (6 intent + 6 result): %s", lines, ledger)
+	}
+	if strings.Contains(string(ledger), testOperatorToken) || strings.Contains(string(ledger), cookie.Value) {
+		t.Fatalf("ledger leaked credentials: %s", ledger)
+	}
+}
+
+func TestOpsSessionPasswordMode(t *testing.T) {
+	const adminPassword = "synthetic-admin-passphrase-for-tests"
+	t.Setenv("MTD_ADMIN_PASSWORD", adminPassword)
+	control, _ := newTestOperatorControl(t)
+	fixedNow := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	control.now = func() time.Time { return fixedNow }
+	app := opsSessionTestApp(control, &Deps{})
+
+	response, body := doOpsSessionRequest(t, app, http.MethodGet, "/api/system/ops-session", "localhost:8081", nil, nil)
+	if response.StatusCode != http.StatusOK || response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET status=%d body=%s", response.StatusCode, body)
+	}
+	payload := decodeOpsSessionJSON(t, body)
+	if payload["authenticated"] != false || payload["mode"] != operatorSessionModePasswordRequired {
+		t.Fatalf("unexpected password-mode GET: %#v", payload)
+	}
+
+	for name, rawBody := range map[string]string{
+		"missing-body":   "",
+		"malformed-json": "{",
+		"wrong-password": `{"password":"wrong-password"}`,
+		"empty-password": `{"password":""}`,
+		"wrong-type":     `{"password":123}`,
+		"unknown-field":  `{"password":"` + adminPassword + `","extra":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var requestBody []byte
+			if rawBody != "" {
+				requestBody = []byte(rawBody)
+			}
+			response, body := doOpsSessionRequest(t, app, http.MethodPost, "/api/system/ops-session", "localhost:8081", requestBody,
+				map[string]string{operatorCSRFHeader: "1", "Content-Type": "application/json"})
+			if response.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("status=%d body=%s", response.StatusCode, body)
+			}
+			if values := response.Header.Values("Set-Cookie"); len(values) != 0 {
+				t.Fatalf("failed password unlocked session: %v", values)
+			}
+			if strings.Contains(string(body), adminPassword) || strings.Contains(string(body), "wrong-password") {
+				t.Fatalf("password leaked in response: %s", body)
+			}
+		})
+	}
+
+	correctBody := []byte(`{"password":"` + adminPassword + `"}`)
+	response, body = doOpsSessionRequest(t, app, http.MethodPost, "/api/system/ops-session", "localhost:8081", correctBody,
+		map[string]string{operatorCSRFHeader: "1", "Content-Type": "application/json"})
+	if response.StatusCode != http.StatusOK || response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("correct password status=%d body=%s", response.StatusCode, body)
+	}
+	payload = decodeOpsSessionJSON(t, body)
+	if payload["authenticated"] != true || payload["mode"] != operatorSessionModePasswordRequired ||
+		payload["expires_at"] != fixedNow.Add(operatorSessionTTL).Format(time.RFC3339) {
+		t.Fatalf("unexpected password-mode session payload: %#v", payload)
+	}
+	cookie := sessionCookieFromResponse(t, response)
+	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/api" {
+		t.Fatalf("unexpected password-mode cookie attributes: %#v", cookie)
+	}
+	rawSetCookie := strings.Join(response.Header.Values("Set-Cookie"), "\n")
+	if strings.Contains(rawSetCookie, adminPassword) || strings.Contains(rawSetCookie, testOperatorToken) || strings.Contains(cookie.Value, testOperatorToken) {
+		t.Fatalf("credential leaked through session cookie: %s", rawSetCookie)
+	}
+	if strings.Contains(string(body), adminPassword) || strings.Contains(string(body), testOperatorToken) {
+		t.Fatalf("credential leaked through session body: %s", body)
+	}
+
+	response, body = doOpsSessionRequest(t, app, http.MethodGet, "/api/system/ops-session", "localhost:8081", nil,
+		cookieAuthHeaders(cookie.Value, false))
+	payload = decodeOpsSessionJSON(t, body)
+	if response.StatusCode != http.StatusOK || payload["authenticated"] != true || payload["mode"] != operatorSessionModePasswordRequired {
+		t.Fatalf("password-mode cookie GET status=%d body=%s", response.StatusCode, body)
+	}
+	bindingBody, _ := json.Marshal(validOperatorBinding())
+	response, body = doOpsSessionRequest(t, app, http.MethodPost, "/api/system/ops/challenges", "localhost:8081", bindingBody,
+		cookieAuthHeaders(cookie.Value, true))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("password-mode cookie ops status=%d body=%s", response.StatusCode, body)
 	}
 }
 

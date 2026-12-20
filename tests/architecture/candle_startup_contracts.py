@@ -269,11 +269,48 @@ def _nginx_allows():
         for op, pat, body in rules:
             if not (path == pat if op == "=" else re.search(pat, path)):
                 continue
-            m = re.search(r"limit_except (\w+) \{ deny all; \}", body)
-            if m is None or m.group(1) == method:
+            m = re.search(r"limit_except ([^{]+) \{ deny all; \}", body)
+            if m is None or method in m.group(1).split():
                 return True
         return False
     return allowed
+
+
+def test_ops_session_nginx_is_exact_get_post_only_and_registered():
+    nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
+    route = "location = /api/system/ops-session {"
+    assert nginx.count(route) == 1
+    block = nginx.split(route, 1)[1].split("\n        }", 1)[0]
+    assert "limit_except GET POST { deny all; }" in block
+    assert "proxy_pass $up_api$request_uri;" in block
+    assert nginx.index(route) < nginx.index("location /api/ { return 404; }")
+    allowed = _nginx_allows()
+    for method in ("GET", "POST"):
+        assert allowed("/api/system/ops-session", method), method
+    for method in ("PUT", "DELETE", "PATCH"):
+        assert not allowed("/api/system/ops-session", method), method
+    assert not allowed("/api/system/ops-session/extra", "GET")
+    assert not allowed("/api/system/ops-session/extra", "POST")
+    # The session endpoints ride on RegisterSystem; the fixed top-level
+    # handlers.Register* inventory in registerGatewayRoutes stays unchanged.
+    status = source("api-gateway-go/handlers/system_status.go")
+    system_fn = status.split("func RegisterSystem(", 1)[1].split("\n}", 1)[0]
+    assert "registerOperatorSessionRoutes(g, d)" in system_fn
+    handlers = "\n".join(
+        path.read_text()
+        for path in (ROOT / "api-gateway-go/handlers").glob("*.go")
+        if not path.name.endswith("_test.go")
+    )
+    helper = handlers.split("func registerOperatorSessionRoutes(", 1)[1].split("\n}", 1)[0]
+    assert 'g.Get("/ops-session"' in helper
+    assert 'g.Post("/ops-session"' in helper
+    main = source("api-gateway-go/main.go").split("func registerGatewayRoutes(", 1)[1].split("\nfunc gatewayCORS", 1)[0]
+    assert re.findall(r'handlers\.(Register\w+)\(', main) == [
+        "RegisterHealth", "RegisterMarketCalendarQuery", "RegisterStrategies", "RegisterStrategySignalPreview",
+        "RegisterFiles", "RegisterSymbols", "RegisterSymbolMasterCollections", "RegisterBacktest", "RegisterWorkspaceState",
+        "RegisterCandleIngestionPublic", "RegisterCollectionTargets", "RegisterScreener", "RegisterProviderBadRows", "RegisterSystem", "RegisterSystemOps",
+        "RegisterCandleIngestion",
+    ]
 
 
 def test_bt70_ingestion_nginx_allowlist_matches_exact_routes_and_methods():
