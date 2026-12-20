@@ -12,6 +12,7 @@ export interface SignalPreviewRequest {
   end_date: string;
   max_bars?: number;
   session?: string;
+  venue?: string;
 }
 
 export interface PreviewCandle {

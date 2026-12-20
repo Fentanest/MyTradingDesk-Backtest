@@ -22,6 +22,7 @@ import { DefinitionEditor } from "./DefinitionEditor";
 import { RuntimeParamInputs } from "./RuntimeParamInputs";
 import { SignalPreviewPanel } from "@/components/charts/SignalPreviewPanel";
 import { strategyEditorDirty, strategyEditorStatusText } from "@/lib/strategy-editor/editor-status";
+import { strategySaveErrorMessage } from "@/lib/strategy-editor/save-error";
 import {
   generateStrategySlug,
   summarizeStrategyIntent,
@@ -255,7 +256,7 @@ export function StrategyEditor() {
         setBase({ source: snapshot, state: nextState });
       }
       setArtifact(result.data); setSavedSource(snapshot); setMessage("전략을 저장했습니다."); void refresh(); return true;
-    } catch (e) { report(e instanceof ApiError && e.statusCode === 409 ? "다른 곳에서 바뀌었거나 같은 이름의 전략이 있습니다. 새 저장 이름으로 저장하거나 다시 불러오세요." : "저장하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요."); return false; }
+    } catch (e) { report(strategySaveErrorMessage(e)); return false; }
     finally { setBusy(false); }
   }
   function fresh() {
