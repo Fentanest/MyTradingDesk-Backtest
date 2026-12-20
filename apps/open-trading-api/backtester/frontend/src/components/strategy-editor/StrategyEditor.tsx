@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation";
 import { useStrategyBuilder, INITIAL_STATE } from "@/hooks/useStrategyBuilder";
 import { listStrategies, getStrategyYaml, saveStrategyYaml, type StrategyYamlArtifact } from "@/lib/api/strategies";
 import { getTemplate, listTemplates, createStrategyValidationSession, downloadBlob } from "@/lib/api/files";
-import { ApiError } from "@/lib/api/client";
 import { editDocument, openDocument } from "@/lib/strategy-editor/edit-document";
 import { buildYamlString, builderYamlErrorText, type BuilderState } from "@/lib/strategy-editor/document";
 import type { StrategyCheckResult } from "@/types/file";
@@ -24,6 +23,7 @@ import { SignalPreviewPanel } from "@/components/charts/SignalPreviewPanel";
 import { canPreviewStrategySignals } from "@/lib/strategy-editor/signal-preview-sync";
 import { strategyEditorDirty, strategyEditorStatusText } from "@/lib/strategy-editor/editor-status";
 import { strategySaveErrorMessage } from "@/lib/strategy-editor/save-error";
+import { useFocusTrap } from "@/lib/strategy-editor/useFocusTrap";
 import {
   generateStrategySlug,
   summarizeStrategyIntent,
@@ -47,13 +47,10 @@ import {
 } from "@/lib/strategy-editor/risk-rule-edit";
 
 type Tab = "entry" | "exit" | "trading" | "graph" | "params" | "yaml" | "metadata";
-const basicTabs: readonly [Tab, string][] = [
-  ["entry", "① 매수 규칙"],
-  ["exit", "② 매도·손익 관리"],
-  ["trading", "③ 보유 중 분할매매"],
-];
 const advancedTabs: readonly [Tab, string][] = [
-  ["graph", "노드·연결 그래프"],
+  ["entry", "평가 시점·지표"],
+  ["trading", "보유 중 분할매매"],
+  ["graph", "구조도 보기"],
   ["params", "매개변수·상태"],
   ["yaml", "YAML·버전 이력"],
   ["metadata", "전략 정보"],
@@ -119,6 +116,11 @@ export function StrategyEditor() {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [idManualOpen, setIdManualOpen] = useState(false);
   const [starterOpen, setStarterOpen] = useState(false);
+  const [starterDismissed, setStarterDismissed] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuDetailsOpen, setMenuDetailsOpen] = useState(false);
+  const [mobilePane, setMobilePane] = useState<"builder" | "chart">("builder");
   const [templateFilter, setTemplateFilter] = useState<TemplateFilter>("all");
   const [templateQuery, setTemplateQuery] = useState("");
   const [base, setBase] = useState<{ source: string; state: BuilderState } | null>(null);
@@ -134,6 +136,10 @@ export function StrategyEditor() {
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
   const [autoPreview, setAutoPreview] = useState(true);
   const guard = useRef<HTMLDialogElement>(null), errorRef = useRef<HTMLDivElement>(null), pending = useRef<(() => void) | null>(null), returnFocus = useRef<HTMLElement | null>(null);
+  const overflowButtonRef = useRef<HTMLButtonElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const menuRef = useFocusTrap<HTMLDivElement>(menuOpen, () => setMenuOpen(false), overflowButtonRef);
+  const drawerRef = useFocusTrap<HTMLDivElement>(drawerOpen, () => setDrawerOpen(false), overflowButtonRef);
   const session = useRef(createStrategyValidationSession()), openSeq = useRef(0), openGenRef = useRef(0), consumedOpenGenRef = useRef(0);
   const yaml = useMemo(() => base ? editDocument(base.source, base.state, state) : buildYamlString(state), [base, state]);
   const dirty = strategyEditorDirty(yaml, savedSource, draft);
@@ -163,7 +169,7 @@ export function StrategyEditor() {
     () => state.trading?.conditions.filter(condition => condition.stageAction && condition.stageAction.type !== "none").length ?? state.trading?.conditions.length ?? 0,
     [state.trading],
   );
-  const showStarters = starterOpen || (!artifact && !base && state.indicators.length === 0 && !hasAnyStageCondition(state));
+  const showStarters = starterOpen || (!starterDismissed && !artifact && !base && state.indicators.length === 0 && !hasAnyStageCondition(state));
 
   useEffect(() => {
     if (yaml === seenYamlRef.current) return; // effect re-run (StrictMode) without a yaml change
@@ -197,7 +203,11 @@ export function StrategyEditor() {
   function report(text: string) { setError(text); setTimeout(() => errorRef.current?.focus(), 0); }
   const request = useCallback((action: () => void) => {
     if (!dirty) return action();
-    pending.current = action; returnFocus.current = document.activeElement as HTMLElement; guard.current?.showModal();
+    const active = document.activeElement as HTMLElement | null;
+    returnFocus.current = active && document.contains(active) && !active.closest(".se-menu, .se-drawer")
+      ? active
+      : overflowButtonRef.current;
+    pending.current = action; guard.current?.showModal();
   }, [dirty]);
   function closeGuard() { guard.current?.close(); returnFocus.current?.focus(); }
   useEffect(() => {
@@ -217,7 +227,7 @@ export function StrategyEditor() {
       if (!result?.document?.valid) throw new Error(result?.document ? "전략 내용을 확인해 주세요. 오류 상세에서 위치를 확인할 수 있습니다." : "전략을 확인하지 못했습니다. 연결을 확인하고 다시 적용해 주세요.");
       if (editDocument(source, parsed, parsed) !== current.current) openGenRef.current++;
       builder.loadState(parsed); setBase({ source, state: parsed }); setArtifact(next); setSavedSource(loaded ? source : savedSource); setDraft(null); setFormError(""); setCheck(result); setMessage("전략을 열었습니다.");
-      setStarterOpen(false); setActiveTarget(null);
+      setStarterOpen(false); setStarterDismissed(true); setActiveTarget(null);
     } catch (e) { report(builderYamlErrorText(e, "전략 파일 형식을 확인해 주세요.")); }
     finally { if (sequence === openSeq.current) setBusy(false); }
   }
@@ -263,19 +273,19 @@ export function StrategyEditor() {
   }
   function fresh() {
     ++openSeq.current; session.current.invalidate(); builder.reset(); builder.setMetadata({ id: generateStrategySlug("새 전략", existingIds) });
-    setArtifact(null); setBase(null); setSavedSource(initialSource); setDraft(null); setFormError(""); setTab("entry"); setAdvancedOpen(false); setStarterOpen(true); setActiveTarget(null); setError("");
+    setArtifact(null); setBase(null); setSavedSource(initialSource); setDraft(null); setFormError(""); setTab("entry"); setAdvancedOpen(false); setStarterOpen(true); setStarterDismissed(false); setActiveTarget(null); setError("");
   }
   function applyStarter(kind: StarterKind) {
     ++openSeq.current; session.current.invalidate();
     const next = buildStarterState(kind, existingIds);
     builder.loadState(next); setBase(null); setArtifact(null); setSavedSource(initialSource); setDraft(null); setFormError("");
-    setStarterOpen(false); setTab("entry"); setAdvancedOpen(false); setActiveTarget(null); setError("");
+    setStarterOpen(false); setStarterDismissed(true); setTab("entry"); setAdvancedOpen(false); setActiveTarget(null); setError("");
     setMessage("스타터 전략을 불러왔습니다. 조건과 지표를 자유롭게 고치세요.");
   }
   async function copyOrExport(copy: boolean) {
     if (formError) return report(formError);
     if (draft !== null) return report("YAML 수정 내용을 먼저 적용해 주세요.");
-    try { if (copy) await navigator.clipboard.writeText(yaml); else downloadBlob(new Blob([yaml], { type: "application/yaml" }), `${state.metadata.id || "strategy"}.kis.yaml`); setMessage(copy ? "YAML을 복사했습니다." : "YAML 파일을 내보냈습니다."); } catch { report("복사하지 못했습니다. YAML을 선택해 직접 복사해 주세요."); }
+    try { if (copy) await navigator.clipboard.writeText(yaml); else downloadBlob(new Blob([yaml], { type: "application/yaml" }), `${state.metadata.id || "strategy"}.kis.yaml`); setMessage(copy ? "YAML을 복사했습니다." : "YAML 파일을 내보냈습니다."); setMenuOpen(false); } catch { report("복사하지 못했습니다. YAML을 선택해 직접 복사해 주세요."); }
   }
   function handleNameChange(value: string) {
     const keepStorageId = Boolean(artifact && !artifact.readonly && artifact.storage_id === state.metadata.id);
@@ -295,14 +305,16 @@ export function StrategyEditor() {
       setTab("params"); setAdvancedOpen(true);
     } else if (target.stage === "metadata") {
       setTab("metadata"); setAdvancedOpen(true);
-    } else if (target.stage === "risk") {
-      setTab("exit"); setAdvancedOpen(false);
-    } else if (target.stage === "timing" || target.stage === "entry") {
-      setTab("entry"); setAdvancedOpen(false);
-    } else if (target.stage === "exit") {
-      setTab("exit"); setAdvancedOpen(false);
+    } else if (target.stage === "timing") {
+      setTab("entry"); setAdvancedOpen(true);
     } else if (target.stage === "trading") {
-      setTab("trading"); setAdvancedOpen(false);
+      setTab("trading"); setAdvancedOpen(true);
+    } else if (target.stage === "risk") {
+      setAdvancedOpen(false);
+    } else if (target.stage === "entry") {
+      setAdvancedOpen(false);
+    } else if (target.stage === "exit") {
+      setAdvancedOpen(false);
     }
     window.setTimeout(() => {
       const stageId = target.stage === "timing" ? "strategy-timing"
@@ -322,8 +334,10 @@ export function StrategyEditor() {
       }
     }, 80);
   }
-  const fileInput = useRef<HTMLInputElement>(null);
   const statusText = strategyEditorStatusText(artifact, dirty);
+  const compactStatus = artifact
+    ? dirty ? "수정됨" : "저장됨 ✓"
+    : dirty ? "수정됨" : "새 전략";
   const updateRuntimeDefault = (name: string, value: number | string | boolean) => {
     const nextParams: BuilderRuntimeParam[] = state.algorithm.runtimeParams.map(param =>
       param.name === name ? { ...param, defaultValue: value } : param,
@@ -335,12 +349,13 @@ export function StrategyEditor() {
     [state.algorithm.runtimeParams],
   );
   const openStage = (stage: "timing" | "entry" | "trading" | "exit") => {
-    setAdvancedOpen(false);
-    if (stage === "timing") {
+    setAdvancedOpen(true);
+    if (stage === "timing" || stage === "entry") {
       setTab("entry");
-      window.setTimeout(() => document.getElementById("strategy-timing")?.scrollIntoView({ behavior: "smooth", block: "center" }), 40);
+      window.setTimeout(() => document.getElementById(stage === "timing" ? "strategy-timing" : "strategy-stage-entry")?.scrollIntoView({ behavior: "smooth", block: "start" }), 40);
     } else {
       setTab(stage);
+      window.setTimeout(() => document.getElementById(`strategy-stage-${stage}`)?.scrollIntoView({ behavior: "smooth", block: "start" }), 40);
     }
   };
   const renderIndicatorBar = () => (
@@ -360,7 +375,7 @@ export function StrategyEditor() {
             type="button"
             className="se-indicator-chip ds-btn ds-btn--secondary ds-btn--sm"
             onClick={() => {
-              setTab("entry"); setAdvancedOpen(false);
+              setTab("entry"); setAdvancedOpen(true);
               window.setTimeout(() => {
                 document.getElementById("strategy-indicators")?.scrollIntoView({ behavior: "smooth", block: "start" });
                 document.getElementById("strategy-indicators")?.classList.add("se-focus-flash");
@@ -375,7 +390,7 @@ export function StrategyEditor() {
       <button
         type="button"
         className="ds-btn ds-btn--secondary ds-btn--sm"
-        onClick={() => document.getElementById("strategy-indicators")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+        onClick={() => { setTab("entry"); setAdvancedOpen(true); document.getElementById("strategy-indicators")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}
       >
         + 지표 추가·편집
       </button>
@@ -385,7 +400,7 @@ export function StrategyEditor() {
     <div className="se-stack" id="strategy-graph-preset-view">
       <div className="se-graph-preset-head">
         <div>
-          <h3 className="ds-prose-title">고급 프리셋 — 노드 그래프로 정의된 전략</h3>
+          <h3 className="ds-prose-title">노드 그래프로 정의된 전략</h3>
           <p className="ds-hint">아래 실행 매개변수의 기본값과 차트 타점을 먼저 조정해 보고, 필요할 때 노드 그래프에서 연결을 직접 편집하세요.</p>
         </div>
         <button
@@ -393,7 +408,7 @@ export function StrategyEditor() {
           className="ds-btn ds-btn--secondary"
           onClick={() => { setTab("graph"); setAdvancedOpen(true); }}
         >
-          노드·연결 그래프에서 직접 편집
+          구조도 보기
         </button>
       </div>
       {state.algorithm.runtimeParams.length > 0 && (
@@ -551,38 +566,128 @@ export function StrategyEditor() {
       </section>
     );
   };
-  const toggleBasicTab = (nextTab: Tab) => { setTab(nextTab); setAdvancedOpen(false); };
   const activeRiskCount = advancedRiskCount(state);
-  return <section className="se-page" aria-label="전략 편집기">
-    <header className="se-header">
-      <div className="se-header-main">
-        <span className="ds-eyebrow">전략 작성</span>
-        <h1 className="ds-prose-h1">전략 편집기</h1>
-        <label className="se-name-field">
-          <span className="ds-caption">전략 이름</span>
+  const quickStopLoss = () => builder.setRisk({ stopLoss: { ...state.risk.stopLoss, enabled: true, basis: "entry_pct", percent: 5 } });
+  const runBacktest = async () => {
+    if (formError) return report(formError);
+    const snapshot = yaml; setBusy(true);
+    try {
+      if (!await validate() || current.current !== snapshot) return report("전략 내용을 확인한 뒤 다시 보내 주세요.");
+      await writeHandoff(sessionStorage, snapshot, state.metadata.name, snapshot !== savedSource);
+      router.push("/backtest?strategy_handoff=1");
+    } catch {
+      report("전략을 보내지 못했습니다. 연결과 브라우저 저장 공간을 확인해 주세요.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const renderDrawer = () => (
+    <div className="se-drawer-layer" onMouseDown={(event) => { if (event.target === event.currentTarget) setDrawerOpen(false); }}>
+      <aside ref={drawerRef} className="se-drawer ds-card" role="dialog" aria-modal="true" aria-label="전략 목록">
+        <div className="se-drawer-head">
+          <h2 className="ds-prose-title">전략 목록 · 템플릿</h2>
+          <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm se-drawer-close" aria-label="서랍 닫기" onClick={() => setDrawerOpen(false)}>✕</button>
+        </div>
+        <div className="se-drawer-body se-stack">
+          <h3 className="ds-prose-title">내 전략 ({myStrategies.length})</h3>
+          {loading && <p>목록을 불러오는 중…</p>}
+          {listError && <><p role="alert">{listError}</p><button className="ds-btn ds-btn--secondary" onClick={() => void refresh()}>목록 다시 불러오기</button></>}
+          {!loading && !listError && myStrategies.length === 0 && <p className="ds-caption">저장한 전략이 없습니다.</p>}
+          {myStrategies.map(item => (
+            <button className="ds-btn ds-btn--secondary se-list-item" title={item.name} disabled={busy} key={item.id} onClick={() => { setDrawerOpen(false); request(() => void select(item.id, false)); }}>
+              <span>{item.name}</span>
+              <span className="ds-data-sm" aria-hidden="true">내 전략</span>
+            </button>
+          ))}
+
+          <div className="se-divider" />
+          <h3 className="ds-prose-title">검증된 전략 템플릿 ({filteredPresets.length})</h3>
+          <div className="se-template-filters" role="group" aria-label="템플릿 분류">
+            {TEMPLATE_FILTERS.map(filter => (
+              <button
+                key={filter.id}
+                type="button"
+                className={`ds-btn ds-btn--secondary ds-btn--sm${templateFilter === filter.id ? " is-active" : ""}`}
+                aria-pressed={templateFilter === filter.id}
+                onClick={() => setTemplateFilter(filter.id)}
+              >
+                {filter.label}
+              </button>
+            ))}
+          </div>
           <input
-            className="ds-input se-title-input"
+            className="ds-input"
+            type="search"
+            aria-label="템플릿 검색"
+            placeholder="템플릿 이름·설명 검색"
+            value={templateQuery}
+            onChange={e => setTemplateQuery(e.target.value)}
+          />
+          {filteredPresets.map(item => (
+            <button disabled={busy} className="ds-btn ds-btn--secondary se-list-item se-template-item" title={item.name} key={item.id} onClick={() => { setDrawerOpen(false); request(() => void select(item.id, true)); }}>
+              <span>{item.name}</span>
+              {item.description && <span className="ds-caption se-template-desc">{item.description}</span>}
+              <span className="ds-data-sm" aria-hidden="true">템플릿 · {TEMPLATE_FILTERS.find(f => f.id === templateFilterGroup(item.category))?.label}</span>
+            </button>
+          ))}
+          {!loading && !listError && filteredPresets.length === 0 && <p className="ds-caption">조건에 맞는 템플릿이 없습니다.</p>}
+          <div className="se-divider" />
+          <button type="button" className="ds-btn ds-btn--secondary" disabled={busy} onClick={() => { setDrawerOpen(false); fileInput.current?.click(); }}>↑ YAML 불러오기</button>
+        </div>
+      </aside>
+    </div>
+  );
+
+  return <section className="se-page" aria-label="전략 편집기">
+    <header className="se-topbar">
+      <div className="se-topbar-main">
+        <label className="se-name-inline">
+          <span className="sr-only">전략 이름</span>
+          <input
+            className="ds-input se-name-input"
             aria-label="전략 이름"
             value={state.metadata.name}
             placeholder="예: 내 볼린저 스윙"
             onChange={e => handleNameChange(e.target.value)}
           />
+          <span className="se-name-edit" aria-hidden="true">✎</span>
         </label>
-        <p className="ds-caption">내부 저장 ID: <code>{state.metadata.id || "(자동 생성 대기)"}</code></p>
+        <span className="se-topbar-status ds-caption" role="status" title={statusText} data-testid="strategy-save-status">{compactStatus}</span>
       </div>
-      <div className="se-row">
-        <button className="ds-btn ds-btn--secondary" disabled={busy} onClick={() => request(() => { fresh(); })}>새 전략</button>
-        <button className="ds-btn ds-btn--primary" disabled={busy} onClick={() => void save()}>{busy ? "처리 중…" : "저장"}</button>
-        <button className="ds-btn ds-btn--secondary" disabled={busy || draft !== null} onClick={async () => {
-          if (formError) return report(formError);
-          const snapshot = yaml; setBusy(true);
-          try { if (!await validate() || current.current !== snapshot) return report("전략 내용을 확인한 뒤 다시 보내 주세요."); await writeHandoff(sessionStorage, snapshot, state.metadata.name, snapshot !== savedSource); router.push("/backtest?strategy_handoff=1"); }
-          catch { report("전략을 보내지 못했습니다. 연결과 브라우저 저장 공간을 확인해 주세요."); } finally { setBusy(false); }
-        }}>이 전략으로 백테스트</button>
+      <div className="se-topbar-actions">
+        <button type="button" className={`ds-btn ds-btn--sm ${dirty ? "ds-btn--primary" : "ds-btn--secondary"}`} disabled={busy || draft !== null} onClick={() => void save()}>{busy ? "처리 중…" : "저장"}</button>
+        <button type="button" className={`ds-btn ds-btn--sm ${!dirty ? "ds-btn--primary" : "ds-btn--secondary"}`} disabled={busy || draft !== null} onClick={() => void runBacktest()}>백테스트 →</button>
+        <button
+          ref={overflowButtonRef}
+          type="button"
+          className="ds-btn ds-btn--secondary ds-btn--sm se-overflow-btn"
+          aria-label="더보기 메뉴"
+          aria-haspopup="dialog"
+          aria-expanded={menuOpen}
+          onClick={() => setMenuOpen(open => !open)}
+        >⋯</button>
       </div>
+      {menuOpen && (
+        <div ref={menuRef} className="se-menu ds-card" role="dialog" aria-label="더보기 메뉴">
+          <button type="button" className="ds-btn ds-btn--ghost se-menu-item" onClick={() => { setMenuOpen(false); setDrawerOpen(true); }}>전략 목록·템플릿 서랍 열기</button>
+          <button type="button" className="ds-btn ds-btn--ghost se-menu-item" disabled={busy} onClick={() => { setMenuOpen(false); request(() => { fresh(); }); }}>새 전략</button>
+          <button type="button" className="ds-btn ds-btn--ghost se-menu-item" onClick={() => { setMenuOpen(false); setTab("yaml"); setAdvancedOpen(true); setTimeout(() => document.getElementById("strategy-stage-yaml")?.scrollIntoView({ behavior: "smooth", block: "start" }), 40); }}>YAML 보기·복사·내보내기</button>
+          <button type="button" className="ds-btn ds-btn--ghost se-menu-item" onClick={() => void copyOrExport(true)}>YAML 복사</button>
+          <button type="button" className="ds-btn ds-btn--ghost se-menu-item" onClick={() => void copyOrExport(false)}>YAML 내보내기</button>
+          <button type="button" className="ds-btn ds-btn--ghost se-menu-item" disabled={busy} onClick={() => { setMenuOpen(false); fileInput.current?.click(); }}>YAML 파일 불러오기</button>
+          <button type="button" className="ds-btn ds-btn--ghost se-menu-item" onClick={() => { setMenuOpen(false); setTab("yaml"); setAdvancedOpen(true); setTimeout(() => document.getElementById("strategy-history-details")?.scrollIntoView({ behavior: "smooth", block: "center" }), 60); }}>버전 이력</button>
+          <button type="button" className="ds-btn ds-btn--ghost se-menu-item" aria-expanded={menuDetailsOpen} onClick={() => setMenuDetailsOpen(open => !open)}>자세히</button>
+          {menuDetailsOpen && (
+            <div className="se-menu-details">
+              <span className="ds-caption">파일 키</span>
+              <code>{state.metadata.id || "(자동 생성 대기)"}</code>
+              <span className="ds-caption">전체 상태: {statusText}</span>
+            </div>
+          )}
+        </div>
+      )}
     </header>
-    <div className="se-status" role="status">{statusText}{message && ` · ${message}`}</div>
-    <div className={error ? "se-error-region" : undefined} ref={errorRef} tabIndex={-1} role={error ? "alert" : undefined}>{error && <p className="se-error">{error}</p>}</div>
+    {error && <div className="se-error-region" ref={errorRef} tabIndex={-1} role="alert"><p className="se-error">{error}</p></div>}
 
     <StrategyIntentSummaryCard
       state={state}
@@ -590,126 +695,140 @@ export function StrategyEditor() {
       checking={checking}
       activeTarget={activeTarget}
       onFocusTarget={handleFocusTarget}
+      onAddStopLoss={quickStopLoss}
       onValidate={() => void validate()}
       validating={checking}
     />
+    {message && <p className="se-toast" role="status">{message}</p>}
 
-    <div className="se-layout">
-      <aside className="se-card se-stack" aria-label="전략 목록">
-        <h2 className="ds-prose-title">내 전략 ({myStrategies.length})</h2>
-        {loading && <p>목록을 불러오는 중…</p>}
-        {listError && <><p role="alert">{listError}</p><button className="ds-btn ds-btn--secondary" onClick={() => void refresh()}>목록 다시 불러오기</button></>}
-        {!loading && !listError && myStrategies.length === 0 && <p className="ds-caption">저장한 전략이 없습니다.</p>}
-        {myStrategies.map(item => (
-          <button className="ds-btn ds-btn--secondary se-list-item" title={item.name} disabled={busy} key={item.id} onClick={() => request(() => void select(item.id, false))}>
-            <span>{item.name}</span>
-            <span className="ds-data-sm" aria-hidden="true">내 전략</span>
-          </button>
-        ))}
+    <div className="se-mobile-switch" role="tablist" aria-label="편집 화면 전환">
+      <button type="button" role="tab" aria-selected={mobilePane === "builder"} aria-controls="se-pane-builder" className={`se-segment-tab${mobilePane === "builder" ? " is-active" : ""}`} onClick={() => setMobilePane("builder")}>조건</button>
+      <button type="button" role="tab" aria-selected={mobilePane === "chart"} aria-controls="se-pane-chart" className={`se-segment-tab${mobilePane === "chart" ? " is-active" : ""}`} onClick={() => setMobilePane("chart")}>차트</button>
+    </div>
 
-        <div className="se-divider" />
-        <h2 className="ds-prose-title">검증된 전략 템플릿 ({filteredPresets.length})</h2>
-        <div className="se-template-filters" role="group" aria-label="템플릿 분류">
-          {TEMPLATE_FILTERS.map(filter => (
-            <button
-              key={filter.id}
-              type="button"
-              className={`ds-btn ds-btn--sm ${templateFilter === filter.id ? "ds-btn--primary" : "ds-btn--secondary"}`}
-              aria-pressed={templateFilter === filter.id}
-              onClick={() => setTemplateFilter(filter.id)}
-            >
-              {filter.label}
-            </button>
-          ))}
-        </div>
-        <input
-          className="ds-input"
-          type="search"
-          aria-label="템플릿 검색"
-          placeholder="템플릿 이름·설명 검색"
-          value={templateQuery}
-          onChange={e => setTemplateQuery(e.target.value)}
-        />
-        {filteredPresets.map(item => (
-          <button disabled={busy} className="ds-btn ds-btn--secondary se-list-item se-template-item" title={item.name} key={item.id} onClick={() => request(() => void select(item.id, true))}>
-            <span>{item.name}</span>
-            {item.description && <span className="ds-caption se-template-desc">{item.description}</span>}
-            <span className="ds-data-sm" aria-hidden="true">템플릿 · {TEMPLATE_FILTERS.find(f => f.id === templateFilterGroup(item.category))?.label}</span>
-          </button>
-        ))}
-        {!loading && !listError && filteredPresets.length === 0 && <p className="ds-caption">조건에 맞는 템플릿이 없습니다.</p>}
-        <div className="se-divider" />
-        <button type="button" className="ds-btn ds-btn--secondary" disabled={busy} onClick={() => fileInput.current?.click()}>↑ YAML 불러오기</button>
-        <input ref={fileInput} className="sr-only" aria-label="YAML 파일 가져오기" type="file" accept=".yaml,.yml" disabled={busy} onChange={e => { const file = e.target.files?.[0]; if (file) request(() => void file.text().then(source => open(source, null)).catch(() => report("파일을 읽지 못했습니다."))); e.target.value = ""; }} />
-      </aside>
-
-      <div className="se-main-stack">
-        <div className="se-card se-stack">
-          <nav className="se-tabs se-tabs--steps" aria-label="전략 편집 단계">
-            {basicTabs.map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                className={`ds-btn ${id === tab ? "ds-btn--primary" : "ds-btn--secondary"}`}
-                aria-pressed={id === tab}
-                onClick={() => toggleBasicTab(id)}
-              >
-                {label}
-                {id === "trading" && tradingActiveCount > 0 && <span className="ds-badge ds-badge--muted">{tradingActiveCount}</span>}
-              </button>
-            ))}
-            <button
-              type="button"
-              className={`ds-btn ${advancedOpen ? "ds-btn--primary" : "ds-btn--secondary"} se-advanced-toggle`}
-              aria-expanded={advancedOpen}
-              onClick={() => setAdvancedOpen(open => !open)}
-            >
-              고급 편집 {advancedOpen ? "▾" : "▸"}
-            </button>
-          </nav>
-          {advancedOpen && (
-            <nav className="se-tabs se-tabs--advanced" aria-label="고급 편집 항목">
-              {advancedTabs.map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  className={`ds-btn ds-btn--sm ${id === tab ? "ds-btn--primary" : "ds-btn--secondary"}`}
-                  aria-pressed={id === tab}
-                  onClick={() => setTab(id)}
-                >
-                  {label}
-                </button>
-              ))}
-            </nav>
+    <fieldset disabled={busy} className="se-fields"><legend className="sr-only">전략 정의</legend>
+      <div className="se-studio" data-pane={mobilePane}>
+        <div className="se-builder-pane" id="se-pane-builder" role="tabpanel" aria-label="조건 편집">
+          {showStarters && !graphMode && (
+            <section className="se-starter-panel" aria-label="새 전략 스타터 선택">
+              <div className="se-starter-head">
+                <strong>어떤 아이디어로 시작할까요?</strong>
+                <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => { setStarterDismissed(true); setStarterOpen(false); }}>빈 전략으로 직접 시작</button>
+              </div>
+              <div className="se-starter-grid">
+                {STARTER_CARDS.map(card => (
+                  <button
+                    key={card.kind}
+                    type="button"
+                    className="se-starter-card ds-btn ds-btn--secondary"
+                    onClick={() => applyStarter(card.kind)}
+                  >
+                    <span className="se-starter-badge">{card.badge}</span>
+                    <span className="se-starter-title">{card.title}</span>
+                    <span className="ds-caption se-starter-desc">{card.description}</span>
+                  </button>
+                ))}
+              </div>
+            </section>
           )}
 
-          <fieldset disabled={busy} className="se-fields"><legend className="sr-only">전략 정의</legend>
+          {graphMode ? (
+            <div className="se-card se-stack" id="strategy-stage-entry">{renderGraphPresetView()}</div>
+          ) : (
+            <>
+              <section className="se-card se-stack se-stage-card" id="strategy-stage-entry">
+                <h3 className="se-stage-title">① 언제 살까</h3>
+                <ConditionBuilder
+                  title="매수(진입) 조건"
+                  stage="entry"
+                  conditionGroup={state.entry}
+                  indicators={state.indicators}
+                  createIndicator={builder.createIndicator}
+                  onAddIndicator={builder.addIndicator}
+                  runtimeParams={state.algorithm.runtimeParams}
+                  onAddCondition={builder.addEntryCondition}
+                  onUpdateCondition={builder.updateEntryCondition}
+                  onRemoveCondition={builder.removeEntryCondition}
+                  onReorderConditions={builder.reorderEntryConditions}
+                  onSetLogic={builder.setEntryLogic}
+                  onChangeGroup={builder.setEntryGroup}
+                  eventFieldsEnabled
+                />
+              </section>
+              <section className="se-card se-stack se-stage-card" id="strategy-stage-exit">
+                <h3 className="se-stage-title">② 언제 팔까</h3>
+                <ConditionBuilder
+                  title="매도(청산) 조건"
+                  stage="exit"
+                  conditionGroup={state.exit}
+                  indicators={state.indicators}
+                  createIndicator={builder.createIndicator}
+                  onAddIndicator={builder.addIndicator}
+                  runtimeParams={state.algorithm.runtimeParams}
+                  onAddCondition={builder.addExitCondition}
+                  onUpdateCondition={builder.updateExitCondition}
+                  onRemoveCondition={builder.removeExitCondition}
+                  onReorderConditions={builder.reorderExitConditions}
+                  onSetLogic={builder.setExitLogic}
+                  onChangeGroup={builder.setExitGroup}
+                  eventFieldsEnabled
+                />
+              </section>
+              <section className="se-card se-stack se-stage-card" id="strategy-stage-risk" aria-label="③ 위험 관리">
+                <h3 className="se-stage-title">③ 위험 관리</h3>
+                {!state.risk.stopLoss.enabled && (
+                  <div className="se-missing-risk" role="status">
+                    <div>
+                      <strong>⚠ 손절이 없어요</strong>
+                      <p className="ds-caption">진입가 대비 −5%에서 자동으로 청산하도록 추가할 수 있어요.</p>
+                    </div>
+                    <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={quickStopLoss}>손절 −5% 추가</button>
+                  </div>
+                )}
+                {renderCoreRiskCards()}
+                <details className="se-advanced-risk">
+                  <summary>고급 위험·시간·주문 규칙 ({activeRiskCount}개 켜짐) 펼치기</summary>
+                  <RiskManager
+                    risk={state.risk}
+                    riskErrors={builder.riskErrors}
+                    onChange={builder.setRisk}
+                    positionSizing={state.positionSizing}
+                    onPositionSizingChange={builder.setPositionSizing}
+                    maxPositionSize={state.maxPositionSize}
+                    onMaxPositionSizeChange={builder.setMaxPositionSize}
+                    watchBot={state.watchBot}
+                    onWatchBotChange={builder.setWatchBot}
+                    strategyOrder={state.strategyOrder}
+                    onStrategyOrderChange={builder.setStrategyOrder}
+                    orderErrors={builder.orderErrors}
+                    hideCoreRules
+                  />
+                </details>
+              </section>
+            </>
+          )}
 
-            {showStarters && !graphMode && (
-              <section className="se-starter-panel" aria-label="새 전략 스타터 선택">
-                <h3 className="ds-prose-title">어떤 방식으로 시작할까요?</h3>
-                <p className="ds-hint">의도를 고르면 지표와 매수·매도 규칙을 기본 세팅해 드립니다. 나중에 자유롭게 바꿀 수 있습니다.</p>
-                <div className="se-starter-grid">
-                  {STARTER_CARDS.map(card => (
+          <details className="se-card se-advanced" open={advancedOpen} onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
+            <summary>고급 — 평가 시점·지표·보유 중 분할매매·구조도·매개변수·YAML</summary>
+            {advancedOpen && (
+              <div className="se-stack se-advanced-body">
+                <nav className="se-advanced-tabs" aria-label="고급 편집 항목">
+                  {advancedTabs.map(([id, label]) => (
                     <button
-                      key={card.kind}
+                      key={id}
                       type="button"
-                      className="se-starter-card ds-btn ds-btn--secondary"
-                      onClick={() => applyStarter(card.kind)}
+                      className={`se-tab${id === tab ? " is-active" : ""}`}
+                      aria-pressed={id === tab}
+                      onClick={() => setTab(id)}
                     >
-                      <span className="ds-badge ds-badge--muted">{card.badge}</span>
-                      <strong>{card.title}</strong>
-                      <span className="ds-caption">{card.description}</span>
+                      {label}
+                      {id === "trading" && tradingActiveCount > 0 && <span className="ds-badge ds-badge--muted">{tradingActiveCount}</span>}
                     </button>
                   ))}
-                </div>
-              </section>
-            )}
+                </nav>
 
-            {tab === "entry" && (
-              <div className="se-stack" id="strategy-stage-entry">
-                {graphMode ? renderGraphPresetView() : (
-                  <>
+                {tab === "entry" && (
+                  <div className="se-stack" id="strategy-stage-advanced-entry">
                     <section className="se-stage-section" id="strategy-timing">
                       <EvaluationTriggerSelector entrypoints={state.algorithm.graph.entrypoints} onChange={builder.setGraphTriggers} />
                     </section>
@@ -733,159 +852,94 @@ export function StrategyEditor() {
                         />
                       </div>
                     </section>
-                    <section className="se-stage-section">
+                  </div>
+                )}
+                {tab === "trading" && (
+                  <div className="se-stack" id="strategy-stage-trading">
+                    {graphMode ? renderGraphPresetView() : (
                       <ConditionBuilder
-                        title="매수(진입) 조건"
-                        stage="entry"
-                        conditionGroup={state.entry}
+                        title="보유 중 분할매매 조건"
+                        stage="trading"
+                        conditionGroup={state.trading ?? { logic: "AND", conditions: [] }}
                         indicators={state.indicators}
                         createIndicator={builder.createIndicator}
                         onAddIndicator={builder.addIndicator}
                         runtimeParams={state.algorithm.runtimeParams}
-                        onAddCondition={builder.addEntryCondition}
-                        onUpdateCondition={builder.updateEntryCondition}
-                        onRemoveCondition={builder.removeEntryCondition}
-                        onReorderConditions={builder.reorderEntryConditions}
-                        onSetLogic={builder.setEntryLogic}
-                        onChangeGroup={builder.setEntryGroup}
+                        onAddCondition={builder.addTradingCondition}
+                        onUpdateCondition={builder.updateTradingCondition}
+                        onRemoveCondition={builder.removeTradingCondition}
+                        onReorderConditions={builder.reorderTradingConditions}
+                        onSetLogic={builder.setTradingLogic}
+                        onChangeGroup={builder.setTradingGroup}
                         eventFieldsEnabled
                       />
-                    </section>
-                  </>
-                )}
-              </div>
-            )}
-
-            {tab === "exit" && (
-              <div className="se-stack" id="strategy-stage-exit">
-                {graphMode ? renderGraphPresetView() : (
-                  <>
-                    <ConditionBuilder
-                      title="매도(청산) 조건"
-                      stage="exit"
-                      conditionGroup={state.exit}
-                      indicators={state.indicators}
-                      createIndicator={builder.createIndicator}
-                      onAddIndicator={builder.addIndicator}
-                      runtimeParams={state.algorithm.runtimeParams}
-                      onAddCondition={builder.addExitCondition}
-                      onUpdateCondition={builder.updateExitCondition}
-                      onRemoveCondition={builder.removeExitCondition}
-                      onReorderConditions={builder.reorderExitConditions}
-                      onSetLogic={builder.setExitLogic}
-                      onChangeGroup={builder.setExitGroup}
-                      eventFieldsEnabled
-                    />
-                    <h3 className="ds-prose-title">핵심 손익·위험 관리</h3>
-                    {renderCoreRiskCards()}
-                    <details className="se-advanced-risk">
-                      <summary>고급 위험·시간·주문 규칙 ({activeRiskCount}개 켜짐) 펼치기</summary>
-                      <RiskManager
-                        risk={state.risk}
-                        riskErrors={builder.riskErrors}
-                        onChange={builder.setRisk}
-                        positionSizing={state.positionSizing}
-                        onPositionSizingChange={builder.setPositionSizing}
-                        maxPositionSize={state.maxPositionSize}
-                        onMaxPositionSizeChange={builder.setMaxPositionSize}
-                        watchBot={state.watchBot}
-                        onWatchBotChange={builder.setWatchBot}
-                        strategyOrder={state.strategyOrder}
-                        onStrategyOrderChange={builder.setStrategyOrder}
-                        orderErrors={builder.orderErrors}
-                        hideCoreRules
-                      />
-                    </details>
-                  </>
-                )}
-              </div>
-            )}
-
-            {tab === "trading" && (
-              <div className="se-stack" id="strategy-stage-trading">
-                {graphMode ? renderGraphPresetView() : (
-                  <ConditionBuilder
-                    title="보유 중 분할매매 조건"
-                    stage="trading"
-                    conditionGroup={state.trading ?? { logic: "AND", conditions: [] }}
-                    indicators={state.indicators}
-                    createIndicator={builder.createIndicator}
-                    onAddIndicator={builder.addIndicator}
-                    runtimeParams={state.algorithm.runtimeParams}
-                    onAddCondition={builder.addTradingCondition}
-                    onUpdateCondition={builder.updateTradingCondition}
-                    onRemoveCondition={builder.removeTradingCondition}
-                    onReorderConditions={builder.reorderTradingConditions}
-                    onSetLogic={builder.setTradingLogic}
-                    onChangeGroup={builder.setTradingGroup}
-                    eventFieldsEnabled
-                  />
-                )}
-              </div>
-            )}
-
-            {tab === "graph" && (
-              <div className="se-stack" id="strategy-stage-graph">
-                <GraphEditor state={state} onChange={builder.loadState} onDraftError={setFormError} focusNodeId={focusedNodeId} />
-              </div>
-            )}
-            {tab === "params" && (
-              <div className="se-stack" id="strategy-stage-params">
-                <DefinitionEditor state={state} onChange={builder.loadState} onDraftError={setFormError} />
-              </div>
-            )}
-            {tab === "yaml" && (
-              <div className="se-stack" id="strategy-stage-yaml">
-                <h3 className="ds-prose-title">YAML 원문 · 버전 이력</h3>
-                <p className="ds-hint">폼에서 표현하지 못하는 항목은 원문에 보존합니다. YAML을 고친 뒤 적용하세요. 주석·공백은 편집 후 달라질 수 있습니다.</p>
-                <label>전략 YAML<textarea disabled={busy} className="ds-input se-yaml" spellCheck={false} rows={20} value={draft ?? yaml} onChange={e => setDraft(e.target.value)} /></label>
-                <div className="se-row">
-                  <button className="ds-btn ds-btn--primary" disabled={busy || draft === null} onClick={() => void open(draft!, artifact, false)}>YAML 적용</button>
-                  <button className="ds-btn ds-btn--secondary" disabled={draft === null} onClick={() => setDraft(null)}>YAML 수정 취소</button>
-                  <button className="ds-btn ds-btn--secondary" onClick={() => void copyOrExport(true)}>YAML 복사</button>
-                  <button className="ds-btn ds-btn--secondary" onClick={() => void copyOrExport(false)}>파일 내보내기</button>
-                </div>
-                {artifact && !artifact.readonly && artifact.source_sha256 && (
-                  <details>
-                    <summary>버전 이력 · 비교 · 복원</summary>
-                    <StrategyHistoryPanel strategyId={artifact.storage_id} currentYaml={yaml} expectedSha256={artifact.source_sha256} disabled={busy || dirty} onRestored={restored => void open(restored.yaml, restored)} />
-                  </details>
-                )}
-              </div>
-            )}
-            {tab === "metadata" && (
-              <div className="se-stack" id="strategy-stage-metadata">
-                <div className="se-id-box">
-                  <div className="se-row">
-                    <span className="ds-label">파일 ID (metadata.id)</span>
-                    <code>{state.metadata.id || "(자동 생성)"}</code>
-                    <button
-                      type="button"
-                      className="ds-btn ds-btn--secondary ds-btn--sm"
-                      aria-expanded={idManualOpen}
-                      onClick={() => setIdManualOpen(open => !open)}
-                    >
-                      {idManualOpen ? "고급: 파일 ID 직접 지정 닫기" : "고급: 파일 ID 직접 지정"}
-                    </button>
+                    )}
                   </div>
-                  {idManualOpen && (
-                    <label>
-                      저장 이름 (영문·숫자·밑줄)
-                      <input
-                        className="ds-input"
-                        value={state.metadata.id}
-                        onChange={e => builder.setMetadata({ id: e.target.value })}
-                      />
-                    </label>
-                  )}
-                </div>
-                <MetadataEditor metadata={state.metadata} onChange={builder.setMetadata} />
+                )}
+                {tab === "graph" && (
+                  <div className="se-stack" id="strategy-stage-graph">
+                    <GraphEditor state={state} onChange={builder.loadState} onDraftError={setFormError} focusNodeId={focusedNodeId} />
+                  </div>
+                )}
+                {tab === "params" && (
+                  <div className="se-stack" id="strategy-stage-params">
+                    <DefinitionEditor state={state} onChange={builder.loadState} onDraftError={setFormError} />
+                  </div>
+                )}
+                {tab === "yaml" && (
+                  <div className="se-stack" id="strategy-stage-yaml">
+                    <h3 className="ds-prose-title">YAML 원문 · 버전 이력</h3>
+                    <p className="ds-hint">폼에서 표현하지 못하는 항목은 원문에 보존합니다. YAML을 고친 뒤 적용하세요. 주석·공백은 편집 후 달라질 수 있습니다.</p>
+                    <label>전략 YAML<textarea disabled={busy} className="ds-input se-yaml" aria-label="전략 YAML" spellCheck={false} rows={20} value={draft ?? yaml} onChange={e => setDraft(e.target.value)} /></label>
+                    <div className="se-row">
+                      <button className="ds-btn ds-btn--secondary" disabled={busy || draft === null} onClick={() => void open(draft!, artifact, false)}>YAML 적용</button>
+                      <button className="ds-btn ds-btn--secondary" disabled={draft === null} onClick={() => setDraft(null)}>YAML 수정 취소</button>
+                      <button className="ds-btn ds-btn--secondary" onClick={() => void copyOrExport(true)}>YAML 복사</button>
+                      <button className="ds-btn ds-btn--secondary" onClick={() => void copyOrExport(false)}>파일 내보내기</button>
+                    </div>
+                    {artifact && !artifact.readonly && artifact.source_sha256 && (
+                      <details id="strategy-history-details">
+                        <summary>버전 이력 · 비교 · 복원</summary>
+                        <StrategyHistoryPanel strategyId={artifact.storage_id} currentYaml={yaml} expectedSha256={artifact.source_sha256} disabled={busy || dirty} onRestored={restored => void open(restored.yaml, restored)} />
+                      </details>
+                    )}
+                  </div>
+                )}
+                {tab === "metadata" && (
+                  <div className="se-stack" id="strategy-stage-metadata">
+                    <div className="se-id-box">
+                      <div className="se-row">
+                        <span className="ds-label">파일 키</span>
+                        <code>{state.metadata.id || "(자동 생성)"}</code>
+                        <button
+                          type="button"
+                          className="ds-btn ds-btn--secondary ds-btn--sm"
+                          aria-expanded={idManualOpen}
+                          onClick={() => setIdManualOpen(open => !open)}
+                        >
+                          {idManualOpen ? "파일 키 직접 지정 닫기" : "파일 키 직접 지정"}
+                        </button>
+                      </div>
+                      {idManualOpen && (
+                        <label>
+                          저장 이름 (영문·숫자·밑줄)
+                          <input
+                            className="ds-input"
+                            value={state.metadata.id}
+                            onChange={e => builder.setMetadata({ id: e.target.value })}
+                          />
+                        </label>
+                      )}
+                    </div>
+                    <MetadataEditor metadata={state.metadata} onChange={builder.setMetadata} />
+                  </div>
+                )}
               </div>
             )}
-          </fieldset>
+          </details>
         </div>
 
-        <div className="se-card se-signal-card">
+        <aside className="se-preview-pane se-card se-signal-card" id="se-pane-chart" role="tabpanel" aria-label="차트에서 확인">
           <SignalPreviewPanel
             yaml={yaml}
             previewable={canPreviewSignals}
@@ -896,9 +950,11 @@ export function StrategyEditor() {
             showQuickPicks
             showPeriodPresets
           />
-        </div>
+        </aside>
       </div>
-    </div>
-    <dialog ref={guard} onCancel={() => { pending.current = null; returnFocus.current?.focus(); }}><h2>작성 중인 내용이 있습니다</h2><p>이동하기 전에 저장할 수 있습니다.</p><div className="se-row"><button className="ds-btn ds-btn--secondary" onClick={() => { closeGuard(); pending.current = null; }}>계속 편집</button><button className="ds-btn ds-btn--secondary" onClick={() => { closeGuard(); pending.current?.(); pending.current = null; }}>저장하지 않고 이동</button><button className="ds-btn ds-btn--primary" onClick={async () => { if (await save()) { closeGuard(); pending.current?.(); pending.current = null; } }}>저장 후 이동</button></div></dialog>
+    </fieldset>
+    {drawerOpen && renderDrawer()}
+    <input ref={fileInput} className="sr-only se-file-input" aria-label="YAML 파일 가져오기" type="file" accept=".yaml,.yml" disabled={busy} onChange={e => { const file = e.target.files?.[0]; if (file) request(() => void file.text().then(source => open(source, null)).catch(() => report("파일을 읽지 못했습니다."))); e.target.value = ""; }} />
+    <dialog ref={guard} aria-labelledby="se-guard-title" onCancel={(event) => { event.preventDefault(); pending.current = null; guard.current?.close(); returnFocus.current?.focus(); }}><h2 id="se-guard-title">작성 중인 내용이 있습니다</h2><p>이동하기 전에 저장할 수 있습니다.</p><div className="se-row"><button className="ds-btn ds-btn--secondary" onClick={() => { closeGuard(); pending.current = null; }}>계속 편집</button><button className="ds-btn ds-btn--secondary" onClick={() => { closeGuard(); pending.current?.(); pending.current = null; }}>저장하지 않고 이동</button><button className="ds-btn ds-btn--primary" onClick={async () => { if (await save()) { closeGuard(); pending.current?.(); pending.current = null; } }}>저장 후 이동</button></div></dialog>
   </section>;
 }

@@ -21,7 +21,7 @@ const PARAM_LABELS: Record<string, string> = {
 /** 표시 전용 라벨. 파라미터 키(p.name)와 제출 값은 그대로 유지한다. */
 export function runtimeParamLabel(param: Pick<BuilderRuntimeParam, "name" | "label" | "title" | "description">): string {
   const friendly = PARAM_LABELS[param.name] ?? param.label ?? param.title ?? param.description ?? param.name;
-  return friendly && friendly !== param.name ? `${friendly} (${param.name})` : param.name;
+  return friendly || param.name;
 }
 
 export function RuntimeParamInputs({ params, values, onChange }: { params: BuilderRuntimeParam[]; values: Record<string, number | string | boolean>; onChange: (name: string, value: number | string | boolean) => void }) {

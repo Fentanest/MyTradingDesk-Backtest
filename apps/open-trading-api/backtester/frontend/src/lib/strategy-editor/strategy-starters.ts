@@ -11,7 +11,7 @@ import {
 import { createInitialAlgorithmState } from "@/generated/frontend-shared/strategy/algorithmGraph";
 import { generateStrategySlug } from "./intent-summary";
 
-export type StarterKind = "trend" | "mean_reversion" | "volatility_trailing" | "blank";
+export type StarterKind = "trend" | "mean_reversion" | "volatility_trailing" | "blank" | "pullback";
 
 export interface StarterCard {
   kind: StarterKind;
@@ -23,27 +23,33 @@ export interface StarterCard {
 export const STARTER_CARDS: readonly StarterCard[] = [
   {
     kind: "trend",
-    title: "이동평균·추세 돌파로 시작",
-    description: "단기·장기 이동평균 골든크로스로 매수하고 데드크로스에서 매도합니다.",
+    title: "단기선이 장기선을 넘으면 매수",
+    description: "5일선이 20일선을 위로 넘으면 매수하고 아래로 넘으면 매도합니다.",
     badge: "골든크로스",
   },
   {
-    kind: "mean_reversion",
-    title: "과매도·눌림목 반등으로 시작",
-    description: "RSI가 과매도 구간에서 반등하면 매수하고 과열 구간에서 청산합니다.",
-    badge: "평균회귀",
+    kind: "pullback",
+    title: "오르던 주가가 20일선까지 쉬면 매수",
+    description: "20일선이 60일선 위인 흐름에서 20일선을 되찾으면 매수합니다.",
+    badge: "눌림목 매수",
   },
   {
     kind: "volatility_trailing",
-    title: "변동성 돌파 + 트레일링 보호로 시작",
-    description: "최근 고점을 돌파하면 매수하고 손절·익절·고점 추적 청산으로 보호합니다.",
-    badge: "돌파·트레일링",
+    title: "20일 최고가를 넘으면 매수",
+    description: "최근 20봉 고점을 돌파하면 매수하고 손절·익절·추적 청산으로 보호합니다.",
+    badge: "신고가 돌파",
+  },
+  {
+    kind: "mean_reversion",
+    title: "많이 빠진 뒤 되돌 때 매수",
+    description: "RSI가 30 아래에서 다시 올라서면 매수하고 70 아래로 내려오면 청산합니다.",
+    badge: "과매도 반등",
   },
   {
     kind: "blank",
-    title: "빈 캔버스에서 직접 조건 조합",
-    description: "지표와 조건을 직접 추가해 처음부터 내 전략을 만듭니다.",
-    badge: "빈 캔버스",
+    title: "처음부터 직접 만들기",
+    description: "지표와 조건을 직접 추가해 내 전략을 만듭니다.",
+    badge: "빈 전략",
   },
 ];
 
@@ -134,6 +140,41 @@ export function buildStarterState(kind: StarterKind, existingIds: readonly strin
           { type: "indicator", indicatorAlias: "sma_fast", indicatorOutput: "value" },
           "cross_below",
           { type: "indicator", indicatorAlias: "sma_slow", indicatorOutput: "value" },
+        ),
+      ]),
+    });
+  }
+  if (kind === "pullback") {
+    const indicators = [
+      indicator("sma_20_1", "sma", "sma_mid", { period: 20, source: "close" }),
+      indicator("sma_60_1", "sma", "sma_long", { period: 60, source: "close" }),
+    ];
+    return buildState({
+      name: "눌림목 매수 전략",
+      description: "20일선이 60일선 위인 상승 흐름에서 주가가 20일선을 다시 위로 넘으면 매수합니다.",
+      category: "trend",
+      existingIds: existing,
+      indicators,
+      entry: group("AND", [
+        condition(
+          "entry_uptrend",
+          { type: "indicator", indicatorAlias: "sma_mid", indicatorOutput: "value" },
+          "greater_than",
+          { type: "indicator", indicatorAlias: "sma_long", indicatorOutput: "value" },
+        ),
+        condition(
+          "entry_pullback_reclaim",
+          { type: "price", priceField: "close" },
+          "cross_above",
+          { type: "indicator", indicatorAlias: "sma_mid", indicatorOutput: "value" },
+        ),
+      ]),
+      exit: group("AND", [
+        condition(
+          "exit_pullback_break",
+          { type: "price", priceField: "close" },
+          "cross_below",
+          { type: "indicator", indicatorAlias: "sma_mid", indicatorOutput: "value" },
         ),
       ]),
     });

@@ -570,9 +570,9 @@ export function ConditionBuilder({
             <button
               type="button"
               aria-pressed={Boolean(group.negate)}
-              className={cn("ds-btn ds-btn--secondary", group.negate && "ds-btn--primary")}
+              className={cn("ds-btn ds-btn--secondary", group.negate && "is-active")}
               onClick={() => onChangeGroup?.(setGroupNegate(conditionGroup, path, !group.negate))}
-              aria-label={`하위 그룹 ${path.map((n) => n + 1).join("-")} 부정(NOT)`}
+              aria-label={`NOT 하위 그룹 ${path.map((n) => n + 1).join("-")} 부정`}
             >
               NOT
             </button>
@@ -618,8 +618,8 @@ export function ConditionBuilder({
               type="button"
               onClick={() => onChangeGroup?.(setGroupNegate(conditionGroup, [], !conditionGroup.negate))}
               aria-pressed={Boolean(conditionGroup.negate)}
-              className={cn("ds-btn ds-btn--secondary", conditionGroup.negate && "ds-btn--primary")}
-              aria-label="전체 조건 묶음 부정(NOT)"
+              className={cn("ds-btn ds-btn--secondary", conditionGroup.negate && "is-active")}
+              aria-label="NOT 전체 조건 묶음 부정"
             >
               NOT
             </button>
@@ -845,8 +845,8 @@ function NegateToggle({ negate, label, onChange }: { negate?: boolean; label: st
       type="button"
       aria-pressed={Boolean(negate)}
       onClick={() => onChange(!negate)}
-      className={cn("ds-btn ds-btn--secondary", negate && "ds-btn--primary")}
-      aria-label={label}
+      className={cn("ds-btn ds-btn--secondary", negate && "is-active")}
+      aria-label={`NOT ${label}`}
       title="이 조건의 결과를 뒤집습니다(NOT)"
     >
       NOT
@@ -971,7 +971,6 @@ function ConditionCard({
         isDragging && "dragging",
         isDragOver && "drag-over"
       )}
-      role="listitem"
       aria-label={`조건 ${index + 1}`}
     >
       {/* Card Header */}
@@ -979,7 +978,7 @@ function ConditionCard({
         <div className="flex items-center gap-2">
           <div
             className="cursor-grab active:cursor-grabbing text-slate-400 hover:text-slate-600"
-            aria-label="드래그하여 순서 변경"
+            role="img" aria-label="드래그하여 순서 변경"
             aria-grabbed={isDragging}
           >
             <GripVertical className="w-4 h-4" />
@@ -1827,7 +1826,6 @@ function CandlestickConditionCard({
         isDragging && "dragging",
         isDragOver && "drag-over"
       )}
-      role="listitem"
       aria-label={`캔들스틱 조건 ${index + 1}`}
     >
       {/* Header */}
@@ -1835,7 +1833,7 @@ function CandlestickConditionCard({
         <div className="flex items-center gap-2">
           <div
             className="cursor-grab active:cursor-grabbing text-slate-400 hover:text-slate-600"
-            aria-label="드래그하여 순서 변경"
+            role="img" aria-label="드래그하여 순서 변경"
           >
             <GripVertical className="w-4 h-4" />
           </div>

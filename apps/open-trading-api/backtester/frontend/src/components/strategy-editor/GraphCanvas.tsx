@@ -12,6 +12,11 @@ import {
   GRAPH_NODE_WIDTH,
   computeFitCanvas,
 } from "@/lib/strategy-editor/graph-fit";
+import {
+  GRAPH_LEGEND_GROUPS,
+  summarizeGraphNodeTitle,
+} from "@/lib/strategy-editor/graph-node-summary";
+import type { BuilderIndicator, BuilderRuntimeParam } from "@/generated/frontend-shared/strategy/builder-types";
 
 export const NODE_WIDTH = GRAPH_NODE_WIDTH;
 export const NODE_HEIGHT = GRAPH_NODE_HEIGHT;
@@ -25,8 +30,12 @@ export const NODE_KIND_LABELS: Record<BuilderAlgorithmNodeKind, string> = {
   action: "매매 행동", risk: "위험 관리", flow: "흐름 제어",
 };
 const NODE_KIND_COLORS: Record<BuilderAlgorithmNodeKind, string> = {
-  trigger: "#8b5cf6", indicator: "#0ea5e9", condition: "#f59e0b", state: "#14b8a6",
-  action: "#22c55e", risk: "#ef4444", flow: "#64748b",
+  trigger: "var(--ds-primary)", flow: "var(--ds-primary)",
+  indicator: "var(--ds-warning)", condition: "var(--ds-warning)", state: "var(--ds-warning)",
+  action: "var(--ds-success)", risk: "var(--ds-success)",
+};
+const LEGEND_COLORS: Record<string, string> = {
+  when: "var(--ds-primary)", condition: "var(--ds-warning)", action: "var(--ds-success)",
 };
 export const BRANCH_LABELS: Record<BuilderAlgorithmEdgeBranch, string> = { default: "항상", true: "참", false: "거짓", loop: "반복" };
 const BRANCH_COLORS: Record<BuilderAlgorithmEdgeBranch, string> = { default: "#94a3b8", true: "#22c55e", false: "#ef4444", loop: "#f97316" };
@@ -59,9 +68,10 @@ export function autoLayout(nodes: BuilderAlgorithmNode[], edges: BuilderAlgorith
 }
 
 export function GraphCanvas({
-  nodes, edges, canvas, selectedNodeId, selectedEdgeId, fitScope = "", onSelectNode, onSelectEdge, onMoveNode, onCanvasChange, onConnect, onAutoLayout,
+  nodes, edges, canvas, selectedNodeId, selectedEdgeId, fitScope = "", indicators = [], runtimeParams = [], onSelectNode, onSelectEdge, onMoveNode, onCanvasChange, onConnect, onAutoLayout,
 }: {
   nodes: BuilderAlgorithmNode[]; edges: BuilderAlgorithmEdge[]; canvas: BuilderAlgorithmCanvasState; fitScope?: string;
+  indicators?: readonly BuilderIndicator[]; runtimeParams?: readonly BuilderRuntimeParam[];
   selectedNodeId: string; selectedEdgeId: string;
   onSelectNode: (id: string) => void; onSelectEdge: (id: string) => void;
   onMoveNode: (id: string, position: Point) => void; onCanvasChange: (canvas: BuilderAlgorithmCanvasState) => void;
@@ -145,7 +155,7 @@ export function GraphCanvas({
       {connectFrom && <span role="status">연결 대상 노드를 클릭하세요 (<button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setConnectFrom("")}>취소</button>)</span>}
     </div>
     <div style={{ display: "flex", flexWrap: "wrap", gap: 8, fontSize: 12 }} aria-label="범례">
-      {(Object.keys(NODE_KIND_LABELS) as BuilderAlgorithmNodeKind[]).map((k) => <span key={k}><span aria-hidden style={{ display: "inline-block", width: 10, height: 10, background: NODE_KIND_COLORS[k], marginRight: 4 }} />{NODE_KIND_LABELS[k]}</span>)}
+      {GRAPH_LEGEND_GROUPS.map((group) => <span key={group.key}><span aria-hidden style={{ display: "inline-block", width: 10, height: 10, background: LEGEND_COLORS[group.key], marginRight: 4 }} />{group.label}</span>)}
     </div>
     <div
       ref={viewportRef}
@@ -174,18 +184,19 @@ export function GraphCanvas({
         </svg>
         {nodes.map((n) => {
           const p = posOf(n), sel = n.id === selectedNodeId, color = NODE_KIND_COLORS[n.kind];
+          const displayTitle = summarizeGraphNodeTitle(n, { nodes, edges, indicators, runtimeParams });
           const borderColor = sel ? color : "var(--ds-hairline-strong)";
           const borderWidth = sel ? 2 : 1;
           return <div
-            key={n.id} id={`graph-node-${n.id}`} data-node-id={n.id} role="button" tabIndex={0} aria-pressed={sel} aria-label={`노드 ${n.title || n.id} (${NODE_KIND_LABELS[n.kind]})`}
-            style={{ position: "absolute", left: p.x, top: p.y, width: NODE_WIDTH, height: NODE_HEIGHT, boxSizing: "border-box", padding: "6px 10px", borderRadius: 8, background: "var(--ds-surface)", color: "var(--ds-ink)", borderTop: `${borderWidth}px solid ${borderColor}`, borderRight: `${borderWidth}px solid ${borderColor}`, borderBottom: `${borderWidth}px solid ${borderColor}`, borderLeft: `6px solid ${color}`, boxShadow: sel ? `0 0 0 3px ${color}55` : "0 1px 2px #0002", cursor: "move", userSelect: "none", overflow: "visible" }}
+            key={n.id} id={`graph-node-${n.id}`} data-node-id={n.id} role="button" tabIndex={0} aria-pressed={sel} aria-label={`노드 ${displayTitle} (${NODE_KIND_LABELS[n.kind]})`}
+            style={{ position: "absolute", left: p.x, top: p.y, width: NODE_WIDTH, height: NODE_HEIGHT, boxSizing: "border-box", padding: "6px 10px", borderRadius: 8, background: "var(--ds-surface)", color: "var(--ds-ink)", borderTop: `${borderWidth}px solid ${borderColor}`, borderRight: `${borderWidth}px solid ${borderColor}`, borderBottom: `${borderWidth}px solid ${borderColor}`, borderLeft: `6px solid ${color}`, boxShadow: sel ? `0 0 0 3px color-mix(in srgb, ${color} 35%, transparent)` : "0 1px 2px #0002", cursor: "move", userSelect: "none", overflow: "visible" }}
             onPointerDown={(e) => { e.stopPropagation(); (e.currentTarget as Element).setPointerCapture?.(e.pointerId); begin({ type: "node", id: n.id, startX: e.clientX, startY: e.clientY, origin: { ...n.position }, moved: false }); }}
             onClick={() => { if (connectFrom && connectFrom !== n.id) { onConnect(connectFrom, n.id); setConnectFrom(""); } else onSelectNode(n.id); }}
             onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onSelectNode(n.id); } }}
           >
             <div style={{ fontSize: 10, color }}>{NODE_KIND_LABELS[n.kind]}</div>
-            <div style={{ fontSize: 12, fontWeight: 600, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{n.title || n.id}</div>
-            <button type="button" className="se-graph-port" aria-label={`${n.title || n.id}에서 연결 시작`} title="여기서 연결 시작" style={{ ...portStyle(connectFrom === n.id), right: -7 }}
+            <div style={{ fontSize: 12, fontWeight: 600, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{displayTitle}</div>
+            <button type="button" className="se-graph-port" aria-label={`${displayTitle}에서 연결 시작`} title="여기서 연결 시작" style={{ ...portStyle(connectFrom === n.id), right: -7 }}
               onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); setConnectFrom(connectFrom === n.id ? "" : n.id); }} />
           </div>;
         })}
