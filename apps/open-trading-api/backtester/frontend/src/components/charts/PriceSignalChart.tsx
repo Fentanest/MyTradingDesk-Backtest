@@ -15,6 +15,7 @@ import {
 export interface SignalChartFocusRange {
   from: string;
   to: string;
+  symbol?: string;
   label?: string;
 }
 
@@ -58,12 +59,25 @@ export function PriceSignalChart({ data, height = 360, focusRange }: { data: Sig
     })));
     chart.timeScale().fitContent();
     if (focusFrom && focusTo) {
-      const fromDay = focusFrom.slice(0, 10);
-      const toDay = focusTo.slice(0, 10);
-      const startIndex = data.candles.findIndex((candle) => candle.date.slice(0, 10) >= fromDay);
+      const isIntraday = data.meta.timeframe.endsWith("m");
+      const normalize = (value: string) => value.replace("T", " ").slice(0, isIntraday ? 16 : 10);
+      const fromKey = normalize(focusFrom);
+      const toKey = normalize(focusTo);
+      const candleKey = (candle: (typeof data.candles)[number]) =>
+        isIntraday && candle.label.length >= 16 ? candle.label.slice(0, 16) : candle.date.slice(0, 10);
+      let startIndex = data.candles.findIndex((candle) => candleKey(candle) >= fromKey);
       let endIndex = -1;
       for (let i = data.candles.length - 1; i >= 0; i -= 1) {
-        if (data.candles[i].date.slice(0, 10) <= toDay) { endIndex = i; break; }
+        if (candleKey(data.candles[i]) <= toKey) { endIndex = i; break; }
+      }
+      if (startIndex < 0 || endIndex < startIndex) {
+        const fromDay = focusFrom.slice(0, 10);
+        const toDay = focusTo.slice(0, 10);
+        startIndex = data.candles.findIndex((candle) => candle.date.slice(0, 10) >= fromDay);
+        endIndex = -1;
+        for (let i = data.candles.length - 1; i >= 0; i -= 1) {
+          if (data.candles[i].date.slice(0, 10) <= toDay) { endIndex = i; break; }
+        }
       }
       if (startIndex >= 0 && endIndex >= startIndex) {
         try {

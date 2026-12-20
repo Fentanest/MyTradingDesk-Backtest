@@ -706,7 +706,7 @@ export default function BacktestPage() {
   const [result, setResult] = useState<BacktestResult | null>(null);
   const [resultCollapsed, setResultCollapsed] = useState(false);
   const [resultTab, setResultTab] = useState<"equity" | "signals" | "monthly">("equity");
-  const [focusedTrade, setFocusedTrade] = useState<{ from: string; to: string; label: string } | null>(null);
+  const [focusedTrade, setFocusedTrade] = useState<{ from: string; to: string; symbol?: string; label: string } | null>(null);
   const [recentJobs, setRecentJobs] = useState<BacktestJobStatus[]>([]);
   useEffect(() => {
     let cancelled = false;
@@ -1189,15 +1189,6 @@ export default function BacktestPage() {
   const intradayNoBenchmark = Boolean(result) && !isDailyBacktestInterval(result?.interval) && !hasBenchmark;
   const benchmarkMetric = (value: number | null | undefined, digits: number) =>
     hasBenchmark && typeof value === "number" ? fixed(value, digits) : "-";
-  const verdictSummary = useMemo(
-    () => buildBacktestVerdictSummary(result, {
-      benchmarkLabel: resultBenchmark?.label,
-      formatMoney: formatCurrency,
-    }),
-    // formatCurrency follows resultDisplay(currency), which changes together with result.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [result, resultBenchmark],
-  );
 
   // Y축 범위 계산 (15% 패딩)
   const yAxisDomain = useMemo((): [number, number] => {
@@ -1227,6 +1218,20 @@ export default function BacktestPage() {
   }, [result]);
 
   const symbolName = useSymbolNames(Object.keys(result?.symbol_curves ?? {}).concat(result?.trades?.map(t => t.symbol) ?? []).map(code => ({ market: result?.assumptions?.market ?? "kr", code })));
+  const singleCurveSymbols = Object.keys(result?.symbol_curves ?? {});
+  const singleSymbolLabel = singleCurveSymbols.length === 1
+    ? symbolName(result?.assumptions?.market ?? "kr", singleCurveSymbols[0]) || singleCurveSymbols[0]
+    : undefined;
+  const verdictSummary = useMemo(
+    () => buildBacktestVerdictSummary(result, {
+      benchmarkLabel: resultBenchmark?.label,
+      formatMoney: formatCurrency,
+      symbolLabel: singleSymbolLabel,
+    }),
+    // formatCurrency follows resultDisplay(currency), which changes together with result.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [result, resultBenchmark, singleSymbolLabel],
+  );
   const tradesRunId = result?.run_id;
   useEffect(() => { setTradesPage(0); }, [tradesRunId]);
   const tradesView = paginateTrades(result?.trades ?? [], tradesPage, TRADES_PAGE_SIZE);
@@ -1387,6 +1392,7 @@ export default function BacktestPage() {
     setFocusedTrade({
       from,
       to,
+      symbol: trade.symbol,
       label: `${trade.symbol} ${trade.direction === "Buy" ? "매수" : "매도"} · ${from.slice(0, 10)} ~ ${to.slice(0, 10)}`,
     });
     setResultTab("signals");

@@ -131,6 +131,13 @@ export function SignalPreviewPanel({
     } finally { if (mine === seq.current) setBusy(false); }
   }, [yaml, market, symbol, timeframe, start, end]);
 
+  useEffect(() => {
+    const focusSymbol = focusRange?.symbol?.trim();
+    if (focusSymbol && focusSymbol !== symbol) {
+      setSymbol(focusSymbol);
+    }
+  }, [focusRange?.symbol, symbol]);
+
   // 800ms debounce auto refresh while valid YAML changes (toggleable by onAutoRunChange).
   useEffect(() => {
     if (!autoRun || disabled || !ready) return;

@@ -766,7 +766,7 @@ function summarizeGraph(
         result.texts.push(humanizeGraphExpression(data.expression, indicators, runtimeParams));
         const structured = conditionFromStructuredNode(node.id, data);
         if (structured) result.conditions.push(structured);
-      } else if (data.mode === "condition") {
+      } else if (data.mode !== "logic_group") {
         const condition = conditionFromStructuredNode(node.id, data);
         if (condition) {
           result.conditions.push(condition);
@@ -774,8 +774,6 @@ function summarizeGraph(
         } else if (node.title) {
           result.texts.push(node.title);
         }
-      } else if (data.mode !== "logic_group") {
-        if (node.title) result.texts.push(node.title);
       }
     } else if (node.kind === "action") {
       const action = typeof data.action === "string" ? data.action : "";
@@ -795,7 +793,8 @@ function summarizeGraph(
     return result;
   };
 
-  // BFS over incoming edges from startId: a node's ancestors are the condition/action path.
+  // BFS over incoming edges from startId, stopping at upstream action/state boundaries
+  // so exit/trading paths do not pull in conditions belonging to an earlier entry action.
   const ancestors = (startId: string): BuilderAlgorithmNode[] => {
     const seen = new Set<string>();
     const visited = new Set<string>();
@@ -806,10 +805,11 @@ function summarizeGraph(
       if (currentId !== startId) seen.add(currentId);
       for (const edge of incoming.get(currentId) ?? []) {
         if (edge.branch === "loop") continue;
-        if (!visited.has(edge.source) && nodeById.has(edge.source)) {
-          visited.add(edge.source);
-          queue.push(edge.source);
-        }
+        const sourceNode = nodeById.get(edge.source);
+        if (!sourceNode || visited.has(edge.source)) continue;
+        if (sourceNode.kind === "action" || sourceNode.kind === "state") continue;
+        visited.add(edge.source);
+        queue.push(edge.source);
       }
     }
     return [...seen].map((id) => nodeById.get(id)!).filter(Boolean);
@@ -818,6 +818,7 @@ function summarizeGraph(
   const entryTexts: string[] = [];
   const exitTexts: string[] = [];
   const tradingTexts: string[] = [];
+  const entryExpressions: string[] = [];
   const entryConditions: BuilderCondition[] = [];
   const exitConditions: BuilderCondition[] = [];
   const tradingConditions: BuilderCondition[] = [];
@@ -870,6 +871,7 @@ function summarizeGraph(
         for (const text of described.texts) targetTexts.push(text);
         for (const condition of described.conditions) targetConditions.push(condition);
         if (typeof data.expression === "string") {
+          if (stage === "entry") entryExpressions.push(data.expression);
           const comparison = comparisonFromExpression(data.expression, runtimeParams, `node_${pathNode.id}`, pathNode.id, stage === "trading" ? "entry" : stage);
           if (comparison && targetComparisons) targetComparisons.push(comparison);
         } else if (pathNode.kind === "condition") {
@@ -911,7 +913,10 @@ function summarizeGraph(
       for (const text of described.texts) {
         if (node.id.startsWith("exit_")) exitTexts.push(text);
         else if (node.id.startsWith("trading_")) tradingTexts.push(text);
-        else entryTexts.push(text);
+        else {
+          entryTexts.push(text);
+          if (typeof data.expression === "string") entryExpressions.push(data.expression);
+        }
       }
       for (const condition of described.conditions) {
         if (node.id.startsWith("exit_")) exitConditions.push(condition);
@@ -955,6 +960,7 @@ function summarizeGraph(
     entryTexts,
     exitTexts,
     tradingTexts,
+    entryExpressions,
     entryConditions,
     exitConditions,
     tradingConditions,
@@ -1256,10 +1262,7 @@ export function summarizeStrategyIntent(
     entryOperators = [
       ...entryConditions.map((condition) => condition.operator),
     ];
-    const expressionOperators = (state.algorithm.graph.nodes ?? [])
-      .filter((node) => node.kind === "condition" && typeof node.data?.expression === "string")
-      .map((node) => String(node.data?.expression));
-    for (const expression of expressionOperators) {
+    for (const expression of graph.entryExpressions) {
       if (/<=/.test(expression)) entryOperators.push("less_equal");
       else if (/>=/.test(expression)) entryOperators.push("greater_equal");
       else if (/</.test(expression)) entryOperators.push("less_than");
@@ -1284,8 +1287,8 @@ export function summarizeStrategyIntent(
     entryActionSummary = buySizing ? `미보유 상태·${buySizing}` : "미보유 상태";
     riskNodeText = (state.algorithm.graph.nodes ?? [])
       .filter((node) => node.kind === "risk")
-      .map((node) => node.subtitle ?? node.title ?? "")
-      .filter(Boolean)
+      .map((node) => (node.subtitle ?? "").trim())
+      .filter((text) => Boolean(text) && !/활성 리스크 규칙 없음|위험 규칙/.test(text))
       .join(" · ");
   } else {
     const entry = groupText(state.entry ?? { logic: "AND", conditions: [] }, indicators, runtimeParams, (id) => ({ stage: "entry", conditionId: id }));
@@ -1335,7 +1338,7 @@ export function summarizeStrategyIntent(
   exitComparisons = withIndicatorLabels(exitComparisons);
 
   const risk = riskItems(state.risk);
-  const riskText = [risk.text, riskNodeText].filter(Boolean).join(" · ");
+  const riskText = risk.text || riskNodeText;
   const positionText = positionSizingText(state);
   const orderText = strategyOrderText(state);
   const clauses = buildClauses({

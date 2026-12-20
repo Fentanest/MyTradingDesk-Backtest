@@ -212,13 +212,8 @@ export function StrategyEditor() {
       if (sequence !== openSeq.current) return;
       setCheck(result);
       if (!result?.document?.valid) throw new Error(result?.document ? "전략 내용을 확인해 주세요. 오류 상세에서 위치를 확인할 수 있습니다." : "전략을 확인하지 못했습니다. 연결을 확인하고 다시 적용해 주세요.");
-      let loadedState = parsed;
-      if (next?.template && parsed.metadata.id === next.id) {
-        const slug = generateStrategySlug(parsed.metadata.name || next.id, [...existingIds, next.id]);
-        if (slug !== parsed.metadata.id) loadedState = { ...parsed, metadata: { ...parsed.metadata, id: slug } };
-      }
-      if (editDocument(source, parsed, loadedState) !== current.current) openGenRef.current++;
-      builder.loadState(loadedState); setBase({ source, state: parsed }); setArtifact(next); setSavedSource(loaded ? source : savedSource); setDraft(null); setFormError(""); setCheck(result); setMessage("전략을 열었습니다.");
+      if (editDocument(source, parsed, parsed) !== current.current) openGenRef.current++;
+      builder.loadState(parsed); setBase({ source, state: parsed }); setArtifact(next); setSavedSource(loaded ? source : savedSource); setDraft(null); setFormError(""); setCheck(result); setMessage("전략을 열었습니다.");
       setStarterOpen(false); setActiveTarget(null);
     } catch (e) { report(builderYamlErrorText(e, "전략 파일 형식을 확인해 주세요.")); }
     finally { if (sequence === openSeq.current) setBusy(false); }
@@ -238,12 +233,27 @@ export function StrategyEditor() {
   async function save(): Promise<boolean> {
     if (formError) { report(formError); return false; }
     if (draft !== null) { report("YAML 수정 내용을 먼저 적용해 주세요."); return false; }
-    if (artifact?.readonly && state.metadata.id === artifact.id) { report("프리셋을 바꾸려면 새 저장 이름을 입력해 주세요."); setTab("metadata"); setAdvancedOpen(true); return false; }
-    const snapshot = yaml; setBusy(true); setError("");
+    let targetId = state.metadata.id;
+    let snapshot = yaml;
+    let nextState = state;
+    if (artifact?.readonly && targetId === artifact.id) {
+      targetId = generateStrategySlug(state.metadata.name || targetId, [...existingIds, artifact.id]);
+      nextState = { ...state, metadata: { ...state.metadata, id: targetId } };
+      snapshot = base ? editDocument(base.source, base.state, nextState) : buildYamlString(nextState);
+    }
+    const previousYaml = yaml;
+    setBusy(true); setError("");
     try {
-      if (!await validate() || current.current !== snapshot) { report("전략 내용을 확인한 뒤 다시 저장해 주세요."); return false; }
-      const result = await saveStrategyYaml(state.metadata.id, snapshot, artifact && artifact.storage_id === state.metadata.id && !artifact.readonly ? artifact.source_sha256 : null);
-      if (current.current !== snapshot) return false;
+      const checkResult = await session.current.check(snapshot, "document", "rust");
+      setCheck(checkResult);
+      if (checkResult?.document?.valid !== true || current.current !== previousYaml) { report("전략 내용을 확인한 뒤 다시 저장해 주세요."); return false; }
+      const result = await saveStrategyYaml(targetId, snapshot, artifact && artifact.storage_id === targetId && !artifact.readonly ? artifact.source_sha256 : null);
+      if (current.current !== previousYaml) return false;
+      if (nextState !== state) {
+        openGenRef.current++;
+        builder.setMetadata({ id: targetId });
+        setBase({ source: snapshot, state: nextState });
+      }
       setArtifact(result.data); setSavedSource(snapshot); setMessage("전략을 저장했습니다."); void refresh(); return true;
     } catch (e) { report(e instanceof ApiError && e.statusCode === 409 ? "다른 곳에서 바뀌었거나 같은 이름의 전략이 있습니다. 새 저장 이름으로 저장하거나 다시 불러오세요." : "저장하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요."); return false; }
     finally { setBusy(false); }

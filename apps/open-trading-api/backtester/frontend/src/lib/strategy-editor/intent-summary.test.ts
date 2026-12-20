@@ -224,3 +224,75 @@ test("한글 전략 이름을 안전한 내부 슬러그로 변환하고 충돌�
   assert.ok(long.length <= 64);
   assert.ok(isSafeStrategyId(long));
 });
+
+test("그래프 변환 전략에서 action_sell 경로는 state_position 이전 매수 조건을 오염시키지 않는다", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { openDocument } = await import("./edit-document");
+  const tplDir = path.resolve(new URL("../../../../templates", import.meta.url).pathname);
+  const files = fs.readdirSync(tplDir).filter((f) => f.endsWith(".yaml")).sort();
+  assert.ok(files.length >= 14, "built-in templates exist");
+
+  for (const file of files) {
+    const src = fs.readFileSync(path.join(tplDir, file), "utf8");
+    const stageState = openDocument(src);
+    const stageSummary = summarizeStrategyIntent(stageState, null);
+    assert.equal(stageSummary.clauses.length, 5, `${file} stage clauses`);
+    for (const clause of stageSummary.clauses) {
+      assert.ok(clause.text.trim().length > 0, `${file} ${clause.id} non-empty`);
+    }
+
+    const alg = createInitialAlgorithmState(stageState);
+    const graphState: BuilderState = {
+      ...stageState,
+      algorithm: { ...stageState.algorithm, builderMode: "algorithm_graph", graph: alg.graph },
+    };
+    const graphSummary = summarizeStrategyIntent(graphState, null);
+    assert.equal(graphSummary.clauses.length, 5, `${file} graph clauses`);
+    assert.ok(!graphSummary.clauses[3].text.includes("활성 리스크 규칙 없음"), `${file} no placeholder risk subtitle`);
+  }
+
+  // kospi_daily_breakout_15m_scale_in 그래프 변환 시 매도 규칙에 매수 조건이 섞이지 않고 거짓 충돌 경고가 없다.
+  const kospi = openDocument(fs.readFileSync(path.join(tplDir, "kospi_daily_breakout_15m_scale_in.kis.yaml"), "utf8"));
+  const kospiAlg = createInitialAlgorithmState(kospi);
+  const kospiSummary = summarizeStrategyIntent({
+    ...kospi,
+    algorithm: { ...kospi.algorithm, builderMode: "algorithm_graph", graph: kospiAlg.graph },
+  }, null);
+  assert.match(kospiSummary.clauses[4].text, /stock_day_ma10/);
+  assert.ok(!kospiSummary.clauses[4].text.includes("kospi_day_ma20"), "exit clause does not leak entry conditions");
+  assert.equal(kospiSummary.warnings.some((w) => w.code === "entry_exit_overlap"), false);
+});
+
+test("Wave 1 UI 계약: 프리셋 중복·원시 JSON 덤프·창 양화사 제거 및 기본 펼침 타점 미리보기·Sticky 실행", async () => {
+  const fs = await import("node:fs");
+  const read = (rel: string) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
+  const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
+  const intentCard = read("../../components/strategy-editor/StrategyIntentSummaryCard.tsx");
+  const graphEditor = read("../../components/strategy-editor/GraphEditor.tsx");
+  const defEditor = read("../../components/strategy-editor/DefinitionEditor.tsx");
+  const backtest = read("../../app/backtest/page.tsx");
+  const screener = read("../../app/backtest/ScreenerDrawer.tsx");
+
+  // 전략 편집기: 프리셋 중복 렌더링 금지, JSON.stringify 오류 덤프 금지, 기본 펼침 SignalPreviewPanel
+  assert.ok(!editor.includes("프리셋으로 시작"), "duplicate preset section removed");
+  assert.ok(!editor.includes("JSON.stringify"), "no raw JSON.stringify dump in StrategyEditor");
+  assert.ok(!intentCard.includes("JSON.stringify"), "no raw JSON.stringify dump in StrategyIntentSummaryCard");
+  assert.ok(!/<details>\s*<summary>차트 신호 미리보기/.test(editor), "SignalPreviewPanel is not hidden inside <details>");
+  assert.match(editor, /<SignalPreviewPanel\b/);
+  assert.match(editor, /showQuickPicks/);
+
+  // GraphEditor & DefinitionEditor: 학술 용어·JSON textarea 제거
+  assert.ok(!graphEditor.includes("창 양화사"), "no academic jargon in GraphEditor");
+  assert.match(graphEditor, /ALL_INDICATORS/);
+  assert.match(graphEditor, /<details className="se-graph-connections">/);
+  assert.ok(!defEditor.includes("선택 목록 (JSON)"), "no raw JSON textarea for select options");
+  assert.ok(!defEditor.includes("변수의 기본값 (JSON)"), "no raw JSON textarea for state variable default");
+
+  // 백테스트 워크벤치: localStorage 증권사 기억, Sticky 실행, Verdict, 6 KPIs, 스크리너 서랍
+  assert.match(backtest, /mtd:last-broker/);
+  assert.match(backtest, /ds-backtest-sticky-run/);
+  assert.match(backtest, /backtest-executive-verdict/);
+  assert.match(backtest, /backtest-kpi-grid/);
+  assert.match(screener, /당시 상장 종목 기준/);
+});
