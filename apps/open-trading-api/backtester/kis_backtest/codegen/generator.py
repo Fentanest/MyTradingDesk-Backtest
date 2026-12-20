@@ -134,7 +134,35 @@ CUSTOM_INDICATOR_IDS = {
     "lowest_low",
     "high_pullback_level",
     "low_rebound_level",
+    "high_breakout_level",
     "recent_extrema_band",
+    "ma_gap_pct",
+    "price_source",
+    "foreign_net_buy",
+    "inst_net_buy",
+    "retail_net_buy",
+}
+
+# dict 값을 저장하는 커스텀 지표 → 기본 출력 키. `value`/생략 출력은 이 키로 읽는다.
+DICT_CUSTOM_INDICATOR_IDS = {
+    "opening_range": "high",
+    "time_window_guard": "allow_entry",
+    "rsi_regime": "bull",
+    "macd_divergence": "bull",
+    "rsi_divergence": "bull",
+    "stochastic_divergence": "bull",
+    "adaptive_exit": "trail_level",
+    "supercycle_regime": "active",
+    "higher_tf_rsi_regime": "bull",
+    "recent_extrema_band": "high_trigger",
+    "ma_gap_pct": "gap_pct",
+    "price_source": "close",
+    "foreign_net_buy": "value",
+    "inst_net_buy": "value",
+    "retail_net_buy": "value",
+}
+CUSTOM_OUTPUT_ALIASES = {
+    "price_source": {"price": "close"},
 }
 
 
@@ -142,7 +170,8 @@ CUSTOM_INDICATOR_IDS = {
 AUX_CUSTOM_SUPPORTED = {
     'beta', 'alpha', 'consecutive', 'volume_sma', 'volume_ratio', 'volume_spike',
     'range_compression', 'lower_high_count', 'higher_low_count',
-    'highest_high', 'lowest_low', 'high_pullback_level', 'low_rebound_level', 'recent_extrema_band',
+    'highest_high', 'lowest_low', 'high_pullback_level', 'low_rebound_level',
+    'high_breakout_level', 'recent_extrema_band', 'ma_gap_pct', 'price_source',
 }
 AUX_CUSTOM_REJECTIONS = {
     key: ('primary automatic LEAN helper subscription/readiness is not source scoped'
@@ -1010,15 +1039,82 @@ class LeanCodeGenerator:
             elif child_key is not None:
                 self._alias_series[source] = child_key
 
-    def _generate_source_update_lines(
-        self, series_key: Optional[str], bar_var: str, indent: str
+    def _deferred_source_aliases(self) -> set[str]:
+        """부모가 커스텀 지표 또는 supertrend.direction 인 `source` 지표(체인 포함)."""
+        deferred: set[str] = set()
+        for ind in self._unique_indicators:
+            alias = ind.alias or ind.id
+            source = self._indicator_source(ind)
+            if not source or self._is_builtin_source(source):
+                continue
+            parent = self._indicator_map.get(source)
+            if parent is None:
+                continue
+            parent_output = getattr(parent, "output", None) or "value"
+            if parent.id in CUSTOM_INDICATOR_IDS:
+                deferred.add(alias)
+            elif parent.id == "supertrend" and parent_output == "direction":
+                deferred.add(alias)
+            elif source in deferred:
+                deferred.add(alias)
+        return deferred
+
+    def _source_parent_direction_aliases(self, series_key: Optional[str]) -> list:
+        found, seen = [], set()
+        for ind in self._unique_indicators:
+            alias = ind.alias or ind.id
+            if self._alias_series.get(alias) != series_key:
+                continue
+            source = self._indicator_source(ind)
+            if not source or self._is_builtin_source(source):
+                continue
+            parent = self._indicator_map.get(source)
+            if parent is None:
+                continue
+            parent_output = getattr(parent, "output", None) or "value"
+            if parent.id == "supertrend" and parent_output == "direction":
+                parent_alias = parent.alias or parent.id
+                if parent_alias not in seen:
+                    seen.add(parent_alias)
+                    found.append(parent)
+        return found
+
+    def _generate_source_parent_direction_lines(
+        self, series_key: Optional[str], bar_var: str, price_var: str, indent: str
     ) -> List[str]:
-        """`source` 를 쓰는 지표의 갱신 코드(부모 갱신 직후, 위상 순서)."""
+        """source 부모로 쓰이는 supertrend.direction 을 현재 봉에서 먼저 계산한다."""
         lines: List[str] = []
+        for parent in self._source_parent_direction_aliases(series_key):
+            alias = parent.alias or parent.id
+            suffix = self._sanitize_var_name(alias)
+            st_ref = f"self.indicators[symbol]['{alias}']"
+            dir_ref = f"self.indicators[symbol]['{alias}__dir']"
+            lines.append(f"{indent}if {st_ref}.IsReady:")
+            lines.append(f"{indent}    st_val_{suffix} = {st_ref}.Current.Value")
+            lines.append(f"{indent}    st_close_{suffix} = {price_var}")
+            lines.append(f"{indent}    st_prev_{suffix} = {dir_ref} if '{alias}__dir' in self.indicators[symbol] else 1.0")
+            lines.append(
+                f"{indent}    {dir_ref} = 1.0 if st_close_{suffix} > st_val_{suffix} "
+                f"else (-1.0 if st_close_{suffix} < st_val_{suffix} else st_prev_{suffix})"
+            )
+        return lines
+
+    def _generate_source_update_lines(
+        self, series_key: Optional[str], bar_var: str, indent: str, *, late: bool = False
+    ) -> List[str]:
+        """`source` 를 쓰는 지표의 갱신 코드(부모 갱신 직후, 위상 순서).
+
+        `late=True` 는 커스텀 지표·supertrend.direction 부모에 의존하는 체인으로,
+        커스텀 갱신과 방향 계산 **뒤**에 실행해야 1봉 지연이 없다.
+        """
+        lines: List[str] = []
+        deferred = self._deferred_source_aliases()
         for ind in self._unique_indicators:
             source = self._indicator_source(ind)
             alias = ind.alias or ind.id
             if not source or self._alias_series.get(alias) != series_key:
+                continue
+            if (alias in deferred) != late:
                 continue
             target = f"self.indicators[symbol]['{alias}']"
             if self._is_builtin_source(source):
@@ -1720,6 +1816,23 @@ class CustomFillModel(ImmediateFillModel):
         custom_indicator_updates = self._generate_indicator_values(updates_only=True)
         indicator_values = self._generate_indicator_values(include_updates=False)
 
+        # 커스텀 지표·supertrend.direction 부모에 의존하는 `source` 체인은
+        # 부모의 현재 봉 값이 계산된 뒤(준비 확인 전) 위상 순서로 갱신한다.
+        deferred_source_parts: list[str] = []
+        direction_lines = self._generate_source_parent_direction_lines(
+            None, "bar", "price", " " * 12
+        )
+        if direction_lines:
+            deferred_source_parts.append("            # source 부모 supertrend.direction 현재 봉 계산")
+            deferred_source_parts.extend(direction_lines)
+        late_source_lines = self._generate_source_update_lines(
+            None, "bar", " " * 12, late=True
+        )
+        if late_source_lines:
+            deferred_source_parts.append("            # source 입력 지표 업데이트 (커스텀·슈퍼트렌드 부모, 현재 봉)")
+            deferred_source_parts.extend(late_source_lines)
+        deferred_source_updates = "\n".join(deferred_source_parts)
+
         # 캔들스틱값 가져오기 코드 생성
         candlestick_values = self._generate_candlestick_values()
 
@@ -2063,6 +2176,7 @@ class Algorithm(QCAlgorithm):
 
             # Manually driven custom helpers must consume this bar before readiness.
 {custom_indicator_updates}
+{deferred_source_updates}
             # 지표 준비 확인 — `continue` 가 아니라 **플래그**다. 건너뛰면 아래의
             # 직전값·이력 갱신이 함께 사라져, 준비된 첫 봉의 교차 판정이 썩는다.
             indicators_ready = all(getattr(ind, 'IsReady', True) for alias, ind in self.indicators[symbol].items() if not any(alias == source or alias.startswith(source + '_') for source in {readiness_exclusions!r}))
@@ -2379,6 +2493,47 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"            self.indicators[symbol]['{alias}__highs'] = []")
                 lines.append(f"            self.indicators[symbol]['{alias}__lows'] = []")
                 max_warmup = max(max_warmup, lookback + offset + 2)
+                continue
+
+            if indicator.id == "high_breakout_level":
+                alias = indicator.alias or indicator.id
+                lookback = indicator.params['lookback_bars']
+                offset = indicator.params['offset_bars']
+                lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
+                lines.append(f"            self.indicators[symbol]['{alias}__highs'] = []")
+                max_warmup = max(max_warmup, lookback + offset + 2)
+                continue
+
+            if indicator.id == "ma_gap_pct":
+                alias = indicator.alias or indicator.id
+                fast_period = max(int(indicator.params['fast_period']), 1)
+                slow_period = max(int(indicator.params['slow_period']), 1)
+                lookback = max(int(indicator.params['lookback_bars']), 1)
+                lines.append(
+                    f"            self.indicators[symbol]['{alias}'] = "
+                    "{'gap_pct': float('nan'), 'change_pct': float('nan')}"
+                )
+                lines.append(f"            self.indicators[symbol]['{alias}__closes'] = []")
+                lines.append(f"            self.indicators[symbol]['{alias}__gaps'] = []")
+                max_warmup = max(max_warmup, max(fast_period, slow_period) + lookback + 2)
+                continue
+
+            if indicator.id == "price_source":
+                alias = indicator.alias or indicator.id
+                lines.append(
+                    f"            self.indicators[symbol]['{alias}'] = "
+                    "{'close': float('nan'), 'open': float('nan'), 'high': float('nan'), 'low': float('nan'), 'volume': float('nan'), 'change': float('nan')}"
+                )
+                max_warmup = max(max_warmup, 2)
+                continue
+
+            if indicator.id in {"foreign_net_buy", "inst_net_buy", "retail_net_buy"}:
+                alias = indicator.alias or indicator.id
+                lines.append(
+                    f"            self.indicators[symbol]['{alias}'] = "
+                    "{'value': float('nan'), 'qty': float('nan'), 'consecutive_days': float('nan')}"
+                )
+                max_warmup = max(max_warmup, 2)
                 continue
 
             if indicator.id == "volume_sma":
@@ -3462,6 +3617,61 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"            else:")
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
+            elif ind.id == "high_breakout_level":
+                lookback = ind.params['lookback_bars']
+                offset = max(ind.params['offset_bars'], 1)
+                breakout_pct = ind.params['breakout_pct']
+                window = lookback + offset
+                lines.append(f"            # high_breakout_level 직전 최고가 돌파 진입선 계산")
+                lines.append(f"            highs_buf = self.indicators[symbol]['{alias}__highs']")
+                lines.append(f"            highs_buf.append(float(bar.High))")
+                lines.append(f"            if len(highs_buf) > {window}: highs_buf.pop(0)")
+                lines.append(f"            if len(highs_buf) >= {window}:")
+                lines.append(f"                ref_slice = highs_buf[-{window}:-{offset}]")
+                lines.append(f"                ref_high = max(ref_slice)")
+                lines.append(f"                self.indicators[symbol]['{alias}'] = ref_high * (1 + ({breakout_pct} / 100.0))")
+                lines.append(f"            else:")
+                lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
+
+            elif ind.id == "ma_gap_pct":
+                fast_period = max(int(ind.params['fast_period']), 1)
+                slow_period = max(int(ind.params['slow_period']), 1)
+                lookback = max(int(ind.params['lookback_bars']), 1)
+                window = max(fast_period, slow_period)
+                lines.append(f"            # ma_gap_pct 두 SMA 이격률과 최근 N봉 변화량 계산")
+                lines.append(f"            ma_gap_closes = self.indicators[symbol]['{alias}__closes']")
+                lines.append(f"            ma_gap_closes.append(float(bar.Close))")
+                lines.append(f"            if len(ma_gap_closes) > {window}: ma_gap_closes.pop(0)")
+                lines.append(f"            ma_gap_value = float('nan')")
+                lines.append(f"            if len(ma_gap_closes) >= {fast_period} and len(ma_gap_closes) >= {slow_period}:")
+                lines.append(f"                ma_fast = sum(ma_gap_closes[-{fast_period}:]) / {fast_period}.0")
+                lines.append(f"                ma_slow = sum(ma_gap_closes[-{slow_period}:]) / {slow_period}.0")
+                lines.append(f"                if math.isfinite(ma_fast) and math.isfinite(ma_slow) and ma_slow != 0:")
+                lines.append(f"                    ma_gap_value = (abs(ma_fast - ma_slow) / abs(ma_slow)) * 100.0")
+                lines.append(f"            ma_gap_history = self.indicators[symbol]['{alias}__gaps']")
+                lines.append(f"            ma_gap_history.append(ma_gap_value)")
+                lines.append(f"            if len(ma_gap_history) > {lookback + 1}: ma_gap_history.pop(0)")
+                lines.append(f"            ma_gap_change = float('nan')")
+                lines.append(f"            if len(ma_gap_history) >= {lookback + 1}:")
+                lines.append(f"                ma_gap_previous = ma_gap_history[-{lookback + 1}]")
+                lines.append(f"                if math.isfinite(ma_gap_value) and math.isfinite(ma_gap_previous):")
+                lines.append(f"                    ma_gap_change = ma_gap_value - ma_gap_previous")
+                lines.append(f"            self.indicators[symbol]['{alias}'] = {{'gap_pct': ma_gap_value, 'change_pct': ma_gap_change}}")
+
+            elif ind.id == "price_source":
+                lines.append(f"            # price_source 현재 봉의 OHLCV 필드 노출")
+                lines.append(f"            self.indicators[symbol]['{alias}'] = {{")
+                lines.append(f"                'close': float(bar.Close),")
+                lines.append(f"                'open': float(bar.Open),")
+                lines.append(f"                'high': float(bar.High),")
+                lines.append(f"                'low': float(bar.Low),")
+                lines.append(f"                'volume': float(bar.Volume),")
+                lines.append(f"                'change': float(bar.Close) - float(bar.Open),")
+                lines.append(f"            }}")
+
+            elif ind.id in {"foreign_net_buy", "inst_net_buy", "retail_net_buy"}:
+                lines.append(f"            # {ind.id}: LEAN 에는 투자자 수급 원천이 없어 NaN 유지")
+
             elif ind.id == "recent_extrema_band":
                 lookback = ind.params['lookback_bars']
                 offset = max(ind.params['offset_bars'], 1)
@@ -3531,10 +3741,8 @@ class Algorithm(QCAlgorithm):
 
             # 커스텀 지표는 저장된 값 직접 사용
             if indicator_id in custom_ids:
-                if indicator_id == 'macd_divergence':
+                if indicator_id in DICT_CUSTOM_INDICATOR_IDS:
                     lines.append(f"            {var_name} = {self._indicator_value_expr(alias, output)}")
-                elif indicator_id in {"recent_extrema_band", "opening_range", "time_window_guard", "rsi_regime", "rsi_divergence", "stochastic_divergence", "adaptive_exit", "supercycle_regime", "higher_tf_rsi_regime"}:
-                    lines.append(f"            {var_name} = self.indicators[symbol]['{alias}'].get('{output}', float('nan'))")
                 else:
                     lines.append(f"            {var_name} = self.indicators[symbol]['{alias}']")
                 continue
@@ -3575,16 +3783,23 @@ class Algorithm(QCAlgorithm):
         
         return "\n".join(lines)
     
+    @staticmethod
+    def _custom_output_key(indicator_id: str, output: str) -> str:
+        """커스텀 dict 지표의 저장 키. `value`/생략은 그 지표의 기본 출력 키다."""
+        resolved = (output or "value").strip() or "value"
+        resolved = CUSTOM_OUTPUT_ALIASES.get(indicator_id, {}).get(resolved, resolved)
+        if resolved == "value":
+            return DICT_CUSTOM_INDICATOR_IDS.get(indicator_id, "value")
+        return resolved
+
     def _indicator_value_expr(self, alias: str, output: str) -> str:
         """지표 alias+output → 현재값을 읽는 Lean 표현식."""
         ind_schema = self._indicator_map.get(alias)
         indicator_id = alias if ind_schema is None else ind_schema.id
-        if indicator_id == 'macd_divergence':
-            output = 'bull' if output == 'value' else output
-            return f"self.indicators[symbol]['{alias}'].get('{output}', float('nan'))"
+        if indicator_id in DICT_CUSTOM_INDICATOR_IDS:
+            resolved = self._custom_output_key(indicator_id, output)
+            return f"self.indicators[symbol]['{alias}'].get('{resolved}', float('nan'))"
         if indicator_id in CUSTOM_INDICATOR_IDS:
-            if indicator_id == 'recent_extrema_band':
-                return f"self.indicators[symbol]['{alias}'].get('{output}', float('nan'))"
             return f"self.indicators[symbol].get('{alias}', float('nan'))"
         indicator_info = get_indicator_info(indicator_id)
         if indicator_info is None:
@@ -3691,6 +3906,20 @@ class Algorithm(QCAlgorithm):
             custom = re.sub(r"\bbar\b", "sbar", custom)
             custom = re.sub(r"\bprice\b", "sprice", custom)
             custom = "\n".join('    ' + line for line in custom.splitlines())
+            deferred_parts: list[str] = []
+            direction_lines = self._generate_source_parent_direction_lines(
+                key, "sbar", "sprice", " " * 16
+            )
+            if direction_lines:
+                deferred_parts.append("                # source 부모 supertrend.direction 현재 봉 계산")
+                deferred_parts.extend(direction_lines)
+            late_source_lines = self._generate_source_update_lines(
+                key, "sbar", " " * 16, late=True
+            )
+            if late_source_lines:
+                deferred_parts.append("                # source 입력 지표 업데이트 (커스텀·슈퍼트렌드 부모, 현재 봉)")
+                deferred_parts.extend(late_source_lines)
+            deferred = "\n".join(deferred_parts)
             history_append = self._generate_history_appends(key, " " * 16)
             for alias, output in all_outputs:
                 if self._alias_series.get(alias) == key:
@@ -3698,7 +3927,7 @@ class Algorithm(QCAlgorithm):
                     history_append = re.sub(r"(?<=, )" + re.escape(var) + r"(?=\))",
                                             lambda _: self._indicator_value_expr(alias, output), history_append)
             before = "\n".join(prev_lines)
-            body = "\n".join(part for part in [update, pattern_update, custom, history_append] if part.strip())
+            body = "\n".join(part for part in [update, pattern_update, custom, deferred, history_append] if part.strip())
             blocks.append(f'''
             # --- 계열 {meta["target"]} {meta["timeframe"]} ---
             series_symbol = self.series_symbols[symbol].get("{key}")
@@ -3811,12 +4040,23 @@ class Algorithm(QCAlgorithm):
             tb, dec = scoped._get_tradebar_indicator_aliases(key)
             update = scoped._generate_indicator_update_code(tb, dec, force_tradebar=bool(scoped.schema.candlesticks), series_key=key)
             patterns = '\n'.join(f"            self.candlesticks[symbol]['{c.alias or c.id}'].Update(trade_bar)" for c in scoped.schema.candlesticks)
-            values = scoped._generate_indicator_values(key)
+            custom_updates = scoped._generate_indicator_values(key, updates_only=True)
+            deferred_parts = []
+            direction_lines = scoped._generate_source_parent_direction_lines(key, "bar", "price", " " * 12)
+            if direction_lines:
+                deferred_parts.append("            # source 부모 supertrend.direction 현재 봉 계산")
+                deferred_parts.extend(direction_lines)
+            late_source_lines = scoped._generate_source_update_lines(key, "bar", " " * 12, late=True)
+            if late_source_lines:
+                deferred_parts.append("            # source 입력 지표 업데이트 (커스텀·슈퍼트렌드 부모, 현재 봉)")
+                deferred_parts.extend(late_source_lines)
+            deferred = "\n".join(deferred_parts)
+            values = scoped._generate_indicator_values(key, include_updates=False)
             entries = [f"{scoped._get_indicator_code(a, o, key)[1]!r}: {scoped._get_indicator_code(a, o, key)[0]}" for a, o in outputs]
             entries += [f"{(c.alias or c.id) + '_signal'!r}: self.candlesticks[symbol]['{c.alias or c.id}'].Current.Value if self.candlesticks[symbol]['{c.alias or c.id}'].IsReady else float('nan')" for c in scoped.schema.candlesticks]
             entries += [f"{v!r}: float(bar.{f})" for f, v in ((f.title(), ('price' if f == 'close' else f) + '_' + key) for f in ('close', 'open', 'high', 'low', 'volume'))]
             ready = '\n'.join(f"            if not getattr(self.indicators[symbol].get({a!r}), 'IsReady', True):\n                {scoped._get_indicator_code(a, o, key)[0]} = float('nan')" for a, o in outputs)
-            extract = '\n'.join(part for part in (update, patterns, values, ready, '            current = {' + ', '.join(entries) + '}', "            self.prev_values[symbol]['price'] = price") if part.strip())
+            extract = '\n'.join(part for part in (update, patterns, custom_updates, deferred, values, ready, '            current = {' + ', '.join(entries) + '}', "            self.prev_values[symbol]['price'] = price") if part.strip())
             init = textwrap.indent(textwrap.dedent(init), ' ' * 12)
             extract = textwrap.indent(textwrap.dedent(extract), ' ' * 16)
             helpers.append(f'''
@@ -3865,7 +4105,7 @@ class Algorithm(QCAlgorithm):
         if stamp.tzinfo is not None:
             stamp = stamp.astimezone(ZoneInfo({zone!r}))
         force = {policy.get("force_exit")!r}
-        if not {policy.get("allow_overnight", True)!r} and force is not None and stamp.hour * 60 + stamp.minute >= force:
+        if force is not None and stamp.hour * 60 + stamp.minute >= force:
             return "FORCE_SELL"
         return None
 '''
@@ -4258,7 +4498,7 @@ class Algorithm(QCAlgorithm):
             qty = math.floor({value})
         else:  # risk_pct
             risk_per_share = unit_cost * {min(100, max(0.01, stop_loss)) if stop_loss else 0} / 100
-            if risk_per_share < 1:
+            if not math.isfinite(risk_per_share) or risk_per_share <= 0:
                 return 0
             qty = math.floor(equity * {min(100, max(0, value))} / 100 / risk_per_share)
 {cap_code}        if qty < 1:

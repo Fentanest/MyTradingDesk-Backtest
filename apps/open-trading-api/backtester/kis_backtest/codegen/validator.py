@@ -269,6 +269,24 @@ class IndicatorValidator:
             "max": 10.0,
             "description": "반대 측 비례값 (0.01~10.0)",
         },
+        "fast_period": {
+            "type": int,
+            "min": 1,
+            "max": 500,
+            "description": "빠른 이동평균 기간 (1~500)",
+        },
+        "slow_period": {
+            "type": int,
+            "min": 1,
+            "max": 500,
+            "description": "느린 이동평균 기간 (1~500)",
+        },
+        "breakout_pct": {
+            "type": float,
+            "min": 0.01,
+            "max": 99.99,
+            "description": "돌파 진입선 상승 비율 (0.01~99.99)",
+        },
     }
     
     # Lean 특수 규칙 (2026-01-30 테스트 결과 반영)
@@ -484,13 +502,55 @@ class IndicatorValidator:
             "warning": "recent_extrema_band는 최근 고저점 기반 커스텀 계산입니다.",
             "is_custom": True,
         },
+        "high_breakout_level": {
+            "params": ["lookback_bars", "offset_bars", "breakout_pct"],
+            "init_template": "float('nan')",
+            "warning": "high_breakout_level은 직전 최고가 기준 커스텀 계산입니다.",
+            "is_custom": True,
+        },
+        "ma_gap_pct": {
+            "params": ["fast_period", "slow_period", "lookback_bars"],
+            "init_template": "{{'gap_pct': float('nan'), 'change_pct': float('nan')}}",
+            "warning": "ma_gap_pct는 두 SMA 이격률과 최근 N봉 변화량을 계산하는 커스텀 지표입니다.",
+            "is_custom": True,
+        },
+        "price_source": {
+            "params": [],
+            "init_template": "{{'close': float('nan'), 'open': float('nan'), 'high': float('nan'), 'low': float('nan'), 'volume': float('nan'), 'change': float('nan')}}",
+            "warning": "price_source는 현재 봉의 OHLCV 필드를 그대로 노출하는 커스텀 지표입니다.",
+            "is_custom": True,
+        },
+        "foreign_net_buy": {
+            "params": ["period"],
+            "init_template": "{{'value': float('nan'), 'qty': float('nan'), 'consecutive_days': float('nan')}}",
+            "warning": "foreign_net_buy는 LEAN 직접 코드젠에서는 수급 원천이 없어 NaN으로 유지됩니다.",
+            "is_custom": True,
+        },
+        "inst_net_buy": {
+            "params": ["period"],
+            "init_template": "{{'value': float('nan'), 'qty': float('nan'), 'consecutive_days': float('nan')}}",
+            "warning": "inst_net_buy는 LEAN 직접 코드젠에서는 수급 원천이 없어 NaN으로 유지됩니다.",
+            "is_custom": True,
+        },
+        "retail_net_buy": {
+            "params": ["period"],
+            "init_template": "{{'value': float('nan'), 'qty': float('nan'), 'consecutive_days': float('nan')}}",
+            "warning": "retail_net_buy는 LEAN 직접 코드젠에서는 수급 원천이 없어 NaN으로 유지됩니다.",
+            "is_custom": True,
+        },
     }
     
-    # `source`(입력 원천)를 받는 단일 계열 지표. Rust `indicator_map::SOURCE_CAPABLE_INDICATORS` 와 같다.
+    # `source`(입력 원천)를 받는 단일 계열 지표. Rust `indicator_map::SOURCE_CAPABLE_INDICATORS` 외에
+    # LEAN `maximum`/`minimum`도 `source`(close/high·low)를 지원한다.
     SOURCE_CAPABLE_INDICATORS = (
         "sma", "ma", "ema", "dema", "tema", "hma", "kama", "alma", "lwma", "trima",
         "t3", "zlema", "wma", "vidya", "rsi", "roc", "momentum", "std", "variance", "bollinger",
+        "maximum", "minimum",
     )
+    SOURCE_VALUE_RULES = {
+        "maximum": ("close", "high"),
+        "minimum": ("close", "low"),
+    }
     BUILTIN_SOURCES = ("close", "open", "high", "low", "volume", "hl2", "hlc3", "ohlc4")
 
     @classmethod
@@ -525,6 +585,26 @@ class IndicatorValidator:
         if indicator_id == 'alpha':
             return {**params,
                     'period': params.get('period', 252),
+                    }
+        if indicator_id in ('maximum', 'minimum'):
+            return {**params,
+                    'source': params.get('source', 'close'),
+                    }
+        if indicator_id == 'ma_gap_pct':
+            return {**params,
+                    'fast_period': params.get('fast_period', 60),
+                    'slow_period': params.get('slow_period', 120),
+                    'lookback_bars': params.get('lookback_bars', 5),
+                    }
+        if indicator_id == 'high_breakout_level':
+            return {**params,
+                    'lookback_bars': params.get('lookback_bars', 20),
+                    'offset_bars': params.get('offset_bars', 1),
+                    'breakout_pct': params.get('breakout_pct', 1.0),
+                    }
+        if indicator_id in ('foreign_net_buy', 'inst_net_buy', 'retail_net_buy'):
+            return {**params,
+                    'period': params.get('period', 1),
                     }
         if indicator_id == 'highest_high':
             return {**params,
@@ -744,6 +824,20 @@ class IndicatorValidator:
                     "(비어 있지 않은 문자열이 필요합니다)"
                 ),
             ))
+        allowed_sources = cls.SOURCE_VALUE_RULES.get(indicator_id)
+        if allowed_sources is not None and 'source' in params:
+            source_value = params['source']
+            if isinstance(source_value, str) and source_value.strip() and source_value.strip() not in allowed_sources:
+                errors.append(ValidationError(
+                    indicator_id=indicator_id,
+                    param_name='source',
+                    message=(
+                        f"INDICATOR_PARAMETER_INVALID: 지표 '{indicator_id}' 파라미터 'source'는 "
+                        f"{list(allowed_sources)} 중 하나여야 합니다 (받음: {source_value!r})"
+                    ),
+                    expected=str(list(allowed_sources)),
+                    actual=source_value,
+                ))
 
         # 2. Defaults absent from the verified generator still require a value.
         required_params = indicator_info.params
@@ -982,9 +1076,16 @@ class IndicatorValidator:
             "lowest_low",
             "high_pullback_level",
             "low_rebound_level",
+            "high_breakout_level",
             "recent_extrema_band",
         }:
             return params.get("lookback_bars", 20) + params.get("offset_bars", 1) + 2
+        elif indicator_id == "ma_gap_pct":
+            return max(params['fast_period'], params['slow_period']) + params['lookback_bars'] + 2
+        elif indicator_id == "price_source":
+            return 2
+        elif indicator_id in {"foreign_net_buy", "inst_net_buy", "retail_net_buy"}:
+            return 2
         else:
             return 30  # 기본값
 

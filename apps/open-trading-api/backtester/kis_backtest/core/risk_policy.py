@@ -147,7 +147,7 @@ def validate_policy(policy, interval):
         reasons.append(
             "오버나이트 금지(allow_overnight=false)를 쓰려면 장 마감 전 강제 청산 시각(force_exit_at_hhmm)을 함께 지정해야 합니다 — force_exit_at_hhmm(예: 국장 15:20, 미장 15:50)을 설정하거나 allow_overnight를 true로 변경하세요"
         )
-    if interval in ("1d", "1w", "1mo", "1y") and (any(policy.get(k) is not None for k in ("entry_after", "entry_before")) or (not policy.get("allow_overnight", True) and policy.get("force_exit") is not None)):
+    if interval in ("1d", "1w", "1mo", "1y") and (any(policy.get(k) is not None for k in ("entry_after", "entry_before")) or policy.get("force_exit") is not None):
         reasons.append("time policy requires intraday market wall-clock bars")
     if reasons:
         raise ValueError("LEAN_RISK_POLICY_UNSUPPORTED: " + "; ".join(reasons)
