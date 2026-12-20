@@ -458,7 +458,7 @@ export function ConditionBuilder({
       <>
         <div className="space-y-3">
           {group.conditions.map((cond, index) => (
-            <div key={cond.id}>
+            <div key={cond.id} id={`condition-${cond.id}`} data-condition-id={cond.id}>
               {index > 0 && connector}
               {cond.isCandlestick ? (
                 <CandlestickConditionCard

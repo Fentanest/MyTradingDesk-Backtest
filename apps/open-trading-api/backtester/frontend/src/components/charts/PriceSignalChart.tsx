@@ -12,14 +12,23 @@ import {
   buildChartModel, formatPreviewValue, timezoneLabel, type SignalPreviewResponse,
 } from "@/lib/api/signal-preview";
 
+export interface SignalChartFocusRange {
+  from: string;
+  to: string;
+  symbol?: string;
+  label?: string;
+}
+
 /** 국장·미장 공용 가격 캔들 + 지표 오버레이 + 진입/청산 마커 차트. 시장별 복제 없음. */
-export function PriceSignalChart({ data, height = 360 }: { data: SignalPreviewResponse; height?: number }) {
+export function PriceSignalChart({ data, height = 360, focusRange }: { data: SignalPreviewResponse; height?: number; focusRange?: SignalChartFocusRange | null }) {
   const host = useRef<HTMLDivElement>(null);
   const [theme] = useDsTheme();
   const model = useMemo(() => buildChartModel(data), [data]);
   const market = data.meta.market;
   const [hover, setHover] = useState<number | null>(null);
   const separate = model.lines.filter((l) => l.pane === "separate").length;
+  const focusFrom = focusRange?.from ?? "";
+  const focusTo = focusRange?.to ?? "";
 
   useEffect(() => {
     if (!host.current) return;
@@ -49,17 +58,54 @@ export function PriceSignalChart({ data, height = 360 }: { data: SignalPreviewRe
       color: m.position === "belowBar" ? candleSeriesOptions(theme, market).upColor : candleSeriesOptions(theme, market).downColor,
     })));
     chart.timeScale().fitContent();
+    if (focusFrom && focusTo) {
+      const isIntraday = data.meta.timeframe.endsWith("m");
+      const normalize = (value: string) => value.replace("T", " ").slice(0, isIntraday ? 16 : 10);
+      const fromKey = normalize(focusFrom);
+      const toKey = normalize(focusTo);
+      const candleKey = (candle: (typeof data.candles)[number]) =>
+        isIntraday && candle.label.length >= 16 ? candle.label.slice(0, 16) : candle.date.slice(0, 10);
+      let startIndex = data.candles.findIndex((candle) => candleKey(candle) >= fromKey);
+      let endIndex = -1;
+      for (let i = data.candles.length - 1; i >= 0; i -= 1) {
+        if (candleKey(data.candles[i]) <= toKey) { endIndex = i; break; }
+      }
+      if (startIndex < 0 || endIndex < startIndex) {
+        const fromDay = focusFrom.slice(0, 10);
+        const toDay = focusTo.slice(0, 10);
+        startIndex = data.candles.findIndex((candle) => candle.date.slice(0, 10) >= fromDay);
+        endIndex = -1;
+        for (let i = data.candles.length - 1; i >= 0; i -= 1) {
+          if (data.candles[i].date.slice(0, 10) <= toDay) { endIndex = i; break; }
+        }
+      }
+      if (startIndex >= 0 && endIndex >= startIndex) {
+        try {
+          chart.timeScale().setVisibleLogicalRange({
+            from: Math.max(0, startIndex - 3),
+            to: Math.min(data.candles.length - 1, endIndex + 3),
+          });
+        } catch {
+          // 차트가 아직 레이아웃되지 않은 경우(숨김 탭) 다음 표시에서 다시 맞춘다.
+        }
+      }
+    }
     const byTime = new Map(model.candles.map((c, i) => [String(c.time), i]));
     chart.subscribeCrosshairMove((param) => {
       setHover(param.time === undefined ? null : byTime.get(String(param.time)) ?? null);
     });
     return () => chart.remove();
-  }, [model, theme, market, height, separate, data.meta.timeframe]);
+  }, [model, theme, market, height, separate, data.meta.timeframe, data.candles, focusFrom, focusTo]);
 
   const index = hover ?? data.candles.length - 1;
   const shown = data.candles[index];
   return (
     <figure className="se-stack" aria-label={`${data.meta.symbol} 가격·신호 차트`}>
+      {focusRange && (
+        <figcaption className="ds-caption" data-testid="signal-chart-focus-range">
+          선택한 거래 구간으로 차트를 확대했습니다: {focusRange.label ?? `${focusRange.from} ~ ${focusRange.to}`}
+        </figcaption>
+      )}
       <div ref={host} style={{ width: "100%", minHeight: height }} />
       <figcaption className="ds-data-sm">
         {data.meta.symbol} · {data.meta.timeframe} · {timezoneLabel(data.meta.timezone, market)} · 봉 {data.meta.bar_count}개
