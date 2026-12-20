@@ -2,25 +2,47 @@
  * A percentage, terminal request, failed poll, or stale checkpoint cannot
  * certify coverage. Local expiry uses monotonic time and performs no I/O.
  *
- * Wave 2: 내부 워커(owner) 카드 대신 4대 통합 준비도 KPI(정상 확보 / 수집 진행 /
- * 보류·재시도 대기 / 차단된 이상치 봉)를 표시한다. fail-closed와 15초 신선도
- * 계약은 그대로 유지한다. */
+ * Fable Track 2: two-line KR/US freshness bars, 단일 확인 필요 구획, 자동 처리 중 접힘 상세.
+ * fail-closed와 15초 신선도 계약은 그대로 유지한다. */
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { statusTimestamp } from "../../lib/display";
-import { aggregateCoverageMatrix, shortTime } from "../../lib/api/ingestion-display";
+import { aggregateCoverageMatrix, basisReimportHref, shortTime } from "../../lib/api/ingestion-display";
 import { campaignHealth, coordinateStateLabel, issueKindLabel, OBSERVATION_OWNERS, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
 import { initialOwnerStaleStability, lastSuccessLabel, stablePresentationPerfNow, stabilizeObservationOwners } from "../../lib/api/ingestion-stability";
 import { formatEta, formatRate, type TimeframeProgress } from "../../lib/api/timeframe-progress";
+import { BasisChangePanel } from "./BasisChangePanel";
 
 export type BadRowSummaryState = {
   status: "loading" | "ready" | "failed";
   kr: number | null;
   us: number | null;
+  oldKr?: number | null;
+  oldUs?: number | null;
 };
 
-const KPI_TITLES = ["정상 확보 (백테스트 가능)", "현재 수집 진행 중", "수집 보류·재시도 대기", "차단된 이상치 봉"] as const;
 const MARKET_OWNERS = ["kr_incremental", "us_incremental"] as const;
+const RETRY_REASON_LABELS: Record<string, string> = {
+  generation_busy: "다른 작업과 겹쳐 대기",
+  provider_transient: "증권사 응답 지연",
+  provider_empty: "증권사 응답에 봉 없음",
+  provider_response_invalid: "증권사 응답 형식 오류",
+  kis_page_cap: "조회 한도 도달",
+  retry_exhausted: "재시도 횟수 소진",
+  ls_period_unconfirmed: "기간봉 확인 필요",
+  kis_scale_mismatch: "가격 기준 불일치",
+  basis_other: "가격 기준 불일치",
+  ls_missing_outblock: "증권사 응답 누락",
+  supply_unavailable: "증권사 자료 제공 불가",
+  fallback_unsupported: "대체 조회 미지원",
+  recovery_conflict: "저장 기록 충돌",
+  target_unproven: "목표 구간 확인 필요",
+  integrity_rejected: "자료 오류로 저장 보류",
+  nonpositive_price: "0 이하 가격",
+  other: "그 밖의 사유",
+};
+const retryReasonLabel = (kind: string) => RETRY_REASON_LABELS[kind] ?? issueKindLabel(kind);
+const safeStateLabel = (value: unknown) => coordinateStateLabel(value).replace("상태 미확인", "원인 미확인");
 
 export function IngestionObservationCards({
   observations,
@@ -28,12 +50,14 @@ export function IngestionObservationCards({
   loading = false,
   progress = null,
   badRows = null,
+  onRetry,
 }: {
   observations: ObservationView | null;
   freshness: ObservationFreshness;
   loading?: boolean;
   progress?: TimeframeProgress | null;
   badRows?: BadRowSummaryState | null;
+  onRetry?: () => void;
 }) {
   const [clockMs, setClockMs] = useState(() => performance.now());
   const stabilityRef = useRef(initialOwnerStaleStability());
@@ -73,34 +97,34 @@ export function IngestionObservationCards({
     document.addEventListener("visibilitychange", refresh);
     return () => { if (timer !== undefined) window.clearTimeout(timer); document.removeEventListener("visibilitychange", refresh); };
   }, [observations, freshness, clockMs, nowMs, graceExpiries]);
+
   const initialLoading = loading && observations === null && !failureVisible;
   if (initialLoading) {
-    // 최초 응답을 기다리는 동안에는 자료 미제공/확인 필요 같은 오류 상태를 표시하지 않는다.
-    return <section aria-label="시세 데이터 수집 상태" className="mr-stack">
-      <div className="mr-row">
-        <span className="ds-badge ds-badge--muted" style={{ flexShrink: 0, whiteSpace: "nowrap" }}>불러오는 중</span>
-        <span className="ds-muted">수집 현황을 불러오는 중입니다.</span>
-      </div>
-      <div className="mr-kpi-grid">
-        {KPI_TITLES.map(title => <article className="ds-card mr-kpi-card" key={title} aria-busy="true">
-          <div className="mr-kpi-head"><h3 className="mr-kpi-title">{title}</h3></div>
-          <p className="mr-muted" style={{ margin: 0 }}>불러오는 중…</p>
-        </article>)}
-      </div>
-    </section>;
+    return (
+      <section aria-label="시세 데이터 수집 상태" className="mr-stack" aria-busy="true">
+        <div className="mr-skeleton-block">
+          {["국내", "미국"].map(label => (
+            <div key={label} className="mr-progress-row">
+              <span>{label}</span>
+              <span className="mr-skeleton-line mr-skeleton-line--wide" />
+              <span className="mr-skeleton-line mr-skeleton-line--short" />
+              <span />
+            </div>
+          ))}
+        </div>
+        <div className="mr-skeleton-block">
+          <span className="mr-skeleton-line mr-skeleton-line--wide" />
+          <span className="mr-skeleton-line mr-skeleton-line--short" />
+        </div>
+      </section>
+    );
   }
+
   const views = OBSERVATION_OWNERS.map(owner => {
     const block = observations?.[owner] ?? { status: "unavailable" as const };
     return { owner, block, view: stabilized.views[owner], health: campaignHealth(block, observations?.servedAt, freshness, nowMs) };
   });
   const viewOf = (owner: typeof OBSERVATION_OWNERS[number]) => views.find(item => item.owner === owner)!;
-  // 상태 배지는 화면 위 한 곳에만 둔다.
-  const unknown = (x: typeof views[number]) => x.owner !== "ectl" && x.health.label === "상태 미확인" && x.view.label !== "관측 갱신 지연";
-  const overall = failureVisible || views.some(x => x.block.status !== "ok" || unknown(x)) ? { text: "확인 필요", cls: "ds-badge--danger" }
-    : views.some(x => x.health.warning) ? { text: "지연", cls: "ds-badge--warning" }
-    : views.some(x => x.view.label === "관측 갱신 지연") ? { text: "갱신 지연", cls: "ds-badge--warning" }
-    : { text: "정상", cls: "ds-badge--success" };
-  const paused = views.some(x => x.health.label.startsWith("수집 일시 정지 중"));
 
   const coverageRows = progress ? aggregateCoverageMatrix(progress, observations) : [];
   const marketSummary = MARKET_OWNERS.map(owner => {
@@ -110,14 +134,46 @@ export function IngestionObservationCards({
     const daily = coverageRows.find(row => row.market === market && row.timeframe.toUpperCase() === "D");
     const dailyCoverage = entry.block.status === "ok" && daily && daily.targetCount > 0 ? `${daily.securedPct.toFixed(1)}%` : entry.view.coverage;
     const targetCount = daily?.targetCount ?? (market === "kr" ? progress?.markets.find(m => m.market === "kr")?.target_daily_symbols : progress?.markets.find(m => m.market === "us")?.target_daily_symbols) ?? null;
-    return { owner, entry, value, market, dailyCoverage, targetCount };
+    return { owner, entry, value, market, dailyCoverage, targetCount, daily };
   });
 
-  const marketBackfills = (["kr", "us"] as const).map(market => ({
-    market,
-    block: progress?.markets.find(item => item.market === market) ?? null,
-  }));
-  const runningBackfills = marketBackfills.filter(item => item.block?.backfill.running === true);
+  const statusUnavailable = failureVisible || (observations === null && !loading);
+
+  const progressRows = (["kr", "us"] as const).map(market => {
+    const owner = market === "kr" ? "kr_incremental" : "us_incremental";
+    const entry = viewOf(owner);
+    const summary = marketSummary.find(item => item.market === market);
+    const marketProgress = progress?.markets.find(item => item.market === market) ?? null;
+    const value = entry.block.status === "ok" ? entry.block.value : null;
+    let pct: number | null = null;
+    if (!statusUnavailable) {
+      if (summary?.daily && summary.daily.targetCount > 0) pct = summary.daily.securedPct;
+      else if (value && value.coverage_rate_percent !== null) pct = value.coverage_rate_percent;
+      else if (marketProgress) {
+        const dailyRow = marketProgress.rows.find(row => row.timeframe.toUpperCase() === "D");
+        pct = dailyRow?.progress_percent ?? null;
+      }
+    }
+    const backfill = marketProgress?.backfill ?? null;
+    const remainingText = statusUnavailable
+      ? ""
+      : backfill?.running
+        ? `나머지 받는 중 · ${formatEta(backfill.eta_seconds, backfill.eta_status)}`
+        : summary?.daily && summary.daily.remainingCount > 0
+          ? `남은 ${summary.daily.remainingCount.toLocaleString("ko-KR")}종목`
+          : backfill && backfill.total > backfill.done
+            ? `남은 ${(backfill.total - backfill.done).toLocaleString("ko-KR")}건`
+            : "모두 최신";
+    return {
+      market,
+      label: market === "kr" ? "국내" : "미국",
+      entry,
+      pct,
+      targetCount: summary?.targetCount ?? null,
+      remainingText,
+      rateText: backfill?.running ? formatRate(backfill.rate_per_hour) : null,
+    };
+  });
 
   const issueEntries = (owner: typeof OBSERVATION_OWNERS[number]) => {
     const entry = viewOf(owner);
@@ -137,135 +193,143 @@ export function IngestionObservationCards({
     const v = item.entry.block.status === "ok" ? item.entry.block.value : null;
     return sum + (v?.blocker_count ?? 0);
   }, 0);
+  const paused = marketSummary.some(item => item.value?.stopped_reason === "collectors_paused");
 
   const badRowsTotal = badRows?.status === "ready" && badRows.kr !== null && badRows.us !== null ? badRows.kr + badRows.us : null;
-  const badRowsValue = badRows?.status === "ready"
-    ? (badRowsTotal === null ? "—" : badRowsTotal.toLocaleString("ko-KR"))
-    : badRows?.status === "failed" ? "확인 불가"
-      : badRows?.status === "loading" ? "확인 중" : "조회 전";
-  const badRowsMeta = badRows?.status === "ready" && badRows.kr !== null && badRows.us !== null
-    ? `국내 ${badRows.kr.toLocaleString("ko-KR")}건 · 미국 ${badRows.us.toLocaleString("ko-KR")}건`
-    : badRows?.status === "failed" ? "이상치 봉 수를 조회하지 못했습니다. 확인이 필요합니다." : "조회 결과를 기다리고 있습니다.";
+  const oldUnhandledTotal = badRows?.status === "ready" && badRows.oldKr !== undefined && badRows.oldUs !== undefined && badRows.oldKr !== null && badRows.oldUs !== null
+    ? badRows.oldKr + badRows.oldUs
+    : null;
+  const basisValue = observations?.basisChanges?.status === "ok" ? observations.basisChanges.value : null;
+  const basisTotal = basisValue?.total ?? 0;
+  const basisItems = basisValue?.items ?? [];
+  const basisActionable = basisItems.find(item => item.auto_reimport !== "reimporting" && !item.receiving) ?? basisItems[0] ?? null;
+  const basisHref = basisActionable ? basisReimportHref(basisActionable) : "/markets/candle-reimport";
+  const attentionCount = (basisTotal > 0 ? 1 : 0) + ((oldUnhandledTotal ?? 0) > 0 ? 1 : 0);
 
-  return <section aria-label="시세 데이터 수집 상태" className="mr-stack">
-    <div className="mr-row">
-      <span className={`ds-badge ${overall.cls}`} style={{ flexShrink: 0, whiteSpace: "nowrap" }} role={overall.text === "정상" ? undefined : "status"}>{paused && !freshness.readFailed ? "수집 일시 정지 중" : overall.text}</span>
-      <span className="ds-muted">{failureVisible ? `수집 상태 미확인 · ${lastSuccessLabel(freshness.lastSuccessAtMs ?? null)}` : paused ? "마지막 수집 기록에 일시 정지가 남아 있습니다. 아래 숫자는 당시 누적 기록입니다." : overall.text === "정상" ? "수집 기록이 최신입니다" : overall.text === "갱신 지연" ? "화면 자료가 15초 넘게 갱신되지 않았습니다" : overall.text === "지연" ? "수집 기록이 15분 넘게 갱신되지 않은 항목이 있습니다 (일시 중지일 수 있음)" : "일부 자료를 확인하지 못했습니다"}</span>
-    </div>
-    <div className="mr-kpi-grid" aria-label="데이터 준비도 요약">
-      {/* 1. 정상 확보 */}
-      <article className="ds-card mr-kpi-card mr-kpi-card--success" aria-label={KPI_TITLES[0]}>
-        <div className="mr-kpi-head">
-          <h3 className="mr-kpi-title">{KPI_TITLES[0]}</h3>
-          <span className="ds-badge ds-badge--success">저장 확보율</span>
+  return (
+    <section aria-label="시세 데이터 수집 상태" className="mr-stack">
+      {statusUnavailable ? (
+        <div className="mr-inline-controls" role="status">
+          <span>수집 상태를 확인하지 못했어요</span>
+          <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={onRetry}>
+            다시 확인
+          </button>
+          <span className="mr-caption">{lastSuccessLabel(freshness.lastSuccessAtMs ?? null)}</span>
         </div>
-        <ul className="mr-kpi-list">
-          {marketSummary.map(({ owner, entry, value, market, dailyCoverage, targetCount }) => {
-            const label = market === "kr" ? "국내 주식" : "미국 주식";
-            return <li key={owner} data-coverage-complete={entry.view.complete ? "true" : "false"}>
-              <span>
-                <b>{label}</b> 저장 확보율{" "}
-                <span className={`ds-badge ${entry.view.complete ? "ds-badge--success" : "ds-badge--muted"}`} style={{ whiteSpace: "normal" }}>{entry.view.label}</span>
-              </span>
-              <b>{dailyCoverage}</b>
-              <span className="mr-caption" style={{ flexBasis: "100%" }}>
-                {targetCount !== null ? `대상 종목 ${targetCount.toLocaleString("ko-KR")}개` : `목표 거래일 ${value?.target?.target_date ?? "—"}`}
-                {value?.target?.target_date ? ` · 기준 거래일 ${value.target.target_date}` : ""}
-              </span>
-              {value ? <span className="mr-caption" title={statusTimestamp(value.source_updated_at, "기록 없음")} style={{ flexBasis: "100%" }}>
-                최근 갱신 {entry.health.ageMs !== null ? `${Math.floor(entry.health.ageMs / 60_000).toLocaleString("ko-KR")}분 전` : shortTime(value.source_updated_at)}
-              </span> : null}
-            </li>;
-          })}
-        </ul>
-        <details className="mr-details">
-          <summary>상세 안내</summary>
-          <div className="mr-details-body">
-            {marketSummary.map(({ owner, entry, value }) => {
-              const v = value;
-              return <div key={owner}>
-                <p className="mr-muted" style={{ margin: 0 }}>
-                  {owner === "kr_incremental" ? "국내 주식" : "미국 주식"} · {entry.view.label}
-                  {v?.recorded_totals ? ` · 당시 전체 범위 누적 기록 · 수집 시도 ${v.recorded_totals.processed_count ?? "—"} / ${v.recorded_totals.total ?? "—"}건` : ""}
-                  {typeof v?.excluded_count === "number" ? ` · 현재 제외 대상 ${Number(v.excluded_count).toLocaleString("ko-KR")}건 포함` : ""}
+      ) : null}
+      {paused && !failureVisible ? (
+        <p className="mr-status-line">수집이 일시 정지되어 저장된 기록을 기준으로 표시하고 있어요.</p>
+      ) : null}
+
+      <div className="mr-progress-rows" aria-label="국내·미국 최신화 진행">
+        {progressRows.map(row => (
+          <div key={row.market} className="mr-progress-row" data-market-row={row.market} data-coverage-complete={row.entry.view.complete ? "true" : "false"}>
+            <strong>{row.label}</strong>
+            <progress className="mr-progress" max={100} value={row.pct === null ? 0 : Math.min(100, Math.max(0, row.pct))} aria-label={`${row.label} 최신화 진행률`} />
+            <span>
+              <strong>{row.pct === null ? "—" : `${row.pct.toFixed(1)}%`} 최신</strong>
+              {row.targetCount !== null ? ` (${row.targetCount.toLocaleString("ko-KR")}종목 중)` : ""}
+            </span>
+            <span className="mr-caption">{row.remainingText}</span>
+          </div>
+        ))}
+      </div>
+
+      <section className="ds-card mr-card" aria-label="확인이 필요해요">
+        <div className="mr-row mr-row--between">
+          <h2 className="mr-section-title">확인이 필요해요 ({attentionCount})</h2>
+        </div>
+        {attentionCount === 0 ? (
+          <p className="mr-status-line">모두 최신이에요.</p>
+        ) : (
+          <ul className="mr-attention-list">
+            {basisTotal > 0 ? (
+              <li className="mr-attention-item">
+                <p>
+                  <strong>주가 기준이 바뀐 종목 {basisTotal.toLocaleString("ko-KR")}건</strong> (액면분할·배당) — 다시 받기 전에는 옛 가격이 섞일 수 있어요
                 </p>
-                {v?.degraded_reason ? <p className="mr-muted" style={{ margin: 0 }}>화면 갱신 보류: {coordinateStateLabel(v.degraded_reason)} · 마지막 기록을 표시합니다.</p> : null}
-                {v?.isolated_truncated ? <p className="mr-muted" style={{ margin: 0 }} role="status">
-                  {typeof v.isolated_total_count === "number" ? `자동 재시도 대기 ${v.isolated_total_count.toLocaleString("ko-KR")}건 중 앞부분만 집계했습니다.` : "자동 재시도 대기 총수를 확인할 수 없습니다. 앞부분만 집계했습니다."} 미처리·지연 수치는 실제보다 작을 수 있습니다.
-                </p> : null}
-                {v?.degraded_reason ? <p className="mr-muted" style={{ margin: 0 }}>갱신 지연 원인: {coordinateStateLabel(v.degraded_reason)}</p> : null}
-                {v?.reason ? <p className="mr-muted" style={{ margin: 0 }}>{coordinateStateLabel(v.reason)}</p> : null}
-                {v ? <p className="mr-muted" style={{ margin: 0 }} title={statusTimestamp(v.source_updated_at, "기록 없음")}>원본 갱신 {shortTime(v.source_updated_at)} (한국 시간)</p> : null}
-              </div>;
-            })}
-            <p className="mr-caption" style={{ margin: 0 }}>요청이 끝났는지가 아니라 실제로 저장된 정상 봉의 비율입니다. 수집이 끝나도 누락이 남을 수 있습니다.</p>
-          </div>
-        </details>
-      </article>
+                <Link className="ds-btn ds-btn--primary ds-btn--sm" href={basisHref}>
+                  다시 받기
+                </Link>
+              </li>
+            ) : null}
+            {oldUnhandledTotal !== null && oldUnhandledTotal > 0 ? (
+              <li className="mr-attention-item">
+                <p>
+                  <strong>7일 넘게 채워지지 않은 빈 봉 {oldUnhandledTotal.toLocaleString("ko-KR")}건</strong>
+                </p>
+                <Link className={`ds-btn ${basisTotal > 0 ? "ds-btn--secondary" : "ds-btn--primary"} ds-btn--sm`} href="/provider-bad-rows">
+                  확인하기
+                </Link>
+              </li>
+            ) : null}
+          </ul>
+        )}
+        {basisValue && (basisValue.total > 0 || basisValue.items.length > 0 || basisValue.error) ? (
+          <details className="mr-details">
+            <summary>주가 기준 변동 종목 자세히</summary>
+            <div className="mr-details-body">
+              <BasisChangePanel observations={observations} embedded />
+            </div>
+          </details>
+        ) : null}
+      </section>
 
-      {/* 2. 현재 수집 진행 중 */}
-      <article className="ds-card mr-kpi-card mr-kpi-card--primary" aria-label={KPI_TITLES[1]}>
-        <div className="mr-kpi-head">
-          <h3 className="mr-kpi-title">{KPI_TITLES[1]}</h3>
-          <span className={`ds-badge ${runningBackfills.length > 0 ? "ds-badge--success" : "ds-badge--muted"}`}>{runningBackfills.length > 0 ? "수집 중" : progress ? "대기" : "상태 미확인"}</span>
+      <details className="mr-details ds-card mr-card">
+        <summary>
+          자동으로 처리 중이에요 — 기다리면 됩니다 (자동 재시도 {heldTotal.toLocaleString("ko-KR")} · 걸러낸 오류 봉 {badRowsTotal === null ? "—" : badRowsTotal.toLocaleString("ko-KR")})
+        </summary>
+        <div className="mr-details-body">
+          <p className="mr-caption">걸러낸 오류 봉은 백테스트 가격에 섞이지 않고 그 날짜만 비어 있습니다. 아래 사유는 자동으로 다시 받을 항목을 사람이 읽는 말로 묶은 것입니다.</p>
+          {allIssues.length > 0 ? (
+            <>
+              {krIssues.length > 0 ? <p className="mr-status-line">국내: {krIssues.map(item => `${retryReasonLabel(item.kind)} ${item.count.toLocaleString("ko-KR")}`).join(" · ")}</p> : null}
+              {usIssues.length > 0 ? <p className="mr-status-line">미국: {usIssues.map(item => `${retryReasonLabel(item.kind)} ${item.count.toLocaleString("ko-KR")}`).join(" · ")}</p> : null}
+              <div className="mr-chip-row">
+                {allIssues.slice(0, 5).map(({ owner, kind, count }) => (
+                  <Link key={`${owner}:${kind}`} className="ds-badge ds-badge--muted" href={`/markets/candle-store?owner=${owner}&kind=${encodeURIComponent(kind)}#coordinate-issues`}>
+                    {retryReasonLabel(kind)} {count.toLocaleString("ko-KR")}
+                  </Link>
+                ))}
+                {remainingIssues > 0 ? <span className="ds-badge ds-badge--muted">그 외 {remainingIssues.toLocaleString("ko-KR")}</span> : null}
+              </div>
+            </>
+          ) : (
+            <p className="mr-status-line">지금 자동으로 다시 시도하는 항목이 없어요.</p>
+          )}
+          <p className="mr-caption">국내 {krHeld.toLocaleString("ko-KR")}건 · 미국 {usHeld.toLocaleString("ko-KR")}건 · 범위 확인 필요 {blockerTotal.toLocaleString("ko-KR")}건</p>
+          <Link className="ds-link" href="/provider-bad-rows">오류·빈 봉 보기</Link>
+          <details className="mr-details">
+            <summary>시장별 기록 자세히</summary>
+            <div className="mr-details-body">
+              {marketSummary.map(({ owner, entry, value }) => {
+                const v = value;
+                const label = owner === "kr_incremental" ? "국내 주식" : "미국 주식";
+                return (
+                  <div key={owner}>
+                    <p className="mr-muted">
+                      {label} 저장 확보율 · {entry.view.label}
+                      {v?.recorded_totals ? ` · 당시 전체 범위 누적 기록 · 수집 시도 ${v.recorded_totals.processed_count ?? "—"} / ${v.recorded_totals.total ?? "—"}건` : ""}
+                      {typeof v?.excluded_count === "number" ? ` · 현재 제외 대상 ${Number(v.excluded_count).toLocaleString("ko-KR")}건 포함` : ""}
+                    </p>
+                    {v?.degraded_reason ? <p className="mr-muted">화면 갱신 보류: {safeStateLabel(v.degraded_reason)} · 마지막 기록을 표시합니다.</p> : null}
+                    {v?.isolated_truncated ? (
+                      <p className="mr-muted" role="status">
+                        {typeof v.isolated_total_count === "number" ? `자동 재시도 대기 ${v.isolated_total_count.toLocaleString("ko-KR")}건 중 앞부분만 집계했습니다.` : "자동 재시도 대기 총수를 확인할 수 없습니다. 앞부분만 집계했습니다."} 미처리·지연 수치는 실제보다 작을 수 있습니다.
+                      </p>
+                    ) : null}
+                    {v?.degraded_reason ? <p className="mr-muted">갱신 지연 원인: {safeStateLabel(v.degraded_reason)}</p> : null}
+                    {v?.reason ? <p className="mr-muted">{safeStateLabel(v.reason)}</p> : null}
+                    {v ? <p className="mr-muted" title={statusTimestamp(v.source_updated_at, "기록 없음")}>원본 갱신 {shortTime(v.source_updated_at)} (한국 시간)</p> : null}
+                  </div>
+                );
+              })}
+              <p className="mr-caption">요청이 끝났는지가 아니라 실제로 저장된 정상 봉의 비율입니다. 수집이 끝나도 누락이 남을 수 있습니다.</p>
+              <p className="mr-caption">대상 거래일 {marketSummary.map(item => item.value?.target?.target_date ?? "—").join(" · ")}</p>
+            </div>
+          </details>
         </div>
-        <div className="mr-kpi-value">{progress ? (runningBackfills.length > 0 ? `${runningBackfills.length}개 시장 수집 중` : "현재 진행 중인 수집 없음") : "수집 상태 미확인"}</div>
-        <ul className="mr-kpi-list">
-          {marketBackfills.map(({ market, block }) => {
-            const entry = viewOf(market === "kr" ? "kr_incremental" : "us_incremental");
-            const b = block?.backfill ?? null;
-            return <li key={market}>
-              <span><b>{market === "kr" ? "국내 주식" : "미국 주식"}</b> · {b ? (b.running ? "수집 중" : "대기") : entry.health.label}</span>
-              <span>{b ? `처리 속도 ${formatRate(b.rate_per_hour)} · 남은 시간 ${formatEta(b.eta_seconds, b.eta_status)}` : "진행 상태 미확인"}</span>
-              {b ? <span className="mr-caption" style={{ flexBasis: "100%" }}>
-                {b.done.toLocaleString("ko-KR")} / {b.total.toLocaleString("ko-KR")}건 처리 · 진행률 {b.progress_percent === null ? "—" : `${Math.min(100, Math.max(0, b.progress_percent)).toFixed(1)}%`}
-              </span> : null}
-            </li>;
-          })}
-        </ul>
-        {failureVisible ? <p className="mr-muted" style={{ margin: 0 }}>수집 상태 미확인 · {lastSuccessLabel(freshness.lastSuccessAtMs ?? null)}</p> : null}
-      </article>
-
-      {/* 3. 수집 보류·재시도 대기 */}
-      <article className="ds-card mr-kpi-card mr-kpi-card--warning" aria-label={KPI_TITLES[2]}>
-        <div className="mr-kpi-head">
-          <h3 className="mr-kpi-title">{KPI_TITLES[2]}</h3>
-          <span className={`ds-badge ${heldTotal > 0 ? "ds-badge--warning" : "ds-badge--muted"}`}>{heldTotal > 0 ? "자동 재시도 대기" : "보류 없음"}</span>
-        </div>
-        <div className="mr-kpi-tiles">
-          <div className="ds-stat" style={{ minWidth: 0 }}>
-            <div className="ds-stat-label">보류</div>
-            <div className="ds-stat-value" style={heldTotal > 0 ? { color: "var(--ds-warning)" } : undefined}>{heldTotal > 0 ? heldTotal.toLocaleString("ko-KR") : "—"}</div>
-          </div>
-          <div className="ds-stat" style={{ minWidth: 0 }}>
-            <div className="ds-stat-label">범위 차단</div>
-            <div className="ds-stat-value">{blockerTotal.toLocaleString("ko-KR")}</div>
-          </div>
-        </div>
-        <p className="mr-kpi-meta">
-          {allIssues.length > 0 ? `국내 ${krHeld.toLocaleString("ko-KR")}건 · 미국 ${usHeld.toLocaleString("ko-KR")}건 · 사유를 누르면 아래 목록으로 이동합니다.` : "현재 보류·재시도 대기 항목이 없습니다."}
-        </p>
-        {allIssues.length > 0 ? <div className="mr-chip-row">
-          {allIssues.slice(0, 5).map(({ owner, kind, count }) => <Link key={`${owner}:${kind}`} className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal", textDecoration: "underline" }} href={`/markets/candle-store?owner=${owner}&kind=${encodeURIComponent(kind)}#coordinate-issues`}>{issueKindLabel(kind)} {count.toLocaleString("ko-KR")}</Link>)}
-          {remainingIssues > 0 ? <span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>그 외 {remainingIssues.toLocaleString("ko-KR")}</span> : null}
-        </div> : null}
-        {failureVisible ? <p className="mr-muted" style={{ margin: 0 }}>일부 자료를 확인하지 못했습니다. 보류 건수가 실제와 다를 수 있습니다.</p> : null}
-      </article>
-
-      {/* 4. 차단된 이상치 봉 */}
-      <article className="ds-card mr-kpi-card mr-kpi-card--danger" aria-label={KPI_TITLES[3]}>
-        <div className="mr-kpi-head">
-          <h3 className="mr-kpi-title">{KPI_TITLES[3]}</h3>
-          <span className={`ds-badge ${badRows?.status === "failed" ? "ds-badge--danger" : "ds-badge--muted"}`}>{badRows?.status === "ready" ? "미처리 이상치" : badRows?.status === "failed" ? "확인 필요" : "조회 전"}</span>
-        </div>
-        <div className="mr-kpi-value">{badRowsValue}</div>
-        <p className="mr-kpi-meta">{badRowsMeta}</p>
-        <p className="mr-banner mr-banner--safe" style={{ margin: 0 }}>
-          <span><b>백테스트 오염 자동 차단됨</b> · 물리적으로 잘못된 봉은 저장소에 들어오지 않습니다.</span>
-          <Link className="ds-btn ds-btn--secondary ds-btn--sm" href="/provider-bad-rows">오류·누락 봉 점검 →</Link>
-        </p>
-      </article>
-    </div>
-    {failureVisible ? <p className="mr-muted" role="status" style={{ margin: 0 }}>수집 상태 미확인 · {lastSuccessLabel(freshness.lastSuccessAtMs ?? null)}</p> : null}
-  </section>;
+      </details>
+    </section>
+  );
 }

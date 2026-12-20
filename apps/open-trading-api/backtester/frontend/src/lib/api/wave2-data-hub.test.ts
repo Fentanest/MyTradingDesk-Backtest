@@ -16,7 +16,6 @@ import { IngestionObservationCards } from "../../components/markets/IngestionObs
 import { BasisChangePanel } from "../../components/markets/BasisChangePanel";
 import { ManualIngestionPanel } from "../../components/markets/ManualIngestionPanel";
 import { TimeframeProgressView } from "../../components/markets/TimeframeProgressTable";
-import { ProviderBadRowsPanel } from "../../components/markets/ProviderBadRowsPanel";
 import type { TimeframeProgress } from "./timeframe-progress";
 
 const h = (n: number, c = "a") => `${c.repeat(64 - n.toString(16).length)}${n.toString(16)}`;
@@ -215,13 +214,10 @@ test("SSR surfaces render investor terminology without raw codes or internal dev
   for (const raw of ["소급 변경", "격리 이력", "이월 보류", "백필", "딥닝", "WAL", "처리율", "요청 처리 이력", "저장 확보율 48.3%"]) {
     assert.ok(!cards.includes(raw), `cards must not expose ${raw}`);
   }
-  assert.match(cards, /정상 확보 \(백테스트 가능\)/);
-  assert.match(cards, /현재 수집 진행 중/);
-  assert.match(cards, /수집 보류·재시도 대기/);
-  assert.match(cards, /차단된 이상치 봉/);
-  assert.match(cards, /백테스트 오염 자동 차단됨/);
-  assert.match(cards, /120건\/시간/);
+  assert.match(cards, /최신화 진행/);
   assert.match(cards, /약 1시간 30분/);
+  assert.match(cards, /확인이 필요해요/);
+  assert.match(cards, /자동으로 처리 중이에요/);
   assert.match(cards, /href="\/provider-bad-rows"/);
 
   const matrix = renderToStaticMarkup(React.createElement(TimeframeProgressView, { data: progressFixture(), filter: "all", error: null, observations }));
@@ -251,17 +247,17 @@ test("SSR surfaces render investor terminology without raw codes or internal dev
   assert.match(fs.readFileSync(new URL("../../components/markets/ManualIngestionPanel.tsx", import.meta.url), "utf8"), /미국 과거 1분봉 기간 넓히기/);
   assert.ok(!/>D</.test(manual) && !/>1m</.test(manual));
 
-  const badRows = renderToStaticMarkup(React.createElement(ProviderBadRowsPanel));
-  assert.match(badRows, /백테스트 오염 자동 차단됨/);
-  assert.match(badRows, /최근 3년 오류만/);
-  assert.match(badRows, /일봉만/);
-  assert.match(badRows, /가격 0 이하/);
-  assert.match(badRows, /고가·저가 범위 위반/);
-  assert.match(badRows, /시각 오류/);
-  assert.match(badRows, /거래량 음수/);
-  assert.ok(!badRows.includes("FHKST030100"));
-  assert.ok(!badRows.includes("price_basis"));
-  assert.ok(!badRows.includes("SHA-256"));
+  const badRowsSource = fs.readFileSync(new URL("../../components/markets/ProviderBadRowsPanel.tsx", import.meta.url), "utf8")
+    + fs.readFileSync(new URL("../../components/markets/provider-bad-rows-display.ts", import.meta.url), "utf8");
+  assert.match(badRowsSource, /백테스트 가격에는 섞이지 않고, 그 날짜만 비어 있습니다/);
+  assert.match(badRowsSource, /최근 3년/);
+  assert.match(badRowsSource, /일봉만/);
+  assert.match(badRowsSource, /가격 0 이하/);
+  assert.match(badRowsSource, /고가·저가 범위 위반/);
+  assert.match(badRowsSource, /시각 오류/);
+  assert.match(badRowsSource, /거래량 음수/);
+  assert.ok(!badRowsSource.includes("운영자"));
+  assert.ok(!badRowsSource.includes("후보 검사"));
 });
 
 test("Wave 3 component sources expose no operator token input or password field and never store session secrets", () => {

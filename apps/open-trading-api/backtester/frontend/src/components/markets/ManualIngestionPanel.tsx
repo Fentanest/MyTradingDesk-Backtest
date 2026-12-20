@@ -18,6 +18,7 @@ import {
   type ManualRunKind,
   type ManualRunsStatus,
 } from "@/lib/api/manual-ingestion";
+import { ConfirmDialog } from "./ConfirmDialog";
 
 const POLL_MS = 5000;
 const ACTION_LABEL: Record<ManualAction, string> = {
@@ -31,7 +32,7 @@ function RunCard({ title, raw, market, kind }: { title: string; raw: unknown; ma
   const retryVisible = s.retryPending || s.retryAttempts > 0 || s.retryNextAt !== "";
   const deepenText = s.deepen ? s.deepen.replace(/딥닝/g, "기간 넓히기") : "";
   return (
-    <div className="ds-card" style={{ padding: 10, flex: "1 1 240px", minWidth: 0 }}>
+    <div className="mr-option-card">
       <strong>{title}</strong>: {s.running ? "실행 중" : "대기"}
       <div className="ds-muted">
         {s.done.toLocaleString()} / {s.total.toLocaleString()}{s.progressPct === null ? "" : ` (${s.progressPct}%)`} · 오류 {s.errors}건
@@ -40,16 +41,16 @@ function RunCard({ title, raw, market, kind }: { title: string; raw: unknown; ma
       {s.updatedAt ? <div className="ds-muted">마지막 갱신: {s.updatedAt}</div> : null}
       {s.stoppedBecause ? <div className="ds-muted">중단 사유: {s.stoppedBecause}</div> : null}
       {deepenText ? <div className="ds-muted">미국 과거 1분봉 기간 넓히기: {deepenText}</div> : null}
-      {s.lastError ? <div className="ds-negative" style={{ marginTop: 6 }}>실패 사유: {s.lastError}</div> : null}
-      {s.retryNotice ? <div className="ds-muted" style={{ marginTop: 4 }}>{s.retryNotice}</div> : null}
+      {s.lastError ? <div className="ds-negative">실패 사유: {s.lastError}</div> : null}
+      {s.retryNotice ? <div className="ds-muted">{s.retryNotice}</div> : null}
       {retryVisible ? (
-        <div className="ds-negative" style={{ marginTop: 6 }}>
+        <div className="ds-negative">
           자동 재시도 상태: {s.retryPending ? "대기" : "대기 아님"} · 시도 {s.retryAttempts}회{s.retryNextAt ? ` · 다음 시각 ${s.retryNextAt}` : ""}
         </div>
       ) : null}
       {s.needsReimport ? (
-        <div style={{ marginTop: 6 }}>
-          <span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal", marginRight: 6 }}>다시 받기 필요</span>
+        <div className="mr-inline-controls">
+          <span className="ds-badge ds-badge--muted">다시 받기 필요</span>
           <Link className="ds-btn ds-btn--secondary ds-btn--sm" href={s.reimportHref}>다시 받기</Link>
         </div>
       ) : null}
@@ -119,45 +120,46 @@ export function ManualIngestionPanel() {
   const actions: ManualAction[] = market === "us" ? ["update", "backfill", "deepen"] : ["update", "backfill"];
 
   return (
-    <section className="ds-card" aria-label="수동 수집" style={{ padding: 16, display: "grid", gap: 10, minWidth: 0 }}>
-      <h2 style={{ margin: 0, fontSize: 16 }}>수동 수집 (과거 데이터 채우기 · 최신 봉 업데이트)</h2>
-      <div role="tablist" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+    <section className="ds-card mr-card mr-stack" aria-label="수동 수집">
+      <h2 className="mr-section-title">수동 수집 (과거 데이터 채우기 · 최신 봉 업데이트)</h2>
+      <div className="ds-segment" role="tablist" aria-label="수동 수집 시장">
         {(["kr", "us"] as const).map(value => (
-          <button key={value} role="tab" aria-selected={market === value} className={market === value ? "ds-btn ds-btn--primary" : "ds-btn ds-btn--secondary"} onClick={() => setMarket(value)}>
+          <button key={value} type="button" role="tab" aria-selected={market === value} className={market === value ? "is-active" : undefined} onClick={() => setMarket(value)}>
             {value === "kr" ? "국내 주식" : "미국 주식"}
           </button>
         ))}
       </div>
-      {statusError ? <p role="alert" className="ds-negative" style={{ margin: 0 }}>{statusError}</p> : null}
+      {statusError ? <p role="alert" className="ds-negative">{statusError}</p> : null}
       {runs ? (
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+        <div className="mr-inline-controls">
           <RunCard title="과거 데이터 채우기" raw={runs.backfill} market={market} kind="backfill" />
           <RunCard title="최신 봉 업데이트" raw={runs.update} market={market} kind="update" />
         </div>
       ) : null}
-      <fieldset style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+      <fieldset className="mr-fieldset">
         <legend className="ds-muted">과거 데이터 채우기 주기(선택 없으면 기본 전체)</legend>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div className="mr-inline-controls">
           {MANUAL_BACKFILL_PERIODS[market].map(period => (
-            <label key={period}><input type="checkbox" checked={periods.includes(period)} onChange={() => toggle(period)} /> {formatTimeframeDisplay(period)}</label>
+            <label key={period} className="mr-check-label"><input type="checkbox" checked={periods.includes(period)} onChange={() => toggle(period)} /> {formatTimeframeDisplay(period)}</label>
           ))}
         </div>
       </fieldset>
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+      <div className="mr-inline-controls">
         {actions.map(action => (
-          <button key={action} className="ds-btn ds-btn--secondary" disabled={busy} onClick={() => setPending(action)}>{ACTION_LABEL[action]}</button>
+          <button key={action} type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy} onClick={() => setPending(action)}>{ACTION_LABEL[action]}</button>
         ))}
       </div>
-      {pending ? (
-        <div role="alertdialog" aria-label="실행 확인" className="ds-card" style={{ padding: 12 }}>
-          <p style={{ margin: "0 0 8px" }}>「{ACTION_LABEL[pending]}」를 {market === "kr" ? "국내 주식" : "미국 주식"}에 실행합니다. 증권사 호출 한도를 사용합니다. 계속할까요?</p>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button className="ds-btn ds-btn--primary" onClick={() => void run(pending)}>확인하고 실행</button>
-            <button className="ds-btn ds-btn--secondary" onClick={() => setPending(null)}>취소</button>
-          </div>
-        </div>
-      ) : null}
-      {notice ? <p role="status" aria-live="polite" style={{ margin: 0 }}>{notice}</p> : null}
+      <ConfirmDialog
+        open={pending !== null}
+        title="수동 수집을 실행할까요?"
+        description={pending ? `「${ACTION_LABEL[pending]}」를 ${market === "kr" ? "국내 주식" : "미국 주식"}에 실행합니다. 증권사 호출 한도를 사용합니다. 계속할까요?` : ""}
+        confirmLabel="확인하고 실행"
+        cancelLabel="취소"
+        busy={busy}
+        onCancel={() => setPending(null)}
+        onConfirm={() => { if (pending) void run(pending); }}
+      />
+      {notice ? <p role="status" aria-live="polite" className="mr-status-line">{notice}</p> : null}
     </section>
   );
 }

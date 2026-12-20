@@ -5,7 +5,7 @@ import ts from "typescript";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IngestionObservationCards } from "../../components/markets/IngestionObservationCards";
-import { problemText } from "../../components/markets/ProviderBadRowsPanel";
+import { problemText } from "../../components/markets/provider-bad-rows-display";
 import { OptimizationControls } from "../../components/backtest/OptimizationControls";
 import { runtimeParamLabel } from "../../components/strategy-editor/RuntimeParamInputs";
 import { decodeIngestionObservability } from "./ingestion-observability";
@@ -37,10 +37,9 @@ test("BT-UI-05: initial summary load shows calm loading state, while failures/un
     freshness: { receivedAtMs: null, readFailed: false },
     loading: true,
   }));
-  assert.match(loading, /수집 현황을 불러오는 중입니다\./);
   assert.match(loading, /aria-busy="true"/);
-  assert.ok(!loading.includes("일부 자료를 확인하지 못했습니다"));
-  assert.ok(!loading.includes("자료 미제공"));
+  assert.ok(!loading.includes("불러오는 중"));
+  assert.ok(!loading.includes("수집 상태를 확인하지 못했어요"));
   assert.ok(!loading.includes("확인 필요"));
 
   const emptyFailure = renderToStaticMarkup(React.createElement(IngestionObservationCards, {
@@ -48,18 +47,18 @@ test("BT-UI-05: initial summary load shows calm loading state, while failures/un
     freshness: { receivedAtMs: null, readFailed: false },
     loading: false,
   }));
-  assert.match(emptyFailure, /일부 자료를 확인하지 못했습니다/);
-  assert.match(emptyFailure, /확인 필요/);
-  assert.match(emptyFailure, /자료 미제공/);
+  assert.match(emptyFailure, /수집 상태를 확인하지 못했어요/);
+  assert.match(emptyFailure, /다시 확인/);
+  assert.ok(!emptyFailure.includes('data-coverage-complete="true"'));
 
   const failedInitial = renderToStaticMarkup(React.createElement(IngestionObservationCards, {
     observations: null,
     freshness: { receivedAtMs: null, readFailed: true },
     loading: true,
   }));
-  assert.match(failedInitial, /수집 상태 미확인/);
-  assert.match(failedInitial, /확인 필요/);
-  assert.match(failedInitial, /자료 미제공/);
+  assert.match(failedInitial, /수집 상태를 확인하지 못했어요/);
+  assert.match(failedInitial, /다시 확인/);
+  assert.ok(!failedInitial.includes("상태 미확인"));
 
   const unavailable = renderToStaticMarkup(React.createElement(IngestionObservationCards, {
     observations: decodeIngestionObservability(unavailableEnvelope()),
@@ -67,7 +66,7 @@ test("BT-UI-05: initial summary load shows calm loading state, while failures/un
     loading: false,
   }));
   assert.match(unavailable, /자료 미제공/);
-  assert.match(unavailable, /확인 필요/);
+  assert.ok(!unavailable.includes('data-coverage-complete="true"'));
   assert.ok(!unavailable.includes("불러오는 중"));
 
   const panel = fs.readFileSync(new URL("../../components/markets/CandleIngestionPanel.tsx", import.meta.url), "utf8");
@@ -96,7 +95,7 @@ test("BT-UI-07: semantic status badges use market-independent tokens, not direct
     ["../../components/layout/BacktesterShell.tsx", "ds-badge--muted"],
     ["../../components/markets/ProviderBadRowsPanel.tsx", "ds-badge--warning"],
     ["../../components/strategy-editor/StrategyCompatibilityPanel.tsx", "ds-badge--success"],
-    ["../../components/markets/IngestionObservationCards.tsx", "ds-badge--danger"],
+    ["../../components/markets/IngestionObservationCards.tsx", "ds-badge--muted"],
   ] as const) {
     const text = read(rel);
     assert.ok(text.includes(expected), `${rel} uses ${expected}`);
@@ -158,7 +157,7 @@ test("BT-UI-06: no button remains with bare ds-btn class without a variant", () 
     assert.ok(!/"ds-btn"|'ds-btn'/.test(source), "bare ds-btn literal remains");
   }
   const manual = fs.readFileSync(new URL("../../components/markets/ManualIngestionPanel.tsx", import.meta.url), "utf8");
-  assert.match(manual, /market === value \? "ds-btn ds-btn--primary" : "ds-btn ds-btn--secondary"/);
+  assert.match(manual, /role="tab" aria-selected=\{market === value\}/);
 });
 
 test("BT-UI-09: backtester scroll container and strategy fieldset contain absolute sr-only legends", () => {

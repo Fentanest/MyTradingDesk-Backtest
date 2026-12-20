@@ -75,16 +75,14 @@ export function useTimeframeProgress(enabled = true): TimeframeProgressPoll {
 
 function CoverageBar({ row }: { row: CoverageMatrixRow }) {
   const label = `정상 확보 ${formatProgressPct(row.securedPct)} · 진행·대기 ${formatProgressPct(row.inProgressPct)} · 보류·오류 ${formatProgressPct(row.heldPct)}`;
-  return <div style={{ display: "grid", gap: 4, minWidth: 0 }}>
-    <div className="mr-bar" role="img" aria-label={label} title={label}>
-      {row.securedPct > 0 ? <span className="mr-bar-seg--secured" style={{ width: `${row.securedPct}%` }} /> : null}
-      {row.inProgressPct > 0 ? <span className="mr-bar-seg--progress" style={{ width: `${row.inProgressPct}%` }} /> : null}
-      {row.heldPct > 0 ? <span className="mr-bar-seg--held" style={{ width: `${row.heldPct}%` }} /> : null}
+  return (
+    <div className="mr-stack">
+      <progress className="mr-progress" max={100} value={Math.min(100, Math.max(0, row.securedPct))} aria-label={label} title={label} />
+      <div className="mr-caption">
+        {row.assembledUnstored ? "1분봉에서 자동 계산" : `정상 ${formatProgressPct(row.securedPct)} · 진행 ${formatProgressPct(row.inProgressPct)} · 보류 ${formatProgressPct(row.heldPct)}`}
+      </div>
     </div>
-    <div className="mr-caption">
-      {row.assembledUnstored ? "1분봉에서 자동 계산" : `정상 ${formatProgressPct(row.securedPct)} · 진행 ${formatProgressPct(row.inProgressPct)} · 보류 ${formatProgressPct(row.heldPct)}`}
-    </div>
-  </div>;
+  );
 }
 
 function MatrixRow({ row, onOpenIssues }: { row: CoverageMatrixRow; onOpenIssues?: (owner: CoverageMatrixRow["owner"], timeframe: string) => void }) {
@@ -94,18 +92,20 @@ function MatrixRow({ row, onOpenIssues }: { row: CoverageMatrixRow; onOpenIssues
     : row.status === "empty" ? { cls: "ds-badge--muted", text: "대상 없음" }
     : { cls: "ds-badge--muted", text: row.remainingCount > 0 ? `남은 ${row.remainingCount.toLocaleString("ko-KR")}` : "수집 대기" };
   const actionable = row.heldCount > 0 || row.status === "held";
-  return <tr data-coverage-status={row.status}>
-    <td><b>{row.venueLabel}</b></td>
-    <td>{row.timeframeLabel}{row.assembled ? <><br /><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>1분봉에서 자동 계산</span></> : null}</td>
-    <td style={{ minWidth: 220 }}><CoverageBar row={row} /></td>
-    <td style={{ fontVariantNumeric: "tabular-nums" }}>{row.storedCount.toLocaleString("ko-KR")} / {row.targetCount.toLocaleString("ko-KR")}</td>
-    <td style={{ fontVariantNumeric: "tabular-nums" }}>{row.oldestDate ?? "-"} ~ {row.newestDate ?? "-"}</td>
-    <td>
-      {actionable ? <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => onOpenIssues?.(row.owner, row.timeframe)}>
-        <span className={`ds-badge ${statusBadge.cls}`}>{statusBadge.text}</span> 목록 보기 →
-      </button> : <span className={`ds-badge ${statusBadge.cls}`} style={{ whiteSpace: "normal" }}>{statusBadge.text}</span>}
-    </td>
-  </tr>;
+  return (
+    <tr data-coverage-status={row.status}>
+      <td><strong>{row.venueLabel}</strong></td>
+      <td>{row.timeframeLabel}{row.assembled ? <><br /><span className="ds-badge ds-badge--muted">1분봉에서 자동 계산</span></> : null}</td>
+      <td><CoverageBar row={row} /></td>
+      <td>{row.storedCount.toLocaleString("ko-KR")} / {row.targetCount.toLocaleString("ko-KR")}</td>
+      <td>{row.oldestDate ?? "-"} ~ {row.newestDate ?? "-"}</td>
+      <td>
+        {actionable ? <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => onOpenIssues?.(row.owner, row.timeframe)}>
+          <span className={`ds-badge ${statusBadge.cls}`}>{statusBadge.text}</span> 목록 보기 →
+        </button> : <span className={`ds-badge ${statusBadge.cls}`}>{statusBadge.text}</span>}
+      </td>
+    </tr>
+  );
 }
 
 function MarketBlock({ market, observations, onOpenIssues }: { market: MarketProgress; observations?: ObservationView | null; onOpenIssues?: (owner: CoverageMatrixRow["owner"], timeframe: string) => void }) {
@@ -113,7 +113,7 @@ function MarketBlock({ market, observations, onOpenIssues }: { market: MarketPro
   const rows = aggregateCoverageMatrix([market], observations);
   return <div data-market-block={market.market} className="mr-stack">
     <div className="mr-row">
-      <b>{MARKET_LABEL[market.market]}</b>
+      <strong>{MARKET_LABEL[market.market]}</strong>
       <span className="ds-muted" data-testid={`backfill-${market.market}`}>과거 데이터 채우기 {b.running ? "실행 중" : "멈춤"} · {b.done.toLocaleString("ko-KR")} / {b.total.toLocaleString("ko-KR")} ({formatProgressPct(b.progress_percent)}) · 처리 속도 {formatRate(b.rate_per_hour)} · 남은 시간 {formatEta(b.eta_seconds, b.eta_status)}</span>
     </div>
     <div className="mr-table-scroll">
@@ -148,7 +148,12 @@ export function TimeframeProgressView({
       <span>· 3분봉 이상 분봉 주기는 1분봉에서 자동 계산됩니다.</span>
     </div>
     {data ? data.markets.filter(m => filter === "all" || m.market === filter).map(m => <MarketBlock key={m.market} market={m} observations={observations} onOpenIssues={onOpenIssues} />)
-      : error ? null : <span className="ds-muted">수집 진행률을 불러오는 중입니다.</span>}
+      : error ? null : (
+        <div className="mr-skeleton-block" aria-busy="true" aria-label="수집 진행률을 준비하고 있어요">
+          <span className="mr-skeleton-line mr-skeleton-line--wide" />
+          <span className="mr-skeleton-line mr-skeleton-line--short" />
+        </div>
+      )}
   </div>;
 }
 
@@ -165,11 +170,13 @@ export function TimeframeProgressTable({
   const internal = useTimeframeProgress(!poll);
   const active = poll ?? internal;
   const [filter, setFilter] = useState<Filter>("all");
-  return <section className="ds-card mr-card" style={{ display: "grid", gap: 12 }} aria-label="시장 × 봉 주기 수집 현황">
+  return <section className="ds-card mr-card" aria-label="시장 × 봉 주기 수집 현황">
     <div className="mr-row mr-row--between">
-      <h2 style={{ margin: 0, fontSize: 16 }}>시장 × 봉 주기 수집 현황</h2>
+      <h2 className="mr-section-title">시장 × 봉 주기 수집 현황</h2>
       <div className="mr-row">
-        {FILTERS.map(([value, label]) => <button key={value} type="button" className={`ds-btn ds-btn--sm ${filter === value ? "ds-btn--primary" : "ds-btn--secondary"}`} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
+        <div className="ds-segment" role="tablist" aria-label="진행률 시장 필터">
+          {FILTERS.map(([value, label]) => <button key={value} type="button" className={filter === value ? "is-active" : undefined} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
+        </div>
         <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => void active.refresh()}>새로고침</button>
       </div>
     </div>

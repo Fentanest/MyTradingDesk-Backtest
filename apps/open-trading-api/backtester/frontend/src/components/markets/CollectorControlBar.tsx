@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { collectorStatusSummary, type CollectorState } from "@/lib/api/ingestion-controls";
+import { ConfirmDialog } from "./ConfirmDialog";
 
 /**
  * 수집 현황·이력 다시 적재 공용 수집기 제어줄(국장·미장 공통).
@@ -14,22 +15,25 @@ export function CollectorControlBar({ collectors, fresh, busy, summaryPausedFall
 }) {
   const [confirming, setConfirming] = useState(false);
   const summary = collectorStatusSummary(collectors, fresh, summaryPausedFallback, { busy });
-  const row = { display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" } as const;
-  return <div style={{ display: "grid", gap: 8 }}>
-    <div style={row}>
-      <b>{summary.label}</b>
-      <button className="ds-btn ds-btn--secondary" disabled={!summary.canDrain} onClick={() => onDrain()}>수집 일시 정지</button>
-      <button className="ds-btn ds-btn--secondary" disabled={!summary.canResume} onClick={() => setConfirming(true)}>수집 재개</button>
-      <button className="ds-btn ds-btn--secondary" disabled={busy} onClick={() => onRefresh()}>상태 다시 확인</button>
-    </div>
-    {summary.pausedBanner ? <p role="status" className="ds-muted" style={{ margin: 0 }}>{summary.pausedBanner}</p> : null}
-    {confirming ? <div role="alertdialog" aria-label="수집 재개 확인" className="ds-card" style={{ padding: 12, display: "grid", gap: 8 }}>
-      <b>수집을 재개할까요?</b>
-      <span className="ds-muted">정지가 풀리며 대기 중인 수집이 시작됩니다.</span>
-      <div style={row}>
-        <button className="ds-btn ds-btn--primary" disabled={!summary.canResume} onClick={() => { setConfirming(false); onResume(); }}>확인하고 재개</button>
-        <button className="ds-btn ds-btn--secondary" onClick={() => setConfirming(false)}>취소</button>
+  return (
+    <div className="mr-stack">
+      <div className="mr-inline-controls">
+        <strong>{summary.label}</strong>
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={!summary.canDrain} onClick={() => onDrain()}>수집 일시 정지</button>
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={!summary.canResume} onClick={() => setConfirming(true)}>수집 재개</button>
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy} onClick={() => onRefresh()}>상태 다시 확인</button>
       </div>
-    </div> : null}
-  </div>;
+      {summary.pausedBanner ? <p role="status" className="ds-muted mr-status-line">{summary.pausedBanner}</p> : null}
+      <ConfirmDialog
+        open={confirming}
+        title="수집을 재개할까요?"
+        description="정지가 풀리며 대기 중인 수집이 시작됩니다."
+        confirmLabel="확인하고 재개"
+        cancelLabel="취소"
+        busy={busy}
+        onCancel={() => setConfirming(false)}
+        onConfirm={() => { setConfirming(false); onResume(); }}
+      />
+    </div>
+  );
 }

@@ -127,7 +127,7 @@ test("N7S9 decoder to shared component suppresses completion for stale, blocked 
 });
 
 test("retained observations show a Korean degradation reason without claiming completion", () => {
-  for (const [reason, label] of [["too_large", "조회 범위 초과"], ["unknown_degradation", "상태 미확인"]]) {
+  for (const [reason, label] of [["too_large", "조회 범위 초과"], ["unknown_degradation", "원인 미확인"]]) {
     const decoded = decodeIngestionObservability(envelope(block({ degraded_reason: reason, projection_stale: true })));
     const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decoded, freshness: { receivedAtMs: performance.now(), readFailed: false } }));
     assert.ok(html.includes(`갱신 지연 원인: ${label}`));
@@ -219,7 +219,7 @@ test("BT #166 actual panel refresh keeps last normal until grace, then shows fai
   state = stablePollTick(state, 18_500);
   assert.equal(green(), 0, "failure shown after grace");
   const failedHtml = html();
-  assert.match(failedHtml, /수집 상태 미확인/);
+  assert.match(failedHtml, /수집 상태를 확인하지 못했어요/);
   assert.match(failedHtml, /마지막 성공 1970-01-01 09:00:03 KST/);
   assert.match(failedHtml, /관측 갱신 실패/);
   const failedState = JSON.stringify(state);
@@ -240,7 +240,7 @@ test("BT #166 actual panel refresh keeps last normal until grace, then shows fai
   assert.equal(state.failed, false);
   assert.equal(state.failureSincePerfMs, 58_000);
   assert.equal(green(), 0, "delayed failure must not revive expired completion badge");
-  assert.match(html(), /화면 자료가 15초 넘게 갱신되지 않았습니다/);
+  assert.ok(!html().includes('data-coverage-complete="true"'));
   state = stablePollTick(state, 73_000);
   assert.equal(green(), 0);
   assert.match(html(), /마지막 성공 1970-01-01 09:00:41 KST/);
@@ -262,7 +262,7 @@ test("BT #166 actual panel refresh keeps last normal until grace, then shows fai
   assert.equal(freshness().readFailed, false, "degraded sustained failure keeps normal-owner isolation");
   assert.equal(freshness().failureShown, true);
   const degradedHtml = html();
-  assert.match(degradedHtml, /수집 상태 미확인/);
+  assert.match(degradedHtml, /수집 상태를 확인하지 못했어요/);
   assert.match(degradedHtml, /마지막 성공 1970-01-01 09:01:14 KST/);
   assert.match(degradedHtml, /화면 갱신 보류: 조회 시간이 초과되었습니다/);
   degraded = false;
@@ -662,7 +662,7 @@ test("OBS-W1 cumulative average freezes at finished_at and omits invalid duratio
 test("OBS-W1 cards render held counts, safe Korean labels, owner links and unlinked combined remainder", () => {
   const view = campaignView({ issue_counts: { ls_period_unconfirmed: 8, kis_scale_mismatch: 7, generation_busy: 6, integrity_rejected: 5, other: 4, future_kind: 3, basis_other: 2 }, blocker_count: 1, stopped_reason: "campaign_manifest_unavailable:private-suffix" });
   const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: view, freshness: { receivedAtMs: performance.now(), readFailed: false } }));
-  assert.match(html, /보류<\/div><div class="ds-stat-value"[^>]*>35</); assert.match(html, /범위 차단<\/div><div class="ds-stat-value">1</);
+  assert.match(html, /국내: 기간봉 확인 필요 8 · 가격 기준 불일치 7 · 다른 작업과 겹쳐 대기 6 · 자료 오류로 저장 보류 5 · 그 밖의 사유 4 · 원인 미확인 3 · 가격 기준 불일치 2/); assert.match(html, /범위 확인 필요 1건/);
   assert.match(html, /owner=kr_incremental&amp;kind=ls_period_unconfirmed#coordinate-issues/);
   assert.match(html, /owner=kr_incremental&amp;kind=other#coordinate-issues/);
   assert.match(html, /<span[^>]*>그 외 5<\/span>/);

@@ -1,0 +1,268 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { searchTargetSymbols, type Market, type TargetView } from "@/lib/api/collection-targets";
+import { formatOperatorError, operatorErrorDetail } from "@/lib/api/system-status";
+import { ErrorNotice } from "./ErrorNotice";
+import { parseCodeList } from "./markets-format";
+import { SymbolResultRow } from "./SymbolResultRow";
+import type { MutationOutcome } from "./useCollectionTargets";
+
+type SearchMatch = { code: string; name: string };
+
+export function SymbolOmnibox({
+  market,
+  mode,
+  targets,
+  busy,
+  draftMode,
+  draftCodes,
+  onAdd,
+  onRemove,
+  onExclude,
+  onInclude,
+  onAddDraftCodes,
+  onRemoveDraftCode,
+  onToggleMinute,
+}: {
+  market: Market;
+  mode: "all" | "list";
+  targets: TargetView | null;
+  busy: boolean;
+  draftMode: boolean;
+  draftCodes: string[];
+  onAdd: (codes: string[], label?: string) => Promise<MutationOutcome>;
+  onRemove: (code: string, label?: string) => Promise<MutationOutcome>;
+  onExclude: (codes: string[], label?: string) => Promise<MutationOutcome>;
+  onInclude: (code: string, label?: string) => Promise<MutationOutcome>;
+  onAddDraftCodes: (codes: string[]) => void;
+  onRemoveDraftCode: (code: string) => void;
+  onToggleMinute: (code: string, enabled: boolean) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [matches, setMatches] = useState<SearchMatch[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<{ message: string; detail: string } | null>(null);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const searchSequence = useRef(0);
+
+  const trimmed = query.trim();
+  const bulkMode = /[,\n]/.test(trimmed);
+  const bulkCodes = useMemo(() => bulkMode ? parseCodeList(trimmed) : [], [bulkMode, trimmed]);
+
+  useEffect(() => {
+    setQuery("");
+    setMatches([]);
+    setSearchError(null);
+    searchSequence.current += 1;
+  }, [market]);
+
+  useEffect(() => {
+    if (!trimmed || bulkMode) {
+      searchSequence.current += 1;
+      setMatches([]);
+      setSearching(false);
+      setSearchError(null);
+      return;
+    }
+    const sequence = ++searchSequence.current;
+    setSearching(true);
+    setSearchError(null);
+    const timer = setTimeout(async () => {
+      try {
+        const next = await searchTargetSymbols(market, trimmed);
+        if (sequence !== searchSequence.current) return;
+        setMatches(next);
+        setActiveIndex(0);
+      } catch (cause) {
+        if (sequence !== searchSequence.current) return;
+        setMatches([]);
+        setSearchError({ message: formatOperatorError(cause), detail: operatorErrorDetail(cause) });
+      } finally {
+        if (sequence === searchSequence.current) setSearching(false);
+      }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [market, trimmed, bulkMode]);
+
+  const effectiveList = targets?.effective_symbols;
+  const effectiveSet = useMemo(() => new Set((effectiveList ?? []).map(item => item.code)), [effectiveList]);
+  const effectiveKnown = Array.isArray(effectiveList);
+  const excludedList = targets?.excluded_symbols ?? targets?.targets.excluded_symbols ?? [];
+  const excludedSet = useMemo(() => new Set(excludedList.map(item => item.code)), [excludedList]);
+  const listSet = useMemo(() => new Set((targets?.targets.symbols ?? []).map(item => item.code)), [targets]);
+  const draftSet = useMemo(() => new Set(draftCodes), [draftCodes]);
+  const overrides = targets?.symbol_minute_overrides ?? targets?.targets.symbol_minute_overrides;
+  const minuteDefault = targets?.minute_collection_default ?? targets?.targets.minute_collection_default;
+  const minuteRaw = (code: string) => overrides && Object.prototype.hasOwnProperty.call(overrides, code) ? overrides[code] : minuteDefault;
+
+  const rowState = (item: SearchMatch) => {
+    const inList = mode === "list" && listSet.has(item.code);
+    const inEffective = effectiveKnown ? effectiveSet.has(item.code) : (mode === "all" ? !excludedSet.has(item.code) : false);
+    const excluded = excludedSet.has(item.code);
+    const minuteValue = minuteRaw(item.code);
+    return {
+      inList,
+      inEffective,
+      excluded,
+      minuteKnown: minuteValue !== undefined,
+      minuteEnabled: minuteValue === true,
+      drafted: draftSet.has(item.code),
+      receiving: mode === "list" ? listSet.has(item.code) : inEffective,
+    };
+  };
+
+  const top = matches.slice(0, 8);
+  const receivingGroup = top.filter(item => rowState(item).receiving);
+  const restGroup = top.filter(item => !rowState(item).receiving);
+  const shown = [...receivingGroup, ...restGroup];
+  const showPanel = Boolean(trimmed);
+
+  async function runResultAction(run: () => Promise<MutationOutcome> | void, clearOnDone = true) {
+    const result = await Promise.resolve(run());
+    if (clearOnDone && (!result || result.ok || result.unsupported)) {
+      setQuery("");
+      setMatches([]);
+      setActiveIndex(0);
+    }
+  }
+
+  function primaryAction(item: SearchMatch) {
+    const state = rowState(item);
+    if (draftMode) {
+      if (state.drafted) onRemoveDraftCode(item.code);
+      else onAddDraftCodes([item.code]);
+      return;
+    }
+    if (mode === "list") {
+      if (state.inList) void runResultAction(() => onRemove(item.code, item.name));
+      else void runResultAction(() => onAdd([item.code], item.name));
+      return;
+    }
+    if (state.excluded && !state.inEffective) void runResultAction(() => onInclude(item.code, item.name));
+    else if (state.inEffective) void runResultAction(() => onExclude([item.code], item.name));
+  }
+
+  function renderGroup(items: SearchMatch[], title: string) {
+    if (items.length === 0) return null;
+    return (
+      <div role="group" aria-label={title}>
+        <div className="mr-result-group-title">{title}</div>
+        {items.map(item => {
+          const state = rowState(item);
+          const index = shown.findIndex(row => row.code === item.code);
+          return (
+            <SymbolResultRow
+              key={`${title}:${item.code}`}
+              code={item.code}
+              name={item.name}
+              mode={mode}
+              draftMode={draftMode}
+              drafted={state.drafted}
+              inList={state.inList}
+              inEffective={state.inEffective}
+              excluded={state.excluded}
+              minuteKnown={state.minuteKnown}
+              minuteEnabled={state.minuteEnabled}
+              selected={index === activeIndex}
+              busy={busy}
+              onAdd={() => { void runResultAction(() => onAdd([item.code], item.name)); }}
+              onRemove={() => { void runResultAction(() => onRemove(item.code, item.name)); }}
+              onExclude={() => { void runResultAction(() => onExclude([item.code], item.name)); }}
+              onInclude={() => { void runResultAction(() => onInclude(item.code, item.name)); }}
+              onDraftAdd={() => onAddDraftCodes([item.code])}
+              onDraftRemove={() => onRemoveDraftCode(item.code)}
+              onToggleMinute={() => onToggleMinute(item.code, !state.minuteEnabled)}
+            />
+          );
+        })}
+      </div>
+    );
+  }
+
+  return (
+    <div className="mr-omnibox">
+      <input
+        id="symbol-omnibox"
+        className="ds-input mr-search"
+        role="combobox"
+        aria-label="수집 종목 검색"
+        aria-expanded={showPanel}
+        aria-controls="symbol-omnibox-listbox"
+        aria-autocomplete="list"
+        aria-activedescendant={showPanel && shown[activeIndex] ? `symbol-option-${shown[activeIndex].code}` : undefined}
+        placeholder="종목명·코드를 입력해 추가하거나 제외하세요 (여러 개는 쉼표·줄바꿈)"
+        autoComplete="off"
+        value={query}
+        onChange={event => { setQuery(event.target.value); setActiveIndex(0); }}
+        onKeyDown={event => {
+          if (event.key === "ArrowDown") {
+            if (!showPanel || shown.length === 0) return;
+            event.preventDefault();
+            setActiveIndex(index => Math.min(shown.length - 1, index + 1));
+          } else if (event.key === "ArrowUp") {
+            if (!showPanel || shown.length === 0) return;
+            event.preventDefault();
+            setActiveIndex(index => Math.max(0, index - 1));
+          } else if (event.key === "Enter") {
+            if (draftMode && bulkMode && bulkCodes.length > 0) {
+              event.preventDefault();
+              onAddDraftCodes(bulkCodes);
+              return;
+            }
+            if (!showPanel || bulkMode || shown.length === 0) return;
+            event.preventDefault();
+            primaryAction(shown[Math.min(activeIndex, shown.length - 1)]);
+          } else if (event.key === "Escape") {
+            if (!query) return;
+            event.preventDefault();
+            searchSequence.current += 1;
+            setQuery("");
+            setMatches([]);
+            setSearching(false);
+          }
+        }}
+      />
+      {searchError ? <ErrorNotice message={searchError.message} detail={searchError.detail} /> : null}
+      {showPanel ? (
+        <div id="symbol-omnibox-listbox" className="mr-omnibox-panel" role="listbox" aria-label="종목 검색 결과">
+          {bulkMode ? (
+            <>
+              <div className="mr-chip-row">
+                {bulkCodes.map(code => <span key={code} className="mr-chip">{code}</span>)}
+              </div>
+              <div className="mr-inline-controls">
+                {bulkCodes.length > 0 ? (
+                  <button
+                    type="button"
+                    className="ds-btn ds-btn--secondary ds-btn--sm"
+                    disabled={busy}
+                    onClick={() => {
+                      if (draftMode) {
+                        onAddDraftCodes(bulkCodes);
+                      } else {
+                        void runResultAction(() => onAdd(bulkCodes, bulkCodes[0]));
+                      }
+                    }}
+                  >
+                    {draftMode ? `${bulkCodes.length}종목 담기` : `${bulkCodes.length}종목 추가`}
+                  </button>
+                ) : null}
+              </div>
+            </>
+          ) : searching && matches.length === 0 ? (
+            <p className="mr-caption">찾는 중…</p>
+          ) : matches.length === 0 && !searching ? (
+            <p className="mr-caption">검색 결과가 없습니다. 종목명이나 코드를 확인해 주세요.</p>
+          ) : (
+            <>
+              {renderGroup(receivingGroup, "받는 중")}
+              {renderGroup(restGroup, "받지 않는 종목")}
+              {searching ? <p className="mr-caption">찾는 중…</p> : null}
+            </>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}

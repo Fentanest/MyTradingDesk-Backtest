@@ -6,6 +6,7 @@ storage boundary remain checked here. Wave 3 removes manual operator-token
 inputs and uses the same-origin HttpOnly ops session instead.
 """
 
+import re
 from pathlib import Path
 
 
@@ -37,53 +38,68 @@ def test_backtester_keeps_its_separate_sidebar_and_collection_mobile_nav():
     assert 'className="ds-backtester-mobile-nav ds-m-nav"' in source
     assert 'import "./shell-redesign.css";' in source
 
-    # 2 semantic groups with unique icons from the shared icon boundary.
+    # Fable §2.2: 2 semantic groups, unique icons from the shared icon boundary,
+    # and the WTS link moved to the sidebar footer (no "고급 데이터 정비" menu).
     assert "const SIDEBAR_GROUPS = [" in source
-    assert '"전략 · 시뮬레이션"' in source
-    assert '"시세 데이터"' in source
+    assert '"만들고 검증하기"' in source
+    assert '"데이터"' in source
     for href, label in (
-        ("/backtest", "백테스트"),
         ("/strategies", "전략 만들기"),
-        ("/markets/candle-store", "데이터 현황"),
-        ("/collection-targets", "수집 종목 설정"),
-        ("/provider-bad-rows", "오류·누락 봉"),
+        ("/backtest", "백테스트"),
+        ("/collection-targets", "내 수집 종목"),
+        ("/markets/candle-store", "데이터 상태"),
     ):
         assert f'href: "{href}"' in source
         assert f'label: "{label}"' in source
-    assert "const AUX_NAV_ITEMS = [" in source
-    assert 'href: "/markets/candle-reimport"' in source
-    assert 'label: "고급 데이터 정비"' in source
+    for forbidden in (
+        "전략 · 시뮬레이션", "시세 데이터", "데이터 현황", "수집 종목 설정",
+        "오류·누락 봉", "고급 데이터 정비", "WTS로 돌아가기", "AUX_NAV_ITEMS",
+    ):
+        assert forbidden not in source, forbidden
+    assert 'className="ds-nav-row mr-shell-aux-link"' in source
+    assert 'label: "실매매 화면으로 ↗"' in source
+    assert 'icon: ExternalLink' in source
+    assert 'href={wtsUrl}' in source
     assert 'from "@/generated/frontend-shared/ui/icons"' in source
     assert "lucide-react" not in source
     nav_slice = source[source.index("const SIDEBAR_GROUPS = ["):source.index("const MOBILE_NAV_ITEMS = [")]
-    icons = [line.split("icon:")[1].strip().rstrip(" },") for line in nav_slice.splitlines() if "icon:" in line]
-    assert len(icons) == 6
-    assert len(set(icons)) == 6
+    icons = re.findall(r"icon:\s*([A-Za-z0-9_]+)", nav_slice)
+    assert len(icons) == 5
+    assert set(icons) == {"Sparkles", "Play", "ListPlus", "BarChart3", "ExternalLink"}
 
-    # Calm warning badge: muted neutral count instead of persistent warning color.
+    # Top bar shows the page title once; no group eyebrow chip or duplicate WTS button.
+    topbar = source[source.index('<header className="ds-topbar'):source.index("</header>")]
+    assert "ds-topbar-title" in topbar
+    assert "topbarBadge" not in source
+    assert "WTS로 돌아가기" not in topbar
+
+    # Calm neutral badge: ③ old_unhandled_count only, hidden at zero.
     assert "ds-badge--warning" not in source
     assert "ds-badge--muted" in source
     assert "formatMobileBadgeCount" in source
+    assert "getBadRowSummary" in source
+    assert "old_unhandled_count" in source
 
     # Footer moved inside main as a static inline caption.
     assert '<footer className="mr-shell-disclaimer ds-backtester-footer--inline">' in source
     assert source.index('<main className="ds-backtester-main">') < source.index('<footer className="mr-shell-disclaimer')
     assert '<footer className="ds-backtester-footer">' not in source
 
-    # Mobile bottom navigation is the core 4-tab set, one line per label.
+    # Mobile bottom navigation is the Fable core 4-tab set, one line per label.
     mobile_const = source[source.index("const MOBILE_NAV_ITEMS = ["):source.index("] as const;", source.index("const MOBILE_NAV_ITEMS = ["))]
     assert mobile_const.count("href:") == 4
     for href, label in (
-        ("/backtest", "백테스트"),
         ("/strategies", "전략"),
+        ("/backtest", "백테스트"),
+        ("/collection-targets", "종목"),
         ("/markets/candle-store", "데이터"),
-        ("/provider-bad-rows", "오류 봉"),
     ):
         assert f'href: "{href}"' in mobile_const
         assert f'label: "{label}"' in mobile_const
     assert "MOBILE_NAV_ITEMS.map" in source
     mobile = source[source.index('<nav className="ds-backtester-mobile-nav') : source.index("</nav>")]
     assert "ds-backtester-mobile-nav-item ds-m-nav-item" in mobile
+    assert 'item.href === "/markets/candle-store"' in mobile
     assert 'scrollIntoView({ inline: "nearest", block: "nearest" })' in source
     assert "grid-template-columns: repeat(4, minmax(0, 1fr));" in shell_css
     assert ".ds-backtester-shell .ds-backtester-mobile-nav" in shell_css
