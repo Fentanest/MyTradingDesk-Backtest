@@ -4,6 +4,7 @@
  * descriptor carried by one L row. SPLIT-P5G excludes unused chart metadata.
  */
 import { apiGet, apiPost, type ApiRequestOptions } from "./client";
+import { opsAuthHeaders, withOpsSession } from "./ops-session";
 
 type Obj = Record<string, unknown>;
 const object = (value: unknown): value is Obj => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -128,15 +129,21 @@ export type CoordinateRetryRequest = {
 };
 
 function operatorOptions(token: string, signal?: AbortSignal): ApiRequestOptions {
-  return { headers: { Authorization: `Bearer ${token}` }, signal };
+  return { headers: opsAuthHeaders(token), signal };
 }
 
-export async function requestCoordinateRetry(token: string, body: CoordinateRetryRequest, signal?: AbortSignal): Promise<CoordinateRetry> {
-  return decodeCoordinateRetry(await apiPost<unknown>("/api/system/ops/candle-ingestion/coordinate-retries", body, operatorOptions(token, signal)));
+export async function requestCoordinateRetry(token: string = "", body: CoordinateRetryRequest, signal?: AbortSignal): Promise<CoordinateRetry> {
+  return withOpsSession(
+    async () => decodeCoordinateRetry(await apiPost<unknown>("/api/system/ops/candle-ingestion/coordinate-retries", body, operatorOptions(token, signal))),
+    token,
+  );
 }
 
-export async function getCoordinateRetry(token: string, retryID: string, signal?: AbortSignal): Promise<CoordinateRetry> {
-  return decodeCoordinateRetry(await apiGet<unknown>(`/api/system/ops/candle-ingestion/coordinate-retries/${encodeURIComponent(retryID)}`, operatorOptions(token, signal)));
+export async function getCoordinateRetry(token: string = "", retryID: string, signal?: AbortSignal): Promise<CoordinateRetry> {
+  return withOpsSession(
+    async () => decodeCoordinateRetry(await apiGet<unknown>(`/api/system/ops/candle-ingestion/coordinate-retries/${encodeURIComponent(retryID)}`, operatorOptions(token, signal))),
+    token,
+  );
 }
 
 export async function coordinateRetryRef(row: ExpectedCoordinateRow): Promise<string> {

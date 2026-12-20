@@ -4,6 +4,7 @@ import { statusTimestamp } from "../display";
 import { apiGet, apiPost, type ApiRequestOptions } from "./client";
 import { basisReimportHref, nativeFailureReason } from "./ingestion-display";
 import { issueKindLabel } from "./ingestion-observability";
+import { opsAuthHeaders, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge } from "./system-status";
 
 export type ManualMarket = "kr" | "us";
@@ -28,11 +29,14 @@ export type ManualTriggerOptions = {
 };
 
 function options(token: string, signal?: AbortSignal): ApiRequestOptions {
-  return { headers: { Authorization: `Bearer ${token}` }, signal };
+  return { headers: opsAuthHeaders(token), signal };
 }
 
-export function getManualRunsStatus(market: ManualMarket, token: string, signal?: AbortSignal): Promise<ManualRunsStatus> {
-  return apiGet<ManualRunsStatus>(`/api/system/ops/candle-ingestion/markets/${market}/runs/status`, options(token, signal));
+export function getManualRunsStatus(market: ManualMarket, token: string = "", signal?: AbortSignal): Promise<ManualRunsStatus> {
+  return withOpsSession(
+    () => apiGet<ManualRunsStatus>(`/api/system/ops/candle-ingestion/markets/${market}/runs/status`, options(token, signal)),
+    token,
+  );
 }
 
 function newIdempotencyKey(): string {
@@ -43,20 +47,22 @@ function newIdempotencyKey(): string {
 export async function triggerManualIngestion(
   market: ManualMarket,
   action: ManualAction,
-  token: string,
+  token: string = "",
   opts: ManualTriggerOptions = {},
 ): Promise<unknown> {
-  const asset = `equity_${market}`;
-  const idempotencyKey = newIdempotencyKey();
-  const challenge = await issueOperatorChallenge(token, {
-    operation_class: `ingestion_manual_${action}`,
-    scope: { asset },
-    idempotency_key: idempotencyKey,
-  });
-  const body: Record<string, unknown> = { scope: { asset }, challenge_id: challenge.challenge_id, idempotency_key: idempotencyKey };
-  if (action === "backfill" && opts.periods && opts.periods.length > 0) body.periods = opts.periods;
-  const path = action === "backfill" ? "backfill/start" : action;
-  return apiPost<unknown>(`/api/system/ops/candle-ingestion/markets/${market}/${path}`, body, options(token, opts.signal));
+  return withOpsSession(async () => {
+    const asset = `equity_${market}`;
+    const idempotencyKey = newIdempotencyKey();
+    const challenge = await issueOperatorChallenge(token, {
+      operation_class: `ingestion_manual_${action}`,
+      scope: { asset },
+      idempotency_key: idempotencyKey,
+    });
+    const body: Record<string, unknown> = { scope: { asset }, challenge_id: challenge.challenge_id, idempotency_key: idempotencyKey };
+    if (action === "backfill" && opts.periods && opts.periods.length > 0) body.periods = opts.periods;
+    const path = action === "backfill" ? "backfill/start" : action;
+    return apiPost<unknown>(`/api/system/ops/candle-ingestion/markets/${market}/${path}`, body, options(token, opts.signal));
+  }, token);
 }
 
 export type ManualRunSummary = {

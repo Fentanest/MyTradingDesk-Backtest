@@ -244,7 +244,7 @@ test("SSR surfaces render investor terminology without raw codes or internal dev
   assert.match(basis, /이 종목·주기를 쓰는 백테스트/);
   assert.match(basis, /목록 펼치기/);
 
-  const manual = renderToStaticMarkup(React.createElement(ManualIngestionPanel, { token: "" }));
+  const manual = renderToStaticMarkup(React.createElement(ManualIngestionPanel));
   for (const raw of ["백필", "증분 갱신", "심도 딥닝"]) assert.ok(!manual.includes(raw), `manual panel must not expose ${raw}`);
   assert.match(manual, /과거 데이터 채우기/);
   assert.match(manual, /최신 봉 업데이트/);
@@ -264,7 +264,7 @@ test("SSR surfaces render investor terminology without raw codes or internal dev
   assert.ok(!badRows.includes("SHA-256"));
 });
 
-test("Wave 2 component sources keep token inputs in collapsed auth details and never store tokens", () => {
+test("Wave 3 component sources expose no operator token input or password field and never store session secrets", () => {
   const read = (rel: string) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
   const panels = [
     "../../components/markets/CandleIngestionPanel.tsx",
@@ -274,9 +274,11 @@ test("Wave 2 component sources keep token inputs in collapsed auth details and n
   ];
   for (const rel of panels) {
     const source = read(rel);
-    assert.match(source, /type="password"/, `${rel} keeps password input contract`);
-    assert.match(source, /autoComplete="off"/, `${rel} disables autocomplete`);
+    assert.ok(!source.includes('type="password"'), `${rel} must not render a password field`);
+    assert.ok(!source.includes("운영자 토큰"), `${rel} must not mention operator token UI`);
+    assert.match(source, /ensureOpsSession/, `${rel} bootstraps the automatic ops session`);
     assert.ok(!source.includes("localStorage"), `${rel} must not use localStorage`);
+    assert.ok(!source.includes("sessionStorage"), `${rel} must not use sessionStorage`);
     assert.ok(!/"ds-btn"|'ds-btn'/.test(source), `${rel} has no bare ds-btn`);
   }
   assert.ok(!read("../../components/markets/CandleIngestionPanel.tsx").includes("스냅샷 유효기간(15초)이 지나 재수집 버튼이 잠겼습니다"));

@@ -1,6 +1,7 @@
 /** BT-C5: core owns membership and trash; the UI only projects its facts. */
 import { searchSymbols } from "./symbols";
 import { apiGet, apiMutate } from "./client";
+import { opsAuthHeaders, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge, type OperatorScope } from "./system-status";
 
 export type Market = "kr" | "us";
@@ -135,25 +136,27 @@ export async function targetBinding(market: Market, action: Action, key: string)
   return { operation_class, scope, idempotency_key: key };
 }
 
-export async function changeTargets(market: Market, token: string, action: Action, key: string): Promise<BatchResult | TargetView> {
-  const normalized = "codes" in action ? { ...action, codes: action.codes.map(normalizeTargetCode) } : action;
-  const binding = await targetBinding(market, normalized, key);
-  const challenge = await issueOperatorChallenge(token, binding);
-  const authorization = { Authorization: `Bearer ${token}` };
-  const envelope = { ...binding, challenge_id: challenge.challenge_id };
-  if (normalized.kind === "minute-policy") {
-    const { kind, ...policy } = normalized;
-    return apiMutate(`${root(market)}/${kind}`, "POST", { ...envelope, ...policy }, {
-      headers: { ...authorization, "Idempotency-Key": key },
-    });
-  }
-  const suffix = normalized.kind === "mode" ? "/mode" : normalized.kind === "add" ? "/symbols"
-    : normalized.kind === "remove" ? `/symbols/${encodeURIComponent(normalized.codes[0])}`
-    : normalized.kind === "trash" ? "/trash" : "/trash/restore";
-  return apiMutate(`${root(market)}${suffix}`, normalized.kind === "mode" ? "PUT" : normalized.kind === "remove" ? "DELETE" : "POST", {
-    ...envelope,
-    ...(normalized.kind === "mode" ? { mode: normalized.mode } : { codes: normalized.codes }),
-  }, { headers: authorization });
+export async function changeTargets(market: Market, token: string = "", action: Action, key: string): Promise<BatchResult | TargetView> {
+  return withOpsSession(async () => {
+    const normalized = "codes" in action ? { ...action, codes: action.codes.map(normalizeTargetCode) } : action;
+    const binding = await targetBinding(market, normalized, key);
+    const challenge = await issueOperatorChallenge(token, binding);
+    const authorization = opsAuthHeaders(token);
+    const envelope = { ...binding, challenge_id: challenge.challenge_id };
+    if (normalized.kind === "minute-policy") {
+      const { kind, ...policy } = normalized;
+      return apiMutate(`${root(market)}/${kind}`, "POST", { ...envelope, ...policy }, {
+        headers: { ...authorization, "Idempotency-Key": key },
+      });
+    }
+    const suffix = normalized.kind === "mode" ? "/mode" : normalized.kind === "add" ? "/symbols"
+      : normalized.kind === "remove" ? `/symbols/${encodeURIComponent(normalized.codes[0])}`
+      : normalized.kind === "trash" ? "/trash" : "/trash/restore";
+    return apiMutate(`${root(market)}${suffix}`, normalized.kind === "mode" ? "PUT" : normalized.kind === "remove" ? "DELETE" : "POST", {
+      ...envelope,
+      ...(normalized.kind === "mode" ? { mode: normalized.mode } : { codes: normalized.codes }),
+    }, { headers: authorization });
+  }, token);
 }
 
 export type CapacitySeverity = "ok" | "warn" | "over";

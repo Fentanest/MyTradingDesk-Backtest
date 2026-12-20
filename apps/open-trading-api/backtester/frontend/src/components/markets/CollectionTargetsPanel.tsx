@@ -5,6 +5,7 @@ import { CapacityProjectionCard } from "./CapacityProjectionCard";
 import { candlePeriodLabel, candleMarketLabel, coordinateStateLabel } from "@/lib/api/ingestion-observability";
 import { ApiError } from "@/lib/api/client";
 import { changeTargets, coordinateLabels, displayTargetSymbol, getStoredData, getTargetProgress, getTargets, getTrash, searchTargetSymbols, summarizeCapacityProjection, type Action, type BatchResult, type DataPage, type Market, type MinutePolicyChange, type TargetView, type TrashPage } from "@/lib/api/collection-targets";
+import { ensureOpsSession } from "@/lib/api/ops-session";
 import { formatOperatorError } from "@/lib/api/system-status";
 import { statusTimestamp } from "@/lib/display";
 import { formatCollectionDateLabel as dateLabel } from "@/lib/backtest-time";
@@ -32,24 +33,15 @@ function identityBadge(item: { security_key?: string | null; cik?: string | null
 
 export function CollectionTargetsPanel() {
   const [market, setMarket] = useState<Market>("kr");
-  const [token, setToken] = useState("");
   const [mutating, setMutating] = useState(false);
   const [tab, setTab] = useState<PanelTab>("targets");
+  useEffect(() => { void ensureOpsSession().catch(() => undefined); }, []);
   return <div className="mr-page">
     <header className="mr-header">
       <div>
         <h1 className="ds-prose-h1" style={{ margin: 0 }}>수집 종목 설정</h1>
         <p className="ds-muted" style={{ margin: "4px 0 0" }}>수집할 종목과 분봉 주기를 설정하고 저장 데이터를 확인합니다.</p>
       </div>
-      <details className="mr-details mr-auth">
-        <summary>고급 인증 (운영자 토큰)</summary>
-        <div className="mr-details-body">
-          <label className="ds-stack">운영자 토큰
-            <input className="ds-input" type="password" autoComplete="off" aria-label="수집 대상 운영자 토큰" value={token} onChange={e => setToken(e.target.value)} />
-          </label>
-          <p className="mr-caption" style={{ margin: 0 }}>토큰은 현재 화면 메모리에만 유지되며 브라우저 저장소에 저장하지 않습니다.</p>
-        </div>
-      </details>
     </header>
     <div className="mr-row mr-row--between">
       <div role="tablist" aria-label="시장" className="mr-row">
@@ -59,11 +51,11 @@ export function CollectionTargetsPanel() {
         {(["targets", "data", "trash"] as const).map(value => <button key={value} type="button" className={`ds-btn ds-btn--sm ${tab === value ? "ds-btn--primary" : "ds-btn--secondary"}`} role="tab" aria-selected={tab === value} disabled={mutating} onClick={() => setTab(value)}>{TAB_LABELS[value]}</button>)}
       </div>
     </div>
-    <MarketPanel key={market} market={market} token={token} onBusy={setMutating} tab={tab} onTabChange={setTab} />
+    <MarketPanel key={market} market={market} onBusy={setMutating} tab={tab} onTabChange={setTab} />
   </div>;
 }
 
-function MarketPanel({ market, token, onBusy, tab, onTabChange }: { market: Market; token: string; onBusy: (busy: boolean) => void; tab: PanelTab; onTabChange: (tab: PanelTab) => void }) {
+function MarketPanel({ market, onBusy, tab, onTabChange }: { market: Market; onBusy: (busy: boolean) => void; tab: PanelTab; onTabChange: (tab: PanelTab) => void }) {
   const [targets, setTargets] = useState<TargetView | null>(null);
   const [progress, setProgress] = useState<TargetView["progress"]>();
   const [data, setData] = useState<DataPage | null>(null);
@@ -145,11 +137,11 @@ function MarketPanel({ market, token, onBusy, tab, onTabChange }: { market: Mark
   }, [market, tab, loading, busy]);
 
   async function mutate(action: Action, retry?: { action: Action; key: string }) {
-    if (!token || mutationLock.current || loading) return;
+    if (mutationLock.current || loading) return;
     mutationLock.current = true; setBusy(true); onBusy(true); setError(""); setNotice(""); setResult(null); setUncertain(null);
     const request = retry ?? { action, key: `targets-${crypto.randomUUID()}` };
     try {
-      const next = await changeTargets(market, token, request.action, request.key);
+      const next = await changeTargets(market, "", request.action, request.key);
       if (!mounted.current) return;
       if ("partial" in next) { setBatchKind(action.kind === "restore" ? "restore" : "trash"); setResult(next); setNotice(next.partial ? "일부 처리" : "처리 완료"); }
       else setNotice(action.kind === "remove" ? "수집 중단 · 저장 데이터 유지"
@@ -173,7 +165,7 @@ function MarketPanel({ market, token, onBusy, tab, onTabChange }: { market: Mark
     catch (cause) { if (mounted.current) setError(formatOperatorError(cause)); }
     finally { if (mounted.current) setSearching(false); }
   }
-  const blocked = !targets || !token || busy || loading || Boolean(uncertain);
+  const blocked = !targets || busy || loading || Boolean(uncertain);
   const policyBlocked = blocked || minuteDefault === undefined;
   const scenario = targets?.call_budget_scenario;
   function changeMinutePolicy(change: MinutePolicyChange) {
@@ -202,7 +194,7 @@ function MarketPanel({ market, token, onBusy, tab, onTabChange }: { market: Mark
     {busy && <p role="status">처리 중…</p>}
     {error && <p role="alert" className="ds-negative">{error}</p>}
     {notice && <p role="status">{notice}</p>}
-    {uncertain && <div><p>처리 결과 미확인 · 같은 요청으로 확인</p><button className="ds-btn ds-btn--secondary" disabled={!token || busy || loading} onClick={() => void mutate(uncertain.action, uncertain)}>같은 요청 재확인</button><button className="ds-btn ds-btn--secondary" disabled={busy || loading} onClick={() => { setUncertain(null); setRevision(value => value + 1); }}>목록 다시 확인</button></div>}
+    {uncertain && <div><p>처리 결과 미확인 · 같은 요청으로 확인</p><button className="ds-btn ds-btn--secondary" disabled={busy || loading} onClick={() => void mutate(uncertain.action, uncertain)}>같은 요청 재확인</button><button className="ds-btn ds-btn--secondary" disabled={busy || loading} onClick={() => { setUncertain(null); setRevision(value => value + 1); }}>목록 다시 확인</button></div>}
     {result?.partial && <div role="status">
       <p>완료: {[...(result.items?.map(item => item.symbol) ?? []), ...(result.restored ?? [])].join(", ") || "없음"}</p>
       {result.failed && <p>{result.failed.symbol}: {result.failed.outcome === "unknown" ? "결과 미확인" : "처리 안 됨"} · {coordinateStateLabel(result.failed.reason)}</p>}

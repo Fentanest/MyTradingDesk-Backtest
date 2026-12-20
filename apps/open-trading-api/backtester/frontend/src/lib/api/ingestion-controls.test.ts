@@ -56,9 +56,10 @@ test("검증 범위 초과는 결손·미확인과 구분해 표시한다", () =
 
 test("수집기 요약: 무토큰·정상·일시정지·재개 가능 조건", () => {
   const none = collectorStatusSummary(null, false, true, { hasToken: false, busy: false });
-  assert.equal(none.pausedBanner, "수집 일시 정지 중 · 운영자 토큰 입력 후 재개 가능");
+  assert.equal(none.pausedBanner, "수집 일시 정지 중 · 수집 재개 버튼으로 다시 시작할 수 있습니다");
   assert.equal(none.canResume, false);
   assert.equal(collectorStatusSummary(null, false, false, { hasToken: false, busy: false }).pausedBanner, null);
+  assert.equal(collectorStatusSummary({ paused: false, drained: false }, true, false, { busy: false }).canDrain, true);
   const running = collectorStatusSummary({ paused: false, drained: false }, true, false, idle);
   assert.equal(running.label, "수집 허용 중"); assert.equal(running.canResume, false); assert.equal(running.canDrain, true);
   assert.equal(collectorStatusSummary({ paused: true, drained: false }, true, false, idle).canResume, true);

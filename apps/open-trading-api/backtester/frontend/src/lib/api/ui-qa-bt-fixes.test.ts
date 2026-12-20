@@ -93,7 +93,7 @@ test("BT-UI-07: semantic status badges use market-independent tokens, not direct
   assert.ok(!/ds-badge--up|ds-badge--down/.test(capacity));
   for (const [rel, expected] of [
     ["../../components/backtest/RecentBacktests.tsx", "ds-badge--warning"],
-    ["../../components/layout/BacktesterShell.tsx", "ds-badge--warning"],
+    ["../../components/layout/BacktesterShell.tsx", "ds-badge--muted"],
     ["../../components/markets/ProviderBadRowsPanel.tsx", "ds-badge--warning"],
     ["../../components/strategy-editor/StrategyCompatibilityPanel.tsx", "ds-badge--success"],
     ["../../components/markets/IngestionObservationCards.tsx", "ds-badge--danger"],
@@ -102,6 +102,7 @@ test("BT-UI-07: semantic status badges use market-independent tokens, not direct
     assert.ok(text.includes(expected), `${rel} uses ${expected}`);
     assert.ok(!/ds-badge--up|ds-badge--down/.test(text), `${rel} has no direction badge misuse`);
   }
+  assert.ok(!read("../../components/layout/BacktesterShell.tsx").includes("ds-badge--warning"));
   const page = read("../../app/backtest/page.tsx");
   assert.match(page, /ds-badge--warning" data-testid="backtest-result-low-confidence"/);
 });
@@ -189,12 +190,13 @@ test("BT-UI-11: optimization controls show Korean parameter labels with key suff
   assert.ok(html.includes("장기 이동평균 기간 (slow_period) 탐색 후보"));
 });
 
-test("BT-UI-04: mobile nav fits six tabs without 88px fixed columns and scrolls active item into view", () => {
+test("BT-UI-04: mobile nav fits four tabs without 88px fixed columns and scrolls active item into view", () => {
   const shell = fs.readFileSync(new URL("../../components/layout/BacktesterShell.tsx", import.meta.url), "utf8");
-  const css = fs.readFileSync(new URL("../../app/globals.css", import.meta.url), "utf8");
+  const css = fs.readFileSync(new URL("../../components/layout/shell-redesign.css", import.meta.url), "utf8");
   assert.ok(!shell.includes("minmax(88px"));
   assert.match(shell, /activeItemRef\.current\?\.scrollIntoView\(\{ inline: "nearest", block: "nearest" \}\)/);
-  assert.match(css, /\.ds-backtester-mobile-nav\s*\{[^}]*repeat\(6, minmax\(0, 1fr\)\)/);
+  assert.match(css, /\.ds-backtester-shell \.ds-backtester-mobile-nav\s*\{[^}]*grid-template-columns: repeat\(4, minmax\(0, 1fr\)\);/);
+  assert.match(css, /white-space: nowrap/);
 });
 
 test("BT-UI-R2-01: screener fields wrap and backtest workbench does not overflow narrow viewports", () => {

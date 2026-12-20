@@ -88,19 +88,19 @@ export function autoBasisReimportMaintenanceText(
 export type CollectorState = { paused: boolean; drained: boolean };
 export type CollectorSummary = { label: string; tone: "up" | "down" | "muted"; canResume: boolean; canDrain: boolean; pausedBanner: string | null };
 
-/** 토큰이 없으면 수집기 상태를 읽을 수 없다. 요약 기록의 일시 정지 표식만 보조로 알린다. */
+/** 자동 운영 세션에서는 바로 제어한다. hasToken=false는 구형 호출 호환용으로만 남긴다. */
 export function collectorStatusSummary(
   collectors: CollectorState | null,
   fresh: boolean,
   summaryPausedFallback: boolean,
-  control: { hasToken: boolean; busy: boolean },
+  control: { hasToken?: boolean; busy: boolean },
 ): CollectorSummary {
-  const { hasToken, busy } = control;
+  const { hasToken = true, busy } = control;
   const canDrain = hasToken && !busy;
   if (!hasToken) {
     return {
       label: "수집기 상태 미확인", tone: "muted", canResume: false, canDrain,
-      pausedBanner: summaryPausedFallback ? "수집 일시 정지 중 · 운영자 토큰 입력 후 재개 가능" : null,
+      pausedBanner: summaryPausedFallback ? "수집 일시 정지 중 · 수집 재개 버튼으로 다시 시작할 수 있습니다" : null,
     };
   }
   if (!fresh || !collectors) return { label: "수집기 상태 미확인", tone: "muted", canResume: false, canDrain, pausedBanner: null };
@@ -110,7 +110,7 @@ export function collectorStatusSummary(
   return { label: "수집 허용 중", tone: "up", canResume, canDrain, pausedBanner: null };
 }
 
-/** 마지막 수집 기록이 수집 일시 정지로 끝났는지(운영자 토큰 없이 읽는 요약 기준). */
+/** 마지막 수집 기록이 수집 일시 정지로 끝났는지(요약 응답 기준). */
 export function summaryShowsPaused(status: ObservationView | null): boolean {
   if (!status) return false;
   const auto = status.autoBasisReimportMaintenance;

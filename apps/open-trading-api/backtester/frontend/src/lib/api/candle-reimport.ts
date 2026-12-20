@@ -1,5 +1,6 @@
 /** Existing U10/U30 operator contracts. Tokens never leave call arguments. */
 import { apiGet, apiPost } from "./client";
+import { opsAuthHeaders, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge, type OperatorBinding } from "./system-status";
 export type ReimportFamily = "reimport" | "period-reset";
 export type ReimportCoordinate = { venue: string; period: string; code: string; start: string; target: string };
@@ -13,7 +14,7 @@ export type MaintenanceRun = {
 };
 export type ReimportFailure = { coordinate: ReimportCoordinate; reason: string; permanent_failure?: boolean };
 export type Collectors = { paused: boolean; drained: boolean; maintenance: boolean; observed_at: string };
-const auth = (token: string) => ({ headers: { Authorization: `Bearer ${token}` } });
+const auth = (token: string) => ({ headers: opsAuthHeaders(token) });
 const root = "/api/system/ops/candle-ingestion";
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -34,21 +35,27 @@ export function decodeMaintenanceRun(raw: unknown): MaintenanceRun {
       && object(f.coordinate) && ["venue", "period", "code", "start", "target"].every(k => typeof (f.coordinate as Record<string, unknown>)[k] === "string")))) throw new Error("maintenance_protocol_error");
   return raw as unknown as MaintenanceRun;
 }
-export async function getMaintenanceRuns(family: ReimportFamily, token: string, signal?: AbortSignal): Promise<MaintenanceRun[]> {
-  const raw = await apiGet<unknown>(`${root}/${family}/status`, { ...auth(token), signal });
-  if (!object(raw) || !Array.isArray(raw.runs)) throw new Error("maintenance_protocol_error");
-  if (family === "reimport" && raw.runs.some(r => !object(r) || !Array.isArray(r.coordinate_failures))) throw new Error("maintenance_protocol_error");
-  return raw.runs.map(decodeMaintenanceRun);
+export async function getMaintenanceRuns(family: ReimportFamily, token: string = "", signal?: AbortSignal): Promise<MaintenanceRun[]> {
+  return withOpsSession(async () => {
+    const raw = await apiGet<unknown>(`${root}/${family}/status`, { ...auth(token), signal });
+    if (!object(raw) || !Array.isArray(raw.runs)) throw new Error("maintenance_protocol_error");
+    if (family === "reimport" && raw.runs.some(r => !object(r) || !Array.isArray(r.coordinate_failures))) throw new Error("maintenance_protocol_error");
+    return raw.runs.map(decodeMaintenanceRun);
+  }, token);
 }
-export async function getMaintenanceRun(family: ReimportFamily, id: string, token: string, signal?: AbortSignal) {
-  const result = decodeMaintenanceRun(await apiGet<unknown>(`${root}/${family}/${encodeURIComponent(id)}`, { ...auth(token), signal }));
-  if (result.run_id !== id) throw new Error("maintenance_identity_changed");
-  return result;
+export async function getMaintenanceRun(family: ReimportFamily, id: string, token: string = "", signal?: AbortSignal) {
+  return withOpsSession(async () => {
+    const result = decodeMaintenanceRun(await apiGet<unknown>(`${root}/${family}/${encodeURIComponent(id)}`, { ...auth(token), signal }));
+    if (result.run_id !== id) throw new Error("maintenance_identity_changed");
+    return result;
+  }, token);
 }
-export async function getCollectors(token: string, signal?: AbortSignal): Promise<Collectors> {
-  const raw = await apiGet<unknown>(`${root}/collectors/status`, { ...auth(token), signal });
-  if (!object(raw) || typeof raw.paused !== "boolean" || typeof raw.drained !== "boolean" || typeof raw.maintenance !== "boolean" || typeof raw.observed_at !== "string") throw new Error("collector_protocol_error");
-  return raw as unknown as Collectors;
+export async function getCollectors(token: string = "", signal?: AbortSignal): Promise<Collectors> {
+  return withOpsSession(async () => {
+    const raw = await apiGet<unknown>(`${root}/collectors/status`, { ...auth(token), signal });
+    if (!object(raw) || typeof raw.paused !== "boolean" || typeof raw.drained !== "boolean" || typeof raw.maintenance !== "boolean" || typeof raw.observed_at !== "string") throw new Error("collector_protocol_error");
+    return raw as unknown as Collectors;
+  }, token);
 }
 function goJSON(value: unknown): string {
   return JSON.stringify(value).replace(/[<>&\u2028\u2029]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -61,16 +68,20 @@ export async function maintenanceBinding(family: ReimportFamily, action: string,
   const binding: OperatorBinding = { operation_class: `ingestion_${family.replaceAll("-", "_")}_${action}`, scope: { request_id: `${family === "reimport" ? "reimport1" : "reset1"}:${digest}` }, idempotency_key: key };
   return { intent, binding };
 }
-export async function maintenanceAction(family: ReimportFamily, action: "inspect" | "apply" | "stop", token: string, runID = "", hash = "", coordinates: ReimportCoordinate[] = [], key = crypto.randomUUID()) {
-  const { intent, binding } = await maintenanceBinding(family, action, runID, hash, coordinates, key);
-  const challenge = await issueOperatorChallenge(token, binding);
-  return apiPost<{ run_id?: string; stop_requested?: boolean }>(`${root}/${family}/${action}`, { intent, challenge_id: challenge.challenge_id, idempotency_key: key }, auth(token));
+export async function maintenanceAction(family: ReimportFamily, action: "inspect" | "apply" | "stop", token: string = "", runID = "", hash = "", coordinates: ReimportCoordinate[] = [], key = crypto.randomUUID()) {
+  return withOpsSession(async () => {
+    const { intent, binding } = await maintenanceBinding(family, action, runID, hash, coordinates, key);
+    const challenge = await issueOperatorChallenge(token, binding);
+    return apiPost<{ run_id?: string; stop_requested?: boolean }>(`${root}/${family}/${action}`, { intent, challenge_id: challenge.challenge_id, idempotency_key: key }, auth(token));
+  }, token);
 }
-export async function collectorAction(action: "drain" | "resume", token: string) {
-  const key = crypto.randomUUID();
-  const binding: OperatorBinding = { operation_class: `ingestion_collectors_${action}`, scope: { request_id: "collectors" }, idempotency_key: key };
-  const challenge = await issueOperatorChallenge(token, binding);
-  return apiPost<Collectors>(`${root}/collectors/${action}`, { scope: binding.scope, challenge_id: challenge.challenge_id, idempotency_key: key }, auth(token));
+export async function collectorAction(action: "drain" | "resume", token: string = "") {
+  return withOpsSession(async () => {
+    const key = crypto.randomUUID();
+    const binding: OperatorBinding = { operation_class: `ingestion_collectors_${action}`, scope: { request_id: "collectors" }, idempotency_key: key };
+    const challenge = await issueOperatorChallenge(token, binding);
+    return apiPost<Collectors>(`${root}/collectors/${action}`, { scope: binding.scope, challenge_id: challenge.challenge_id, idempotency_key: key }, auth(token));
+  }, token);
 }
 export const reimportFamily = (period: string): ReimportFamily => period === "D" || period === "1m" ? "reimport" : "period-reset";
 export function validateCoordinates(coordinates: ReimportCoordinate[]) {
