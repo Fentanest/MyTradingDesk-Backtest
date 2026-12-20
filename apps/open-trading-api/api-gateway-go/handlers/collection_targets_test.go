@@ -362,3 +362,216 @@ func TestCollectionTargetsMinutePolicyRequiresBoundOperatorAndReplays(t *testing
 		})
 	}
 }
+
+func TestCollectionTargetsExclusionsBoundOperatorAndDeduplicate(t *testing.T) {
+	for _, tc := range []struct {
+		market   string
+		codes    []string
+		tampered []string
+		want     []string
+	}{
+		{"kr", []string{" 0009k0 "}, []string{"000660"}, []string{"0009K0"}},
+		{"us", []string{" aapl", "MSFT"}, []string{"AAPL"}, []string{"AAPL", "MSFT"}},
+	} {
+		t.Run(tc.market, func(t *testing.T) {
+			control, _ := newTestOperatorControl(t)
+			var calls atomic.Int32
+			var seen []string
+			core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				body, _ := io.ReadAll(r.Body)
+				if r.Header.Get("Authorization") != "" {
+					t.Error("operator bearer forwarded to core")
+				}
+				seen = append(seen, r.Method+" "+r.URL.Path+" "+string(body))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"status":"success","targets":{"version":4}}`)
+			}))
+			defer core.Close()
+			app := fiber.New()
+			deps := &Deps{Operator: control, RustEngine: core.URL, DataRoot: t.TempDir()}
+			RegisterCollectionTargets(app.Group("/api/collection-targets"), deps)
+			RegisterSystemOps(app.Group("/api/system/ops", control.RequireOperator), deps)
+			path := "/api/collection-targets/" + tc.market + "/exclusions"
+
+			unauthenticated, err := app.Test(httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"codes":["AAPL"]}`)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = unauthenticated.Body.Close()
+			if unauthenticated.StatusCode != http.StatusUnauthorized || calls.Load() != 0 {
+				t.Fatalf("unauthenticated exclude status=%d calls=%d", unauthenticated.StatusCode, calls.Load())
+			}
+
+			const key = "targets-exclude-001"
+			binding := OperatorBinding{
+				OperationClass: collectionTargetsExcludeClass,
+				Scope:          collectionTargetsValueScope(collectionTargetsExcludeClass, tc.market, strings.Join(tc.want, ",")),
+				IdempotencyKey: key,
+			}
+			wrongScope, _ := operatorJSONRequest(t, app, http.MethodPost, path, collectionTargetsBody{
+				Scope: OperatorScope{Asset: "equity_us"}, IdempotencyKey: key,
+				ChallengeID: issueHTTPChallenge(t, app, binding, ""), Codes: tc.codes,
+			}, "")
+			if wrongScope.StatusCode != http.StatusBadRequest || calls.Load() != 0 {
+				t.Fatalf("scope mismatch status=%d calls=%d", wrongScope.StatusCode, calls.Load())
+			}
+			wrongValue, _ := operatorJSONRequest(t, app, http.MethodPost, path, collectionTargetsBody{
+				Scope: binding.Scope, IdempotencyKey: key,
+				ChallengeID: issueHTTPChallenge(t, app, binding, ""), Codes: tc.tampered,
+			}, "")
+			if wrongValue.StatusCode != http.StatusBadRequest || calls.Load() != 0 {
+				t.Fatalf("value mismatch status=%d calls=%d", wrongValue.StatusCode, calls.Load())
+			}
+
+			body := collectionTargetsBody{
+				Scope: binding.Scope, IdempotencyKey: key,
+				ChallengeID: issueHTTPChallenge(t, app, binding, ""), Codes: tc.codes,
+			}
+			response, result := operatorJSONRequest(t, app, http.MethodPost, path, body, "")
+			if response.StatusCode != http.StatusOK || result["request_id"] == nil || calls.Load() != 1 {
+				t.Fatalf("exclude status=%d result=%#v calls=%d", response.StatusCode, result, calls.Load())
+			}
+			want := `POST /api/collection-targets/` + tc.market + `/exclusions {"codes":["` + strings.Join(tc.want, `","`) + `"]}`
+			if len(seen) != 1 || seen[0] != want {
+				t.Fatalf("core calls=%q want=%q", seen, want)
+			}
+			body.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+			response, result = operatorJSONRequest(t, app, http.MethodPost, path, body, "")
+			if response.StatusCode != http.StatusOK || result["deduplicated"] != true || calls.Load() != 1 {
+				t.Fatalf("replayed exclude status=%d result=%#v calls=%d", response.StatusCode, result, calls.Load())
+			}
+		})
+	}
+}
+
+func TestCollectionTargetsIncludesBoundOperatorAndDeduplicate(t *testing.T) {
+	for _, tc := range []struct {
+		market string
+		code   string
+		want   string
+	}{
+		{"kr", "0009k0", "0009K0"},
+		{"us", "aapl", "AAPL"},
+	} {
+		t.Run(tc.market, func(t *testing.T) {
+			control, _ := newTestOperatorControl(t)
+			var calls atomic.Int32
+			var seen []string
+			core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				body, _ := io.ReadAll(r.Body)
+				if r.Header.Get("Authorization") != "" {
+					t.Error("operator bearer forwarded to core")
+				}
+				seen = append(seen, r.Method+" "+r.URL.Path+" "+string(body))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"status":"success","targets":{"version":5}}`)
+			}))
+			defer core.Close()
+			app := fiber.New()
+			deps := &Deps{Operator: control, RustEngine: core.URL, DataRoot: t.TempDir()}
+			RegisterCollectionTargets(app.Group("/api/collection-targets"), deps)
+			RegisterSystemOps(app.Group("/api/system/ops", control.RequireOperator), deps)
+			path := "/api/collection-targets/" + tc.market + "/exclusions/" + tc.code
+
+			unauthenticated, err := app.Test(httptest.NewRequest(http.MethodDelete, path, strings.NewReader(`{}`)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = unauthenticated.Body.Close()
+			if unauthenticated.StatusCode != http.StatusUnauthorized || calls.Load() != 0 {
+				t.Fatalf("unauthenticated include status=%d calls=%d", unauthenticated.StatusCode, calls.Load())
+			}
+
+			const key = "targets-include-001"
+			binding := OperatorBinding{
+				OperationClass: collectionTargetsIncludeClass,
+				Scope:          OperatorScope{Symbol: strings.ToUpper(tc.market) + ":" + tc.want},
+				IdempotencyKey: key,
+			}
+			wrongScope, _ := operatorJSONRequest(t, app, http.MethodDelete, path, collectionTargetsBody{
+				Scope: OperatorScope{Symbol: "US:OTHER"}, IdempotencyKey: key,
+				ChallengeID: issueHTTPChallenge(t, app, binding, ""),
+			}, "")
+			if wrongScope.StatusCode != http.StatusBadRequest || calls.Load() != 0 {
+				t.Fatalf("scope mismatch status=%d calls=%d", wrongScope.StatusCode, calls.Load())
+			}
+
+			body := collectionTargetsBody{
+				Scope: binding.Scope, IdempotencyKey: key,
+				ChallengeID: issueHTTPChallenge(t, app, binding, ""),
+			}
+			response, result := operatorJSONRequest(t, app, http.MethodDelete, path, body, "")
+			if response.StatusCode != http.StatusOK || result["request_id"] == nil || calls.Load() != 1 {
+				t.Fatalf("include status=%d result=%#v calls=%d", response.StatusCode, result, calls.Load())
+			}
+			want := "DELETE /api/collection-targets/" + tc.market + "/exclusions/" + tc.want + " "
+			if len(seen) != 1 || seen[0] != want {
+				t.Fatalf("core calls=%q want=%q", seen, want)
+			}
+			body.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+			response, result = operatorJSONRequest(t, app, http.MethodDelete, path, body, "")
+			if response.StatusCode != http.StatusOK || result["deduplicated"] != true || calls.Load() != 1 {
+				t.Fatalf("replayed include status=%d result=%#v calls=%d", response.StatusCode, result, calls.Load())
+			}
+		})
+	}
+}
+
+func TestCollectionTargetsDataQueryForwarding(t *testing.T) {
+	for _, market := range []string{"kr", "us"} {
+		t.Run(market, func(t *testing.T) {
+			control, _ := newTestOperatorControl(t)
+			var seen []string
+			core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if r.Header.Get("Authorization") != "" {
+					t.Error("operator bearer forwarded to core")
+				}
+				seen = append(seen, r.Method+" "+r.URL.Path+"?"+r.URL.RawQuery+" "+string(body))
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Query().Get("symbol") == "../bad" {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"status":"rejected","reason":"invalid_symbol","partial":false}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"total":1,"items":[{"symbol":"005930"}],"data_observed_at":"2026-12-20T00:00:00Z"}`)
+			}))
+			defer core.Close()
+			app := fiber.New()
+			deps := &Deps{Operator: control, RustEngine: core.URL, DataRoot: t.TempDir()}
+			RegisterCollectionTargets(app.Group("/api/collection-targets"), deps)
+
+			okRequest := httptest.NewRequest(http.MethodGet, "/api/collection-targets/"+market+"/data?symbol=AAPL&offset=2&limit=5", nil)
+			response, err := app.Test(okRequest, -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body map[string]any
+			if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			_ = response.Body.Close()
+			if response.StatusCode != http.StatusOK || body["total"] != float64(1) || len(seen) != 1 ||
+				seen[0] != "GET /api/candle-data/"+market+"?symbol=AAPL&offset=2&limit=5 " {
+				t.Fatalf("data status=%d body=%#v core=%q", response.StatusCode, body, seen)
+			}
+
+			badRequest := httptest.NewRequest(http.MethodGet, "/api/collection-targets/"+market+"/data?symbol=..%2Fbad&offset=0&limit=1", nil)
+			badResponse, err := app.Test(badRequest, -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var badBody map[string]any
+			if err := json.NewDecoder(badResponse.Body).Decode(&badBody); err != nil {
+				t.Fatal(err)
+			}
+			_ = badResponse.Body.Close()
+			if badResponse.StatusCode != http.StatusBadRequest || badBody["reason"] != "invalid_symbol" ||
+				len(seen) != 2 || !strings.HasPrefix(seen[1], "GET /api/candle-data/"+market+"?symbol=..%2Fbad&offset=0&limit=1 ") {
+				t.Fatalf("bad data status=%d body=%#v core=%q", badResponse.StatusCode, badBody, seen)
+			}
+		})
+	}
+}

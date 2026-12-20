@@ -41,6 +41,8 @@ const (
 	collectionTargetsModeClass         = "collection_targets_mode"
 	collectionTargetsAddClass          = "collection_targets_add"
 	collectionTargetsRemoveClass       = "collection_targets_remove"
+	collectionTargetsExcludeClass      = "collection_targets_exclude"
+	collectionTargetsIncludeClass      = "collection_targets_include"
 	collectionTargetsMinutePolicyClass = "collection_targets_minute_policy"
 )
 
@@ -67,7 +69,7 @@ func normalizeCollectionTargetCode(raw string) (string, bool) {
 
 // collectionTargetOperationClass is consulted by validOperatorOperationClass.
 func collectionTargetOperationClass(value string) bool {
-	return oneOf(value, collectionTargetsModeClass, collectionTargetsAddClass, collectionTargetsRemoveClass, collectionTargetsMinutePolicyClass, candleTrashDeleteClass, candleTrashRestoreClass)
+	return oneOf(value, collectionTargetsModeClass, collectionTargetsAddClass, collectionTargetsRemoveClass, collectionTargetsExcludeClass, collectionTargetsIncludeClass, collectionTargetsMinutePolicyClass, candleTrashDeleteClass, candleTrashRestoreClass)
 }
 
 type collectionTargetsBody struct {
@@ -129,6 +131,8 @@ func RegisterCollectionTargets(g fiber.Router, d *Deps) {
 	g.Put("/:market/mode", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsModeClass))
 	g.Post("/:market/symbols", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsAddClass))
 	g.Delete("/:market/symbols/:code", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsRemoveClass))
+	g.Post("/:market/exclusions", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsExcludeClass))
+	g.Delete("/:market/exclusions/:code", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsIncludeClass))
 }
 
 func collectionTargetsMarket(c *fiber.Ctx) (string, bool) {
@@ -227,7 +231,7 @@ func mutateCollectionTargets(d *Deps, operationClass string) fiber.Handler {
 			expected = collectionTargetsValueScope(operationClass, market, mode)
 			path += "/mode"
 			upstream = fiber.Map{"mode": mode}
-		case collectionTargetsAddClass, candleTrashDeleteClass, candleTrashRestoreClass:
+		case collectionTargetsAddClass, collectionTargetsExcludeClass, candleTrashDeleteClass, candleTrashRestoreClass:
 			if len(body.Codes) == 0 {
 				return operatorError(c, fiber.StatusBadRequest, "invalid_targets_codes", "validation", "codes must not be empty", false)
 			}
@@ -240,14 +244,28 @@ func mutateCollectionTargets(d *Deps, operationClass string) fiber.Handler {
 				codes = append(codes, code)
 			}
 			expected = collectionTargetsValueScope(operationClass, market, strings.Join(codes, ","))
-			path += "/symbols"
-			if operationClass == candleTrashDeleteClass || operationClass == candleTrashRestoreClass {
+			switch operationClass {
+			case collectionTargetsExcludeClass:
+				path += "/exclusions"
+			case candleTrashDeleteClass:
 				path = "/api/candle-trash/" + market
-				if operationClass == candleTrashRestoreClass {
-					path += "/restore"
-				}
+			case candleTrashRestoreClass:
+				path = "/api/candle-trash/" + market + "/restore"
+			default:
+				path += "/symbols"
 			}
 			upstream = fiber.Map{"codes": codes}
+		case collectionTargetsIncludeClass:
+			code, ok := normalizeCollectionTargetCode(c.Params("code"))
+			if !ok {
+				return operatorError(c, fiber.StatusBadRequest, "invalid_targets_code", "validation", "symbol code is invalid", false)
+			}
+			symbolScope, scopeErr := (OperatorScope{Symbol: strings.ToUpper(market) + ":" + code}).normalized()
+			if scopeErr != nil {
+				return operatorError(c, fiber.StatusBadRequest, "invalid_targets_code", "validation", "symbol code is invalid", false)
+			}
+			expected = symbolScope
+			path += "/exclusions/" + url.PathEscape(code)
 		default:
 			code, ok := normalizeCollectionTargetCode(c.Params("code"))
 			if !ok {
@@ -294,8 +312,10 @@ func collectionTargetsMethod(operationClass string) string {
 	switch operationClass {
 	case collectionTargetsModeClass:
 		return http.MethodPut
-	case collectionTargetsAddClass, collectionTargetsMinutePolicyClass, candleTrashDeleteClass, candleTrashRestoreClass:
+	case collectionTargetsAddClass, collectionTargetsExcludeClass, collectionTargetsMinutePolicyClass, candleTrashDeleteClass, candleTrashRestoreClass:
 		return http.MethodPost
+	case collectionTargetsIncludeClass, collectionTargetsRemoveClass:
+		return http.MethodDelete
 	default:
 		return http.MethodDelete
 	}
