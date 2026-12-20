@@ -465,6 +465,33 @@ fn identity_projection(root: &str, symbol: &str) -> Option<serde_json::Map<Strin
     Some(extra)
 }
 
+/// Ticker used by collection-target projection. An identity-map projection is
+/// authoritative (including fund keys and ticker renames); only a legacy
+/// `by-id` key without a projection falls back to the key's issuance ticker.
+fn resolved_us_ticker(
+    symbol: &str,
+    extra: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
+    if let Some(extra) = extra {
+        return extra
+            .get("display_symbol")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+    }
+    symbol
+        .parse::<crate::us_ticker_identity::UsSecurityKey>()
+        .ok()
+        .and_then(|key| key.symbol())
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 fn projected(root: &str, r: &Record) -> Value {
     let pending = r.state == "deleting" || r.state == "trashed" && Utc::now() >= r.expires_at;
     let mut v = json!(r);
@@ -696,10 +723,16 @@ fn saved_page(root: &str, market: Market, page: &Page) -> Result<Value> {
     let items: Vec<_> = visible.iter().skip(page.offset).take(page.limit.unwrap_or(100).min(500))
         .map(|(symbol, files)| -> Result<Value> {
             let files = saved_files(root, files)?;
-            let collected = targets.as_ref().ok().map(|codes| codes.contains(symbol));
+            let extra = identity_projection(root, symbol);
+            let collected = targets.as_ref().ok().map(|codes| {
+                codes.contains(symbol)
+                    || (market == Market::Us
+                        && resolved_us_ticker(symbol, extra.as_ref())
+                            .is_some_and(|ticker| codes.contains(&ticker)))
+            });
             let mut item = json!({"symbol":symbol,"market":market.as_str(),"coordinates":files,
                 "collection_target":collected,"delete_allowed":true,"delete_reason":null});
-            if let Some(extra) = identity_projection(root, symbol) {
+            if let Some(extra) = extra {
                 if let Some(object) = item.as_object_mut() {
                     object.extend(extra);
                 }
@@ -714,93 +747,190 @@ fn saved_page(root: &str, market: Market, page: &Page) -> Result<Value> {
 fn saved_symbol_page(root: &str, market: Market, raw: &str, page: &Page) -> Result<Value> {
     let code = normalize_identity(market, raw).ok_or_else(|| invalid("invalid_symbol"))?;
     let observed_at = Utc::now().to_rfc3339();
-    let mut coordinates: BTreeMap<String, u64> = BTreeMap::new();
-    let mut probe = |coordinate: String| -> Result<()> {
-        if validate_coordinate(&coordinate).is_err() {
-            return Ok(());
-        }
-        let path = Path::new(root).join(&coordinate);
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() > 0 => {
-                coordinates.insert(coordinate, meta.len());
+    let mut rows: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    {
+        let mut probe = |row_symbol: &str, coordinate: String| -> Result<()> {
+            if validate_coordinate(&coordinate).is_err() {
+                return Ok(());
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        Ok(())
-    };
-    if market == Market::Us && code.parse::<crate::us_ticker_identity::UsSecurityKey>().is_ok() {
-        let base = Path::new(root).join("candle-store/us/by-id");
-        match std::fs::read_dir(&base) {
-            Ok(entries) => {
+            let path = Path::new(root).join(&coordinate);
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                    rows.entry(row_symbol.to_owned())
+                        .or_default()
+                        .insert(coordinate, meta.len());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            Ok(())
+        };
+        if market == Market::Us && code.parse::<crate::us_ticker_identity::UsSecurityKey>().is_ok() {
+            let base = Path::new(root).join("candle-store/us/by-id");
+            match std::fs::read_dir(&base) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry?;
+                        if !entry.file_type()?.is_dir() {
+                            continue;
+                        }
+                        let Some(timeframe) = entry.file_name().to_str().map(str::to_owned) else {
+                            continue;
+                        };
+                        probe(&code, format!("candle-store/us/by-id/{timeframe}/{code}.csv"))?;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            for venue in equity_venues(market) {
+                let base = Path::new(root).join("candle-store").join(venue);
+                let entries = match std::fs::read_dir(&base) {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 for entry in entries {
                     let entry = entry?;
                     if !entry.file_type()?.is_dir() {
                         continue;
                     }
-                    let Some(timeframe) = entry.file_name().to_str().map(str::to_owned) else {
+                    let name = entry.file_name();
+                    let Some(timeframe) = name.to_str() else {
                         continue;
                     };
-                    probe(format!("candle-store/us/by-id/{timeframe}/{code}.csv"))?;
+                    if timeframe == "by-id" {
+                        continue;
+                    }
+                    probe(&code, format!("candle-store/{venue}/{timeframe}/{code}.csv"))?;
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    } else {
-        for venue in equity_venues(market) {
-            let base = Path::new(root).join("candle-store").join(venue);
-            let entries = match std::fs::read_dir(&base) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            for entry in entries {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
-                    continue;
+            if market == Market::Us {
+                let by_id = Path::new(root).join("candle-store/us/by-id");
+                match std::fs::read_dir(&by_id) {
+                    Ok(entries) => {
+                        let mut timeframes = Vec::new();
+                        for entry in entries {
+                            let entry = entry?;
+                            if !entry.file_type()?.is_dir() {
+                                continue;
+                            }
+                            if let Some(timeframe) = entry.file_name().to_str().map(str::to_owned) {
+                                timeframes.push(timeframe);
+                            }
+                        }
+                        match crate::us_ticker_identity::IdentityMapStore::new(
+                            &crate::us_ticker_identity::coords::identity_dir(root),
+                        )
+                        .load()
+                        {
+                            Ok(map) => {
+                                let keys: Vec<String> = map
+                                    .records()
+                                    .iter()
+                                    .filter(|record| record.symbol == code)
+                                    .map(|record| record.security_key().as_str().to_owned())
+                                    .collect();
+                                for timeframe in &timeframes {
+                                    for key in &keys {
+                                        probe(
+                                            key,
+                                            format!("candle-store/us/by-id/{timeframe}/{key}.csv"),
+                                        )?;
+                                    }
+                                }
+                            }
+                            Err(error) if is_not_found(&error) => {
+                                for timeframe in &timeframes {
+                                    let dir = by_id.join(timeframe);
+                                    let entries = match std::fs::read_dir(&dir) {
+                                        Ok(entries) => entries,
+                                        Err(error)
+                                            if error.kind() == std::io::ErrorKind::NotFound =>
+                                        {
+                                            continue
+                                        }
+                                        Err(error) => return Err(error.into()),
+                                    };
+                                    for entry in entries {
+                                        let entry = entry?;
+                                        let name = entry.file_name();
+                                        let Some(name) = name.to_str() else {
+                                            continue;
+                                        };
+                                        let Some(stem) = name.strip_suffix(".csv") else {
+                                            continue;
+                                        };
+                                        let Ok(key) =
+                                            stem.parse::<crate::us_ticker_identity::UsSecurityKey>()
+                                        else {
+                                            continue;
+                                        };
+                                        if key.symbol().as_deref() != Some(code.as_str()) {
+                                            continue;
+                                        }
+                                        probe(
+                                            key.as_str(),
+                                            format!("candle-store/us/by-id/{timeframe}/{name}"),
+                                        )?;
+                                    }
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
                 }
-                let name = entry.file_name();
-                let Some(timeframe) = name.to_str() else {
-                    continue;
-                };
-                if timeframe == "by-id" {
-                    continue;
-                }
-                probe(format!("candle-store/{venue}/{timeframe}/{code}.csv"))?;
             }
         }
     }
-    let mut files = Vec::new();
-    for (coordinate, bytes) in &coordinates {
-        let segments: Vec<_> = coordinate.split('/').collect();
-        let timeframe = if segments.get(2) == Some(&"by-id") { 3 } else { 2 };
-        files.push(json!({
-            "coordinate": coordinate,
-            "timeframe": segments.get(timeframe),
-            "bytes": bytes,
-        }));
-    }
-    if files.is_empty() {
+    if rows.is_empty() {
         return Ok(json!({"total": 0, "items": [], "data_observed_at": observed_at}));
     }
+    let total = rows.len();
     let limit = page.limit.unwrap_or(100).min(500);
-    let items: Vec<Value> = if page.offset == 0 && limit > 0 {
-        let files = saved_files(root, &files)?;
-        let collected = targets::is_effective_projection(root, market, &code).ok();
-        let mut item = json!({"symbol": code, "market": market.as_str(), "coordinates": files,
+    let mut items = Vec::new();
+    for (row_symbol, coordinates) in rows.iter().skip(page.offset).take(limit) {
+        let mut files = Vec::new();
+        for (coordinate, bytes) in coordinates {
+            let segments: Vec<_> = coordinate.split('/').collect();
+            let timeframe = if segments.get(2) == Some(&"by-id") { 3 } else { 2 };
+            files.push(json!({
+                "coordinate": coordinate,
+                "timeframe": segments.get(timeframe),
+                "bytes": bytes,
+            }));
+        }
+        let extra = identity_projection(root, row_symbol);
+        let collected = match targets::is_effective_projection(root, market, row_symbol) {
+            Ok(true) => Some(true),
+            Ok(false) => {
+                let ticker = (market == Market::Us)
+                    .then(|| resolved_us_ticker(row_symbol, extra.as_ref()))
+                    .flatten()
+                    .filter(|ticker| ticker.as_str() != row_symbol.as_str());
+                match ticker {
+                    Some(ticker) => {
+                        targets::is_effective_projection(root, market, &ticker).ok()
+                    }
+                    None => Some(false),
+                }
+            }
+            Err(_) => None,
+        };
+        let mut item = json!({"symbol": row_symbol, "market": market.as_str(), "coordinates": saved_files(root, &files)?,
             "collection_target": collected, "delete_allowed": true, "delete_reason": null});
-        if let Some(extra) = identity_projection(root, &code) {
+        if let Some(extra) = extra {
             if let Some(object) = item.as_object_mut() {
                 object.extend(extra);
             }
         }
-        vec![item]
-    } else {
-        Vec::new()
-    };
-    Ok(json!({"total": 1, "items": items, "data_observed_at": observed_at}))
+        items.push(item);
+    }
+    Ok(json!({"total": total, "items": items, "data_observed_at": observed_at}))
 }
 
 type SavedRows = Arc<Vec<(String, Vec<Value>)>>;
@@ -1789,7 +1919,7 @@ mod tests {
                 format!("candle-store/us/by-id/D/{key}.csv")
             );
             assert_eq!(item["coordinates"][0]["timeframe"], "D");
-            assert_eq!(item["collection_target"], false);
+            assert_eq!(item["collection_target"], true);
             assert_eq!(item["delete_allowed"], true);
             assert_eq!(item["delete_reason"], json!(null));
             fs::remove_file(&unrelated).unwrap();
@@ -1807,6 +1937,195 @@ mod tests {
                 .find(|row| row["symbol"] == json!(key))
                 .unwrap();
             assert_eq!(item, listed);
+            targets::exclude_symbols(root, Market::Us, &["GPRO".into()], |_| Ok(())).unwrap();
+            let excluded = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: None, symbol: Some(key.clone()) },
+            )
+            .unwrap();
+            assert_eq!(excluded["items"][0]["collection_target"], false);
+            invalidate_saved_rows(root, Market::Us);
+        }
+    }
+
+    #[test]
+    fn fable_live01_us_by_id_symbol_lookup_and_collection_target() {
+        use crate::us_ticker_identity::identity_map::{IdentityMap, IdentityRecord};
+        use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+        let csv = "1792627200,10,12,9,11,100\n1792713600,11,13,10,12,200\n";
+        let expected_key = "cik-0000320193__sym-AAPL__g-001";
+        let record =
+            IdentityRecord::new("AAPL", "NAS", Some("0000320193"), None, None, 1).unwrap();
+        assert_eq!(record.security_key().as_str(), expected_key);
+        let range = json!({"from_ts": 1792627200_i64, "to_ts": 1792713600_i64});
+
+        // (a) Identity-map O(1) lookup by ticker with multiple timeframes.
+        {
+            let root_dir = crate::test_temp::TestTempDir::new("fable-live01-us-byid-map");
+            let root = root_dir.as_str();
+            targets::test_admit(root, &[], &["AAPL"]);
+            for timeframe in ["D", "1m"] {
+                let dir = Path::new(root).join(format!("candle-store/us/by-id/{timeframe}"));
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join(format!("{expected_key}.csv")), csv).unwrap();
+            }
+            let unrelated = Path::new(root)
+                .join("candle-store/us/by-id/D")
+                .join(OsStr::from_bytes(b"unrelated-\xff.csv"));
+            fs::write(&unrelated, csv).unwrap();
+            assert!(disk_inventory(root, Market::Us).is_err());
+            let identity_dir = crate::us_ticker_identity::coords::identity_dir(root);
+            fs::create_dir_all(&identity_dir).unwrap();
+            fs::write(
+                identity_dir.join("identity-map.json"),
+                serde_json::to_vec(&IdentityMap::test_map(vec![record.clone()])).unwrap(),
+            )
+            .unwrap();
+
+            let response = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: None, symbol: Some(" aapl ".into()) },
+            )
+            .unwrap();
+            assert_eq!(response["total"], 1);
+            let item = &response["items"][0];
+            assert_eq!(item["symbol"], expected_key);
+            assert_eq!(item["security_key"], expected_key);
+            assert_eq!(item["display_symbol"], "AAPL");
+            assert_eq!(item["cik"], "0000320193");
+            let coordinates = item["coordinates"].as_array().unwrap();
+            assert_eq!(coordinates.len(), 2);
+            for timeframe in ["D", "1m"] {
+                let entry = coordinates
+                    .iter()
+                    .find(|entry| entry["timeframe"] == json!(timeframe))
+                    .unwrap();
+                assert_eq!(
+                    entry["coordinate"],
+                    format!("candle-store/us/by-id/{timeframe}/{expected_key}.csv")
+                );
+                assert_eq!(entry["bytes"], csv.len());
+                assert_eq!(entry["range"], range);
+            }
+            assert_eq!(item["collection_target"], true);
+
+            fs::remove_file(&unrelated).unwrap();
+            invalidate_saved_rows(root, Market::Us);
+            let list = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: Some(50), symbol: None },
+            )
+            .unwrap();
+            let listed = list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["symbol"] == json!(expected_key))
+                .unwrap();
+            assert_eq!(item, listed);
+
+            targets::exclude_symbols(root, Market::Us, &["AAPL".into()], |_| Ok(())).unwrap();
+            let excluded = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: None, symbol: Some("AAPL".into()) },
+            )
+            .unwrap();
+            assert_eq!(excluded["total"], 1);
+            assert_eq!(excluded["items"][0]["collection_target"], false);
+            invalidate_saved_rows(root, Market::Us);
+        }
+
+        // (a-2) No identity-map file: filename fallback still finds the key.
+        {
+            let root_dir = crate::test_temp::TestTempDir::new("fable-live01-us-byid-nomap");
+            let root = root_dir.as_str();
+            targets::test_admit(root, &[], &["AAPL"]);
+            let dir = Path::new(root).join("candle-store/us/by-id/D");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{expected_key}.csv")), csv).unwrap();
+
+            let response = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: None, symbol: Some("AAPL".into()) },
+            )
+            .unwrap();
+            assert_eq!(response["total"], 1);
+            let item = &response["items"][0];
+            assert_eq!(item["symbol"], expected_key);
+            assert_eq!(
+                item["coordinates"][0]["coordinate"],
+                format!("candle-store/us/by-id/D/{expected_key}.csv")
+            );
+            assert_eq!(item["coordinates"][0]["range"], range);
+            assert_eq!(item["collection_target"], true);
+            invalidate_saved_rows(root, Market::Us);
+        }
+
+        // (b) Direct UsSecurityKey lookup resolves the ticker for collection.
+        {
+            let root_dir = crate::test_temp::TestTempDir::new("fable-live01-us-byid-key");
+            let root = root_dir.as_str();
+            targets::test_admit(root, &[], &["AAPL"]);
+            let dir = Path::new(root).join("candle-store/us/by-id/D");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{expected_key}.csv")), csv).unwrap();
+            let identity_dir = crate::us_ticker_identity::coords::identity_dir(root);
+            fs::create_dir_all(&identity_dir).unwrap();
+            fs::write(
+                identity_dir.join("identity-map.json"),
+                serde_json::to_vec(&IdentityMap::test_map(vec![record])).unwrap(),
+            )
+            .unwrap();
+
+            let response = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: None, symbol: Some(expected_key.into()) },
+            )
+            .unwrap();
+            assert_eq!(response["total"], 1);
+            assert_eq!(
+                response["items"][0]["coordinates"][0]["coordinate"],
+                format!("candle-store/us/by-id/D/{expected_key}.csv")
+            );
+            assert_eq!(response["items"][0]["coordinates"][0]["range"], range);
+            assert_eq!(response["items"][0]["collection_target"], true);
+
+            targets::exclude_symbols(root, Market::Us, &["AAPL".into()], |_| Ok(())).unwrap();
+            let excluded = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: None, symbol: Some(expected_key.into()) },
+            )
+            .unwrap();
+            assert_eq!(excluded["total"], 1);
+            assert_eq!(excluded["items"][0]["collection_target"], false);
+            invalidate_saved_rows(root, Market::Us);
+        }
+
+        // (c) Unknown ticker stays empty even with an undecodable CSV sibling.
+        {
+            let root_dir = crate::test_temp::TestTempDir::new("fable-live01-us-byid-missing");
+            let root = root_dir.as_str();
+            targets::test_admit(root, &[], &["AAPL"]);
+            let dir = Path::new(root).join("candle-store/us/by-id/D");
+            fs::create_dir_all(&dir).unwrap();
+            let unrelated = dir.join(OsStr::from_bytes(b"unrelated-\xff.csv"));
+            fs::write(&unrelated, csv).unwrap();
+            assert!(disk_inventory(root, Market::Us).is_err());
+            let response = saved_page(
+                root,
+                Market::Us,
+                &Page { offset: 0, limit: None, symbol: Some("ZZZZZZ".into()) },
+            )
+            .unwrap();
+            assert_eq!(response["total"], 0);
+            assert_eq!(response["items"], json!([]));
             invalidate_saved_rows(root, Market::Us);
         }
     }
