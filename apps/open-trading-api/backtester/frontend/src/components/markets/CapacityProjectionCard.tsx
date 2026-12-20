@@ -4,28 +4,28 @@ import { capacityRows, formatDurationHours, summarizeCapacityProjection, type Ca
 type Scenario = NonNullable<TargetView["call_budget_scenario"]>;
 const n = (value: number | null | undefined) => value === null || value === undefined ? "해당 없음" : value.toLocaleString();
 
-/** KR·US 공용 수집 용량 추정(비 SLA). 시장별 컴포넌트를 따로 두지 않는다. */
+/** KR·US 공용 수집 용량 추정. 시장별 컴포넌트를 따로 두지 않는다. */
 export function CapacityProjectionCard({ market, projection, scenario }: { market: Market; projection?: CapacityProjection | null; scenario?: Scenario | null }) {
   const summary = summarizeCapacityProjection(projection);
   if (!projection || !summary) return null;
   const { daily, minute, keys } = capacityRows(projection);
   const badge = summary.severity === "ok" ? ["ds-badge--success", "예산 내"]
-    : summary.severity === "warn" ? ["ds-badge--warning", "1키 초과 · 2키 가능"] : ["ds-badge--danger", "예산 초과"];
+    : summary.severity === "warn" ? ["ds-badge--warning", "증권사 API 키 2개 필요"] : ["ds-badge--danger", "예산 초과"];
   const range = (min?: number, max?: number) => min === max ? n(min) : `${n(min)}~${n(max)}`;
-  return <section className="ds-stack" style={{ gap: 8 }} aria-label={`${market === "kr" ? "국장" : "미장"} 수집 용량 추정`} data-testid="capacity-projection">
-    <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+  return <section className="ds-stack mr-projection" aria-label={`${market === "kr" ? "국장" : "미장"} 수집 용량 추정`} data-testid="capacity-projection">
+    <div className="mr-row">
       <strong>수집 용량 추정</strong>
       <span className={`ds-badge ${badge[0]}`}>{badge[1]}</span>
-      <span className="ds-badge ds-badge--muted">비 SLA 추정</span>
+      <span className="mr-caption">대략적인 예상 · 실제와 다를 수 있음</span>
       {projection.provider_label && <span className="ds-muted">{projection.provider_label}</span>}
     </div>
     <p>일봉 {n(projection.effective_daily_symbols)}종목 · 분봉 {n(projection.effective_minute_symbols)}종목 · 활성 분봉 주기 {projection.active_minute_periods.length ? projection.active_minute_periods.map(candlePeriodLabel).join(", ") : "없음"}</p>
     <p>예상 호출: 일봉 {n(daily?.estimated_calls)}회 · 분봉 {range(minute?.min_calls, minute?.max_calls)}회</p>
     {summary.overBudget && <p role="status" className="ds-negative">{summary.advice}</p>}
-    <div className="ds-table-scroll"><table className="ds-table" style={{ width: "100%" }}>
-      <thead><tr><th>키 수</th><th>일봉 소요(창 비율)</th><th>일봉 상한 종목</th><th>분봉 소요(최소~최대)</th><th>분봉 창 비율</th><th>분봉 상한 종목(보수적/낙관적)</th></tr></thead>
+    <div className="ds-table-scroll"><table className="ds-table mr-table-fixed">
+      <thead><tr><th>증권사 API 키 개수</th><th>일봉 소요(창 비율)</th><th>일봉 상한 종목</th><th>분봉 소요(최소~최대)</th><th>분봉 창 비율</th><th>분봉 상한 종목(보수적/낙관적)</th></tr></thead>
       <tbody>{keys.map(row => <tr key={row.keys}>
-        <td>{row.keys}키</td>
+        <td>{row.keys}개</td>
         <td>{row.daily ? `${formatDurationHours(row.daily.estimated_seconds)} (${row.daily.pct_of_window}%)` : "미확인"}</td>
         <td>{n(row.daily?.max_symbols_in_budget)}</td>
         <td>{row.minute ? `${formatDurationHours(row.minute.min_seconds)}~${formatDurationHours(row.minute.max_seconds)}` : "미확인"}</td>

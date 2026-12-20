@@ -136,3 +136,31 @@
     grid-template-columns: repeat(4, minmax(56px, 1fr));
   }
 }
+
+.ds-backtester-shell.mr-shell-frame {
+  height: 100%;
+}
+
+.ds-backtester-shell .ds-backtester-mobile-nav-icon {
+  position: relative;
+  display: inline-flex;
+}
+
+@media (max-width: 640px) {
+  .ds-backtester-topbar .ds-icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+.ds-backtester-topbar .ds-backtester-mobile-wts {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .ds-backtester-topbar .ds-backtester-mobile-wts {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+}

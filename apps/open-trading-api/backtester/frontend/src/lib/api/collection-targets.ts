@@ -40,9 +40,11 @@ export type CapacityProjection = {
   minute_g3203?: CapacityCalls;
   by_key_count: { keys: number; daily?: CapacityDaily; minute?: CapacityMinute; daily_g3204?: CapacityDaily; minute_g3203?: CapacityMinute }[];
 };
-export type Targets = MinuteSettings & { version: number; mode: "all" | "list"; symbols: { code: string; exchange?: string }[]; updated_at: string };
+export type ExcludedSymbol = { code: string; excluded_at?: string };
+export type Targets = MinuteSettings & { version: number; mode: "all" | "list"; symbols: { code: string; exchange?: string }[]; excluded_symbols?: ExcludedSymbol[]; updated_at: string };
 export type TargetView = MinuteSettings & {
   targets: Targets;
+  excluded_symbols?: ExcludedSymbol[];
   effective_symbols?: { code: string }[];
   observed_at?: string;
   effective_minute_count?: number;
@@ -91,11 +93,13 @@ export type MinutePolicyChange =
   | { action: "set_periods"; periods: string[] };
 
 type MinutePolicyAction = { kind: "minute-policy"; expected_version?: number } & MinutePolicyChange;
-export type Action = { kind: "mode"; mode: "all" | "list" } | { kind: "add" | "remove" | "trash" | "restore"; codes: string[] } | MinutePolicyAction;
+export type Action = { kind: "mode"; mode: "all" | "list" } | { kind: "add" | "remove" | "trash" | "restore" | "exclude" | "include"; codes: string[] } | MinutePolicyAction;
 const root = (market: Market) => `/api/collection-targets/${market}`;
 export const getTargets = (market: Market) => apiGet<TargetView>(root(market));
 export const getTargetProgress = (market: Market) => apiGet<TargetView>(`${root(market)}/progress`);
 export const getTrash = (market: Market, offset: number) => apiGet<TrashPage>(`${root(market)}/trash?offset=${offset}&limit=50`);
+export const getStoredDataForSymbol = (market: Market, symbol: string): Promise<DataPage> =>
+  apiGet<DataPage>(`${root(market)}/data?symbol=${encodeURIComponent(normalizeTargetCode(symbol))}`);
 
 // A cold scan can take tens of seconds. Keep one request even across remounts.
 const dataRequests = new Map<string, Promise<DataPage>>();
@@ -114,9 +118,9 @@ export async function searchTargetSymbols(market: Market, query: string) {
 }
 
 export async function targetBinding(market: Market, action: Action, key: string) {
-  const operation_class = { mode: "collection_targets_mode", add: "collection_targets_add", remove: "collection_targets_remove", trash: "candle_trash_delete", restore: "candle_trash_restore", "minute-policy": "collection_targets_minute_policy" }[action.kind];
+  const operation_class = { mode: "collection_targets_mode", add: "collection_targets_add", remove: "collection_targets_remove", trash: "candle_trash_delete", restore: "candle_trash_restore", exclude: "collection_targets_exclude", include: "collection_targets_include", "minute-policy": "collection_targets_minute_policy" }[action.kind];
   let scope: OperatorScope;
-  if (action.kind === "remove") scope = { symbol: `${market.toUpperCase()}:${action.codes[0]}` };
+  if (action.kind === "remove" || action.kind === "include") scope = { symbol: `${market.toUpperCase()}:${action.codes[0]}` };
   else {
     let value: string;
     if (action.kind === "minute-policy") {
@@ -151,8 +155,12 @@ export async function changeTargets(market: Market, token: string = "", action: 
     }
     const suffix = normalized.kind === "mode" ? "/mode" : normalized.kind === "add" ? "/symbols"
       : normalized.kind === "remove" ? `/symbols/${encodeURIComponent(normalized.codes[0])}`
-      : normalized.kind === "trash" ? "/trash" : "/trash/restore";
-    return apiMutate(`${root(market)}${suffix}`, normalized.kind === "mode" ? "PUT" : normalized.kind === "remove" ? "DELETE" : "POST", {
+      : normalized.kind === "trash" ? "/trash"
+      : normalized.kind === "restore" ? "/trash/restore"
+      : normalized.kind === "exclude" ? "/exclusions"
+      : `/exclusions/${encodeURIComponent(normalized.codes[0])}`;
+    const method = normalized.kind === "mode" ? "PUT" : (normalized.kind === "remove" || normalized.kind === "include") ? "DELETE" : "POST";
+    return apiMutate(`${root(market)}${suffix}`, method, {
       ...envelope,
       ...(normalized.kind === "mode" ? { mode: normalized.mode } : { codes: normalized.codes }),
     }, { headers: authorization });

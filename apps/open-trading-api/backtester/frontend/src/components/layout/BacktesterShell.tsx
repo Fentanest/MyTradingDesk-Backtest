@@ -4,23 +4,23 @@
  * 기존 ds 셸·공용 테마·단일 main 스크롤 소유권을 보존한다.
  * WTS 전역 레일과 브로커 인증 설정은 이 프로젝트 화면에서 제외한다.
  * Wave 3: 2그룹 사이드바·고유 아이콘·모바일 4탭·자동 운영 세션 연동.
+ * Fable Track 2: 사이드바 2그룹 + 실매매 화면 링크, 상단 제목 1회, ③ 확인 필요 건수만 중립 배지.
  */
 
-import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
-  AlertTriangle,
   BarChart3,
+  ExternalLink,
   LayoutGrid,
   ListPlus,
   Moon,
   Play,
-  RotateCcw,
   Sparkles,
   Sun,
 } from "@/generated/frontend-shared/ui/icons";
-import { getUnhandledCount } from "@/lib/api/provider-bad-rows";
+import { getBadRowSummary } from "@/lib/api/provider-bad-rows";
 import { ensureOpsSession, registerOpsPasswordPrompt, submitOpsPassword } from "@/lib/api/ops-session";
 import { formatMobileBadgeCount } from "@/lib/mobile-nav-badge";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
@@ -28,31 +28,28 @@ import "./shell-redesign.css";
 
 const SIDEBAR_GROUPS = [
   {
-    label: "전략 · 시뮬레이션",
+    label: "만들고 검증하기",
     items: [
-      { href: "/backtest", label: "백테스트", icon: Play },
       { href: "/strategies", label: "전략 만들기", icon: Sparkles },
+      { href: "/backtest", label: "백테스트", icon: Play },
     ],
   },
   {
-    label: "시세 데이터",
+    label: "데이터",
     items: [
-      { href: "/markets/candle-store", label: "데이터 현황", icon: BarChart3 },
-      { href: "/collection-targets", label: "수집 종목 설정", icon: ListPlus },
-      { href: "/provider-bad-rows", label: "오류·누락 봉", icon: AlertTriangle },
+      { href: "/collection-targets", label: "내 수집 종목", icon: ListPlus },
+      { href: "/markets/candle-store", label: "데이터 상태", icon: BarChart3 },
     ],
   },
 ] as const;
 
-const AUX_NAV_ITEMS = [
-  { href: "/markets/candle-reimport", label: "고급 데이터 정비", icon: RotateCcw },
-] as const;
+const AUX_LINK = { label: "실매매 화면으로 ↗", icon: ExternalLink } as const;
 
 const MOBILE_NAV_ITEMS = [
-  { href: "/backtest", label: "백테스트", icon: Play },
   { href: "/strategies", label: "전략", icon: Sparkles },
+  { href: "/backtest", label: "백테스트", icon: Play },
+  { href: "/collection-targets", label: "종목", icon: ListPlus },
   { href: "/markets/candle-store", label: "데이터", icon: BarChart3 },
-  { href: "/provider-bad-rows", label: "오류 봉", icon: AlertTriangle },
 ] as const;
 
 const subscribeNever = () => () => {};
@@ -62,7 +59,7 @@ function getWtsUrl() {
 
 export function BacktesterShell({ children }: { children: ReactNode }) {
   const [theme, toggleTheme] = useDsTheme();
-  const pathname = usePathname();
+  const pathname = usePathname() ?? "";
   const strategiesPage = pathname.endsWith("/strategies");
   const reimportPage = pathname.endsWith("/markets/candle-reimport");
   const candlePage = pathname.endsWith("/markets/candle-store");
@@ -81,7 +78,17 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true; let timer: ReturnType<typeof setTimeout>;
     const load = async () => {
-      if (document.visibilityState === "visible") { const n = await getUnhandledCount(); if (active) setUnhandled(n); }
+      if (document.visibilityState === "visible") {
+        try {
+          const [kr, us] = await Promise.all([
+            getBadRowSummary({ market: "kr" }),
+            getBadRowSummary({ market: "us" }),
+          ]);
+          if (active) setUnhandled(kr.old_unhandled_count + us.old_unhandled_count);
+        } catch {
+          if (active) setUnhandled(undefined);
+        }
+      }
       if (active) timer = setTimeout(load, 60000);
     };
     void load();
@@ -103,9 +110,15 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const activeHref = strategiesPage ? "/strategies" : reimportPage ? "/markets/candle-reimport" : badRowsPage ? "/provider-bad-rows" : targetsPage ? "/collection-targets" : candlePage ? "/markets/candle-store" : "/backtest";
-  const title = strategiesPage ? "전략 만들기" : reimportPage ? "데이터 다시 받기" : badRowsPage ? "오류·누락 봉 점검" : targetsPage ? "수집 종목 설정" : candlePage ? "데이터 현황" : "백테스트 워크벤치";
-  const topbarBadge = targetsPage || candlePage || badRowsPage || reimportPage ? "시세 데이터" : "전략 · 시뮬레이션";
+  // 다시 받기·오류 봉 화면도 사이드바에서는 '데이터 상태' 한 항목으로 묶는다.
+  const activeHref = strategiesPage ? "/strategies"
+    : targetsPage ? "/collection-targets"
+    : (candlePage || badRowsPage || reimportPage) ? "/markets/candle-store"
+    : "/backtest";
+  const title = strategiesPage ? "전략 만들기"
+    : targetsPage ? "내 수집 종목"
+    : (candlePage || badRowsPage || reimportPage) ? "데이터 상태"
+    : "백테스트";
   useEffect(() => {
     // 360px 미만 좁은 화면에서도 활성 탭이 보이도록 안전하게 맞춘다.
     activeItemRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
@@ -138,9 +151,9 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
     passwordResolve.current = null;
   }
 
-  const mutedCountBadge = (className: string, style?: CSSProperties) =>
+  const mutedCountBadge = (className: string) =>
     unhandled ? (
-      <span className={`ds-badge ds-badge--muted ${className}`.trim()} style={style} aria-label={`미처리 ${unhandled}건`}>
+      <span className={`ds-badge ds-badge--muted ${className}`.trim()} aria-label={`미처리 ${unhandled}건`}>
         {formatMobileBadgeCount(unhandled)}
       </span>
     ) : null;
@@ -148,7 +161,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   return (
     <div className="ds-root ds-global-frame" data-theme={theme} data-market="kr">
       <div className="ds-global-content">
-      <div className="ds-root ds-shell ds-backtester-shell" style={{ height: "100%" }}>
+      <div className="ds-root ds-shell ds-backtester-shell mr-shell-frame">
         <aside
           className="ds-sidebar ds-backtester-sidebar"
           aria-label="백테스터 탐색"
@@ -171,7 +184,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
                 >
                   <item.icon className="ds-icon ds-icon--md" />
                   <span className="mr-shell-nav-label">{item.label}</span>
-                  {item.href === "/provider-bad-rows" ? mutedCountBadge("mr-shell-nav-badge") : null}
+                  {item.href === "/markets/candle-store" ? mutedCountBadge("mr-shell-nav-badge") : null}
                 </Link>
               );
             })}
@@ -179,20 +192,15 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
         ))}
         <div className="mr-shell-sidebar-aux">
           <div className="mr-shell-sidebar-divider" role="separator" />
-          {AUX_NAV_ITEMS.map(item => {
-            const active = item.href === activeHref;
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                className={`ds-nav-row mr-shell-aux-link ${active ? "ds-nav-row--active" : ""}`}
-                aria-current={active ? "page" : undefined}
-              >
-                <item.icon className="ds-icon ds-icon--md" />
-                <span className="mr-shell-nav-label">{item.label}</span>
-              </Link>
-            );
-          })}
+          <a
+            href={wtsUrl}
+            className="ds-nav-row mr-shell-aux-link"
+            target="_blank"
+            rel="noreferrer"
+          >
+            <AUX_LINK.icon className="ds-icon ds-icon--md" />
+            <span className="mr-shell-nav-label">{AUX_LINK.label}</span>
+          </a>
         </div>
       </aside>
 
@@ -203,9 +211,17 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
             <strong>MTD Backtest</strong>
           </div>
           <span className="ds-topbar-title">{title}</span>
-          <span className="ds-badge ds-badge--muted">{topbarBadge}</span>
           <div className="ds-topbar-spacer" />
-          <a href={wtsUrl} className="ds-btn ds-btn--secondary ds-btn--sm">WTS로 돌아가기</a>
+          <a
+            href={wtsUrl}
+            className="ds-icon-btn ds-backtester-mobile-wts"
+            aria-label="실매매 화면으로 이동"
+            title="실매매 화면으로 ↗"
+            target="_blank"
+            rel="noreferrer"
+          >
+            <ExternalLink className="ds-icon ds-icon--sm" />
+          </a>
           <button
             className="ds-icon-btn"
             onClick={toggleTheme}
@@ -234,9 +250,9 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
           return <Link key={item.href} href={item.href} ref={active ? activeItemRef : undefined}
             className={`ds-backtester-mobile-nav-item ds-m-nav-item${active ? " is-active" : ""}`}
             aria-current={active ? "page" : undefined}>
-            <span style={{ position: "relative", display: "inline-flex" }}>
+            <span className="ds-backtester-mobile-nav-icon">
               <item.icon className="ds-icon ds-icon--md" />
-              {item.href === "/provider-bad-rows" && (unhandled ?? 0) > 0
+              {item.href === "/markets/candle-store" && (unhandled ?? 0) > 0
                 ? <span className="ds-badge ds-badge--muted ds-backtester-mobile-nav-badge" style={{ position: "absolute", top: -7, right: -12 }} aria-label={`미처리 ${unhandled}건`}>{formatMobileBadgeCount(unhandled ?? 0)}</span>
                 : null}
             </span>
