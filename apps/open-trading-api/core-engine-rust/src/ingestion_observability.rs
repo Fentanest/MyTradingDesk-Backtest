@@ -18,11 +18,13 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::sync::LazyLock;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -1441,12 +1443,29 @@ fn signature(path: &Path) -> Result<ManifestSignature> {
     ))
 }
 fn campaign(root: &str, owner: &str, manifests: &ManifestCache) -> Result<Arc<Block>> {
+    campaign_with_stamps(root, owner, manifests).map(|(block, _)| block)
+}
+
+fn queue_json_path(root: &str) -> PathBuf {
+    Path::new(root)
+        .join("candle-ingestion")
+        .join("basis-reimport")
+        .join("queue.json")
+}
+
+fn campaign_with_stamps(
+    root: &str,
+    owner: &str,
+    manifests: &ManifestCache,
+) -> Result<(Arc<Block>, Option<CampaignStamps>)> {
     // Unknown owners keep the historical `_us_update.json` fallback.
     let spec = campaign_spec(owner).unwrap_or(&OWNER_SPECS[2]);
     let kr = spec.is_kr;
     let path = Path::new(root)
         .join("candle-store")
         .join(spec.campaign.expect("campaign owner has a checkpoint file"));
+    let checkpoint_before = FileStamp::read(&path);
+    let queue_before = FileStamp::read(&queue_json_path(root));
     let (raw, generation) = checkpoint::read(&path, CHECKPOINT_CAP)?;
     required(
         &raw,
@@ -1566,6 +1585,7 @@ fn campaign(root: &str, owner: &str, manifests: &ManifestCache) -> Result<Arc<Bl
         return Err(invalid());
     }
     let mut loaded_manifest: Option<Arc<Manifest>> = None;
+    let mut manifest_meta: Option<(PathBuf, ManifestSignature)> = None;
     if !no_manifest {
         if raw["denominator"].is_null() || reference.is_empty() {
             return Err(Failure("legacy", "required_checkpoint_field_missing"));
@@ -1593,6 +1613,7 @@ fn campaign(root: &str, owner: &str, manifests: &ManifestCache) -> Result<Arc<Bl
             .join("candle-store/update-campaigns")
             .join(format!("{reference}.json"));
         let sig = signature(&manifest_path)?;
+        manifest_meta = Some((manifest_path.clone(), sig.clone()));
         let key = ManifestKey {
             hash: reference.into(),
             count: total,
@@ -1906,8 +1927,184 @@ fn campaign(root: &str, owner: &str, manifests: &ManifestCache) -> Result<Arc<Bl
                 Some(MinuteWork::project(&raw, &manifest.minutes));
         }
     }
-    Ok(block)
+    let checkpoint_after = FileStamp::read(&path);
+    let queue_after = FileStamp::read(&queue_json_path(root));
+    let verified_unix = file_stamp_now_unix_secs(root);
+    let stamps = match manifest_meta {
+        Some((manifest_path, manifest_sig))
+            if checkpoint_before.is_present()
+                && checkpoint_before == checkpoint_after
+                && queue_before.is_present()
+                && queue_before == queue_after
+                && !checkpoint_after.racy(verified_unix)
+                && !queue_after.racy(verified_unix) =>
+        {
+            let manifest_stamp = FileStamp::read(&manifest_path);
+            let manifest_stable = signature(&manifest_path).ok().as_ref() == Some(&manifest_sig);
+            if manifest_stamp.is_present()
+                && !manifest_stamp.racy(verified_unix)
+                && manifest_stable
+            {
+                Some(CampaignStamps {
+                    checkpoint_path: Some(path.clone()),
+                    checkpoint: checkpoint_after,
+                    manifest_path: Some(manifest_path),
+                    manifest: Some(manifest_sig),
+                    manifest_stamp,
+                    queue: queue_after,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    Ok((block, stamps))
 }
+
+const FULL_VERIFY_REUSE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Regular-file metadata stamp used only to skip re-reading unchanged campaign
+/// sources. Symlinks and non-regular entries are never trusted. The racy guard
+/// rejects stamps written within one second of the verification instant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileStamp {
+    Missing,
+    NotRegular,
+    Present {
+        len: u64,
+        modified: std::time::SystemTime,
+        #[cfg(unix)]
+        inode: (u64, u64),
+        #[cfg(unix)]
+        changed: (i64, i64),
+    },
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Self::Missing;
+            }
+            Err(_) => return Self::NotRegular,
+        };
+        if !metadata.file_type().is_file() {
+            return Self::NotRegular;
+        }
+        let Ok(modified) = metadata.modified() else {
+            return Self::NotRegular;
+        };
+        Self::Present {
+            len: metadata.len(),
+            modified,
+            #[cfg(unix)]
+            inode: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+
+    fn is_present(&self) -> bool {
+        matches!(self, Self::Present { .. })
+    }
+
+    fn racy(&self, verified_at: i64) -> bool {
+        let Self::Present {
+            modified,
+            #[cfg(unix)]
+            changed,
+            ..
+        } = self
+        else {
+            return true;
+        };
+        let modified_secs = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(i64::MAX);
+        if modified_secs >= verified_at - 1 {
+            return true;
+        }
+        #[cfg(unix)]
+        if changed.0 >= verified_at - 1 {
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+static TEST_STAMP_NOW_OFFSETS: LazyLock<Mutex<BTreeMap<String, i64>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn stamp_root_key(root: &str) -> String {
+    std::fs::canonicalize(root)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| root.to_owned())
+}
+
+fn file_stamp_now_unix_secs(root: &str) -> i64 {
+    #[cfg(not(test))]
+    let _ = root;
+    let real = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    #[cfg(test)]
+    let real = real
+        + TEST_STAMP_NOW_OFFSETS
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&stamp_root_key(root)).copied())
+            .unwrap_or(0);
+    real
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CampaignStamps {
+    checkpoint_path: Option<PathBuf>,
+    checkpoint: FileStamp,
+    manifest_path: Option<PathBuf>,
+    manifest: Option<ManifestSignature>,
+    manifest_stamp: FileStamp,
+    queue: FileStamp,
+}
+
+impl CampaignStamps {
+    fn matches_current(&self, root: &str, verified_unix: i64) -> bool {
+        // All three sources must be present, equal and non-racy.
+        if !self.checkpoint.is_present()
+            || !self.manifest_stamp.is_present()
+            || !self.queue.is_present()
+        {
+            return false;
+        }
+        if self.checkpoint.racy(verified_unix)
+            || self.manifest_stamp.racy(verified_unix)
+            || self.queue.racy(verified_unix)
+        {
+            return false;
+        }
+        let Some(manifest_path) = self.manifest_path.as_ref() else {
+            return false;
+        };
+        let Some(manifest_sig) = self.manifest.as_ref() else {
+            return false;
+        };
+        let Some(checkpoint_path) = self.checkpoint_path.as_ref() else {
+            return false;
+        };
+        FileStamp::read(checkpoint_path) == self.checkpoint
+            && FileStamp::read(&queue_json_path(root)) == self.queue
+            && FileStamp::read(manifest_path) == self.manifest_stamp
+            && signature(manifest_path).ok().as_ref() == Some(manifest_sig)
+    }
+}
+
 
 struct Cached {
     block: Option<Arc<Block>>,
@@ -1915,6 +2112,12 @@ struct Cached {
     /// Refresh time of the currently served `block`; a failed refresh keeps
     /// the old block and this timestamp so its age is never reset.
     block_refreshed: Option<Instant>,
+    /// Verified source stamps for campaign owners. `None` means the next
+    /// refresh must do a full parse (changed, racy, missing, or ectl).
+    stamps: Option<CampaignStamps>,
+    /// Time of the last full campaign parse; unchanged source reuse expires
+    /// after `FULL_VERIFY_REUSE_WINDOW`.
+    last_full_verified: Option<Instant>,
 }
 #[derive(Default)]
 struct OwnerRefreshState {
@@ -2194,15 +2397,51 @@ impl ProjectionCache {
             // Reclaim expired cursor generations before reserving the next snapshot.
             cache.snapshots.retain(|block| block.retained());
         }
+        // Campaign owners with unchanged, non-racy source stamps verified less
+        // than 60 s ago skip the full multi-megabyte parse. ectl always rebuilds
+        // from its in-memory ledger (no reusable file witness).
+        if campaign_spec(owner).is_some() {
+            let reuse = {
+                let cache = self.state.lock().unwrap();
+                cache.current.get(owner).and_then(|cached| {
+                    if cached.block.is_some() && cached.failure.is_none() {
+                        let last = cached.last_full_verified?;
+                        if self.freshness_now().saturating_duration_since(last)
+                            < FULL_VERIFY_REUSE_WINDOW
+                        {
+                            cached.stamps.clone()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(stamps) = reuse {
+                let verified_unix = file_stamp_now_unix_secs(&engine.data_root);
+                if stamps.matches_current(&engine.data_root, verified_unix) {
+                    let refreshed_at = self.freshness_now();
+                    let mut cache = self.state.lock().unwrap();
+                    if let Some(cached) = cache.current.get_mut(owner) {
+                        cached.block_refreshed = Some(refreshed_at);
+                    }
+                    cache.mark_refreshed(owner, refreshed_at);
+                    drop(cache);
+                    self.notify.notify_waiters();
+                    return;
+                }
+            }
+        }
         // Each owner refreshes independently. If the budget is exhausted, the
         // owner's superseded block (not pinned by a cursor) is released and the
         // build is retried once.
         let result = build_with_release(
             || {
                 if owner == "ectl" {
-                    ectl(&engine.candle_ingestion)
+                    ectl(&engine.candle_ingestion).map(|block| (block, None))
                 } else {
-                    campaign(&engine.data_root, owner, &self.manifests)
+                    campaign_with_stamps(&engine.data_root, owner, &self.manifests)
                 }
             },
             |failure: &Failure| failure.1 == "snapshot_memory_limit",
@@ -2229,7 +2468,8 @@ impl ProjectionCache {
         let mut cache = self.state.lock().unwrap();
         cache.snapshots.retain(|b| b.retained());
         match result {
-            Ok(block) => {
+            Ok((block, stamps)) => {
+                let full_verified = stamps.is_some().then_some(refreshed_at);
                 if let Some(old) = cache.current.remove(owner).and_then(|c| c.block) {
                     if old.retained() && old.acquired.lock().unwrap().is_some() {
                         cache.snapshots.push_back(old);
@@ -2241,6 +2481,8 @@ impl ProjectionCache {
                         block: Some(block),
                         failure: None,
                         block_refreshed: Some(refreshed_at),
+                        stamps,
+                        last_full_verified: full_verified,
                     },
                 );
             }
@@ -2255,6 +2497,8 @@ impl ProjectionCache {
                         block: old,
                         failure: Some(failure),
                         block_refreshed,
+                        stamps: None,
+                        last_full_verified: None,
                     },
                 );
             }
@@ -2327,6 +2571,24 @@ impl ProjectionCache {
             );
         }
     }
+    /// Lightweight freshness keeper for the production process only. It never
+    /// builds directly; every tick goes through the same per-owner due/permit
+    /// path so tests using `ProjectionCache::default()` keep manual control.
+    pub(crate) fn spawn_background_refresh(self: &Arc<Self>, engine: Arc<EngineState>) {
+        let cache = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if crate::candle_store::collection_gate::is_shutting_down(&engine.data_root) {
+                    break;
+                }
+                cache.spawn_due_refreshes(&engine);
+                tokio::select! {
+                    _ = crate::candle_store::collection_gate::wait_for_shutdown(&engine.data_root) => break,
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                }
+            }
+        });
+    }
     fn summary(&self) -> Result<Value> {
         let freshness_now = self.freshness_now();
         let cache = self.state.lock().unwrap();
@@ -2343,6 +2605,7 @@ impl ProjectionCache {
                     block: Some(block),
                     failure,
                     block_refreshed,
+                    ..
                 }) => match block_refreshed {
                     Some(at) => block.summary_with_age(
                         *failure,
@@ -4165,6 +4428,8 @@ mod n7s9 {
                 block: Some(block),
                 failure: None,
                 block_refreshed: None,
+                stamps: None,
+                last_full_verified: None,
             },
         );
         let page = cache
@@ -4204,6 +4469,8 @@ mod n7s9 {
                 block: Some(block),
                 failure: None,
                 block_refreshed: None,
+                stamps: None,
+                last_full_verified: None,
             },
         );
         let page = cache
@@ -4467,6 +4734,8 @@ mod n7s9 {
                 block: Some(block.clone()),
                 failure: None,
                 block_refreshed: None,
+                stamps: None,
+                last_full_verified: None,
             },
         );
         let first = cache
@@ -4565,6 +4834,8 @@ mod n7s9 {
                 block: Some(block.clone()),
                 failure: None,
                 block_refreshed: None,
+                stamps: None,
+                last_full_verified: None,
             },
         );
         let mut times = Vec::new();
@@ -4602,6 +4873,8 @@ mod n7s9 {
                 block: Some(large),
                 failure: None,
                 block_refreshed: None,
+                stamps: None,
+                last_full_verified: None,
             },
         );
         assert_eq!(
@@ -5264,6 +5537,8 @@ mod n7s9 {
                     block: None,
                     failure: Some(Failure("unavailable", "projection_unavailable")),
                     block_refreshed: None,
+                    stamps: None,
+                    last_full_verified: None,
                 },
             );
         }
@@ -5467,4 +5742,150 @@ mod n7s9 {
         assert_eq!(malformed["availability"], "invalid");
         assert_eq!(malformed["reason"], "inconsistent_checkpoint");
     }
+    fn valid_empty_queue_file(root: &Root) -> std::path::PathBuf {
+        let path = root.0.join("candle-ingestion/basis-reimport/queue.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "schema_version": 1,
+                "budget_day": "",
+                "ls_calls_used": 0,
+                "kis_calls_used": 0,
+                "items": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn file_stamp_reuse_skips_unchanged_campaign_sources_and_fails_closed() {
+        let root = Root::new();
+        let kr = fixture(&root, true);
+        save(&root, true, &kr);
+        valid_empty_queue_file(&root);
+        let root_key = stamp_root_key(root.str());
+        TEST_STAMP_NOW_OFFSETS.lock().unwrap().insert(root_key.clone(), 10);
+        let state = engine(&root);
+        let cache = state.candle_ingestion.observations.clone();
+        let frozen = Instant::now();
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen);
+        cache.ensure(state.clone()).await.unwrap();
+        cache.wait_all_owners_idle().await;
+        let checkpoint = root.0.join("candle-store/_update.json");
+        let manifest = root
+            .0
+            .join("candle-store/update-campaigns")
+            .join(format!("{}.json", kr["frozen_work_ref"].as_str().unwrap()));
+        let reads = |path: &std::path::PathBuf| -> usize {
+            READS.lock().unwrap().get(path).copied().unwrap_or(0)
+        };
+        assert_eq!(reads(&checkpoint), 1);
+        assert_eq!(reads(&manifest), 1);
+        let first = summary_handler(State(state.clone())).await.unwrap().0;
+        let snapshot_id = first["ingestion_observability"]["kr_incremental"]["snapshot_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Unchanged stamps + !racy + < 60 s: no full parse, age advances.
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen + REFRESH);
+        cache.ensure(state.clone()).await.unwrap();
+        cache.wait_all_owners_idle().await;
+        assert_eq!(reads(&checkpoint), 1, "unchanged checkpoint must not be re-read");
+        assert_eq!(reads(&manifest), 1, "unchanged manifest must not be re-read");
+        {
+            let state_lock = cache.state.lock().unwrap();
+            let cached = &state_lock.current["kr_incremental"];
+            assert_eq!(cached.block_refreshed, Some(frozen + REFRESH));
+            assert_eq!(
+                state_lock.owner_refreshed("kr_incremental"),
+                Some(frozen + REFRESH)
+            );
+            assert!(cached.stamps.is_some());
+            assert_eq!(cached.last_full_verified, Some(frozen));
+        }
+        let unchanged = summary_handler(State(state.clone())).await.unwrap().0;
+        assert_eq!(
+            unchanged["ingestion_observability"]["kr_incremental"]["snapshot_id"],
+            snapshot_id.as_str()
+        );
+
+        // 60 s full-verification expiry forces a real reread.
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen + Duration::from_secs(60));
+        cache.ensure(state.clone()).await.unwrap();
+        cache.wait_all_owners_idle().await;
+        assert_eq!(reads(&checkpoint), 2, "60 s expiry must re-read the checkpoint");
+
+        // A changed checkpoint stamp forces a reread before the 60 s expiry.
+        std::fs::write(&checkpoint, format!("{} ", kr)).unwrap();
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen + Duration::from_secs(65));
+        cache.ensure(state.clone()).await.unwrap();
+        cache.wait_all_owners_idle().await;
+        assert_eq!(reads(&checkpoint), 3, "changed checkpoint must be re-read");
+        let changed = summary_handler(State(state.clone())).await.unwrap().0;
+        let changed_snapshot = changed["ingestion_observability"]["kr_incremental"]["snapshot_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(changed_snapshot, snapshot_id);
+
+        // Corrupt checkpoint: fail-closed refresh failure keeps block/block_refreshed.
+        let prev_refresh = cache.state.lock().unwrap().current["kr_incremental"]
+            .block_refreshed
+            .unwrap();
+        std::fs::write(&checkpoint, "{broken").unwrap();
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen + Duration::from_secs(70));
+        cache.ensure(state.clone()).await.unwrap();
+        cache.wait_all_owners_idle().await;
+        assert_eq!(reads(&checkpoint), 4, "corrupt checkpoint must be re-read");
+        let failed = summary_handler(State(state.clone())).await.unwrap().0;
+        let kr_item = &failed["ingestion_observability"]["kr_incremental"];
+        assert_eq!(kr_item["availability"], "available");
+        assert_eq!(kr_item["degraded_reason"], "malformed_checkpoint");
+        assert_eq!(kr_item["snapshot_id"], changed_snapshot.as_str());
+        {
+            let state_lock = cache.state.lock().unwrap();
+            let cached = &state_lock.current["kr_incremental"];
+            assert_eq!(cached.block_refreshed, Some(prev_refresh));
+            assert_eq!(
+                state_lock.owner_refreshed("kr_incremental"),
+                Some(frozen + Duration::from_secs(70))
+            );
+            assert!(cached.failure.is_some());
+        }
+        TEST_STAMP_NOW_OFFSETS.lock().unwrap().remove(&root_key);
+
+        // Racy stamp (verification instant behind the file ctime) forces a reread.
+        let racy_root = Root::new();
+        let racy_kr = fixture(&racy_root, true);
+        save(&racy_root, true, &racy_kr);
+        valid_empty_queue_file(&racy_root);
+        let racy_key = stamp_root_key(racy_root.str());
+        TEST_STAMP_NOW_OFFSETS.lock().unwrap().insert(racy_key.clone(), 10);
+        let racy_state = engine(&racy_root);
+        let racy_cache = racy_state.candle_ingestion.observations.clone();
+        let racy_frozen = Instant::now();
+        *racy_cache.test_freshness_now.lock().unwrap() = Some(racy_frozen);
+        racy_cache.ensure(racy_state.clone()).await.unwrap();
+        racy_cache.wait_all_owners_idle().await;
+        let racy_checkpoint = racy_root.0.join("candle-store/_update.json");
+        assert_eq!(reads(&racy_checkpoint), 1);
+        TEST_STAMP_NOW_OFFSETS
+            .lock()
+            .unwrap()
+            .insert(racy_key.clone(), -10);
+        *racy_cache.test_freshness_now.lock().unwrap() = Some(racy_frozen + REFRESH);
+        racy_cache.ensure(racy_state.clone()).await.unwrap();
+        racy_cache.wait_all_owners_idle().await;
+        assert_eq!(
+            reads(&racy_checkpoint),
+            2,
+            "racy stamp must force the full parse path"
+        );
+        TEST_STAMP_NOW_OFFSETS.lock().unwrap().remove(&racy_key);
+    }
+
 }

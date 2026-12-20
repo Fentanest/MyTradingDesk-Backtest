@@ -185,7 +185,7 @@ fn is_yield_stop(stopped_because: &str) -> bool {
 
 pub(crate) mod collection_gate;
 pub(crate) mod common_engine;
-mod halt;
+pub(crate) mod halt;
 pub(crate) mod kis_pages;
 pub(crate) mod period_reset;
 pub(crate) mod kis_reimport;

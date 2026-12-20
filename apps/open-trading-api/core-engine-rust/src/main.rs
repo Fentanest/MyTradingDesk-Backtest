@@ -758,6 +758,10 @@ async fn engine_main() -> i32 {
                 .observations
                 .warmup(warmup_state.clone())
                 .await;
+            warmup_state
+                .candle_ingestion
+                .observations
+                .spawn_background_refresh(warmup_state.clone());
             if let Some(owner) = warmup_owner {
                 warmup_state
                     .candle_ingestion

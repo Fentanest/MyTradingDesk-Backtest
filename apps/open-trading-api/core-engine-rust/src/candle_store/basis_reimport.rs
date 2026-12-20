@@ -376,19 +376,32 @@ pub(crate) fn enqueue_from_state(
     save_queue(root, &queue)
 }
 
-fn reconcile_active(root: &str, queue: &mut QueueFile) -> Result<()> {
-    let active: Vec<_> = cached_active_states(root)
+fn active_reconcile_states(root: &str) -> Vec<basis_change::ActiveCoordinateState> {
+    cached_active_states(root)
         .into_iter()
         .filter(|entry| {
             entry.state.timeframe == "D" && basis_change::price_mismatch(&entry.state)
         })
-        .collect();
+        .collect()
+}
+
+/// Resolve missing active coordinates outside `QUEUE_LOCK`. The caller passes
+/// the queue snapshot keys/length so existing items are never re-resolved.
+fn reconcile_candidates(
+    root: &str,
+    active: Vec<basis_change::ActiveCoordinateState>,
+    existing_keys: &BTreeSet<String>,
+    existing_len: usize,
+) -> (BTreeSet<String>, Vec<(String, QueueItem)>) {
     let mut keys = BTreeSet::new();
+    let mut seen = existing_keys.clone();
+    let mut planned = Vec::new();
+    let mut occupied = existing_len;
     for entry in active {
         let (market, venue, symbol) = queue_identity(&entry.state);
         let key = queue_key(&market, &venue, &symbol, "D");
         keys.insert(key.clone());
-        if queue.items.contains_key(&key) || queue.items.len() >= QUEUE_CAP {
+        if seen.contains(&key) || occupied >= QUEUE_CAP {
             continue;
         }
         let probe_target = target_guess(&entry.state.bucket_id);
@@ -424,7 +437,9 @@ fn reconcile_active(root: &str, queue: &mut QueueFile) -> Result<()> {
                 continue;
             }
         };
-        queue.items.insert(
+        occupied += 1;
+        seen.insert(key.clone());
+        planned.push((
             key,
             QueueItem {
                 coordinate,
@@ -447,10 +462,22 @@ fn reconcile_active(root: &str, queue: &mut QueueFile) -> Result<()> {
                 defer_reason: None,
                 defer_since: None,
             },
-        );
+        ));
+    }
+    (keys, planned)
+}
+
+fn merge_reconcile(
+    queue: &mut QueueFile,
+    keys: &BTreeSet<String>,
+    planned: Vec<(String, QueueItem)>,
+) {
+    for (key, item) in planned {
+        if !queue.items.contains_key(&key) && queue.items.len() < QUEUE_CAP {
+            queue.items.insert(key, item);
+        }
     }
     queue.items.retain(|key, _| keys.contains(key));
-    Ok(())
 }
 
 /// Read-only status map for #150 list items: (`market`,`venue`,`symbol`,`period`)
@@ -641,8 +668,10 @@ fn prepared_committed_calls(root: &str, queue: &QueueFile, market: &str) -> u32 
 /// True when the window is currently openable and another unprepared due item
 /// still fits the provider budget; collection must finish before opening.
 fn more_collection_before_window(root: &str, now: DateTime<Utc>) -> Result<bool> {
-    let _guard = QUEUE_LOCK.lock().unwrap();
-    let queue = load_queue(root)?;
+    let queue = {
+        let _guard = QUEUE_LOCK.lock().unwrap();
+        load_queue(root)?
+    };
     if !window_open_allowed(now, &queue) {
         return Ok(false);
     }
@@ -679,12 +708,8 @@ pub(crate) fn maintenance_status_at(root: &str, now: DateTime<Utc>) -> serde_jso
             "next_window_at": serde_json::Value::Null,
         });
     }
-    let queue = {
-        let _guard = QUEUE_LOCK.lock().unwrap();
-        match load_queue(root) {
-            Ok(queue) => queue,
-            Err(_) => return serde_json::Value::Null,
-        }
+    let Ok(queue) = load_queue(root) else {
+        return serde_json::Value::Null;
     };
     let prepared: Vec<&QueueItem> = queue
         .items
@@ -1065,40 +1090,48 @@ async fn open_and_apply_window(
     let root = state.data_root.as_str();
     let effective = effective_now(base_now, started);
     let candidates = {
-        let _guard = QUEUE_LOCK.lock().unwrap();
-        let mut queue = load_queue(root)?;
-        let due = due_keys(&queue, effective);
-        let prepared: Vec<String> = due
-            .into_iter()
-            .filter(|key| {
-                queue
-                    .items
-                    .get(key)
-                    .is_some_and(|item| item_prepared(root, item))
-            })
-            .collect();
-        if prepared.is_empty() {
-            return Ok(0);
-        }
-        if !window_open_allowed(effective, &queue) {
-            let mut changed = false;
-            for key in &prepared {
-                if let Some(item) = queue.items.get_mut(key) {
-                    defer_pending(item, "regular_collection_busy", base_now);
-                    changed = true;
+        let root_owned = root.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Vec<WindowCandidate>> {
+            let queue = {
+                let _guard = QUEUE_LOCK.lock().unwrap();
+                load_queue(&root_owned)?
+            };
+            let due = due_keys(&queue, effective);
+            let prepared: Vec<String> = due
+                .into_iter()
+                .filter(|key| {
+                    queue
+                        .items
+                        .get(key)
+                        .is_some_and(|item| item_prepared(&root_owned, item))
+                })
+                .collect();
+            if prepared.is_empty() {
+                return Ok(Vec::new());
+            }
+            if !window_open_allowed(effective, &queue) {
+                let _guard = QUEUE_LOCK.lock().unwrap();
+                let mut queue = load_queue(&root_owned)?;
+                let mut changed = false;
+                for key in &prepared {
+                    if let Some(item) = queue.items.get_mut(key) {
+                        defer_pending(item, "regular_collection_busy", base_now);
+                        changed = true;
+                    }
                 }
+                if changed {
+                    save_queue(&root_owned, &queue)?;
+                }
+                return Ok(Vec::new());
             }
-            if changed {
-                save_queue(root, &queue)?;
-            }
-            return Ok(0);
-        }
-        let selected = window_candidates(root, &queue, effective);
-        if selected.is_empty() {
-            return Ok(0);
-        }
-        selected
+            Ok(window_candidates(&root_owned, &queue, effective))
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("basis_reimport_worker_panicked: {error}"))??
     };
+    if candidates.is_empty() {
+        return Ok(0);
+    }
     let keys: Vec<String> = candidates.iter().map(|candidate| candidate.key.clone()).collect();
     if crate::candle_store::collection_gate::paused(root) {
         defer_keys(root, &keys, "paused", base_now)?;
@@ -1240,15 +1273,24 @@ async fn apply_window_items(
     }
     let effective = effective_now(base_now, started);
     let candidates = {
-        let _guard = QUEUE_LOCK.lock().unwrap();
-        let mut queue = load_queue(root)?;
-        let selected = window_candidates(root, &queue, effective);
-        if selected.is_empty() {
-            return Ok(0);
-        }
-        queue.last_maintenance_window_at = Some(effective.to_rfc3339());
-        save_queue(root, &queue)?;
-        selected
+        let root_owned = root.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Vec<WindowCandidate>> {
+            let queue = {
+                let _guard = QUEUE_LOCK.lock().unwrap();
+                load_queue(&root_owned)?
+            };
+            let selected = window_candidates(&root_owned, &queue, effective);
+            if selected.is_empty() {
+                return Ok(selected);
+            }
+            let _guard = QUEUE_LOCK.lock().unwrap();
+            let mut queue = load_queue(&root_owned)?;
+            queue.last_maintenance_window_at = Some(effective.to_rfc3339());
+            save_queue(&root_owned, &queue)?;
+            Ok(selected)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("basis_reimport_worker_panicked: {error}"))??
     };
     let mut processed = 0usize;
     for candidate in candidates {
@@ -1259,31 +1301,61 @@ async fn apply_window_items(
         }
         let WindowCandidate { key, estimate } = candidate;
         let item = {
-            let _guard = QUEUE_LOCK.lock().unwrap();
-            let mut queue = load_queue(root)?;
-            let Some(mut item) = queue.items.get(&key).cloned() else {
-                continue;
-            };
-            if !item_prepared(root, &item) {
-                continue;
-            }
-            let used = provider_used(&queue, &item.market);
-            if used.saturating_add(estimate) > DAILY_CALL_CAP {
-                continue;
-            }
-            set_provider_used(&mut queue, &item.market, used + estimate);
-            item.attempts = item.attempts.saturating_add(1);
-            item.state = QueueState::Running;
-            item.updated_at = base_now.to_rfc3339();
-            if item.run_id.is_none() {
-                item.run_id = Some(run_id_for(&item, item.attempts));
-            }
-            item.reserved_calls = estimate;
-            queue.items.insert(key.clone(), item.clone());
-            save_queue(root, &queue)?;
-            item
+            let root_owned = root.to_string();
+            let key_owned = key.clone();
+            tokio::task::spawn_blocking(move || -> Result<Option<QueueItem>> {
+                let item = {
+                    let _guard = QUEUE_LOCK.lock().unwrap();
+                    load_queue(&root_owned)?.items.get(&key_owned).cloned()
+                };
+                let Some(mut item) = item else {
+                    return Ok(None);
+                };
+                if !item_prepared(&root_owned, &item) {
+                    return Ok(None);
+                }
+                let _guard = QUEUE_LOCK.lock().unwrap();
+                let mut queue = load_queue(&root_owned)?;
+                let Some(current) = queue.items.get(&key_owned).cloned() else {
+                    return Ok(None);
+                };
+                item = current;
+                let used = provider_used(&queue, &item.market);
+                if used.saturating_add(estimate) > DAILY_CALL_CAP {
+                    return Ok(None);
+                }
+                set_provider_used(&mut queue, &item.market, used + estimate);
+                item.attempts = item.attempts.saturating_add(1);
+                item.state = QueueState::Running;
+                item.updated_at = base_now.to_rfc3339();
+                if item.run_id.is_none() {
+                    item.run_id = Some(run_id_for(&item, item.attempts));
+                }
+                item.reserved_calls = estimate;
+                queue.items.insert(key_owned.clone(), item.clone());
+                save_queue(&root_owned, &queue)?;
+                Ok(Some(item))
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("basis_reimport_worker_panicked: {error}"))??
+        };
+        let Some(item) = item else {
+            continue;
         };
         let outcome = apply_prepared(state, &item, estimate).await;
+        let failed_actual = match &outcome {
+            ApplyOutcome::Failed(_) => {
+                let (root_owned, failed_item) = (root.to_string(), item.clone());
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        manifest_calls(&root_owned, &failed_item, estimate)
+                    })
+                    .await
+                    .unwrap_or(estimate),
+                )
+            }
+            _ => None,
+        };
         let _guard = QUEUE_LOCK.lock().unwrap();
         let mut queue = load_queue(root)?;
         let mut stop_window = false;
@@ -1317,7 +1389,7 @@ async fn apply_window_items(
                 stop_window = true;
             }
             ApplyOutcome::Failed(error) => {
-                let actual = manifest_calls(root, &item, estimate);
+                let actual = failed_actual.unwrap_or(estimate);
                 record_item_failure(
                     &mut queue,
                     &key,
@@ -1342,9 +1414,17 @@ async fn apply_window_items(
 /// failures leave the active checkpoint marker; the 30-second worker tick calls
 /// this to recreate any missing queued item and drop resolved entries.
 pub(crate) fn safety_net_once(root: &str) -> Result<usize> {
+    let snapshot = {
+        let _guard = QUEUE_LOCK.lock().unwrap();
+        load_queue(root)?
+    };
+    let active = active_reconcile_states(root);
+    let existing_keys = snapshot.items.keys().cloned().collect();
+    let (keys, planned) =
+        reconcile_candidates(root, active, &existing_keys, snapshot.items.len());
     let _guard = QUEUE_LOCK.lock().unwrap();
     let mut queue = load_queue(root)?;
-    reconcile_active(root, &mut queue)?;
+    merge_reconcile(&mut queue, &keys, planned);
     save_queue(root, &queue)?;
     Ok(queue.items.len())
 }
@@ -1364,6 +1444,161 @@ pub(crate) async fn process_once_at(
     .await
 }
 
+enum TickAction {
+    Idle,
+    Collect {
+        key: String,
+        item: QueueItem,
+        estimate: u32,
+    },
+    Window,
+}
+
+struct TickFacts {
+    estimates: BTreeMap<String, u32>,
+    prepared: BTreeSet<String>,
+    manifest_calls: BTreeMap<String, u32>,
+}
+
+/// All checkpoint, manifest, coordinate-plan and ledger I/O for one queue
+/// tick runs here (called from `spawn_blocking`); `QUEUE_LOCK` surrounds only
+/// the small `queue.json` read/merge/atomic-save steps.
+fn compute_tick_action(
+    root: &str,
+    day: &str,
+    loop_now: DateTime<Utc>,
+) -> Result<TickAction> {
+    use crate::candle_store::collection_gate as gate;
+    let snapshot = {
+        let _guard = QUEUE_LOCK.lock().unwrap();
+        load_queue(root)?
+    };
+    let active = active_reconcile_states(root);
+    let existing_keys: BTreeSet<String> = snapshot.items.keys().cloned().collect();
+    let (keys, planned) =
+        reconcile_candidates(root, active, &existing_keys, snapshot.items.len());
+    let queue = {
+        let _guard = QUEUE_LOCK.lock().unwrap();
+        let mut queue = load_queue(root)?;
+        clear_disabled_deferrals(&mut queue);
+        merge_reconcile(&mut queue, &keys, planned);
+        if queue.budget_day != day {
+            queue.budget_day = day.to_string();
+            queue.ls_calls_used = 0;
+            queue.kis_calls_used = 0;
+        }
+        save_queue(root, &queue)?;
+        queue
+    };
+    let due = due_keys(&queue, loop_now);
+    let maintenance = gate::maintenance_or_retirement_active(root);
+    let mut estimates = BTreeMap::new();
+    for key in &due {
+        if let Some(item) = queue.items.get(key) {
+            estimates.insert(key.clone(), estimated_calls(root, item));
+        }
+    }
+    let mut prepared = BTreeSet::new();
+    let mut manifest_calls_map = BTreeMap::new();
+    for (key, item) in &queue.items {
+        if item_prepared(root, item) {
+            prepared.insert(key.clone());
+            let estimate = *estimates
+                .entry(key.clone())
+                .or_insert_with(|| estimated_calls(root, item));
+            manifest_calls_map.insert(key.clone(), manifest_calls(root, item, estimate));
+        }
+    }
+    let facts = TickFacts {
+        estimates,
+        prepared,
+        manifest_calls: manifest_calls_map,
+    };
+    let action = {
+        let _guard = QUEUE_LOCK.lock().unwrap();
+        let mut queue = load_queue(root)?;
+        let due = due_keys(&queue, loop_now);
+        if maintenance {
+            for key in &due {
+                let Some(item) = queue.items.get(key) else {
+                    continue;
+                };
+                let estimate = facts.estimates.get(key).copied().unwrap_or(0);
+                if provider_used(&queue, &item.market).saturating_add(estimate)
+                    > DAILY_CALL_CAP
+                {
+                    continue;
+                }
+                if let Some(item) = queue.items.get_mut(key) {
+                    defer_pending(item, "regular_collection_busy", loop_now);
+                }
+            }
+            save_queue(root, &queue)?;
+            return Ok(TickAction::Idle);
+        }
+        let prepared_due: Vec<String> = due
+            .iter()
+            .filter(|key| facts.prepared.contains(*key) && queue.items.contains_key(*key))
+            .cloned()
+            .collect();
+        let allowed = window_open_allowed(loop_now, &queue);
+        let mut chosen: Option<(String, QueueItem, u32)> = None;
+        for key in &due {
+            let Some(item) = queue.items.get(key) else {
+                continue;
+            };
+            if facts.prepared.contains(key) {
+                continue;
+            }
+            let estimate = facts.estimates.get(key).copied().unwrap_or(0);
+            let market = item.market.clone();
+            let baseline = provider_used(&queue, &market);
+            let committed = queue
+                .items
+                .iter()
+                .filter(|(k, item)| item.market == market && facts.prepared.contains(*k))
+                .map(|(k, _)| facts.manifest_calls.get(k).copied().unwrap_or(0))
+                .fold(0u32, |total, calls| total.saturating_add(calls));
+            let used = baseline.saturating_add(committed);
+            if used.saturating_add(estimate) > DAILY_CALL_CAP {
+                continue;
+            }
+            set_provider_used(&mut queue, &market, baseline.saturating_add(estimate));
+            if let Some(item) = queue.items.get_mut(key) {
+                item.reserved_calls = estimate;
+                item.attempts = item.attempts.saturating_add(1);
+                item.state = QueueState::Running;
+                item.updated_at = loop_now.to_rfc3339();
+                item.run_id = Some(run_id_for(item, item.attempts));
+                item.next_attempt_at = None;
+                chosen = Some((key.clone(), item.clone(), estimate));
+            }
+            break;
+        }
+        let action = if let Some((key, item, estimate)) = chosen {
+            TickAction::Collect {
+                key,
+                item,
+                estimate,
+            }
+        } else if !prepared_due.is_empty() && allowed {
+            TickAction::Window
+        } else if !prepared_due.is_empty() && !allowed {
+            for key in &prepared_due {
+                if let Some(item) = queue.items.get_mut(key) {
+                    defer_pending(item, "regular_collection_busy", loop_now);
+                }
+            }
+            TickAction::Idle
+        } else {
+            TickAction::Idle
+        };
+        save_queue(root, &queue)?;
+        action
+    };
+    Ok(action)
+}
+
 pub(crate) async fn process_once_at_with_drain_wait(
     state: &Arc<EngineState>,
     now: DateTime<Utc>,
@@ -1380,96 +1615,14 @@ pub(crate) async fn process_once_at_with_drain_wait(
     }
     let started = Instant::now();
     let day = budget_day(now);
-    enum TickAction {
-        Idle,
-        Collect {
-            key: String,
-            item: QueueItem,
-            estimate: u32,
-        },
-        Window,
-    }
     'tick: loop {
         let loop_now = effective_now(now, started);
         let action = {
-            let _guard = QUEUE_LOCK.lock().unwrap();
-            let mut queue = load_queue(root)?;
-            clear_disabled_deferrals(&mut queue);
-            reconcile_active(root, &mut queue)?;
-            if queue.budget_day != day {
-                queue.budget_day = day.clone();
-                queue.ls_calls_used = 0;
-                queue.kis_calls_used = 0;
-            }
-            let due = due_keys(&queue, loop_now);
-            if gate::maintenance_or_retirement_active(root) {
-                for key in &due {
-                    let Some(item) = queue.items.get(key) else {
-                        continue;
-                    };
-                    let estimate = estimated_calls(root, item);
-                    if provider_used(&queue, &item.market).saturating_add(estimate)
-                        > DAILY_CALL_CAP
-                    {
-                        continue;
-                    }
-                    if let Some(item) = queue.items.get_mut(key) {
-                        defer_pending(item, "regular_collection_busy", loop_now);
-                    }
-                }
-                save_queue(root, &queue)?;
-                return Ok(0);
-            }
-            let prepared = prepared_due_keys(root, &queue, loop_now);
-            let allowed = window_open_allowed(loop_now, &queue);
-            let mut chosen: Option<(String, QueueItem, u32)> = None;
-            for key in &due {
-                let Some(item) = queue.items.get(key) else {
-                    continue;
-                };
-                if item_prepared(root, item) {
-                    continue;
-                }
-                let estimate = estimated_calls(root, item);
-                let market = item.market.clone();
-                let baseline = provider_used(&queue, &market);
-                let committed = prepared_committed_calls(root, &queue, &market);
-                let used = baseline.saturating_add(committed);
-                if used.saturating_add(estimate) > DAILY_CALL_CAP {
-                    continue;
-                }
-                set_provider_used(&mut queue, &market, baseline.saturating_add(estimate));
-                if let Some(item) = queue.items.get_mut(key) {
-                    item.reserved_calls = estimate;
-                    item.attempts = item.attempts.saturating_add(1);
-                    item.state = QueueState::Running;
-                    item.updated_at = loop_now.to_rfc3339();
-                    item.run_id = Some(run_id_for(item, item.attempts));
-                    item.next_attempt_at = None;
-                    chosen = Some((key.clone(), item.clone(), estimate));
-                }
-                break;
-            }
-            let action = if let Some((key, item, estimate)) = chosen {
-                TickAction::Collect {
-                    key,
-                    item,
-                    estimate,
-                }
-            } else if !prepared.is_empty() && allowed {
-                TickAction::Window
-            } else if !prepared.is_empty() && !allowed {
-                for key in &prepared {
-                    if let Some(item) = queue.items.get_mut(key) {
-                        defer_pending(item, "regular_collection_busy", loop_now);
-                    }
-                }
-                TickAction::Idle
-            } else {
-                TickAction::Idle
-            };
-            save_queue(root, &queue)?;
-            action
+            let root = root.to_string();
+            let day = day.clone();
+            tokio::task::spawn_blocking(move || compute_tick_action(&root, &day, loop_now))
+                .await
+                .map_err(|error| anyhow::anyhow!("basis_reimport_worker_panicked: {error}"))??
         };
         match action {
             TickAction::Idle => return Ok(0),
@@ -1505,18 +1658,35 @@ pub(crate) async fn process_once_at_with_drain_wait(
                             return Ok(0);
                         }
                         if gate::maintenance_or_retirement_active(root) {
-                            let keys = {
-                                let _guard = QUEUE_LOCK.lock().unwrap();
-                                load_queue(root)
-                                    .map(|queue| prepared_due_keys(root, &queue, effective))
+                            let (root_owned, effective_copy) =
+                                (root.to_string(), effective);
+                            let keys = tokio::task::spawn_blocking(move || {
+                                let queue = {
+                                    let _guard = QUEUE_LOCK.lock().unwrap();
+                                    load_queue(&root_owned)
+                                };
+                                queue
+                                    .map(|queue| {
+                                        prepared_due_keys(&root_owned, &queue, effective_copy)
+                                    })
                                     .unwrap_or_default()
-                            };
+                            })
+                            .await
+                            .unwrap_or_default();
                             defer_keys(root, &keys, "regular_collection_busy", now)?;
                             return Ok(0);
                         }
                         // Collect every budget-runnable unprepared due item in
                         // this tick before opening the single apply window.
-                        if more_collection_before_window(root, effective)? {
+                        let root_owned = root.to_string();
+                        let more = tokio::task::spawn_blocking(move || {
+                            more_collection_before_window(&root_owned, effective)
+                        })
+                        .await
+                        .map_err(|error| {
+                            anyhow::anyhow!("basis_reimport_worker_panicked: {error}")
+                        })??;
+                        if more {
                             continue 'tick;
                         }
                         return open_and_apply_window(state, now, started, wait_duration).await;
@@ -1537,7 +1707,12 @@ pub(crate) async fn process_once_at_with_drain_wait(
                         return Ok(0);
                     }
                     PrepareOutcome::Failed(error) => {
-                        let actual = manifest_calls(root, &item, estimate);
+                        let (root_owned, failed_item) = (root.to_string(), item.clone());
+                        let actual = tokio::task::spawn_blocking(move || {
+                            manifest_calls(&root_owned, &failed_item, estimate)
+                        })
+                        .await
+                        .unwrap_or(estimate);
                         let _guard = QUEUE_LOCK.lock().unwrap();
                         let mut queue = load_queue(root)?;
                         record_item_failure(
@@ -2367,4 +2542,30 @@ mod tests {
         drop(probe);
         crate::candle_store::collection_gate::cancel_retirement_request(&root_key);
     }
+    #[test]
+    fn maintenance_status_at_reads_queue_without_blocking_on_queue_lock() {
+        let dir = crate::test_temp::TestTempDir::new("bt-ui-r2-status-lock");
+        let root = dir.to_str().unwrap().to_owned();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = QUEUE_LOCK.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("helper thread acquired QUEUE_LOCK");
+        let started = Instant::now();
+        let status = maintenance_status_at(&root, Utc::now());
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "maintenance_status_at blocked on QUEUE_LOCK for {elapsed:?}"
+        );
+        assert!(status.is_null());
+    }
+
 }

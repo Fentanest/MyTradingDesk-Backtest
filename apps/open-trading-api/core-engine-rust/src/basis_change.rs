@@ -1,9 +1,12 @@
 //! BT #150: adjusted-price basis-change detection consumed by the ingestion
 //! summary and both backtest engines. The active predicate is intentionally
 //! shared here instead of being duplicated by market-specific readers.
-use crate::candle_store::UpdateCoordinateState;
-use serde::{Deserialize, Serialize};
+use crate::candle_store::{UpdateCoordinateState, UpdateCoverageState, UpdateExecutionState};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -283,15 +286,556 @@ pub(crate) struct ActiveCoordinateState {
     pub security_key: Option<String>,
 }
 
-fn leg_security_key(value: &Value) -> Option<String> {
-    value
-        .get("leg")
-        .and_then(|leg| {
-            leg.get("security_key")
-                .or_else(|| leg.pointer("/symbol/security_key"))
-        })
-        .and_then(Value::as_str)
-        .map(str::to_string)
+/// Streaming mirror of `UpdateCoordinateState` that intentionally omits the
+/// multi-megabyte per-coordinate `kis_pages` journal. Serde ignores unknown
+/// fields (including `kis_pages`) through `IgnoredAny` without allocating a
+/// DOM subtree; every other state field keeps the exact persisted semantics.
+#[derive(Deserialize)]
+#[serde(default)]
+struct FilteredCoordinateState {
+    minute_policy_execution: Option<UpdateExecutionState>,
+    commit_intent: Option<String>,
+    manual_retry_id: Option<String>,
+    last_manual_retry_id: Option<String>,
+    manual_retry_ls_budget: u8,
+    manual_retry_ls_remaining: Option<u8>,
+    manual_retry_kis_remaining: Option<u8>,
+    manual_retry_total_remaining: Option<u8>,
+    campaign_id: String,
+    asset: String,
+    market: String,
+    venue: String,
+    symbol: String,
+    timeframe: String,
+    bucket_id: String,
+    execution_state: UpdateExecutionState,
+    coverage_state: UpdateCoverageState,
+    provider_bad_rows: Vec<String>,
+    provider_gap_unhandled_count: usize,
+    provider_gap_excluded_count: usize,
+    ls_attempts: u32,
+    kis_attempts: u32,
+    kis_physical_calls: u32,
+    halt: crate::candle_store::halt::Check,
+    source: String,
+    first_seen_at: String,
+    last_seen_at: String,
+    next_retry_at: Option<String>,
+    last_error_class: String,
+    last_error: String,
+    proof_ids: Vec<String>,
+    resolved_at: Option<String>,
+    was_isolated: bool,
+    basis_change: Option<BasisChange>,
+}
+
+impl Default for FilteredCoordinateState {
+    fn default() -> Self {
+        // All fields mirror `UpdateCoordinateState` and are defaulted by serde.
+        let state = UpdateCoordinateState::default();
+        Self {
+            minute_policy_execution: state.minute_policy_execution,
+            commit_intent: state.commit_intent,
+            manual_retry_id: state.manual_retry_id,
+            last_manual_retry_id: state.last_manual_retry_id,
+            manual_retry_ls_budget: state.manual_retry_ls_budget,
+            manual_retry_ls_remaining: state.manual_retry_ls_remaining,
+            manual_retry_kis_remaining: state.manual_retry_kis_remaining,
+            manual_retry_total_remaining: state.manual_retry_total_remaining,
+            campaign_id: state.campaign_id,
+            asset: state.asset,
+            market: state.market,
+            venue: state.venue,
+            symbol: state.symbol,
+            timeframe: state.timeframe,
+            bucket_id: state.bucket_id,
+            execution_state: state.execution_state,
+            coverage_state: state.coverage_state,
+            provider_bad_rows: state.provider_bad_rows,
+            provider_gap_unhandled_count: state.provider_gap_unhandled_count,
+            provider_gap_excluded_count: state.provider_gap_excluded_count,
+            ls_attempts: state.ls_attempts,
+            kis_attempts: state.kis_attempts,
+            kis_physical_calls: state.kis_physical_calls,
+            halt: state.halt,
+            source: state.source,
+            first_seen_at: state.first_seen_at,
+            last_seen_at: state.last_seen_at,
+            next_retry_at: state.next_retry_at,
+            last_error_class: state.last_error_class,
+            last_error: state.last_error,
+            proof_ids: state.proof_ids,
+            resolved_at: state.resolved_at,
+            was_isolated: state.was_isolated,
+            basis_change: state.basis_change,
+        }
+    }
+}
+
+impl FilteredCoordinateState {
+    fn into_state(self) -> UpdateCoordinateState {
+        UpdateCoordinateState {
+            minute_policy_execution: self.minute_policy_execution,
+            commit_intent: self.commit_intent,
+            manual_retry_id: self.manual_retry_id,
+            last_manual_retry_id: self.last_manual_retry_id,
+            manual_retry_ls_budget: self.manual_retry_ls_budget,
+            manual_retry_ls_remaining: self.manual_retry_ls_remaining,
+            manual_retry_kis_remaining: self.manual_retry_kis_remaining,
+            manual_retry_total_remaining: self.manual_retry_total_remaining,
+            campaign_id: self.campaign_id,
+            asset: self.asset,
+            market: self.market,
+            venue: self.venue,
+            symbol: self.symbol,
+            timeframe: self.timeframe,
+            bucket_id: self.bucket_id,
+            execution_state: self.execution_state,
+            coverage_state: self.coverage_state,
+            provider_bad_rows: self.provider_bad_rows,
+            provider_gap_unhandled_count: self.provider_gap_unhandled_count,
+            provider_gap_excluded_count: self.provider_gap_excluded_count,
+            ls_attempts: self.ls_attempts,
+            kis_attempts: self.kis_attempts,
+            kis_pages: None,
+            kis_physical_calls: self.kis_physical_calls,
+            halt: self.halt,
+            source: self.source,
+            first_seen_at: self.first_seen_at,
+            last_seen_at: self.last_seen_at,
+            next_retry_at: self.next_retry_at,
+            last_error_class: self.last_error_class,
+            last_error: self.last_error,
+            proof_ids: self.proof_ids,
+            resolved_at: self.resolved_at,
+            was_isolated: self.was_isolated,
+            basis_change: self.basis_change,
+        }
+    }
+}
+
+struct ParsedEntry {
+    state: UpdateCoordinateState,
+    security_key: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum EntryMode {
+    KrState,
+    UsIsolation,
+}
+
+fn parse_state_raw(raw: &RawValue) -> Option<UpdateCoordinateState> {
+    serde_json::from_str::<FilteredCoordinateState>(raw.get())
+        .ok()
+        .map(FilteredCoordinateState::into_state)
+}
+
+struct SectionSeed {
+    mode: EntryMode,
+}
+impl<'de> DeserializeSeed<'de> for SectionSeed {
+    type Value = BTreeMap<String, ParsedEntry>;
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        struct SectionVisitor(EntryMode);
+        impl<'de> Visitor<'de> for SectionVisitor {
+            type Value = BTreeMap<String, ParsedEntry>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("coordinate object")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(BTreeMap::new())
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match self.0 {
+                        EntryMode::KrState => {
+                            let raw = map.next_value::<&'de RawValue>()?;
+                            match parse_state_raw(raw) {
+                                Some(state) => {
+                                    out.insert(
+                                        key,
+                                        ParsedEntry {
+                                            state,
+                                            security_key: None,
+                                        },
+                                    );
+                                }
+                                None => {
+                                    out.remove(&key);
+                                }
+                            }
+                        }
+                        EntryMode::UsIsolation => {
+                            match map.next_value_seed(IsolationSeed)? {
+                                Some(entry) => {
+                                    out.insert(key, entry);
+                                }
+                                None => {
+                                    out.remove(&key);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        de.deserialize_any(SectionVisitor(self.mode))
+    }
+}
+
+struct IsolationSeed;
+impl<'de> DeserializeSeed<'de> for IsolationSeed {
+    type Value = Option<ParsedEntry>;
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        struct IsolationVisitor;
+        impl<'de> Visitor<'de> for IsolationVisitor {
+            type Value = Option<ParsedEntry>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("US isolated coordinate record")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut state = None;
+                let mut security_key = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "state" => {
+                            state = Some(map.next_value::<&'de RawValue>()?);
+                        }
+                        "leg" => {
+                            security_key = map.next_value_seed(LegSeed)?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let Some(state) = state.and_then(parse_state_raw) else {
+                    return Ok(None);
+                };
+                Ok(Some(ParsedEntry {
+                    state,
+                    security_key,
+                }))
+            }
+        }
+        de.deserialize_any(IsolationVisitor)
+    }
+}
+
+struct LegSeed;
+impl<'de> DeserializeSeed<'de> for LegSeed {
+    type Value = Option<String>;
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        struct LegVisitor;
+        impl<'de> Visitor<'de> for LegVisitor {
+            type Value = Option<String>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("US leg metadata")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                // Preserve `value.get("leg").and_then(|leg|
+                // leg.get("security_key").or_else(|| leg.pointer(
+                // "/symbol/security_key")))`: a present-but-null leg
+                // `security_key` blocks the symbol fallback.
+                let mut direct: Option<Value> = None;
+                let mut nested: Option<Value> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "security_key" => {
+                            direct = Some(map.next_value::<Value>()?);
+                        }
+                        "symbol" => {
+                            nested = map.next_value_seed(SymbolKeySeed)?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                if let Some(value) = direct {
+                    return Ok(value.as_str().map(str::to_string));
+                }
+                Ok(nested.and_then(|value| value.as_str().map(str::to_string)))
+            }
+        }
+        de.deserialize_any(LegVisitor)
+    }
+}
+
+struct SymbolKeySeed;
+impl<'de> DeserializeSeed<'de> for SymbolKeySeed {
+    type Value = Option<Value>;
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        struct SymbolVisitor;
+        impl<'de> Visitor<'de> for SymbolVisitor {
+            type Value = Option<Value>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("symbol metadata")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut key: Option<Value> = None;
+                while let Some(field) = map.next_key::<String>()? {
+                    if field == "security_key" {
+                        key = Some(map.next_value::<Value>()?);
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(key)
+            }
+        }
+        de.deserialize_any(SymbolVisitor)
+    }
+}
+
+struct CheckpointSeed<'a> {
+    kr: bool,
+    out: &'a mut Vec<ActiveCoordinateState>,
+}
+impl<'de> DeserializeSeed<'de> for CheckpointSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+        struct CheckpointVisitor<'a> {
+            kr: bool,
+            out: &'a mut Vec<ActiveCoordinateState>,
+        }
+        impl<'de> Visitor<'de> for CheckpointVisitor<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("checkpoint object")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<(), A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<(), A::Error> {
+                let kr = self.kr;
+                let mut coordinates = BTreeMap::new();
+                let mut basis_markers = BTreeMap::new();
+                let mut isolated = BTreeMap::new();
+                let mut inflight = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match (kr, key.as_str()) {
+                        (true, "coordinates") => {
+                            coordinates = map.next_value_seed(SectionSeed {
+                                mode: EntryMode::KrState,
+                            })?;
+                        }
+                        (true, "basis_markers") => {
+                            basis_markers = map.next_value_seed(SectionSeed {
+                                mode: EntryMode::KrState,
+                            })?;
+                        }
+                        (false, "isolated") => {
+                            isolated = map.next_value_seed(SectionSeed {
+                                mode: EntryMode::UsIsolation,
+                            })?;
+                        }
+                        (false, "inflight") => {
+                            inflight = map.next_value_seed(IsolationSeed)?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let mut push = |entry: ParsedEntry| {
+                    let ParsedEntry {
+                        mut state,
+                        security_key,
+                    } = entry;
+                    if state.market.is_empty() {
+                        state.market = if kr { "kr".to_string() } else { "us".to_string() };
+                    }
+                    if state.venue.is_empty() && !kr {
+                        state.venue = "regular".to_string();
+                    }
+                    if active(&state) && warning_period(&state.timeframe) {
+                        self.out.push(ActiveCoordinateState {
+                            state,
+                            security_key,
+                        });
+                    }
+                };
+                if kr {
+                    for entry in coordinates.into_values() {
+                        push(entry);
+                    }
+                    for entry in basis_markers.into_values() {
+                        push(entry);
+                    }
+                } else {
+                    for entry in isolated.into_values() {
+                        push(entry);
+                    }
+                    if let Some(entry) = inflight {
+                        push(entry);
+                    }
+                }
+                Ok(())
+            }
+        }
+        de.deserialize_any(CheckpointVisitor { kr: self.kr, out: self.out })
+    }
+}
+
+fn parse_checkpoint_states(bytes: &[u8], kr: bool) -> serde_json::Result<Vec<ActiveCoordinateState>> {
+    let mut out = Vec::new();
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    CheckpointSeed { kr, out: &mut out }.deserialize(&mut de)?;
+    de.end()?;
+    Ok(out)
 }
 
 /// Active warning-period states (D/W/M/Y) from the three update checkpoints.
@@ -306,53 +850,10 @@ pub(crate) fn load_checkpoint_states(root: &str) -> Vec<ActiveCoordinateState> {
         let Ok(bytes) = std::fs::read(store.join(name)) else {
             continue;
         };
-        let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
+        let Ok(states) = parse_checkpoint_states(&bytes, kr) else {
             continue;
         };
-        let mut parse = |value: &Value, security_key: Option<String>| {
-            let Ok(mut state) =
-                serde_json::from_value::<UpdateCoordinateState>(value.clone())
-            else {
-                return;
-            };
-            if kr && state.market.is_empty() {
-                state.market = "kr".to_string();
-            }
-            if !kr && state.market.is_empty() {
-                state.market = "us".to_string();
-            }
-            if state.venue.is_empty() && !kr {
-                state.venue = "regular".to_string();
-            }
-            if active(&state) && warning_period(&state.timeframe) {
-                out.push(ActiveCoordinateState { state, security_key });
-            }
-        };
-        if kr {
-            if let Some(coordinates) = raw.get("coordinates").and_then(Value::as_object) {
-                for value in coordinates.values() {
-                    parse(value, None);
-                }
-            }
-            if let Some(markers) = raw.get("basis_markers").and_then(Value::as_object) {
-                for value in markers.values() {
-                    parse(value, None);
-                }
-            }
-        } else {
-            if let Some(isolated) = raw.get("isolated").and_then(Value::as_object) {
-                for value in isolated.values() {
-                    if let Some(state) = value.get("state") {
-                        parse(state, leg_security_key(value));
-                    }
-                }
-            }
-            if let Some(inflight) = raw.get("inflight").filter(|v| !v.is_null()) {
-                if let Some(state) = inflight.get("state") {
-                    parse(state, leg_security_key(inflight));
-                }
-            }
-        }
+        out.extend(states);
     }
     out
 }
@@ -671,6 +1172,154 @@ mod tests {
             ("us", "us", "AAPL", "D")
         );
         assert!(loaded.iter().all(|item| item.period != "1m"));
+    }
+
+    #[test]
+    fn streaming_checkpoint_reader_skips_large_kis_pages_and_matches_active_states() {
+        use serde_json::json;
+        let dir = crate::test_temp::TestTempDir::new("bt-ui-r2-streaming");
+        let root = dir.to_path_buf();
+        std::fs::create_dir_all(root.join("candle-store")).unwrap();
+        let huge_pages = json!({
+            "cursor": {"period": "D", "start": "19850101", "end": "20260904"},
+            "calls": 512,
+            "call_cap": 512,
+            "execution_cap": 65536,
+            "deadline_utc": 1,
+            "pages": (0..2000).map(|i| json!({
+                "page": i,
+                "reason": "x".repeat(2048),
+            })).collect::<Vec<_>>(),
+        });
+        let mut kr_active = serde_json::to_value(state()).unwrap();
+        kr_active["symbol"] = json!("000001");
+        kr_active["market"] = json!("");
+        kr_active["last_error"] = json!("kept-error");
+        kr_active["kis_pages"] = huge_pages.clone();
+        let mut kr_minute = kr_active.clone();
+        kr_minute["symbol"] = json!("000002");
+        kr_minute["timeframe"] = json!("1m");
+        let mut kr_resolved = kr_active.clone();
+        kr_resolved["symbol"] = json!("000003");
+        kr_resolved["resolved_at"] = json!("2026-12-16T00:00:00Z");
+        let mut marker = kr_active.clone();
+        marker["symbol"] = json!("000004");
+        let kr_checkpoint = json!({
+            "coordinates": {
+                "k_a": kr_active,
+                "k_minute": kr_minute,
+                "k_resolved": kr_resolved,
+            },
+            "basis_markers": {"m_b": marker},
+        });
+        std::fs::write(
+            root.join("candle-store/_update.json"),
+            kr_checkpoint.to_string(),
+        )
+        .unwrap();
+
+        let mut us_direct = serde_json::to_value(state()).unwrap();
+        us_direct["market"] = json!("us");
+        us_direct["venue"] = json!("");
+        us_direct["symbol"] = json!("AAPL");
+        us_direct["kis_pages"] = huge_pages;
+        let mut us_nested = us_direct.clone();
+        us_nested["venue"] = json!("regular");
+        us_nested["symbol"] = json!("MSFT");
+        let mut us_null = us_direct.clone();
+        us_null["venue"] = json!("regular");
+        us_null["symbol"] = json!("NULLKEY");
+        let mut us_inflight = us_direct.clone();
+        us_inflight["venue"] = json!("regular");
+        us_inflight["symbol"] = json!("INFL");
+        let mut us_resolved = us_direct.clone();
+        us_resolved["venue"] = json!("regular");
+        us_resolved["symbol"] = json!("OLD");
+        us_resolved["resolved_at"] = json!("2026-12-16T00:00:00Z");
+        let us_checkpoint = json!({
+            "isolated": {
+                "a:direct": {
+                    "state": us_direct,
+                    "leg": {
+                        "symbol": {"symbol": "AAPL", "security_key": "should-not-use"},
+                        "security_key": "cik-0000320193__sym-AAPL__g-001",
+                        "completion": {"allowed": ["unused", "x".repeat(2048)]},
+                    },
+                },
+                "b:nested": {
+                    "state": us_nested,
+                    "leg": {
+                        "symbol": {"symbol": "MSFT", "security_key": "fb__exch-NAS__sym-MSFT__g-002"},
+                        "completion": {"allowed": ["unused"]},
+                    },
+                },
+                "c:null": {
+                    "state": us_null,
+                    "leg": {"security_key": null, "symbol": {"security_key": "ignored"}},
+                },
+                "d:resolved": {
+                    "state": us_resolved,
+                    "leg": {"security_key": "ignored"},
+                },
+            },
+            "inflight": {
+                "state": us_inflight.clone(),
+                "leg": {"security_key": "fb__exch-NAS__sym-INFL__g-003"},
+            },
+        });
+        std::fs::write(
+            root.join("candle-store/_us_update.json"),
+            us_checkpoint.to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("candle-store/_us_period_update.json"), "{corrupt").unwrap();
+
+        let loaded = load_checkpoint_states(root.to_str().unwrap());
+        let summary: Vec<(&str, &str, Option<&str>, bool)> = loaded
+            .iter()
+            .map(|entry| {
+                (
+                    entry.state.market.as_str(),
+                    entry.state.symbol.as_str(),
+                    entry.security_key.as_deref(),
+                    entry.state.kis_pages.is_none(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("kr", "000001", None, true),
+                ("kr", "000004", None, true),
+                ("us", "AAPL", Some("cik-0000320193__sym-AAPL__g-001"), true),
+                ("us", "MSFT", Some("fb__exch-NAS__sym-MSFT__g-002"), true),
+                ("us", "NULLKEY", None, true),
+                ("us", "INFL", Some("fb__exch-NAS__sym-INFL__g-003"), true),
+            ]
+        );
+        assert_eq!(loaded[0].state.market, "kr");
+        assert_eq!(loaded[0].state.last_error, "kept-error");
+        assert_eq!(loaded[0].state.basis_change.as_ref().unwrap().ratio, Some(0.5));
+        assert!(loaded
+            .iter()
+            .filter(|entry| entry.state.market == "us")
+            .all(|entry| entry.state.venue == "regular"));
+
+        // A corrupt primary checkpoint is skipped without losing the other files.
+        let dir2 = crate::test_temp::TestTempDir::new("bt-ui-r2-streaming-corrupt");
+        let root2 = dir2.to_path_buf();
+        std::fs::create_dir_all(root2.join("candle-store")).unwrap();
+        std::fs::write(root2.join("candle-store/_update.json"), "{broken").unwrap();
+        std::fs::write(
+            root2.join("candle-store/_us_update.json"),
+            json!({"isolated": {}, "inflight": {"state": us_inflight, "leg": {"security_key": "us-key"}}})
+                .to_string(),
+        )
+        .unwrap();
+        let loaded2 = load_checkpoint_states(root2.to_str().unwrap());
+        assert_eq!(loaded2.len(), 1);
+        assert_eq!(loaded2[0].state.symbol, "INFL");
+        assert_eq!(loaded2[0].security_key.as_deref(), Some("us-key"));
     }
 
 }
