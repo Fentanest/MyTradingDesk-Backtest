@@ -1,11 +1,11 @@
 "use client";
 
-/** BT #70 B2 — 국장·미장 공용 수동 수집(과거 데이터 채우기·최신 봉 업데이트·미국 과거 1분봉 기간 넓히기) 패널.
- * 토큰이 없으면 API 를 부르지 않는다. */
+/** BT #70 B2 — 국장·미장 공용 수동 수집(과거 데이터 채우기·최신 봉 업데이트·미국 과거 1분봉 기간 넓히기) 패널. */
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
+import { ensureOpsSession } from "@/lib/api/ops-session";
 import { formatOperatorError } from "@/lib/api/system-status";
 import { formatTimeframeDisplay } from "@/lib/api/ingestion-display";
 import {
@@ -57,7 +57,7 @@ function RunCard({ title, raw, market, kind }: { title: string; raw: unknown; ma
   );
 }
 
-export function ManualIngestionPanel({ token }: { token: string }) {
+export function ManualIngestionPanel() {
   const [market, setMarket] = useState<ManualMarket>("kr");
   const [runs, setRuns] = useState<ManualRunsStatus | null>(null);
   const [statusError, setStatusError] = useState("");
@@ -67,10 +67,10 @@ export function ManualIngestionPanel({ token }: { token: string }) {
   const [periods, setPeriods] = useState<string[]>([]);
   const [tick, setTick] = useState(0);
 
+  useEffect(() => { void ensureOpsSession().catch(() => undefined); }, []);
   useEffect(() => { setRuns(null); setPending(null); setPeriods([]); }, [market]);
 
   useEffect(() => {
-    if (!token) { setRuns(null); setStatusError(""); setPending(null); return; }
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
@@ -79,7 +79,7 @@ export function ManualIngestionPanel({ token }: { token: string }) {
         return;
       }
       try {
-        const next = await getManualRunsStatus(market, token, controller.signal);
+        const next = await getManualRunsStatus(market, "", controller.signal);
         if (controller.signal.aborted) return;
         setRuns(next);
         setStatusError("");
@@ -91,13 +91,13 @@ export function ManualIngestionPanel({ token }: { token: string }) {
     };
     void poll();
     return () => { controller.abort(); if (timer) clearTimeout(timer); };
-  }, [market, token, tick]);
+  }, [market, tick]);
 
   const run = useCallback(async (action: ManualAction) => {
     setPending(null);
     setBusy(true);
     try {
-      const result = await triggerManualIngestion(market, action, token, { periods });
+      const result = await triggerManualIngestion(market, action, "", { periods });
       const upstream = (result as { upstream?: { status?: string } } | null)?.upstream;
       const status = typeof upstream?.status === "string" ? upstream.status : "";
       setNotice(
@@ -113,7 +113,7 @@ export function ManualIngestionPanel({ token }: { token: string }) {
     } finally {
       setBusy(false);
     }
-  }, [market, token, periods]);
+  }, [market, periods]);
 
   const toggle = (period: string) => setPeriods(current => current.includes(period) ? current.filter(item => item !== period) : [...current, period]);
   const actions: ManualAction[] = market === "us" ? ["update", "backfill", "deepen"] : ["update", "backfill"];
@@ -128,7 +128,6 @@ export function ManualIngestionPanel({ token }: { token: string }) {
           </button>
         ))}
       </div>
-      {!token ? <p className="ds-muted" style={{ margin: 0 }}>고급 인증의 운영자 토큰을 입력하면 수동 수집 상태를 조회하고 실행할 수 있습니다.</p> : null}
       {statusError ? <p role="alert" className="ds-negative" style={{ margin: 0 }}>{statusError}</p> : null}
       {runs ? (
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
@@ -136,7 +135,7 @@ export function ManualIngestionPanel({ token }: { token: string }) {
           <RunCard title="최신 봉 업데이트" raw={runs.update} market={market} kind="update" />
         </div>
       ) : null}
-      <fieldset style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }} disabled={!token}>
+      <fieldset style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
         <legend className="ds-muted">과거 데이터 채우기 주기(선택 없으면 기본 전체)</legend>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           {MANUAL_BACKFILL_PERIODS[market].map(period => (
@@ -146,7 +145,7 @@ export function ManualIngestionPanel({ token }: { token: string }) {
       </fieldset>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         {actions.map(action => (
-          <button key={action} className="ds-btn ds-btn--secondary" disabled={!token || busy} onClick={() => setPending(action)}>{ACTION_LABEL[action]}</button>
+          <button key={action} className="ds-btn ds-btn--secondary" disabled={busy} onClick={() => setPending(action)}>{ACTION_LABEL[action]}</button>
         ))}
       </div>
       {pending ? (

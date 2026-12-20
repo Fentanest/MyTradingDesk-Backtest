@@ -5,6 +5,7 @@
  */
 
 import { apiGet, apiPost } from "./client";
+import { opsAuthHeaders, withOpsSession } from "./ops-session";
 import type { Symbol, SymbolSearchResponse, MasterStatus } from "@/types/symbols";
 
 interface SymbolDetailResponse {
@@ -140,12 +141,15 @@ export type MasterCollectionResult = {
 
 export function collectSymbolMaster(
   market: "kr" | "us",
-  token: string,
+  token: string = "",
   body: { scope: { asset: string }; idempotency_key: string; challenge_id: string },
 ): Promise<MasterCollectionResult> {
-  return apiPost<MasterCollectionResult>(
-    market === "kr" ? "/api/symbols/collect" : "/api/us-symbols/collect",
-    body,
-    { headers: { Authorization: `Bearer ${token}` } },
+  return withOpsSession(
+    () => apiPost<MasterCollectionResult>(
+      market === "kr" ? "/api/symbols/collect" : "/api/us-symbols/collect",
+      body,
+      { headers: opsAuthHeaders(token) },
+    ),
+    token,
   );
 }

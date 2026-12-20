@@ -8,19 +8,19 @@ import { collectorStatusSummary, type CollectorState } from "@/lib/api/ingestion
  * 상태 조회·챌린지·idempotency_key 는 부모가 `collectorAction` 으로 수행하고,
  * 이 컴포넌트는 표시와 「수집 재개」 확인 단계만 소유한다.
  */
-export function CollectorControlBar({ hasToken, collectors, fresh, busy, summaryPausedFallback, onDrain, onResume, onRefresh }: {
-  hasToken: boolean; collectors: CollectorState | null; fresh: boolean; busy: boolean; summaryPausedFallback: boolean;
+export function CollectorControlBar({ collectors, fresh, busy, summaryPausedFallback, onDrain, onResume, onRefresh }: {
+  collectors: CollectorState | null; fresh: boolean; busy: boolean; summaryPausedFallback: boolean;
   onDrain: () => void; onResume: () => void; onRefresh: () => void;
 }) {
   const [confirming, setConfirming] = useState(false);
-  const summary = collectorStatusSummary(collectors, fresh, summaryPausedFallback, { hasToken, busy });
+  const summary = collectorStatusSummary(collectors, fresh, summaryPausedFallback, { busy });
   const row = { display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" } as const;
   return <div style={{ display: "grid", gap: 8 }}>
     <div style={row}>
       <b>{summary.label}</b>
       <button className="ds-btn ds-btn--secondary" disabled={!summary.canDrain} onClick={() => onDrain()}>수집 일시 정지</button>
       <button className="ds-btn ds-btn--secondary" disabled={!summary.canResume} onClick={() => setConfirming(true)}>수집 재개</button>
-      <button className="ds-btn ds-btn--secondary" disabled={!hasToken || busy} onClick={() => onRefresh()}>상태 다시 확인</button>
+      <button className="ds-btn ds-btn--secondary" disabled={busy} onClick={() => onRefresh()}>상태 다시 확인</button>
     </div>
     {summary.pausedBanner ? <p role="status" className="ds-muted" style={{ margin: 0 }}>{summary.pausedBanner}</p> : null}
     {confirming ? <div role="alertdialog" aria-label="수집 재개 확인" className="ds-card" style={{ padding: 12, display: "grid", gap: 8 }}>

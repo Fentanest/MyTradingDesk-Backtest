@@ -7,6 +7,7 @@
  */
 
 import { ApiError, apiPost, type ApiRequestOptions } from "./client";
+import { opsAuthHeaders, withOpsSession } from "./ops-session";
 
 export type OperatorScope = {
   all?: boolean;
@@ -58,7 +59,7 @@ export function formatOperatorError(cause: unknown): string {
   const dto = nested ?? flattened;
   const messages: Record<number, string> = {
     400: "요청 내용이 올바르지 않습니다. 입력값을 확인해 주세요.",
-    401: "운영자 인증에 실패했습니다. 운영자 토큰을 확인해 주세요.",
+    401: "관리 세션 인증에 실패했습니다. 잠시 후 다시 시도하거나 관리 비밀번호를 확인해 주세요.",
     403: "요청 권한이 없습니다. 운영자 권한을 확인해 주세요.",
     404: "요청한 항목을 찾을 수 없습니다. 목록을 새로고침해 주세요.",
     409: "항목의 상태가 바뀌어 처리하지 못했습니다. 목록을 새로고침해 주세요.",
@@ -73,17 +74,16 @@ export function formatOperatorError(cause: unknown): string {
 }
 
 function operatorOptions(token: string): ApiRequestOptions {
-  return { headers: { Authorization: `Bearer ${token}` } };
+  return { headers: opsAuthHeaders(token) };
 }
 
 
 export function issueOperatorChallenge(
-  token: string,
+  token: string = "",
   binding: OperatorBinding,
 ): Promise<OperatorChallenge> {
-  return apiPost<OperatorChallenge>(
-    "/api/system/ops/challenges",
-    binding,
-    operatorOptions(token),
+  return withOpsSession(
+    () => apiPost<OperatorChallenge>("/api/system/ops/challenges", binding, operatorOptions(token)),
+    token,
   );
 }

@@ -12,7 +12,7 @@ test("운영 오류는 내부 코드·영어·주소 대신 조치를 안내하�
 });
 
 test("운영 인증 실패와 만료는 각각 인증 확인·새로고침을 안내한다", () => {
-  assert.equal(formatOperatorError(new ApiError(401, "Unauthorized")), "운영자 인증에 실패했습니다. 운영자 토큰을 확인해 주세요.");
+  assert.equal(formatOperatorError(new ApiError(401, "Unauthorized")), "관리 세션 인증에 실패했습니다. 잠시 후 다시 시도하거나 관리 비밀번호를 확인해 주세요.");
   assert.equal(formatOperatorError(new ApiError(410, "Gone")), "조회 기한이 지났습니다. 목록을 새로고침해 주세요.");
 });
 

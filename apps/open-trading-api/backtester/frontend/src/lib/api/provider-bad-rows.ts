@@ -3,6 +3,7 @@
  * renders, and binds operator challenges. Missing/unknown fields are never read
  * as "empty" or "healthy". */
 import { apiGet, apiMutate } from "./client";
+import { opsAuthHeaders, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge } from "./system-status";
 
 export type BadRowStatus = "detected_unhandled" | "approved_excluded" | "resolved_by_provider";
@@ -113,16 +114,19 @@ export function badRowQuery(filters: Filters): string {
   for (const [key, value] of Object.entries(filters)) if (value !== undefined && value !== "" && !(key === "page" && value === 1)) params.set(key, String(value));
   return params.toString();
 }
-const auth = (token: string) => ({ headers: { Authorization: `Bearer ${token}` } });
+const auth = (token: string) => ({ headers: opsAuthHeaders(token) });
 const withQuery = (path: string, filters: Filters) => `${path}?${badRowQuery(filters)}`;
 
 export const getBadRows = async (filters: Filters, signal?: AbortSignal) => decodeList(await apiGet<unknown>(withQuery(root, filters), { signal }));
 export const getBadRowSummary = async (filters: Filters, signal?: AbortSignal) => decodeSummary(await apiGet<unknown>(withQuery(`${root}/summary`, { ...filters, page: undefined }), { signal }));
 export const getBadRowNeighbors = async (id: string, signal?: AbortSignal) => decodeNeighbors(await apiGet<unknown>(`${root}/${id}/neighbors`, { signal }));
-export const getBadRowDetail = async (id: string, token: string, signal?: AbortSignal) => decodeDetail(await apiGet<unknown>(`${root}/${id}`, { ...auth(token), signal }));
-export const getBadRowHistory = async (id: string, token: string, signal?: AbortSignal) => decodeHistory(await apiGet<unknown>(`${root}/${id}/history`, { ...auth(token), signal }));
+export const getBadRowDetail = async (id: string, token: string = "", signal?: AbortSignal) =>
+  withOpsSession(async () => decodeDetail(await apiGet<unknown>(`${root}/${id}`, { ...auth(token), signal })), token);
+export const getBadRowHistory = async (id: string, token: string = "", signal?: AbortSignal) =>
+  withOpsSession(async () => decodeHistory(await apiGet<unknown>(`${root}/${id}/history`, { ...auth(token), signal })), token);
 /** Active-request status path (fixed API). Unit 2 defines the body; the UI only uses it as a "changed, reload the list" signal. 501 = not connected. */
-export const getRefetchStatus = (requestId: string, token: string, signal?: AbortSignal) => apiGet<unknown>(`/api/system/ops/provider-bad-rows/refetch/${encodeURIComponent(requestId)}`, { ...auth(token), signal });
+export const getRefetchStatus = (requestId: string, token: string = "", signal?: AbortSignal) =>
+  withOpsSession(() => apiGet<unknown>(`/api/system/ops/provider-bad-rows/refetch/${encodeURIComponent(requestId)}`, { ...auth(token), signal }), token);
 
 /** Nav badge: undefined means "unknown" (never rendered as zero). */
 export async function getUnhandledCount(signal?: AbortSignal): Promise<number | undefined> {
@@ -254,10 +258,12 @@ export async function badRowBinding(action: BadRowAction, items: Selection[], re
 
 export type MutationResult = { status: "success"; revision: number; approval_revision: number; items: { id: string; revision: number; status: string }[]; request_id: string } | { deduplicated: true; request_id: string; result_class: string };
 
-export async function changeBadRows(action: BadRowAction, token: string, items: Selection[], reason: string, key: string): Promise<MutationResult> {
-  const { batch, binding } = await badRowBinding(action, items, reason, key);
-  const challenge = await issueOperatorChallenge(token, binding);
-  return apiMutate<MutationResult>(`/api/system/ops/provider-bad-rows/${action}`, "POST", {
-    scope: binding.scope, idempotency_key: key, challenge_id: challenge.challenge_id, items: batch.items, reason: batch.reason,
-  }, auth(token));
+export async function changeBadRows(action: BadRowAction, token: string = "", items: Selection[], reason: string, key: string): Promise<MutationResult> {
+  return withOpsSession(async () => {
+    const { batch, binding } = await badRowBinding(action, items, reason, key);
+    const challenge = await issueOperatorChallenge(token, binding);
+    return apiMutate<MutationResult>(`/api/system/ops/provider-bad-rows/${action}`, "POST", {
+      scope: binding.scope, idempotency_key: key, challenge_id: challenge.challenge_id, items: batch.items, reason: batch.reason,
+    }, auth(token));
+  }, token);
 }

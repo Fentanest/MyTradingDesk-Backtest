@@ -9,6 +9,7 @@ import {
   changeBadRowsInChunks, dateFromYearsAgo, getBadRowDetail, getBadRowHistory, getBadRowNeighbors, getBadRows, getBadRowSummary, getRefetchStatus, workerNotice,
   type BadRowAction, type BadRowChunkProgress, type Detail, type Filters, type HistoryEvent, type ListPage, type Neighbors, type PublicItem, type Summary,
 } from "@/lib/api/provider-bad-rows";
+import { ensureOpsSession } from "@/lib/api/ops-session";
 import { formatOperatorError } from "@/lib/api/system-status";
 import { filtersFromSearch, keepSelection, refreshList, resolveOpen, symbolQueryFor } from "@/lib/api/provider-bad-rows-view";
 import { statusTimestamp as fullTimestamp } from "@/lib/display";
@@ -101,7 +102,6 @@ function errorText(cause: unknown): string {
 }
 
 export function ProviderBadRowsPanel() {
-  const [token, setToken] = useState("");
   const [filters, setFilters] = useState<Filters>({ market: "kr", status: "detected_unhandled" });
   const [draft, setDraft] = useState<Filters>(filters);
   const [list, setList] = useState<ListPage | null>(null);
@@ -127,6 +127,7 @@ export function ProviderBadRowsPanel() {
   const [tick, setTick] = useState(0);
   const pending = useRef<{ key: string; sig: string } | null>(null);
 
+  useEffect(() => { void ensureOpsSession().catch(() => undefined); }, []);
   useEffect(() => { void import("./markets-redesign.css"); }, []);
   useEffect(() => { const f = filtersFromSearch(window.location.search); setFilters(f); setDraft(f); setSymbolQuery(symbolQueryFor(f)); setShowMore(!!(f.violation_kind || f.venue || f.session || f.date_from || f.date_to)); setReady(true); }, []);
 
@@ -183,14 +184,14 @@ export function ProviderBadRowsPanel() {
     const loop = () => { timer = setTimeout(async () => {
       if (document.visibilityState === "visible") {
         // Status path is only a change signal; the list stays the displayed truth. 501 = not connected.
-        if (token) await Promise.allSettled(ids.slice(0, 20).map(id => getRefetchStatus(id, token, ctl.signal)));
+        await Promise.allSettled(ids.slice(0, 20).map(id => getRefetchStatus(id, "", ctl.signal)));
         if (active && !ctl.signal.aborted) setTick(v => v + 1);
       }
       if (active) loop();
     }, ids.length ? 5000 : 60000); };
     loop();
     return () => { active = false; clearTimeout(timer); ctl.abort(); };
-  }, [ready, activeKey, token]);
+  }, [ready, activeKey]);
 
   // Names come from the shared symbol catalog (module cache + in-flight dedup); a miss shows the code only.
   const lookupName = useSymbolNames((list?.items ?? []).map(i => ({ market: i.market, code: i.symbol })));
@@ -199,7 +200,7 @@ export function ProviderBadRowsPanel() {
   const picked = Object.values(selected);
   const first = picked[0];
   const recentCutoff = dateFromYearsAgo(3);
-  const canAct = (action: BadRowAction) => picked.length > 0 && !!token && !busy
+  const canAct = (action: BadRowAction) => picked.length > 0 && !busy
     && picked.every(i => action === "approve" ? i.status === "detected_unhandled" : action === "revoke" ? i.status === "approved_excluded" : i.status !== "resolved_by_provider");
 
   function toggle(item: PublicItem, on: boolean) {
@@ -221,7 +222,7 @@ export function ProviderBadRowsPanel() {
     pending.current = { key, sig };
     let latestProgress: BadRowChunkProgress | null = null;
     try {
-      await changeBadRowsInChunks(action, token, picked.map(i => ({ id: i.id, revision: i.revision, raw_row_sha256: i.raw_row_sha256 })), reason, key, progress => { latestProgress = progress; setChunkProgress(progress); });
+      await changeBadRowsInChunks(action, "", picked.map(i => ({ id: i.id, revision: i.revision, raw_row_sha256: i.raw_row_sha256 })), reason, key, progress => { latestProgress = progress; setChunkProgress(progress); });
       pending.current = null;
       setNotice(`${picked.length}건 ${action === "approve" ? "예외 처리" : action === "revoke" ? "예외 취소" : "다시 받아보기 등록"} 완료`);
       setConfirm(null); setReason(""); setRevision(v => v + 1);
@@ -271,12 +272,6 @@ export function ProviderBadRowsPanel() {
       </div>
       <div className="mr-header-actions">
         <Link className="ds-btn ds-btn--secondary ds-btn--sm" href="/markets/candle-reimport">데이터 다시 받기</Link>
-        <details className="mr-details mr-auth" style={{ padding: 0, border: 0, background: "transparent" }}>
-          <summary>고급 인증 (운영자 토큰)</summary>
-          <label style={{ ...row, flexWrap: "nowrap", marginTop: 6 }}><span className="ds-muted">운영자 토큰</span>
-            <input className="ds-input" type="password" autoComplete="off" aria-label="공급자 오류 운영자 토큰" placeholder="처리·원문 열람 시 입력" value={token} onChange={e => setToken(e.target.value)} style={{ width: 220, maxWidth: "100%" }} />
-          </label>
-        </details>
       </div>
     </header>
 
@@ -395,7 +390,6 @@ export function ProviderBadRowsPanel() {
             <button className="ds-btn ds-btn--secondary" disabled={busy} onClick={() => setConfirm(null)}>취소</button>
           </div>
         </div>}
-        {!token && <p className="ds-muted" style={{ margin: 0 }}>처리와 원문·이력 열람에는 고급 인증의 운영자 토큰이 필요합니다.</p>}
       </section>}
 
     {list && <section className="ds-card mr-card" aria-label="오류 행 목록">
@@ -428,23 +422,22 @@ export function ProviderBadRowsPanel() {
     {openId && list && (() => {
       const open = resolveOpen(list, openId);
       return open
-        ? <DetailPanel key={openId} item={open} token={token} name={nameOf(open)} detailRef={detailRef} />
+        ? <DetailPanel key={openId} item={open} name={nameOf(open)} detailRef={detailRef} />
         : <p role="status">열어 둔 항목이 현재 목록에 없습니다(상태가 바뀌었거나 다른 쪽으로 이동). <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setOpenId(null)}>닫기</button></p>;
     })()}
   </div>;
 }
 
-function DetailPanel({ item, token, name, detailRef }: { item: PublicItem; token: string; name: string; detailRef: RefObject<HTMLElement | null> }) {
+function DetailPanel({ item, name, detailRef }: { item: PublicItem; name: string; detailRef: RefObject<HTMLElement | null> }) {
   const [neighbors, setNeighbors] = useState<Neighbors | null>(null);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [history, setHistory] = useState<HistoryEvent[] | null>(null);
   const [nErr, setNErr] = useState(""); const [dErr, setDErr] = useState("");
   const load = useCallback((signal: AbortSignal) => {
     getBadRowNeighbors(item.id, signal).then(setNeighbors).catch(c => { if (!signal.aborted) setNErr(errorText(c)); });
-    if (!token) return;
-    getBadRowDetail(item.id, token, signal).then(d => { setDetail(d); setDErr(""); }).catch(c => { if (!signal.aborted) setDErr(errorText(c)); });
-    getBadRowHistory(item.id, token, signal).then(r => setHistory(r.events)).catch(c => { if (!signal.aborted) setDErr(errorText(c)); });
-  }, [item.id, token]);
+    getBadRowDetail(item.id, "", signal).then(d => { setDetail(d); setDErr(""); }).catch(c => { if (!signal.aborted) setDErr(errorText(c)); });
+    getBadRowHistory(item.id, "", signal).then(r => setHistory(r.events)).catch(c => { if (!signal.aborted) setDErr(errorText(c)); });
+  }, [item.id]);
   const stamp = `${item.revision}:${item.status}:${item.refetch?.state ?? ""}:${item.refetch?.completed_at ?? ""}`;
   useEffect(() => { const ctl = new AbortController(); load(ctl.signal); return () => ctl.abort(); }, [load, stamp]);
   const bad = new Set(item.problem_fields);
@@ -467,7 +460,6 @@ function DetailPanel({ item, token, name, detailRef }: { item: PublicItem; token
       <thead><tr><th>위치</th><th>일시</th><th>시가</th><th>고가</th><th>저가</th><th>종가</th><th>거래량</th></tr></thead>
       <tbody>{neighbors.before.map((n, i) => line(`b${i}`, "앞", n.candle))}{line("self", "문제 봉", null)}{neighbors.after.map((n, i) => line(`a${i}`, "뒤", n.candle))}</tbody>
     </table>{neighbors.before.length + neighbors.after.length === 0 && <p>비교할 저장 봉이 없습니다.</p>}</div>}
-    {!token && <p className="ds-muted">고급 인증의 운영자 토큰을 입력하면 원문과 처리 이력을 볼 수 있습니다.</p>}
     {dErr && <p role="alert" className="ds-negative">{dErr}</p>}
     <details className="mr-details">
       <summary>처리 이력 {history ? `(${history.length}건)` : ""}</summary>

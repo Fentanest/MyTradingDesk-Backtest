@@ -68,6 +68,7 @@ export async function apiGet<T>(
 ): Promise<T> {
   const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
     headers: mergeHeaders(false, options),
+    credentials: "same-origin",
     signal: options?.signal,
   });
   return handleResponse<T>(res);
@@ -81,6 +82,7 @@ export async function apiPost<T>(
   const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
     method: "POST",
     headers: mergeHeaders(Boolean(body), options),
+    credentials: "same-origin",
     signal: options?.signal,
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -90,7 +92,7 @@ export async function apiPost<T>(
 /** Operator endpoints also accept JSON on PUT and DELETE. */
 export async function apiMutate<T>(path: string, method: "POST" | "PUT" | "DELETE", body: unknown, options?: ApiRequestOptions): Promise<T> {
   const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
-    method, headers: mergeHeaders(true, options), signal: options?.signal,
+    method, headers: mergeHeaders(true, options), credentials: "same-origin", signal: options?.signal,
     body: JSON.stringify(body),
   });
   return handleResponse<T>(res);
@@ -103,6 +105,7 @@ export async function apiDelete<T>(
   const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
     method: "DELETE",
     headers: mergeHeaders(false, options),
+    credentials: "same-origin",
     signal: options?.signal,
   });
   return handleResponse<T>(res);
@@ -112,6 +115,7 @@ export async function apiPostForm<T>(path: string, formData: FormData, signal?: 
   const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
     method: "POST",
     headers: mergeHeaders(false),
+    credentials: "same-origin",
     body: formData,
     signal,
   });
@@ -121,6 +125,7 @@ export async function apiPostForm<T>(path: string, formData: FormData, signal?: 
 export async function apiGetBlob(path: string): Promise<Blob> {
   const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
     headers: mergeHeaders(false),
+    credentials: "same-origin",
   });
   if (!res.ok) {
     throw new Error(await extractErrorMessage(res, `Download Error: ${res.status}`));

@@ -1,0 +1,138 @@
+/* Wave 3 셸: 2그룹 사이드바·고유 아이콘·모바일 4탭·관리 비밀번호 모달.
+ * 전역 토큰은 tokens.css 의 정식 --ds-* 만 사용한다. */
+
+.ds-backtester-shell .mr-shell-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ds-backtester-shell .mr-shell-nav-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ds-backtester-shell .mr-shell-nav-badge {
+  flex: none;
+  margin-left: auto;
+}
+
+.ds-backtester-shell .mr-shell-sidebar-aux {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding-bottom: var(--ds-space-xxs);
+}
+
+.ds-backtester-shell .mr-shell-sidebar-divider {
+  height: 1px;
+  margin: var(--ds-space-xs) var(--ds-space-xs);
+  background: var(--ds-hairline);
+}
+
+.ds-backtester-shell .mr-shell-aux-link {
+  color: var(--ds-ink-muted);
+  font-size: var(--ds-data-md-size);
+}
+
+/* 고정 하단 면책 푸터를 본문 최하단 정적 캡션으로 내려 세로 작업 공간을 확보한다. */
+.ds-backtester-shell .mr-shell-disclaimer {
+  margin: var(--ds-space-lg) auto 0;
+  padding: var(--ds-space-md) var(--ds-space-lg);
+  border-top: 1px solid var(--ds-hairline);
+  color: var(--ds-ink-muted);
+  font-family: var(--ds-font-sans);
+  font-size: var(--ds-data-md-size);
+  text-align: center;
+}
+
+/* 관리 비밀번호는 password_required 배포에서만 1회성 모달로 요청한다. */
+.mr-session-modal-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-items: center;
+  padding: var(--ds-space-md);
+  background: color-mix(in srgb, var(--ds-ink) 42%, transparent);
+}
+
+.mr-session-modal {
+  width: min(420px, 100%);
+  display: grid;
+  gap: var(--ds-space-sm);
+  padding: var(--ds-space-lg);
+  border: 1px solid var(--ds-hairline-strong);
+  border-radius: var(--ds-radius-lg);
+  background: var(--ds-surface);
+  color: var(--ds-ink);
+  box-shadow: var(--ds-elev-2);
+}
+
+.mr-session-modal-title {
+  margin: 0;
+  font-size: var(--ds-prose-title-size);
+}
+
+.mr-session-modal-note {
+  margin: 0;
+  color: var(--ds-ink-muted);
+  font-size: var(--ds-prose-caption-size);
+}
+
+.mr-session-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--ds-space-xs);
+  flex-wrap: wrap;
+}
+
+@media (max-width: 900px) {
+  .ds-backtester-shell .ds-backtester-mobile-nav {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    overflow-x: auto;
+    overflow-y: hidden;
+    column-gap: 2px;
+  }
+  /* globals.css 의 6탭 규칙보다 우선하도록 ds-m-nav 를 함께 건다. */
+  .ds-backtester-shell .ds-backtester-mobile-nav.ds-m-nav {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .ds-backtester-shell .ds-backtester-mobile-nav .ds-m-nav-item {
+    white-space: nowrap;
+    padding: 4px 2px;
+    gap: 2px;
+    font-size: clamp(10px, 2.8vw, 11px);
+    line-height: 1.15;
+  }
+  .ds-backtester-shell .ds-backtester-mobile-nav .ds-m-nav-item.ds-backtester-mobile-nav-item > span:last-child {
+    max-width: 100%;
+    overflow: hidden;
+    overflow-wrap: normal;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ds-backtester-shell .ds-backtester-mobile-nav .ds-backtester-mobile-nav-badge {
+    top: -7px;
+    right: -12px;
+    padding: 1px 4px;
+    font-size: 9px;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+  .ds-backtester-shell .mr-shell-disclaimer {
+    padding: var(--ds-space-md) var(--ds-space-sm) calc(62px + env(safe-area-inset-bottom) + var(--ds-space-md));
+  }
+}
+
+@media (max-width: 359px) {
+  .ds-backtester-shell .ds-backtester-mobile-nav.ds-m-nav {
+    grid-template-columns: repeat(4, minmax(56px, 1fr));
+  }
+}
