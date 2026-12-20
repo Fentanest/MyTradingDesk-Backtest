@@ -13,6 +13,7 @@ package handlers
 import (
 	"bufio"
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -21,9 +22,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +41,18 @@ const (
 	operatorChallengeTTL  = 60 * time.Second
 	operatorRateWindow    = time.Minute
 	operatorTokenMinBytes = 32
+
+	operatorSessionCookieName = "mtd_ops_session"
+	operatorSessionTTL        = 12 * time.Hour
+	operatorSessionKeyLabel   = "mtd-bt-ops-session-v1"
+	operatorSessionVersion    = "v1"
+	operatorCSRFHeader        = "X-MTD-CSRF"
+
+	operatorSessionModeLocalAuto        = "local_auto"
+	operatorSessionModePasswordRequired = "password_required"
+
+	operatorForbiddenCSRFMessage        = "교차 출처 요청은 허용되지 않습니다."
+	operatorForbiddenCSRFMissingMessage = "CSRF 확인이 필요합니다. X-MTD-CSRF 헤더를 확인해 주세요."
 )
 
 var (
@@ -233,6 +249,9 @@ type OperatorControl struct {
 	token    []byte
 	dataRoot string
 	now      func() time.Time
+	// adminPassword is optional. The default reads MTD_ADMIN_PASSWORD at call
+	// time so tests can control the mode; an empty value means local_auto.
+	adminPassword func() string
 
 	mu          sync.Mutex
 	challenges  map[string]operatorChallenge
@@ -246,11 +265,12 @@ type OperatorControl struct {
 // empty, or short token is represented as an unavailable optional feature.
 func NewOperatorControl(tokenFile, dataRoot string) *OperatorControl {
 	control := &OperatorControl{
-		dataRoot:    strings.TrimSpace(dataRoot),
-		now:         time.Now,
-		challenges:  make(map[string]operatorChallenge),
-		rate:        make(map[string]operatorRateBucket),
-		idempotency: make(map[string]operatorIdempotencyRecord),
+		dataRoot:      strings.TrimSpace(dataRoot),
+		now:           time.Now,
+		adminPassword: func() string { return os.Getenv("MTD_ADMIN_PASSWORD") },
+		challenges:    make(map[string]operatorChallenge),
+		rate:          make(map[string]operatorRateBucket),
+		idempotency:   make(map[string]operatorIdempotencyRecord),
 	}
 	value, err := os.ReadFile(strings.TrimSpace(tokenFile))
 	value = bytes.TrimSpace(value)
@@ -265,6 +285,210 @@ func (o *OperatorControl) Available() bool {
 	return o != nil && len(o.token) >= operatorTokenMinBytes
 }
 
+func (o *OperatorControl) adminPasswordValue() string {
+	if o == nil {
+		return ""
+	}
+	if o.adminPassword != nil {
+		return o.adminPassword()
+	}
+	return os.Getenv("MTD_ADMIN_PASSWORD")
+}
+
+func (o *OperatorControl) sessionMode() string {
+	if strings.TrimSpace(o.adminPasswordValue()) == "" {
+		return operatorSessionModeLocalAuto
+	}
+	return operatorSessionModePasswordRequired
+}
+
+// sessionSigningKey derives the cookie signing key from the startup-loaded
+// operator token. The raw token itself is never placed in a cookie, response,
+// header, or log entry.
+func (o *OperatorControl) sessionSigningKey() []byte {
+	mac := hmac.New(sha256.New, o.token)
+	_, _ = mac.Write([]byte(operatorSessionKeyLabel))
+	return mac.Sum(nil)
+}
+
+// issueSessionToken creates v1.<expiresUnixSeconds>.<nonceHex>.<hmacHex>.
+func (o *OperatorControl) issueSessionToken() (string, time.Time, error) {
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", time.Time{}, fmt.Errorf("generate operator session nonce: %w", err)
+	}
+	expiresAt := o.now().UTC().Add(operatorSessionTTL)
+	payload := fmt.Sprintf("%s.%d.%s", operatorSessionVersion, expiresAt.Unix(), hex.EncodeToString(nonce))
+	mac := hmac.New(sha256.New, o.sessionSigningKey())
+	_, _ = mac.Write([]byte(payload))
+	return payload + "." + hex.EncodeToString(mac.Sum(nil)), expiresAt, nil
+}
+
+func (o *OperatorControl) verifySessionToken(value string) (time.Time, bool) {
+	if !o.Available() {
+		return time.Time{}, false
+	}
+	parts := strings.Split(value, ".")
+	if len(parts) != 4 || parts[0] != operatorSessionVersion {
+		return time.Time{}, false
+	}
+	if parts[1] == "" || len(parts[1]) > 12 {
+		return time.Time{}, false
+	}
+	for _, r := range parts[1] {
+		if r < '0' || r > '9' {
+			return time.Time{}, false
+		}
+	}
+	expiresUnix, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || expiresUnix <= 0 {
+		return time.Time{}, false
+	}
+	if len(parts[2]) != 32 {
+		return time.Time{}, false
+	}
+	if _, err := hex.DecodeString(parts[2]); err != nil {
+		return time.Time{}, false
+	}
+	signature, err := hex.DecodeString(parts[3])
+	if err != nil || len(signature) != sha256.Size {
+		return time.Time{}, false
+	}
+	payload := parts[0] + "." + parts[1] + "." + parts[2]
+	mac := hmac.New(sha256.New, o.sessionSigningKey())
+	_, _ = mac.Write([]byte(payload))
+	if !hmac.Equal(signature, mac.Sum(nil)) {
+		return time.Time{}, false
+	}
+	expiresAt := time.Unix(expiresUnix, 0).UTC()
+	if !expiresAt.After(o.now().UTC()) {
+		return time.Time{}, false
+	}
+	return expiresAt, true
+}
+
+func normalizeAuthorityPort(port string) (string, bool) {
+	if port == "" {
+		return "", true
+	}
+	if len(port) > 5 {
+		return "", false
+	}
+	for _, r := range port {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	value, err := strconv.Atoi(port)
+	if err != nil || value <= 0 || value > 65535 {
+		return "", false
+	}
+	return strconv.Itoa(value), true
+}
+
+func splitAuthority(authority string) (string, string, bool) {
+	if authority == "" {
+		return "", "", false
+	}
+	if host, port, err := net.SplitHostPort(authority); err == nil {
+		normalizedPort, ok := normalizeAuthorityPort(port)
+		if host == "" || !ok || normalizedPort == "" {
+			return "", "", false
+		}
+		return strings.ToLower(host), normalizedPort, true
+	}
+	if strings.HasPrefix(authority, "[") && strings.HasSuffix(authority, "]") {
+		host := authority[1 : len(authority)-1]
+		if host == "" {
+			return "", "", false
+		}
+		return strings.ToLower(host), "", true
+	}
+	if strings.ContainsAny(authority, ":/@[] \t\r\n") {
+		return "", "", false
+	}
+	return strings.ToLower(authority), "", true
+}
+
+// verifyOperatorSameOrigin enforces Sec-Fetch-Site and Origin checks. An
+// external TLS terminator may sit in front of HTTP nginx, so the Origin scheme
+// is not compared with X-Forwarded-Proto; only its host and port must match the
+// request Host after implicit default ports are normalized.
+func verifyOperatorSameOrigin(c *fiber.Ctx) bool {
+	if strings.EqualFold(strings.TrimSpace(c.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
+	origin := strings.TrimSpace(c.Get(fiber.HeaderOrigin))
+	if origin == "" {
+		return true
+	}
+	if strings.EqualFold(origin, "null") {
+		return false
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	defaultPort := ""
+	switch scheme {
+	case "http":
+		defaultPort = "80"
+	case "https":
+		defaultPort = "443"
+	default:
+		return false
+	}
+	if parsed.Opaque != "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Host == "" {
+		return false
+	}
+	originHost := strings.ToLower(parsed.Hostname())
+	if originHost == "" {
+		return false
+	}
+	originPort, ok := normalizeAuthorityPort(parsed.Port())
+	if !ok {
+		return false
+	}
+	if originPort == "" {
+		originPort = defaultPort
+	}
+	requestAuthority := strings.TrimSpace(c.Hostname())
+	if requestAuthority == "" {
+		requestAuthority = strings.TrimSpace(c.Get(fiber.HeaderHost))
+	}
+	requestHost, requestPort, ok := splitAuthority(requestAuthority)
+	if !ok || requestHost == "" {
+		return false
+	}
+	if requestPort == "" {
+		requestPort = defaultPort
+	}
+	return originHost == requestHost && originPort == requestPort
+}
+
+// verifyOperatorSameOriginCSRF writes a 403 response and returns an error when
+// the request fails either the custom CSRF header or same-origin checks.
+// Callers must stop the chain when the returned error is non-nil.
+func verifyOperatorSameOriginCSRF(c *fiber.Ctx) error {
+	if strings.TrimSpace(c.Get(operatorCSRFHeader)) != "1" {
+		_ = writeErrorEnvelope(c, fiber.StatusForbidden, operatorForbiddenCSRFMissingMessage, nil)
+		return fiber.NewError(fiber.StatusForbidden, operatorForbiddenCSRFMissingMessage)
+	}
+	if !verifyOperatorSameOrigin(c) {
+		_ = writeErrorEnvelope(c, fiber.StatusForbidden, operatorForbiddenCSRFMessage, nil)
+		return fiber.NewError(fiber.StatusForbidden, operatorForbiddenCSRFMessage)
+	}
+	return nil
+}
+
+func operatorRequestSecure(c *fiber.Ctx) bool {
+	if strings.EqualFold(strings.TrimSpace(c.Get(fiber.HeaderXForwardedProto)), "https") {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(c.Protocol()), "https")
+}
+
 func operatorPrincipalFrom(c *fiber.Ctx) string {
 	if c == nil {
 		return ""
@@ -275,21 +499,120 @@ func operatorPrincipalFrom(c *fiber.Ctx) string {
 
 // RequireOperator is designed to be installed once on the whole ops route
 // group. Individual handlers must never duplicate or weaken this check.
+// Authorization: Bearer remains the original CLI/test path. Without it, a
+// signed HttpOnly same-origin session cookie plus X-MTD-CSRF: 1 authenticates
+// the same fixed principal.
 func (o *OperatorControl) RequireOperator(c *fiber.Ctx) error {
 	if !o.Available() {
 		return writeErrorEnvelope(c, fiber.StatusServiceUnavailable, "운영자 인증이 설정되지 않았습니다. 운영자 런북의 「운영자 토큰」 절에 따라 토큰 파일을 설정하고 API 게이트웨이를 다시 시작해 주세요.", nil)
 	}
-	header := strings.TrimSpace(c.Get(fiber.HeaderAuthorization))
-	const prefix = "Bearer "
-	if !strings.HasPrefix(header, prefix) {
+	if header := strings.TrimSpace(c.Get(fiber.HeaderAuthorization)); header != "" {
+		const prefix = "Bearer "
+		if !strings.HasPrefix(header, prefix) {
+			return writeErrorEnvelope(c, fiber.StatusUnauthorized, "운영자 인증이 필요합니다. 운영자 토큰을 입력해 주세요.", nil)
+		}
+		provided := []byte(strings.TrimSpace(strings.TrimPrefix(header, prefix)))
+		if len(provided) != len(o.token) || subtle.ConstantTimeCompare(provided, o.token) != 1 {
+			return writeErrorEnvelope(c, fiber.StatusUnauthorized, "운영자 인증에 실패했습니다. 운영자 토큰을 확인해 주세요.", nil)
+		}
+		c.Locals(operatorPrincipalKey, operatorPrincipal)
+		return c.Next()
+	}
+	cookieValue := strings.TrimSpace(c.Cookies(operatorSessionCookieName))
+	if cookieValue == "" {
 		return writeErrorEnvelope(c, fiber.StatusUnauthorized, "운영자 인증이 필요합니다. 운영자 토큰을 입력해 주세요.", nil)
 	}
-	provided := []byte(strings.TrimSpace(strings.TrimPrefix(header, prefix)))
-	if len(provided) != len(o.token) || subtle.ConstantTimeCompare(provided, o.token) != 1 {
-		return writeErrorEnvelope(c, fiber.StatusUnauthorized, "운영자 인증에 실패했습니다. 운영자 토큰을 확인해 주세요.", nil)
+	if err := verifyOperatorSameOriginCSRF(c); err != nil {
+		return nil
+	}
+	if _, ok := o.verifySessionToken(cookieValue); !ok {
+		return writeErrorEnvelope(c, fiber.StatusUnauthorized, "운영자 세션이 만료되었거나 유효하지 않습니다. 운영자 세션을 다시 시작해 주세요.", nil)
 	}
 	c.Locals(operatorPrincipalKey, operatorPrincipal)
 	return c.Next()
+}
+
+type operatorSessionRequest struct {
+	Password string `json:"password"`
+}
+
+// registerOperatorSessionRoutes is mounted from RegisterSystem under
+// /api/system. Keeping it out of registerGatewayRoutes preserves the fixed
+// top-level gateway handler inventory.
+func registerOperatorSessionRoutes(g fiber.Router, d *Deps) {
+	g.Get("/ops-session", getOperatorSession(d))
+	g.Post("/ops-session", postOperatorSession(d))
+}
+
+func operatorSessionUnavailable(c *fiber.Ctx) error {
+	return writeErrorEnvelope(c, fiber.StatusServiceUnavailable, "운영자 세션을 사용할 수 없습니다. 운영자 토큰 파일 설정을 확인해 주세요.", nil)
+}
+
+func getOperatorSession(d *Deps) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "no-store")
+		if d == nil || d.Operator == nil || !d.Operator.Available() {
+			return operatorSessionUnavailable(c)
+		}
+		// GET is read-only, so X-MTD-CSRF is optional; cross-origin reads are
+		// still rejected before touching the session cookie.
+		if !verifyOperatorSameOrigin(c) {
+			return writeErrorEnvelope(c, fiber.StatusForbidden, operatorForbiddenCSRFMessage, nil)
+		}
+		mode := d.Operator.sessionMode()
+		payload := fiber.Map{"authenticated": false, "mode": mode}
+		if cookieValue := strings.TrimSpace(c.Cookies(operatorSessionCookieName)); cookieValue != "" {
+			if expiresAt, ok := d.Operator.verifySessionToken(cookieValue); ok {
+				payload["authenticated"] = true
+				payload["expires_at"] = expiresAt.Format(time.RFC3339)
+			}
+		}
+		return c.JSON(payload)
+	}
+}
+
+func postOperatorSession(d *Deps) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "no-store")
+		if d == nil || d.Operator == nil || !d.Operator.Available() {
+			return operatorSessionUnavailable(c)
+		}
+		if err := verifyOperatorSameOriginCSRF(c); err != nil {
+			return nil
+		}
+		mode := d.Operator.sessionMode()
+		if mode == operatorSessionModePasswordRequired {
+			expected := d.Operator.adminPasswordValue()
+			var body operatorSessionRequest
+			if strictJSON(c.Body(), &body) != nil {
+				return writeErrorEnvelope(c, fiber.StatusUnauthorized, "관리 비밀번호가 올바르지 않습니다.", nil)
+			}
+			provided := body.Password
+			if len(provided) != len(expected) || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+				return writeErrorEnvelope(c, fiber.StatusUnauthorized, "관리 비밀번호가 올바르지 않습니다.", nil)
+			}
+		}
+		token, expiresAt, err := d.Operator.issueSessionToken()
+		if err != nil {
+			return writeErrorEnvelope(c, fiber.StatusServiceUnavailable, "운영자 세션을 만들 수 없습니다.", nil)
+		}
+		c.Cookie(&fiber.Cookie{
+			Name:     operatorSessionCookieName,
+			Value:    token,
+			Path:     "/api",
+			Expires:  expiresAt,
+			MaxAge:   int(operatorSessionTTL.Seconds()),
+			HTTPOnly: true,
+			SameSite: fiber.CookieSameSiteStrictMode,
+			Secure:   operatorRequestSecure(c),
+		})
+		c.Set(fiber.HeaderCacheControl, "no-store")
+		return c.JSON(fiber.Map{
+			"authenticated": true,
+			"mode":          mode,
+			"expires_at":    expiresAt.Format(time.RFC3339),
+		})
+	}
 }
 
 func (o *OperatorControl) IssueChallenge(principal string, binding OperatorBinding) (OperatorChallenge, error) {

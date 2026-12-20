@@ -66,6 +66,7 @@ func RegisterSystem(g fiber.Router, d *Deps, configLoaded bool) {
 	g.Get("/status", func(c *fiber.Ctx) error {
 		return c.JSON(cache.get(d, configLoaded))
 	})
+	registerOperatorSessionRoutes(g, d)
 }
 
 // get single-flights cache refreshes: concurrent misses wait for the one
