@@ -10,6 +10,7 @@ import {
   type BuilderConditionGroup,
   type BuilderIndicator,
   type BuilderMetadata,
+  type BuilderStageAction,
   type BuilderState,
   type ConditionOperand,
   type RiskManagement,
@@ -252,6 +253,49 @@ function actionPosition(stage: StrategyStage): { x: number; y: number } {
   return { x: 1120, y: 470 };
 }
 
+function conditionScopeData(condition: BuilderCondition): Record<string, unknown> {
+  const scope = condition.candleScope;
+  if (!scope) return {};
+  const preserveOffset = resolveParamRef(
+    "strategy.entry.conditions[].candle_offset_bars",
+    scope.offsetBars,
+    [],
+    { candleReference: scope.reference },
+  ).preserveOffset;
+  return {
+    series_target: scope.seriesTarget,
+    series_timeframe: scope.timeframe,
+    candle_reference: scope.reference,
+    ...(preserveOffset ? { candle_offset_bars: scope.offsetBars } : {}),
+  };
+}
+
+function stageActionNodeData(action: BuilderStageAction): Record<string, unknown> {
+  const data: Record<string, unknown> = {
+    mode: "action",
+    action: action.type,
+    sizing_basis: action.sizingBasis,
+    sizing_value: action.value,
+  };
+  if (typeof action.value === "number" && Number.isFinite(action.value) && action.value > 0) {
+    if (action.sizingBasis === "fixed_quantity") {
+      data.size_mode = "quantity";
+      data.size_value = Math.max(1, Math.round(action.value));
+    } else if (action.sizingBasis === "entry_quantity_pct") {
+      data.size_mode = "fraction";
+      data.size_value = action.value / 100;
+    } else if (action.sizingBasis === "holding_quantity_pct") {
+      data.size_mode = "holding_fraction";
+      data.size_value = action.value / 100;
+    }
+  }
+  return data;
+}
+
+function hasActiveStageAction(condition: BuilderCondition): condition is BuilderCondition & { stageAction: BuilderStageAction } {
+  return !!condition.stageAction && condition.stageAction.type !== "none";
+}
+
 function buildConditionNode(
   stage: StrategyStage,
   condition: BuilderCondition,
@@ -276,12 +320,7 @@ function buildConditionNode(
             : condition.candlestickSignal === "bearish" ? "less_than" : "not_equal",
           right_type: "value",
           right_value: 0,
-          ...(condition.candleScope ? {
-            series_target: condition.candleScope.seriesTarget,
-            series_timeframe: condition.candleScope.timeframe,
-            candle_reference: condition.candleScope.reference,
-            candle_offset_bars: resolveParamRef("strategy.entry.conditions[].candle_offset_bars", condition.candleScope.offsetBars, [], { candleReference: condition.candleScope.reference }).preserveOffset ? condition.candleScope.offsetBars : undefined,
-          } : {}),
+          ...conditionScopeData(condition),
         }
       : {
           mode: "condition",
@@ -312,6 +351,7 @@ function buildConditionNode(
         ...operandCalendarData("right", condition.right),
         ...(condition.operator === "between" ? { ...operandNodeData("low", condition.low), ...operandNodeData("high", condition.high) } : {}),
         ...conditionExtraData(condition),
+        ...conditionScopeData(condition),
       },
   );
 }
@@ -416,6 +456,35 @@ function appendConditionStage(
         label: ruleLabel,
         branch: "default",
       });
+
+      if (hasActiveStageAction(condition)) {
+        const actionNodeId = `action_${stage}_${condition.id}`;
+        const actionNode = makeNode(
+          actionNodeId,
+          "action",
+          condition.stageAction.type === "scale_in" ? "Scale In" : "Scale Out",
+          { x: conditionNode.position.x + 280, y: conditionNode.position.y },
+          undefined,
+          stageActionNodeData(condition.stageAction),
+        );
+        nodes.push(actionNode);
+        edges.push({
+          id: `edge_${conditionNode.id}_${actionNodeId}`,
+          source: conditionNode.id,
+          target: actionNodeId,
+          label: condition.stageAction.type,
+          branch: "true",
+        });
+        if (stage === "trading") {
+          edges.push({
+            id: `edge_${actionNodeId}_state`,
+            source: actionNodeId,
+            target: "state_position",
+            label: "keep managing",
+            branch: "default",
+          });
+        }
+      }
 
       collectReferencedIndicatorAliases(condition).forEach((alias) => {
         edges.push({
@@ -761,6 +830,42 @@ function parseOperandData(data: NodeData, prefix: string): ConditionOperand | un
   return operand as unknown as ConditionOperand;
 }
 
+function parseCandleScopeData(data: NodeData): BuilderCondition["candleScope"] | undefined {
+  if (
+    data.series_target === undefined &&
+    data.series_timeframe === undefined &&
+    data.candle_reference === undefined &&
+    data.candle_offset_bars === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    seriesTarget: (data.series_target ?? "self") as string,
+    timeframe: (data.series_timeframe ?? "context") as never,
+    reference: (data.candle_reference ?? "last_closed") as never,
+    ...(data.candle_offset_bars !== undefined ? { offsetBars: data.candle_offset_bars as number | string } : {}),
+  };
+}
+
+const STAGE_SIZING_BASES: ReadonlyArray<BuilderStageAction["sizingBasis"]> = [
+  "strategy_default",
+  "fixed_quantity",
+  "available_cash_pct",
+  "entry_quantity_pct",
+  "holding_quantity_pct",
+];
+
+function parseStageActionNodeData(data: NodeData): BuilderStageAction | undefined {
+  if (data.action !== "scale_in" && data.action !== "scale_out") return undefined;
+  const sizingBasis = STAGE_SIZING_BASES.includes(data.sizing_basis as BuilderStageAction["sizingBasis"])
+    ? data.sizing_basis as BuilderStageAction["sizingBasis"]
+    : "strategy_default";
+  const value = typeof data.sizing_value === "number" || typeof data.sizing_value === "string"
+    ? data.sizing_value
+    : 1;
+  return { type: data.action, sizingBasis, value };
+}
+
 function parseConditionData(id: string, data: NodeData, candleAliases: Set<string>): BuilderCondition | undefined {
   const base: Partial<BuilderCondition> = { id };
   if (data.negate !== undefined) base.negate = data.negate as boolean;
@@ -770,6 +875,7 @@ function parseConditionData(id: string, data: NodeData, candleAliases: Set<strin
   if (data.lookback_bars !== undefined) base.lookbackBars = data.lookback_bars as number | string;
   if (data.slope_bars !== undefined) base.slopeBars = data.slope_bars as number | string;
 
+  const candleScope = parseCandleScopeData(data);
   const alias = data.left_indicator_alias;
   if (
     data.left_type === "indicator" && typeof alias === "string" && candleAliases.has(alias) &&
@@ -786,15 +892,8 @@ function parseConditionData(id: string, data: NodeData, candleAliases: Set<strin
       left: { type: "indicator", indicatorAlias: alias, indicatorOutput: "value" },
       operator: data.operator as BuilderCondition["operator"],
       right: { type: "value", value: 0 },
+      ...(candleScope ? { candleScope } : {}),
     };
-    if (data.series_target !== undefined) {
-      condition.candleScope = {
-        seriesTarget: data.series_target as string,
-        timeframe: data.series_timeframe as never,
-        reference: data.candle_reference as never,
-        ...(data.candle_offset_bars !== undefined ? { offsetBars: data.candle_offset_bars as number | string } : {}),
-      };
-    }
     return condition;
   }
 
@@ -810,6 +909,7 @@ function parseConditionData(id: string, data: NodeData, candleAliases: Set<strin
     if (low) condition.low = low;
     if (high) condition.high = high;
   }
+  if (candleScope) condition.candleScope = candleScope;
   return condition;
 }
 
@@ -927,9 +1027,29 @@ export function graphToStageBuilder(state: BuilderState): GraphToStageResult {
         const conditionId = source.id.slice(`${stage}_condition_`.length);
         const originalMatches = original !== undefined &&
           stableNorm(buildConditionNode(stage, original, 0).data) === stableNorm(sourceData);
-        const condition = originalMatches ? original : parseConditionData(conditionId, sourceData, candleAliases);
-        if (condition) group.conditions.push(condition);
-        else nodeReason(source.id, "조건 노드의 피연산자·연산자 값이 불완전해 단계 편집으로 옮길 수 없습니다.");
+        let condition = originalMatches ? original : parseConditionData(conditionId, sourceData, candleAliases);
+        if (condition) {
+          const actionNodeId = `action_${stage}_${conditionId}`;
+          const hasActionEdge = graph.edges.some((candidate) =>
+            candidate.source === source.id &&
+            candidate.target === actionNodeId &&
+            candidate.branch === "true");
+          const actionNode = hasActionEdge ? nodeById.get(actionNodeId) : undefined;
+          const stageAction = actionNode?.kind === "action"
+            ? parseStageActionNodeData((actionNode.data ?? {}) as NodeData)
+            : undefined;
+          if (stageAction) {
+            if (stableNorm(condition.stageAction) !== stableNorm(stageAction)) {
+              condition = { ...condition, stageAction };
+            }
+          } else if (condition.stageAction !== undefined) {
+            const { stageAction: _dropped, ...withoutStageAction } = condition;
+            condition = withoutStageAction;
+          }
+          group.conditions.push(condition);
+        } else {
+          nodeReason(source.id, "조건 노드의 피연산자·연산자 값이 불완전해 단계 편집으로 옮길 수 없습니다.");
+        }
       }
     }
     if (children.length > 0) group.groups = children;
