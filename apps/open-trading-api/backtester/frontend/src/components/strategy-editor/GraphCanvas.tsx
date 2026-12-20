@@ -177,7 +177,7 @@ export function GraphCanvas({
           const borderColor = sel ? color : "var(--ds-hairline-strong)";
           const borderWidth = sel ? 2 : 1;
           return <div
-            key={n.id} role="button" tabIndex={0} aria-pressed={sel} aria-label={`노드 ${n.title || n.id} (${NODE_KIND_LABELS[n.kind]})`}
+            key={n.id} id={`graph-node-${n.id}`} data-node-id={n.id} role="button" tabIndex={0} aria-pressed={sel} aria-label={`노드 ${n.title || n.id} (${NODE_KIND_LABELS[n.kind]})`}
             style={{ position: "absolute", left: p.x, top: p.y, width: NODE_WIDTH, height: NODE_HEIGHT, boxSizing: "border-box", padding: "6px 10px", borderRadius: 8, background: "var(--ds-surface)", color: "var(--ds-ink)", borderTop: `${borderWidth}px solid ${borderColor}`, borderRight: `${borderWidth}px solid ${borderColor}`, borderBottom: `${borderWidth}px solid ${borderColor}`, borderLeft: `6px solid ${color}`, boxShadow: sel ? `0 0 0 3px ${color}55` : "0 1px 2px #0002", cursor: "move", userSelect: "none", overflow: "visible" }}
             onPointerDown={(e) => { e.stopPropagation(); (e.currentTarget as Element).setPointerCapture?.(e.pointerId); begin({ type: "node", id: n.id, startX: e.clientX, startY: e.clientY, origin: { ...n.position }, moved: false }); }}
             onClick={() => { if (connectFrom && connectFrom !== n.id) { onConnect(connectFrom, n.id); setConnectFrom(""); } else onSelectNode(n.id); }}

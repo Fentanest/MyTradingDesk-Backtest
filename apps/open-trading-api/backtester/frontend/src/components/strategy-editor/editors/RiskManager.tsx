@@ -71,6 +71,8 @@ interface RiskManagerProps {
   onStrategyOrderChange?: (value: StrategyOrderConfig | undefined) => void;
   /** 주문 유형 입력의 계약 오류(useStrategyBuilder.orderErrors). */
   orderErrors?: string[];
+  /** 상위 4단계 핵심 카드(진입 비중·손절·익절·트레일링)를 다른 곳에서 편집할 때 숨긴다. */
+  hideCoreRules?: boolean;
 }
 
 const ORDER_TYPE_OPTIONS: { value: StrategyOrderTypeChoice; label: string; hint: string }[] = [
@@ -181,6 +183,7 @@ export function RiskManager({
   strategyOrder,
   onStrategyOrderChange,
   orderErrors = [],
+  hideCoreRules = false,
 }: RiskManagerProps) {
   const orderType = strategyOrderTypeOf(strategyOrder);
   const orderOffsetMode = strategyOrderOffsetModeOf(strategyOrder);
@@ -411,6 +414,7 @@ export function RiskManager({
           자를지 → 어디서 먹을지"라서다. 손절 뒤에 두면 리스크의 절반(노출
           크기)을 정하기 전에 손절폭부터 고르게 된다. */}
       <RuleCard
+        hidden={hideCoreRules}
         id="position-sizing"
         icon={<Wallet className="h-4 w-4" />}
         title="진입 크기"
@@ -521,6 +525,7 @@ export function RiskManager({
       ) : null}
 
       <RiskItem
+        hidden={hideCoreRules}
         id="stop-loss"
         icon={<TrendingDown className="w-4 h-4" />}
         title="손절"
@@ -575,6 +580,7 @@ export function RiskManager({
       />
 
       <RiskItem
+        hidden={hideCoreRules}
         id="take-profit"
         icon={<TrendingUp className="w-4 h-4" />}
         title="익절"
@@ -622,6 +628,7 @@ export function RiskManager({
       />
 
       <RiskItem
+        hidden={hideCoreRules}
         id="trailing-stop"
         icon={<Activity className="w-4 h-4" />}
         title="고점 추적 청산"
@@ -1143,6 +1150,7 @@ interface RiskItemProps {
   extra?: ReactNode;
   /** ATR·R배수 기준에서는 퍼센트 입력을 숨긴다. */
   hidePercent?: boolean;
+  hidden?: boolean;
 }
 
 function RiskItem({
@@ -1157,7 +1165,9 @@ function RiskItem({
   color,
   extra,
   hidePercent,
+  hidden = false,
 }: RiskItemProps) {
+  if (hidden) return null;
   // 켜진 카드의 옅은 색 바탕은 ds 토큰을 섞어 만든다. Tailwind `dark:` 는 OS 설정을 따라
   // 앱 어두운 테마에서 밝은 분홍 바탕 + 밝은 ds 글자(판독 불가)가 됐다(LIVE2 W07).
   const colorClasses = {
@@ -1271,6 +1281,7 @@ interface RuleCardProps {
   onToggle: () => void;
   color: "amber" | "violet" | "sky" | "slate";
   children: ReactNode;
+  hidden?: boolean;
 }
 
 function RuleCard({
@@ -1282,7 +1293,9 @@ function RuleCard({
   onToggle,
   color,
   children,
+  hidden = false,
 }: RuleCardProps) {
+  if (hidden) return null;
   // RiskItem 과 같이 ds 토큰 혼합색으로 칠한다. 회색(slate) 팔레트는 이미 ds 토큰에 묶여 있어
   // `dark:` 변형을 두면 OS 어두움 + 앱 밝음에서 거꾸로 칠해진다(LIVE2-FIX-W-UI-F1 B1).
   const colorClasses = {

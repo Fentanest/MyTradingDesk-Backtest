@@ -49,6 +49,9 @@ import Link from "next/link";
 import { providerGapMessages } from "@/types/backtest";
 import { formatAvgHolding, formatMarketMoney, formatTradeHolding, resultMarket } from "@/lib/api/backtest-report";
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
+import { buildBacktestVerdictSummary } from "@/lib/api/backtest-verdict";
+import { summarizeStrategyIntent } from "@/lib/strategy-editor/intent-summary";
+import { ScreenerDrawer } from "./ScreenerDrawer";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiGet } from "@/lib/api/client";
 import { OptimizationControls } from "@/components/backtest/OptimizationControls";
@@ -60,7 +63,6 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   Loader2,
   Play,
-  Calendar,
   TrendingUp,
   Target,
   Shield,
@@ -71,8 +73,8 @@ import {
   Activity,
   DollarSign,
   Download,
-  Percent,
   ChevronDown,
+  Wallet,
 } from "@/generated/frontend-shared/ui/icons";
 import { cn, formatCurrency as compactCurrency, formatPercent as rawPercent } from "@/lib/utils";
 import {
@@ -81,6 +83,7 @@ import {
   compareBacktests,
   downloadBacktestFactsheet,
   listStrategies,
+  listBacktestJobs,
   runBacktest,
   runCustomBacktest,
   waitForBacktestJobResult,
@@ -257,6 +260,8 @@ function StatCard({
   label,
   value,
   subValue,
+  caption,
+  title,
   icon: Icon,
   positive,
   iconColor,
@@ -264,12 +269,14 @@ function StatCard({
   label: string;
   value: string;
   subValue?: string;
+  caption?: string;
+  title?: string;
   icon: React.ElementType;
   positive?: boolean | null;
   iconColor?: string;
 }) {
   return (
-    <div className="ds-card ds-backtest-stat-card">
+    <div className="ds-card ds-backtest-stat-card" title={title}>
       <div className="ds-row">
         <Icon className={cn("ds-icon ds-icon--sm", iconColor)} />
         <span className="ds-stat-label">{label}</span>
@@ -284,6 +291,7 @@ function StatCard({
         {value}
       </div>
       {subValue && <div className="ds-caption ds-num">{subValue}</div>}
+      {caption && <div className="ds-caption ds-backtest-kpi-caption">{caption}</div>}
     </div>
   );
 }
@@ -343,6 +351,7 @@ function MetricsGroup({
     value: string;
     highlight?: boolean;
     positive?: boolean | null;
+    title?: string;
   }[];
   badge?: string;
 }) {
@@ -360,7 +369,7 @@ function MetricsGroup({
       <div className="ds-backtest-metric-list">
         {metrics.map((m, i) => (
           <div key={i} className="ds-backtest-metric-row">
-            <span className="ds-data-lg">{m.label}</span>
+            <span className="ds-data-lg" title={m.title}>{m.label}</span>
             <span
               className={cn(
                 "ds-data-lg ds-num",
@@ -368,6 +377,7 @@ function MetricsGroup({
                 m.positive === true && "ds-up",
                 m.positive === false && "ds-down",
               )}
+              title={m.title}
             >
               {m.value}
             </span>
@@ -489,6 +499,25 @@ export default function BacktestPage() {
   const [commissionRate, setCommissionRate] = useState("");
   const [taxRate, setTaxRate] = useState("");
   const [slippage, setSlippage] = useState("");
+  // 마지막으로 고른 증권사를 기억해 매번 빈값 경고에 막히지 않게 한다(비민감 UI 설정).
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("mtd:last-broker");
+      if (saved && BROKER_OPTIONS.some((option) => option.id === saved)) {
+        setBroker((previous) => previous || saved);
+      }
+    } catch {
+      // 저장소 접근이 막힌 환경은 증권사 선택을 직접 받는다.
+    }
+  }, []);
+  useEffect(() => {
+    if (!broker) return;
+    try {
+      window.localStorage.setItem("mtd:last-broker", broker);
+    } catch {
+      // Ignore storage failures.
+    }
+  }, [broker]);
   const [oosFractionPct, setOosFractionPct] = useState(30);
   const [bootstrapSamples, setBootstrapSamples] = useState(1000);
   const [validationSeed, setValidationSeed] = useState(42);
@@ -522,6 +551,15 @@ export default function BacktestPage() {
   const [support, setSupport] = useState<StrategyCheckResult | null>(null);
   const activeYaml = importedYaml ?? savedYaml;
   const executionParams = useMemo(() => { try { return activeYaml ? parseYamlToBuilderState(activeYaml).state.algorithm.runtimeParams : []; } catch { return []; } }, [activeYaml]);
+  const activeStrategySummary = useMemo(() => {
+    if (!activeYaml) return "";
+    try {
+      const summary = summarizeStrategyIntent(parseYamlToBuilderState(activeYaml).state, null);
+      return summary.clauses.map((clause) => `${clause.title}: ${clause.text}`).join(" · ");
+    } catch {
+      return "";
+    }
+  }, [activeYaml]);
   useEffect(() => {
     let active = true; setSavedYaml(null);
     if (selectedId) void getStrategyYaml(selectedId).then(r => { if (active) setSavedYaml(r.data.yaml); }).catch(() => { if (active) setError("전략 내용을 불러오지 못했습니다. 다시 선택해 주세요."); });
@@ -667,6 +705,28 @@ export default function BacktestPage() {
     useState("백테스트를 준비하는 중...");
   const [result, setResult] = useState<BacktestResult | null>(null);
   const [resultCollapsed, setResultCollapsed] = useState(false);
+  const [resultTab, setResultTab] = useState<"equity" | "signals" | "monthly">("equity");
+  const [focusedTrade, setFocusedTrade] = useState<{ from: string; to: string; label: string } | null>(null);
+  const [recentJobs, setRecentJobs] = useState<BacktestJobStatus[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    void listBacktestJobs(undefined, { signal: controller.signal }).then((response) => {
+      if (cancelled || !response.success) return;
+      setRecentJobs(
+        [...response.data]
+          .filter((job) => job.state === "completed")
+          .sort((a, b) => b.created_at.localeCompare(a.created_at))
+          .slice(0, 15),
+      );
+    }).catch(() => { /* 최근 실행 목록은 보조 수단이다. */ });
+    return () => { cancelled = true; controller.abort(); };
+  }, [result?.run_id]);
+  useEffect(() => {
+    if (!result) return;
+    setFocusedTrade(null);
+    setResultTab((result.trades_count ?? 0) === 0 ? "signals" : "equity");
+  }, [result]);
   const previousResult = useRef<BacktestResult | null>(null);
   useEffect(() => {
     // Keep completed results available, but separate them from edited settings.
@@ -1129,6 +1189,15 @@ export default function BacktestPage() {
   const intradayNoBenchmark = Boolean(result) && !isDailyBacktestInterval(result?.interval) && !hasBenchmark;
   const benchmarkMetric = (value: number | null | undefined, digits: number) =>
     hasBenchmark && typeof value === "number" ? fixed(value, digits) : "-";
+  const verdictSummary = useMemo(
+    () => buildBacktestVerdictSummary(result, {
+      benchmarkLabel: resultBenchmark?.label,
+      formatMoney: formatCurrency,
+    }),
+    // formatCurrency follows resultDisplay(currency), which changes together with result.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [result, resultBenchmark],
+  );
 
   // Y축 범위 계산 (15% 패딩)
   const yAxisDomain = useMemo((): [number, number] => {
@@ -1301,6 +1370,31 @@ export default function BacktestPage() {
     }
   }, [focusBacktestAnchor, result]);
 
+  const applyPeriodPreset = (months: number) => {
+    const anchorText = endDate || dateInput(new Date());
+    const [year, month, day] = anchorText.split("-").map(Number);
+    const anchor = new Date(Date.UTC(year, (month || 1) - 1, day || 1));
+    const start = new Date(anchor);
+    start.setUTCMonth(start.getUTCMonth() - months);
+    endDateEdited.current = true;
+    if (!endDate) setEndDate(anchorText);
+    setStartDate(start.toISOString().slice(0, 10));
+  };
+
+  const focusTradeOnChart = useCallback((trade: NonNullable<BacktestResult["trades"]>[number]) => {
+    const from = trade.entry_time || trade.time;
+    const to = trade.time;
+    setFocusedTrade({
+      from,
+      to,
+      label: `${trade.symbol} ${trade.direction === "Buy" ? "매수" : "매도"} · ${from.slice(0, 10)} ~ ${to.slice(0, 10)}`,
+    });
+    setResultTab("signals");
+    window.requestAnimationFrame(() => {
+      document.getElementById("backtest-signal-preview")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }, []);
+
   const mobileRunBarRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const bar = mobileRunBarRef.current;
@@ -1419,20 +1513,23 @@ export default function BacktestPage() {
           tabIndex={-1}
           className="ds-stack ds-backtest-settings"
         >
-          {/* 파일 드롭존 */}
-          <FileDropZone
-            onFileSelect={handleImport}
-            onImportReset={handleImportReset}
-            isImportActive={Boolean(importedYaml)}
-            className="ds-backtest-file-drop"
-          />
-
-          {/* 또는 전략 선택 */}
-          <div className="ds-card ds-stack">
-            <h3 className="ds-row ds-prose-title">
-              <Zap className="ds-icon ds-icon--sm ds-primary-icon" />
-              전략 선택
-            </h3>
+          {/* 1. 전략·매개변수 */}
+          <section className="ds-card ds-stack se-setup-card" aria-label="1. 전략·매개변수">
+            <div className="ds-card-head se-setup-card-head">
+              <h2 className="ds-row ds-prose-title">
+                <Zap className="ds-icon ds-icon--sm ds-primary-icon" />
+                1. 전략·매개변수
+              </h2>
+              <div className="ds-backtest-yaml-import">
+                <FileDropZone
+                  onFileSelect={handleImport}
+                  onImportReset={handleImportReset}
+                  isImportActive={Boolean(importedYaml)}
+                  className="ds-backtest-file-drop ds-backtest-file-drop--compact"
+                />
+                <span className="ds-backtest-yaml-import-label" aria-hidden="true">YAML 파일 불러오기 ↑</span>
+              </div>
+            </div>
             {isLoading ? (
               <Loader2 className="ds-icon ds-icon--md ds-backtest-spin" />
             ) : (
@@ -1462,105 +1559,60 @@ export default function BacktestPage() {
                 {handoffName || "업로드한 전략 파일을 사용합니다."}
               </div>
             )}
-
-            {/* 전략 설명 */}
             {selectedStrategy && (
               <p className="ds-caption">{selectedStrategy.description}</p>
             )}
-          </div>
+            {activeStrategySummary && (
+              <p className="ds-caption se-strategy-oneline" data-testid="backtest-strategy-summary" title={activeStrategySummary}>
+                {activeStrategySummary}
+              </p>
+            )}
+            <div className="ds-row ds-backtest-wrap">
+              <Link className="ds-link" href="/strategies">전략 편집기에서 열기 ↗</Link>
+            </div>
 
-          <div className="ds-card ds-caption" role="status">{gapPreview} <Link className="ds-link" href="/provider-bad-rows">잘못된 봉 처리</Link></div>
-
-          {/* 파라미터 설정 (전략 선택 시만 표시) */}
-          {executionParams.length > 0 ? <RuntimeParamInputs params={executionParams} values={paramOverrides} onChange={handleParamChange} /> : !activeYaml && selectedStrategy?.params &&
-            Object.keys(selectedStrategy.params).length > 0 && (
-              <div className="ds-card ds-stack">
-                <h3 className="ds-row ds-prose-title">
-                  <Activity className="ds-icon ds-icon--sm ds-primary-icon" />
-                  파라미터 설정
-                </h3>
-                <div className="ds-stack">
-                  {Object.entries(selectedStrategy.params).map(
-                    ([name, def]) => (
-                      <ParamSlider
-                        key={name}
-                        name={name}
-                        definition={def}
-                        value={typeof paramOverrides[name] === "number" ? paramOverrides[name] as number : def.default}
-                        onChange={(value) => handleParamChange(name, value)}
-                      />
-                    ),
-                  )}
+            {/* 파라미터 설정 (전략 선택 시만 표시) */}
+            {executionParams.length > 0 ? <RuntimeParamInputs params={executionParams} values={paramOverrides} onChange={handleParamChange} /> : !activeYaml && selectedStrategy?.params &&
+              Object.keys(selectedStrategy.params).length > 0 && (
+                <div className="ds-card ds-stack">
+                  <h3 className="ds-row ds-prose-title">
+                    <Activity className="ds-icon ds-icon--sm ds-primary-icon" />
+                    파라미터 설정
+                  </h3>
+                  <div className="ds-stack">
+                    {Object.entries(selectedStrategy.params).map(
+                      ([name, def]) => (
+                        <ParamSlider
+                          key={name}
+                          name={name}
+                          definition={def}
+                          value={typeof paramOverrides[name] === "number" ? paramOverrides[name] as number : def.default}
+                          onChange={(value) => handleParamChange(name, value)}
+                        />
+                      ),
+                    )}
+                  </div>
                 </div>
+              )}
+
+            {activeYaml && (
+              <div className="ds-card ds-stack ds-backtest-support-line">
+                <p role="status" className="ds-caption">
+                  {!support ? "종목과 기간을 확인하면 실행 가능 여부를 확인합니다." : !support.document ? support.execution?.first_error?.message ?? "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요." : !support.document.valid ? "전략 내용을 확인해 주세요." : support.execution?.status === "supported" ? "이 설정으로 백테스트할 수 있습니다." : support.execution?.status === "unsupported" ? "이 조건은 과거 데이터로 시험할 수 없습니다." : support.execution?.status === "needs_context" ? "종목·기간·실행 값을 입력해 주세요." : "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요."}
+                </p>
+                <StrategyCheckDetails documentError={support?.document?.first_error} executionError={support?.execution?.first_error} />
               </div>
             )}
+            <div className="ds-caption ds-backtest-gap-line" role="status">{gapPreview} <Link className="ds-link" href="/provider-bad-rows">잘못된 봉 처리</Link></div>
+          </section>
 
-          {activeYaml && <div className="ds-card ds-stack"><p role="status">{!support ? "종목과 기간을 확인하면 실행 가능 여부를 확인합니다." : !support.document ? support.execution?.first_error?.message ?? "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요." : !support.document.valid ? "전략 내용을 확인해 주세요." : support.execution?.status === "supported" ? "이 설정으로 백테스트할 수 있습니다." : support.execution?.status === "unsupported" ? "이 조건은 과거 데이터로 시험할 수 없습니다." : support.execution?.status === "needs_context" ? "종목·기간·실행 값을 입력해 주세요." : "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요."}</p><StrategyCheckDetails documentError={support?.document?.first_error} executionError={support?.execution?.first_error} /></div>}
-
-          {/* 종목 선택 */}
-          <div className="ds-card ds-stack">
-            <h3 className="ds-row ds-prose-title">
+          {/* 2. 시장·종목·기간 */}
+          <section className="ds-card ds-stack se-setup-card" aria-label="2. 시장·종목·기간">
+            <h2 className="ds-row ds-prose-title">
               <Target className="ds-icon ds-icon--sm ds-primary-icon" />
-              종목 선택
-            </h3>
-            <StockInput key={market} market={market} stocks={selectedStocks} onChange={setSelectedStocks} />
-          </div>
-
-          {/* 기간 설정 */}
-          <div className="ds-card ds-stack">
-            <h3 className="ds-row ds-prose-title">
-              <Calendar className="ds-icon ds-icon--sm ds-primary-icon" />
-              기간 설정
-            </h3>
-            <div className="ds-stack">
-              <div className="ds-grid-2">
-                <div className="ds-field">
-                  <label className="ds-label">시작일</label>
-                  <input
-                    type="date"
-                    value={startDate}
-                    onChange={(e) => setStartDate(e.target.value)}
-                    className="ds-input"
-                  />
-                </div>
-                <div className="ds-field">
-                  <label className="ds-label">종료일</label>
-                  <input
-                    type="date"
-                    value={endDate}
-                    onChange={(e) => { endDateEdited.current = true; setEndDate(e.target.value); }}
-                    data-testid="backtest-end-date"
-                    className="ds-input"
-                  />
-                </div>
-              </div>
-              <p className="ds-hint" role="status">{endDateHint}</p>
-              <div className="ds-field">
-                <label className="ds-label">
-                  초기 자본 ({market === "us" ? "USD" : "원"})
-                </label>
-                <input
-                  type="number"
-                  value={initialCapital}
-                  onChange={(e) => setInitialCapital(Number(e.target.value))}
-                  className="ds-input ds-num"
-                />
-              </div>
-              <div className="ds-field" style={{ gridColumn: "1 / -1" }}>
-                <span className="ds-label">설정값 탐색 · 워크포워드</span>
-                <OptimizationControls
-                  params={importedYaml
-                    ? yamlParamNames(importedYaml).map(name => ({ name, label: runtimeParamLabel({ name }) }))
-                    : Object.entries(selectedStrategy?.params ?? {}).map(([name, definition]) => ({ name, label: runtimeParamLabel({ name, label: definition.label }) }))}
-                  drafts={parameterGridDraft}
-                  onDraftsChange={next => setParameterGridText(Object.keys(next).length ? JSON.stringify(next) : "")}
-                  objective={optimizationObjective}
-                  onObjectiveChange={setOptimizationObjective}
-                  walk={walkForwardDraft}
-                  onWalkChange={setWalkForwardDraft}
-                />
-              </div>
-              {startDate && endDate && startDate > endDate && <p role="alert">시작일은 종료일보다 늦을 수 없습니다.</p>}
+              2. 시장·종목·기간
+            </h2>
+            <div className="ds-grid-2">
               <div className="ds-field">
                 <label className="ds-label" htmlFor="backtest-market">시장</label>
                 <select
@@ -1594,251 +1646,334 @@ export default function BacktestPage() {
                     </option>
                   ))}
                 </select>
-                <p className="ds-hint">
-                  {intervalSupport.hint}
-                </p>
+                <p className="ds-hint">{intervalSupport.hint}</p>
               </div>
-              <div className="ds-field">
-                <label className="ds-label" htmlFor="backtest-benchmark-target">비교 지수</label>
-                <select
-                  id="backtest-benchmark-target"
-                  value={benchmarkTarget}
-                  onChange={(e) => setBenchmarkTarget(e.target.value)}
-                  className="ds-select"
-                >
-                  <option value="auto">자동 (시장 기본)</option>
-                  {market === "kr" ? <>
-                    <option value="kospi">KOSPI</option>
-                    <option value="kospi200">KOSPI 200</option>
-                    <option value="kosdaq">KOSDAQ</option>
-                  </> : <option value="comp">NASDAQ Composite</option>}
-                </select>
-                <p className="ds-hint">
-                  {market === "us" ? "미국 분봉의 S&P 500 지수는 제공하지 않아 NASDAQ Composite를 직접 고를 때만 비교합니다." : "비교 곡선과 알파·베타 계산에 쓸 지수입니다."}
-                </p>
-              </div>
-              {market === "kr" ? <div className="ds-field">
-                <label className="ds-label" htmlFor="backtest-venue">거래소</label>
-                <select
-                  id="backtest-venue"
-                  value={venue}
-                  onChange={(e) => setVenue(e.target.value)}
-                  className="ds-select"
-                >
-                  <option value="krx">KRX (정규장)</option>
-                  <option value="nxt">NXT (넥스트레이드)</option>
-                  <option value="unified">통합 (KRX+NXT)</option>
-                </select>
-                <p className="ds-hint">
-                  과거 봉을 어느 시장 기준으로 받을지. 한국거래소·넥스트레이드는 종가·거래량이
-                  다릅니다(넥스트레이드는 2025-03 이후).
-                </p>
-              </div> : <div className="ds-field">
-                <label className="ds-label" htmlFor="backtest-us-session">
-                  {usMinuteInput ? "주문·진입 허용 시간대" : "미국 거래 시간대"} (미국 동부시간)
-                </label>
-                <select
-                  id="backtest-us-session"
-                  value={usSession ?? ""}
-                  onChange={(event) => {
-                    const next = event.target.value as typeof usOrderWindow;
-                    setUsOrderWindow(next);
-                  }}
-                  className="ds-select"
-                >
-                  {usMinuteInput && <option value="">미지정</option>}
-                  <option value="daytime">주간거래 (20:00~04:00)</option>
-                  <option value="premarket">프리마켓 (04:00~09:30)</option>
-                  <option value="regular">정규장 (09:30~16:00)</option>
-                  <option value="after">애프터마켓 (16:00~20:00)</option>
-                </select>
-                <p className="ds-hint">미국 동부시간 기준이며 서머타임을 반영합니다.</p>
-              </div>}
             </div>
-          </div>
 
-          {/* 거래 비용 설정 */}
-          <div className="ds-card ds-stack">
-            <h3 className="ds-row ds-prose-title">
-              <Percent className="ds-icon ds-icon--sm ds-primary-icon" />
-              거래 비용
-            </h3>
+            {market === "kr" ? <div className="ds-field">
+              <label className="ds-label" htmlFor="backtest-venue">거래소</label>
+              <select
+                id="backtest-venue"
+                value={venue}
+                onChange={(e) => setVenue(e.target.value)}
+                className="ds-select"
+              >
+                <option value="krx">KRX (정규장)</option>
+                <option value="nxt">NXT (넥스트레이드)</option>
+                <option value="unified">통합 (KRX+NXT)</option>
+              </select>
+              <p className="ds-hint">
+                과거 봉을 어느 시장 기준으로 받을지. 한국거래소·넥스트레이드는 종가·거래량이
+                다릅니다(넥스트레이드는 2025-03 이후).
+              </p>
+            </div> : <div className="ds-field">
+              <label className="ds-label" htmlFor="backtest-us-session">
+                {usMinuteInput ? "주문·진입 허용 시간대" : "미국 거래 시간대"} (미국 동부시간)
+              </label>
+              <select
+                id="backtest-us-session"
+                value={usSession ?? ""}
+                onChange={(event) => {
+                  const next = event.target.value as typeof usOrderWindow;
+                  setUsOrderWindow(next);
+                }}
+                className="ds-select"
+              >
+                {usMinuteInput && <option value="">미지정</option>}
+                <option value="daytime">주간거래 (20:00~04:00)</option>
+                <option value="premarket">프리마켓 (04:00~09:30)</option>
+                <option value="regular">정규장 (09:30~16:00)</option>
+                <option value="after">애프터마켓 (16:00~20:00)</option>
+              </select>
+              <p className="ds-hint">미국 동부시간 기준이며 서머타임을 반영합니다.</p>
+            </div>}
+
             <div className="ds-stack">
-              <div className="ds-field">
-                <label className="ds-label">거래 비용 기준 증권사</label>
-                <select
-                  aria-label="증권사"
-                  value={broker}
-                  onChange={(e) => setBroker(e.target.value)}
-                  className="ds-select"
-                  required
-                >
-                  <option value="">선택</option>
-                  {BROKER_OPTIONS.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
+              <div className="ds-backtest-stock-embed">
+                <StockInput key={market} market={market} stocks={selectedStocks} onChange={setSelectedStocks} />
               </div>
-              {!broker && <p className="ds-hint ds-backtest-danger-text">실행 전에 거래 비용 기준(증권사)을 선택하세요.</p>}
+              <details className="ds-backtest-screener-drawer">
+                <summary>🔍 조건으로 종목 찾기 (스크리너)</summary>
+                <ScreenerDrawer market={market} stocks={selectedStocks} onApply={setSelectedStocks} />
+              </details>
+            </div>
+
+            <div className="ds-field">
+              <span className="ds-label">기간 프리셋</span>
+              <div className="ds-row ds-backtest-wrap">
+                {([["3개월", 3], ["6개월", 6], ["1년", 12], ["3년", 36]] as const).map(([label, months]) => (
+                  <button key={label} type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => applyPeriodPreset(months)}>{label}</button>
+                ))}
+              </div>
+            </div>
+            <div className="ds-stack">
               <div className="ds-grid-2">
                 <div className="ds-field">
-                  <label className="ds-label">수수료 (%)</label>
+                  <label className="ds-label">시작일</label>
                   <input
-                    type="number"
-                    min="0"
-                    step="0.001"
-                    value={commissionRate}
-                    placeholder="기본 요율"
-                    onChange={(e) => setCommissionRate(e.target.value)}
-                    className="ds-input ds-num"
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                    className="ds-input"
                   />
                 </div>
-                {market === "kr" ? (
+                <div className="ds-field">
+                  <label className="ds-label">종료일</label>
+                  <input
+                    type="date"
+                    value={endDate}
+                    onChange={(e) => { endDateEdited.current = true; setEndDate(e.target.value); }}
+                    data-testid="backtest-end-date"
+                    className="ds-input"
+                  />
+                </div>
+              </div>
+              <p className="ds-hint" role="status">{endDateHint}</p>
+              {startDate && endDate && startDate > endDate && <p role="alert">시작일은 종료일보다 늦을 수 없습니다.</p>}
+            </div>
+
+            <div className="ds-field">
+              <label className="ds-label" htmlFor="backtest-benchmark-target">비교 지수</label>
+              <select
+                id="backtest-benchmark-target"
+                value={benchmarkTarget}
+                onChange={(e) => setBenchmarkTarget(e.target.value)}
+                className="ds-select"
+              >
+                <option value="auto">자동 (시장 기본)</option>
+                {market === "kr" ? <>
+                  <option value="kospi">KOSPI</option>
+                  <option value="kospi200">KOSPI 200</option>
+                  <option value="kosdaq">KOSDAQ</option>
+                </> : <option value="comp">NASDAQ Composite</option>}
+              </select>
+              <p className="ds-hint">
+                {market === "us" ? "미국 분봉의 S&P 500 지수는 제공하지 않아 NASDAQ Composite를 직접 고를 때만 비교합니다." : "비교 곡선과 알파·베타 계산에 쓸 지수입니다."}
+              </p>
+            </div>
+          </section>
+
+          {/* 3. 투자 원금·거래 비용 */}
+          <section className="ds-card ds-stack se-setup-card" aria-label="3. 투자 원금·거래 비용">
+            <h2 className="ds-row ds-prose-title">
+              <Wallet className="ds-icon ds-icon--sm ds-primary-icon" />
+              3. 투자 원금·거래 비용
+            </h2>
+            <div className="ds-field">
+              <label className="ds-label">초기 자본 ({market === "us" ? "USD" : "원"})</label>
+              <input
+                type="number"
+                value={initialCapital}
+                onChange={(e) => setInitialCapital(Number(e.target.value))}
+                className="ds-input ds-num"
+              />
+              <div className="ds-row ds-backtest-wrap">
+                {(market === "us"
+                  ? ([["1만 달러", 10_000], ["5만 달러", 50_000], ["10만 달러", 100_000]] as const)
+                  : ([["1천만원", 10_000_000], ["5천만원", 50_000_000], ["1억원", 100_000_000]] as const)
+                ).map(([label, value]) => (
+                  <button key={label} type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setInitialCapital(value)}>{label}</button>
+                ))}
+              </div>
+            </div>
+            <div className="ds-field">
+              <label className="ds-label">거래 비용 기준 증권사</label>
+              <select
+                aria-label="증권사"
+                value={broker}
+                onChange={(e) => setBroker(e.target.value)}
+                className="ds-select"
+                required
+              >
+                <option value="">선택</option>
+                {BROKER_OPTIONS.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {!broker && <p className="ds-hint ds-backtest-danger-text">실행 전에 거래 비용 기준(증권사)을 선택하세요.</p>}
+            <p className="ds-caption">
+              {broker ? `${BROKER_OPTIONS.find((option) => option.id === broker)?.label ?? broker} · ` : ""}
+              기본 수수료 {commissionRate.trim() ? `${commissionRate}%` : "공식 기본 요율"} · {market === "kr" ? "법정 매도세 자동" : "매도 SEC·TAF 자동"} · 슬리피지 {slippage.trim() ? `${slippage}%` : "0%"}
+            </p>
+            <details className="ds-backtest-cost-details">
+              <summary>우대 요율·슬리피지 직접 입력</summary>
+              <div className="ds-stack">
+                <div className="ds-grid-2">
                   <div className="ds-field">
-                    <label className="ds-label">거래세 (%)</label>
+                    <label className="ds-label">수수료 (%)</label>
                     <input
                       type="number"
                       min="0"
-                      step="0.01"
-                      value={taxRate}
+                      step="0.001"
+                      value={commissionRate}
                       placeholder="기본 요율"
-                      onChange={(e) => setTaxRate(e.target.value)}
+                      onChange={(e) => setCommissionRate(e.target.value)}
                       className="ds-input ds-num"
                     />
                   </div>
-                ) : null}
+                  {market === "kr" ? (
+                    <div className="ds-field">
+                      <label className="ds-label">거래세 (%)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={taxRate}
+                        placeholder="기본 요율"
+                        onChange={(e) => setTaxRate(e.target.value)}
+                        className="ds-input ds-num"
+                      />
+                    </div>
+                  ) : null}
+                </div>
+                <div className="ds-field">
+                  <label className="ds-label">슬리피지 (%)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={slippage}
+                    placeholder="0"
+                    onChange={(e) => setSlippage(e.target.value)}
+                    className="ds-input ds-num"
+                  />
+                </div>
+                <p className="ds-hint">
+                  {market === "kr"
+                    ? "수수료 빈칸은 선택한 증권사의 공식 기본 요율, 거래세 빈칸은 체결일의 법정 세율(ETF·ETN 없음)입니다. 우대 요율은 직접 입력하세요."
+                    : "수수료 빈칸은 선택한 증권사의 공식 기본 요율입니다. 매도에는 체결일의 SEC·TAF 요율이 붙습니다. 우대 요율은 직접 입력하세요."}
+                </p>
               </div>
+            </details>
+          </section>
+
+          {/* 고급 검증·체결·최적화 설정 */}
+          <details className="ds-card ds-stack ds-backtest-advanced-settings">
+            <summary>고급 검증·체결·최적화 설정</summary>
+            <div className="ds-stack">
               <div className="ds-field">
-                <label className="ds-label">슬리피지 (%)</label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={slippage}
-                  placeholder="0"
-                  onChange={(e) => setSlippage(e.target.value)}
-                  className="ds-input ds-num"
+                <span className="ds-label">설정값 탐색 · 워크포워드</span>
+                <OptimizationControls
+                  params={importedYaml
+                    ? yamlParamNames(importedYaml).map(name => ({ name, label: runtimeParamLabel({ name }) }))
+                    : Object.entries(selectedStrategy?.params ?? {}).map(([name, definition]) => ({ name, label: runtimeParamLabel({ name, label: definition.label }) }))}
+                  drafts={parameterGridDraft}
+                  onDraftsChange={next => setParameterGridText(Object.keys(next).length ? JSON.stringify(next) : "")}
+                  objective={optimizationObjective}
+                  onObjectiveChange={setOptimizationObjective}
+                  walk={walkForwardDraft}
+                  onWalkChange={setWalkForwardDraft}
                 />
               </div>
-              <p className="ds-hint">
-                {market === "kr"
-                  ? "수수료 빈칸은 선택한 증권사의 공식 기본 요율, 거래세 빈칸은 체결일의 법정 세율(ETF·ETN 없음)입니다. 우대 요율은 직접 입력하세요."
-                  : "수수료 빈칸은 선택한 증권사의 공식 기본 요율입니다. 매도에는 체결일의 SEC·TAF 요율이 붙습니다. 우대 요율은 직접 입력하세요."}
-              </p>
-            </div>
-          </div>
-
-          <div className="ds-card ds-stack">
-            <h3 className="ds-row ds-prose-title">
-              <Shield className="ds-icon ds-icon--sm ds-primary-icon" />
-              검증 구간·체결 조건
-            </h3>
-            <div className="ds-grid-2">
-              <div className="ds-field">
-                <label className="ds-label">검증용 후반 구간 (%)</label>
-                <input type="number" min="5" max="90" value={oosFractionPct} onChange={(e) => setOosFractionPct(Number(e.target.value))} className="ds-input ds-num" />
-              </div>
-              <div className="ds-field">
-                <label className="ds-label">거래 순서 재추출 횟수</label>
-                <input type="number" min="0" max="100000" value={bootstrapSamples} onChange={(e) => setBootstrapSamples(Number(e.target.value))} className="ds-input ds-num" />
-              </div>
-              <div className="ds-field">
-                <label className="ds-label">결과 재현 기준값</label>
-                <input type="number" min="1" value={validationSeed} onChange={(e) => setValidationSeed(Number(e.target.value))} className="ds-input ds-num" />
-              </div>
-              <div className="ds-field">
-                <label className="ds-label">봉 거래량 참여 상한 (%)</label>
-                <input type="number" min="0.01" max="100" step="0.01" value={volumeParticipationPct} onChange={(e) => setVolumeParticipationPct(Number(e.target.value))} className="ds-input ds-num" />
-              </div>
-              <div className="ds-field ds-backtest-wide-field">
-                <label className="ds-label">거래 당시 상장 여부 확인</label>
-                <select value={membershipMode} onChange={(e) => setMembershipMode(e.target.value as "off" | "warn" | "strict")} className="ds-select">
-                  <option value="warn">증거 부족 경고</option>
-                  <option value="strict">기존 설정 호환 (경고)</option>
-                  <option value="off">검증 끄기</option>
-                </select>
-              </div>
-              <div className="ds-field ds-backtest-wide-field">
-                <label className="ds-label" htmlFor="backtest-fill-model">체결 모델</label>
-                <select id="backtest-fill-model" value={fillModel} onChange={(e) => setFillModel(restoreFillModel(e.target.value))} className="ds-select">
-                  {FILL_MODEL_OPTIONS.map((option) => (
-                    <option key={option.value} value={option.value} disabled={!!option.disabledReason}>
-                      {option.label}{option.disabledReason ? ` — ${option.disabledReason}` : ""}
-                    </option>
-                  ))}
-                </select>
-                <p className="ds-hint">{FILL_MODEL_OPTIONS.find((option) => option.value === fillModel)?.hint}</p>
-                {routesToRust(fillModel, activeYaml) ? (
-                  <span className="ds-badge ds-badge--muted" data-testid="backtest-rust-routing-notice">{FILL_MODEL_RUST_ROUTING_NOTICE}</span>
+              <div className="ds-grid-2">
+                <div className="ds-field">
+                  <label className="ds-label" title="과최적화 검증을 위해 기간 후반부를 검증 전용으로 떼어 둡니다">과최적화 검증 · 후반 검증 구간 (%)</label>
+                  <input type="number" min="5" max="90" value={oosFractionPct} onChange={(e) => setOosFractionPct(Number(e.target.value))} className="ds-input ds-num" />
+                </div>
+                <div className="ds-field">
+                  <label className="ds-label" title="무작위 거래 순서 복원력 시뮬레이션 횟수">무작위 복원력 시뮬레이션 횟수</label>
+                  <input type="number" min="0" max="100000" value={bootstrapSamples} onChange={(e) => setBootstrapSamples(Number(e.target.value))} className="ds-input ds-num" />
+                </div>
+                <div className="ds-field">
+                  <label className="ds-label">결과 재현 기준값(시드)</label>
+                  <input type="number" min="1" value={validationSeed} onChange={(e) => setValidationSeed(Number(e.target.value))} className="ds-input ds-num" />
+                </div>
+                <div className="ds-field">
+                  <label className="ds-label">봉 거래량 참여 상한 (%)</label>
+                  <input type="number" min="0.01" max="100" step="0.01" value={volumeParticipationPct} onChange={(e) => setVolumeParticipationPct(Number(e.target.value))} className="ds-input ds-num" />
+                </div>
+                <div className="ds-field ds-backtest-wide-field">
+                  <label className="ds-label">거래 당시 상장 여부 확인</label>
+                  <select value={membershipMode} onChange={(e) => setMembershipMode(e.target.value as "off" | "warn" | "strict")} className="ds-select">
+                    <option value="warn">증거 부족 경고</option>
+                    <option value="strict">기존 설정 호환 (경고)</option>
+                    <option value="off">검증 끄기</option>
+                  </select>
+                </div>
+                <div className="ds-field ds-backtest-wide-field">
+                  <label className="ds-label" htmlFor="backtest-fill-model">체결 모델</label>
+                  <select id="backtest-fill-model" value={fillModel} onChange={(e) => setFillModel(restoreFillModel(e.target.value))} className="ds-select">
+                    {FILL_MODEL_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value} disabled={!!option.disabledReason}>
+                        {option.label}{option.disabledReason ? ` — ${option.disabledReason}` : ""}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="ds-hint">{FILL_MODEL_OPTIONS.find((option) => option.value === fillModel)?.hint}</p>
+                  {routesToRust(fillModel, activeYaml) ? (
+                    <span className="ds-badge ds-badge--muted" data-testid="backtest-rust-routing-notice">{FILL_MODEL_RUST_ROUTING_NOTICE}</span>
+                  ) : null}
+                </div>
+                <div className="ds-field ds-backtest-wide-field">
+                  <label className="ds-label">다종목 자본배분</label>
+                  <select value={portfolioAllocation} onChange={(e) => setPortfolioAllocation(e.target.value as PortfolioAllocation)} className="ds-select">
+                    {PORTFOLIO_ALLOCATION_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>{option.label}</option>
+                    ))}
+                  </select>
+                  <p className="ds-hint">{PORTFOLIO_ALLOCATION_OPTIONS.find((option) => option.value === portfolioAllocation)?.hint}</p>
+                </div>
+                {portfolioAllocation === "dynamic_universe" ? (
+                  <div className="ds-field ds-backtest-wide-field">
+                    <DynamicUniverseSettings draft={dynamicUniverseDraft} onChange={setDynamicUniverseDraft} candidateCount={selectedStocks.length} />
+                  </div>
+                ) : null}
+                {portfolioAllocation === "equal_rebalance" ? (
+                  <div className="ds-field">
+                    <label className="ds-label">리밸런싱 봉 간격</label>
+                    <input type="number" min="1" value={rebalanceEveryBars} onChange={(e) => setRebalanceEveryBars(Math.max(1, Number(e.target.value)))} className="ds-input ds-num" />
+                  </div>
                 ) : null}
               </div>
-              <div className="ds-field ds-backtest-wide-field">
-                <label className="ds-label">다종목 자본배분</label>
-                <select value={portfolioAllocation} onChange={(e) => setPortfolioAllocation(e.target.value as PortfolioAllocation)} className="ds-select">
-                  {PORTFOLIO_ALLOCATION_OPTIONS.map((option) => (
-                    <option key={option.value} value={option.value}>{option.label}</option>
-                  ))}
-                </select>
-                <p className="ds-hint">{PORTFOLIO_ALLOCATION_OPTIONS.find((option) => option.value === portfolioAllocation)?.hint}</p>
-              </div>
-              {portfolioAllocation === "dynamic_universe" ? (
-                <div className="ds-field ds-backtest-wide-field">
-                  <DynamicUniverseSettings draft={dynamicUniverseDraft} onChange={setDynamicUniverseDraft} candidateCount={selectedStocks.length} />
-                </div>
-              ) : null}
-              {portfolioAllocation === "equal_rebalance" ? (
-                <div className="ds-field">
-                  <label className="ds-label">리밸런싱 봉 간격</label>
-                  <input type="number" min="1" value={rebalanceEveryBars} onChange={(e) => setRebalanceEveryBars(Math.max(1, Number(e.target.value)))} className="ds-input ds-num" />
-                </div>
-              ) : null}
+              <p className="ds-hint">훈련·검증 구간을 나누어 기록합니다. 같은 기준값으로 거래 순서를 재추출합니다. 주문 수량은 설정한 봉 거래량 비율을 넘지 않습니다.</p>
             </div>
-            <p className="ds-hint">훈련·검증 구간을 나누어 기록합니다. 같은 기준값으로 거래 순서를 재추출합니다. 주문 수량은 설정한 봉 거래량 비율을 넘지 않습니다.</p>
-          </div>
+          </details>
 
-          <div
-            data-testid="backtest-desktop-run-feedback"
-            className="ds-row ds-backtest-desktop-run-feedback"
-          >
-            <p
-              role="status"
-              title={runStatusCopy}
-              className={cn("ds-caption ds-backtest-grow ds-backtest-min-width", error && !isRunning && "ds-backtest-danger-text")}
+          <div className="ds-backtest-sticky-run">
+            <div
+              data-testid="backtest-desktop-run-feedback"
+              className="ds-row ds-backtest-desktop-run-feedback"
             >
-              {error && !isRunning && <span aria-hidden="true">⚠ </span>}
-              {runStatusCopy}
-            </p>
+              <p
+                role="status"
+                title={runStatusCopy}
+                className={cn("ds-caption ds-backtest-grow ds-backtest-min-width", error && !isRunning && "ds-backtest-danger-text")}
+              >
+                {error && !isRunning && <span aria-hidden="true">⚠ </span>}
+                {runStatusCopy}
+              </p>
+              <button
+                type="button"
+                disabled={isRunning || (!result && !error)}
+                onClick={() => focusBacktestAnchor("backtest-results")}
+                className="ds-btn ds-btn--secondary ds-btn--sm"
+              >
+                {resultActionLabel}
+              </button>
+            </div>
+
             <button
-              type="button"
-              disabled={isRunning || (!result && !error)}
-              onClick={() => focusBacktestAnchor("backtest-results")}
-              className="ds-btn ds-btn--secondary ds-btn--sm"
+              data-testid="backtest-run-button"
+              onClick={handleRun}
+              disabled={!canRun || isRunning}
+              className="ds-btn ds-btn--primary ds-backtest-run-button"
             >
-              {resultActionLabel}
+              {isRunning ? (
+                <>
+                  <Loader2 className="ds-icon ds-icon--md ds-backtest-spin" />
+                  실행 중...
+                </>
+              ) : (
+                <>
+                  <Play className="ds-icon ds-icon--md" />
+                  백테스트 실행
+                </>
+              )}
             </button>
           </div>
-
-          {/* 실행 버튼 */}
-          <button
-            data-testid="backtest-run-button"
-            onClick={handleRun}
-            disabled={!canRun || isRunning}
-            className="ds-btn ds-btn--primary ds-backtest-run-button"
-          >
-            {isRunning ? (
-              <>
-                <Loader2 className="ds-icon ds-icon--md ds-backtest-spin" />
-                실행 중...
-              </>
-            ) : (
-              <>
-                <Play className="ds-icon ds-icon--md" />
-                백테스트 실행
-              </>
-            )}
-          </button>
         </div>
 
         {/* 오른쪽: 결과 */}
@@ -1974,51 +2109,6 @@ export default function BacktestPage() {
                 </div>
               ) : null}
 
-              {<div className="ds-card ds-stack" data-testid="backtest-report-panel">
-                <div className="ds-card-head">
-                  <div>
-                    <strong>동일 조건 성과 비교·보고서</strong>
-                    <p className="ds-caption">
-                      종목·기간·시장·시간대·비용·체결·상장 여부 조건이 모두 같은 결과를 비교합니다.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    className="ds-btn ds-btn--sm ds-btn--utility"
-                    onClick={() => void handleFactsheetDownload()}
-                  >
-                    <Download className="ds-icon ds-icon--sm" /> PDF 팩트시트
-                  </button>
-                </div>
-                <div className="ds-row ds-backtest-wrap">
-                  <input
-                    className="ds-input"
-                    style={{ maxWidth: 360 }}
-                    value={compareJobId}
-                    onChange={(event) => { setCompareJobId(event.target.value); setComparison(null); setComparisonError(null); }}
-                    aria-label="비교할 백테스트 실행 번호"
-                      placeholder="비교할 실행 번호"
-                  />
-                  <button
-                    type="button"
-                    className="ds-btn ds-btn--sm ds-btn--utility"
-                    disabled={!compareJobId.trim() || comparisonLoading}
-                    onClick={() => void handleCompare()}
-                  >
-                    {comparisonLoading ? "비교 중" : "동일 조건 확인 후 비교"}
-                  </button>
-                </div>
-                {comparisonError ? <p className="ds-caption ds-down">{comparisonError}</p> : null}
-                {comparison ? (
-                  <div className="ds-grid-4">
-                    <MetricComparison label="수익률 차이" value={formatPercent(comparison.net_profit_percent_delta)} />
-                    <MetricComparison label="최대 낙폭 차이" value={formatPercent(comparison.max_drawdown_pct_delta)} />
-                    <MetricComparison label="샤프 비율 차이" value={fixed(comparison.sharpe_delta, 2)} />
-                    <MetricComparison label="거래 횟수 차이" value={comparison.trade_count_delta.toLocaleString()} />
-                  </div>
-                ) : null}
-              </div>}
-
               <div className="ds-backtest-alert" role="status">
                 {result.provider_gaps?.schema_version === 1 && result.provider_gaps.determinate ? <>
                   {providerGapMessages(result.provider_gaps).map(message => <p key={message}>{message}</p>)}
@@ -2039,36 +2129,121 @@ export default function BacktestPage() {
                 </section>
               )}
 
-              {/* 요약 카드 */}
-              <div className="ds-grid-4 ds-backtest-summary-grid">
+              {/* 한 줄 성과 판정 배너 */}
+              <section
+                className={`ds-card ds-stack se-verdict-card se-verdict-card--${verdictSummary.tone}`}
+                aria-label="한 줄 성과 판정"
+                data-testid="backtest-executive-verdict"
+                data-tone={verdictSummary.tone}
+              >
+                <div className="ds-row ds-backtest-between ds-backtest-wrap ds-backtest-align-start">
+                  <div className="ds-backtest-min-width">
+                    <span className="ds-eyebrow">한 줄 성과 판정</span>
+                    <p className="ds-prose-title se-verdict-headline" data-testid="backtest-verdict-headline">
+                      {verdictSummary.headline}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="ds-btn ds-btn--sm ds-btn--secondary"
+                    onClick={() => void handleFactsheetDownload()}
+                  >
+                    <Download className="ds-icon ds-icon--sm" /> PDF 팩트시트
+                  </button>
+                </div>
+                <p className="ds-prose-sm se-verdict-detail" data-testid="backtest-verdict-detail">
+                  {verdictSummary.detail}
+                </p>
+                {verdictSummary.isZeroTrade && (
+                  <div className="ds-backtest-alert ds-backtest-alert--warning ds-stack se-zero-trade" data-testid="backtest-zero-trade-diagnosis">
+                    <strong>0거래 원인 진단</strong>
+                    <p className="ds-data-md">{verdictSummary.zeroTradeReason}</p>
+                    <ul className="ds-backtest-list ds-data-md">
+                      {verdictSummary.zeroTradeChecklist.map((item) => <li key={item}>{item}</li>)}
+                    </ul>
+                    <div>
+                      <button
+                        type="button"
+                        className="ds-btn ds-btn--secondary ds-btn--sm"
+                        onClick={() => {
+                          setResultTab("signals");
+                          window.requestAnimationFrame(() => {
+                            document.getElementById("backtest-signal-preview")?.scrollIntoView({ behavior: "smooth", block: "center" });
+                          });
+                        }}
+                      >
+                        타점 차트에서 원인 보기
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* 투자자 6대 핵심 KPI */}
+              <div className="ds-backtest-kpi-grid" data-testid="backtest-kpi-grid">
                 <StatCard
                   label="총 수익률"
                   value={formatPercent(result.net_profit_percent)}
                   subValue={formatCurrency(result.net_profit)}
+                  caption={verdictSummary.kpiCaptions.totalReturn}
                   icon={TrendingUp}
                   positive={result.net_profit >= 0}
                   iconColor="text-emerald-500"
                 />
                 <StatCard
-                  label="연복리 수익률"
-                  subValue="표본 봉 수 기준 연환산"
-                  value={formatPercent(result.metrics.basic.annual_return)}
+                  label="시장 대비 초과"
+                  value={verdictSummary.excessReturnPct === null ? "-" : `${verdictSummary.excessReturnPct > 0 ? "+" : ""}${fixed(verdictSummary.excessReturnPct, 2)}%p`}
+                  subValue={
+                    resultBenchmark && verdictSummary.benchmarkReturnPct !== null
+                      ? `${resultBenchmark.label} ${formatPercent(verdictSummary.benchmarkReturnPct, false)}`
+                      : intradayNoBenchmark
+                        ? "분봉 벤치마크 없음"
+                        : resultBenchmark
+                          ? resultBenchmark.label
+                          : "비교 지수 미제공"
+                  }
+                  caption={verdictSummary.kpiCaptions.excessReturn}
                   icon={Target}
-                  positive={result.metrics.basic.annual_return >= 0}
+                  positive={verdictSummary.excessReturnPct === null ? null : verdictSummary.excessReturnPct >= 0}
                   iconColor="text-blue-500"
                 />
                 <StatCard
-                  label="최대 낙폭"
-                  value={formatPercent(
-                    -Math.abs(result.metrics.basic.max_drawdown),
-                  )}
+                  label="최대 낙폭 (MDD)"
+                  value={formatPercent(-Math.abs(result.metrics.basic.max_drawdown))}
+                  subValue={verdictSummary.kpiCaptions.maxDrawdown}
                   icon={AlertTriangle}
                   positive={false}
                   iconColor="text-amber-500"
                 />
                 <StatCard
+                  label="승률 · 거래수"
+                  value={formatPercent(result.metrics.trading.win_rate, false)}
+                  subValue={`${result.trades_count.toLocaleString("ko-KR")}회 매매`}
+                  caption={verdictSummary.kpiCaptions.winRateTrades}
+                  icon={Repeat}
+                  positive={
+                    result.metrics.trading.win_rate > 50
+                      ? true
+                      : result.metrics.trading.win_rate < 50
+                        ? false
+                        : null
+                  }
+                  iconColor="text-emerald-500"
+                />
+                <StatCard
+                  label="손익비"
+                  value={fixed(result.metrics.trading.profit_loss_ratio, 2)}
+                  subValue={`평균 이익 ${formatPercent(result.metrics.trading.avg_win)} · 평균 손실 ${formatPercent(result.metrics.trading.avg_loss)}`}
+                  caption={verdictSummary.kpiCaptions.profitLossRatio}
+                  icon={BarChart3}
+                  positive={result.metrics.trading.profit_loss_ratio >= 1 ? true : null}
+                  iconColor="text-blue-500"
+                />
+                <StatCard
                   label="샤프 비율"
                   value={fixed(result.metrics.risk.sharpe_ratio, 2)}
+                  subValue="변동성 대비 초과수익"
+                  caption={verdictSummary.kpiCaptions.sharpe}
                   icon={Shield}
                   positive={
                     result.metrics.risk.sharpe_ratio > 1
@@ -2079,6 +2254,86 @@ export default function BacktestPage() {
                   }
                   iconColor="text-purple-500"
                 />
+              </div>
+
+              {/* 시각 분석 & 거래 내역 통합 탭 */}
+              <div className="ds-card ds-stack se-result-tabs-card">
+                <div className="ds-row ds-backtest-wrap se-result-tabs" role="tablist" aria-label="시각 분석과 거래 내역">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={resultTab === "equity"}
+                    className={`ds-btn ds-btn--sm ${resultTab === "equity" ? "ds-btn--primary" : "ds-btn--secondary"}`}
+                    onClick={() => setResultTab("equity")}
+                  >
+                    📈 자산 추이 · 낙폭
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={resultTab === "signals"}
+                    className={`ds-btn ds-btn--sm ${resultTab === "signals" ? "ds-btn--primary" : "ds-btn--secondary"}`}
+                    onClick={() => setResultTab("signals")}
+                  >
+                    🕯 캔들 타점 · 거래 대조 ({result.trades_count.toLocaleString("ko-KR")}건)
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={resultTab === "monthly"}
+                    className={`ds-btn ds-btn--sm ${resultTab === "monthly" ? "ds-btn--primary" : "ds-btn--secondary"}`}
+                    onClick={() => setResultTab("monthly")}
+                  >
+                    📅 월별 수익률 · 보유
+                  </button>
+                </div>
+
+                <div role="tabpanel" hidden={resultTab !== "equity"} className="ds-stack">
+                  {chartData.length > 0 && (
+                    <EquityChart
+                      key={result.run_id}
+                      chartData={chartData}
+                      tradeMarkers={tradeMarkers}
+                      initialCapital={result.initial_capital}
+                      currency={resultDisplay.currency}
+                      benchmarkLabel={resultBenchmark?.label}
+                      yAxisDomain={yAxisDomain}
+                      symbolSeries={symbolSeries}
+                      market={result.assumptions?.market}
+                    />
+                  )}
+                </div>
+
+                <div role="tabpanel" hidden={resultTab !== "signals"} className="ds-stack">
+                  {activeYaml && (
+                    <div className="ds-card ds-backtest-signal-card" data-testid="backtest-signal-preview" id="backtest-signal-preview">
+                      <SignalPreviewPanel
+                        key={`${result.run_id ?? ""}:${market}:${selectedStocks[0] ?? ""}:${interval}:${startDate}:${endDate}`}
+                        yaml={activeYaml}
+                        symbols={selectedStocks}
+                        initial={{ market, symbol: selectedStocks[0], timeframe: interval, startDate, endDate }}
+                        autoRun
+                        focusRange={focusedTrade}
+                      />
+                    </div>
+                  )}
+                  <p className="ds-caption">
+                    거래 내역 표에서 매수·매도 행을 클릭하면 해당 거래의 진입~청산 구간으로 차트가 자동 확대됩니다.
+                  </p>
+                </div>
+
+                <div role="tabpanel" hidden={resultTab !== "monthly"} className="ds-stack">
+                  <MonthlyReturnsHeatmap monthly={result.monthly_returns} yearly={result.yearly_returns} />
+                  <RebalanceHistoryTable
+                    events={result.rebalance_events}
+                    symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)}
+                  />
+                  <OpenPositionsTable
+                    positions={result.open_positions}
+                    market={resultMarket(result)}
+                    symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)}
+                  />
+                </div>
               </div>
 
               {result.validation ? (
@@ -2108,204 +2363,256 @@ export default function BacktestPage() {
                 </div>
               ) : null}
 
-              {/* 차트 (Equity + Drawdown) */}
-              {chartData.length > 0 && (
-                <EquityChart
-                  key={result.run_id}
-                  chartData={chartData}
-                  tradeMarkers={tradeMarkers}
-                  initialCapital={result.initial_capital}
-                  currency={resultDisplay.currency}
-                  benchmarkLabel={resultBenchmark?.label}
-                  yAxisDomain={yAxisDomain}
-                  symbolSeries={symbolSeries}
-                  market={result.assumptions?.market}
-                />
-              )}
+              {/* 상세 퀀트·위험 분석 & 다른 실행과 비교 */}
+              <details className="ds-card ds-stack ds-backtest-advanced-analysis" data-testid="backtest-advanced-analysis">
+                <summary>상세 퀀트·위험 분석 &amp; 다른 실행과 비교 펼치기</summary>
+                <p className="ds-caption">각 지표 위에 마우스를 올리면 한국어 설명을 확인할 수 있습니다. 확률적 샤프·알파·베타처럼 학술 지표는 아래에 모아 두었습니다.</p>
+                <div data-testid="backtest-report-panel" className="ds-card ds-stack ds-backtest-report-panel">
+                  <div className="ds-card-head">
+                    <div>
+                      <strong>동일 조건 성과 비교</strong>
+                      <p className="ds-caption">
+                        종목·기간·시장·시간대·비용·체결·상장 여부 조건이 모두 같은 결과를 비교합니다.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="ds-btn ds-btn--sm ds-btn--utility"
+                      onClick={() => void handleFactsheetDownload()}
+                    >
+                      <Download className="ds-icon ds-icon--sm" /> PDF 팩트시트
+                    </button>
+                  </div>
+                  <div className="ds-row ds-backtest-wrap">
+                    <label className="ds-field ds-backtest-compare-select">
+                      <span className="ds-label">최근 실행에서 선택</span>
+                      <select
+                        className="ds-select"
+                        aria-label="최근 실행 선택"
+                        value={recentJobs.some((job) => job.job_id === compareJobId) ? compareJobId : ""}
+                        onChange={(event) => { setCompareJobId(event.target.value); setComparison(null); setComparisonError(null); }}
+                      >
+                        <option value="">비교할 최근 실행 선택</option>
+                        {recentJobs.filter((job) => job.job_id !== result.run_id).map((job) => (
+                          <option key={job.job_id} value={job.job_id}>
+                            {job.strategy_name || "백테스트"} · {job.symbols.join(", ")} · {job.start_date}~{job.end_date} ({job.job_id})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      className="ds-btn ds-btn--sm ds-btn--utility"
+                      disabled={!compareJobId.trim() || comparisonLoading}
+                      onClick={() => void handleCompare()}
+                    >
+                      {comparisonLoading ? "비교 중" : "동일 조건 확인 후 비교"}
+                    </button>
+                  </div>
+                  <details className="ds-backtest-compare-manual">
+                    <summary>또는 실행 번호 직접 입력</summary>
+                    <input
+                      className="ds-input"
+                      style={{ maxWidth: 360 }}
+                      value={compareJobId}
+                      onChange={(event) => { setCompareJobId(event.target.value); setComparison(null); setComparisonError(null); }}
+                      aria-label="비교할 백테스트 실행 번호"
+                      placeholder="비교할 실행 번호"
+                    />
+                  </details>
+                  {comparisonError ? <p className="ds-caption ds-down">{comparisonError}</p> : null}
+                  {comparison ? (
+                    <div className="ds-grid-4">
+                      <MetricComparison label="수익률 차이" value={formatPercent(comparison.net_profit_percent_delta)} />
+                      <MetricComparison label="최대 낙폭 차이" value={formatPercent(comparison.max_drawdown_pct_delta)} />
+                      <MetricComparison label="샤프 비율 차이" value={fixed(comparison.sharpe_delta, 2)} />
+                      <MetricComparison label="거래 횟수 차이" value={comparison.trade_count_delta.toLocaleString()} />
+                    </div>
+                  ) : null}
+                </div>
 
-              {/* 전체 통계 */}
-              <div className="ds-backtest-metrics-grid">
-                <MetricsGroup
-                  title="위험 대비 성과"
-                  icon={Shield}
-                  metrics={[
-                    {
-                      label: "샤프 비율",
-                      value: fixed(result.metrics.risk.sharpe_ratio, 2),
-                      highlight: true,
-                    },
-                    {
-                      label: "소르티노 비율",
-                      value: fixed(result.metrics.risk.sortino_ratio, 2),
-                    },
-                    {
-                      label: "칼마 비율",
-                      value: fixed(result.metrics.risk.calmar_ratio, 2),
-                    },
-                    {
-                      label: "확률적 샤프",
-                      value: `${fixed(result.metrics.risk.probabilistic_sharpe, 3)}%`,
-                    },
-                  ]}
-                />
-                <MetricsGroup
-                  title="시장 민감도"
-                  badge={intradayNoBenchmark ? "분봉 벤치마크 없음" : usesRequestWindow ? "요청 구간 기준" : "수익률 집계 기간 기준"}
-                  icon={Activity}
-                  metrics={[
-                    {
-                      label: "알파",
-                      value: benchmarkMetric(result.metrics.greeks.alpha, 4),
-                    },
-                    {
-                      label: "베타",
-                      value: benchmarkMetric(result.metrics.greeks.beta, 4),
-                    },
-                  ]}
-                />
-                <MetricsGroup
-                  title="변동성"
-                  icon={BarChart3}
-                  metrics={[
-                    {
-                      label: "연간 표준편차",
-                      value: formatPercent(
-                        volatilityPercent(result.metrics.volatility.annual_std_dev),
-                        false,
-                      ),
-                    },
-                    {
-                      label: "연간 분산",
-                      value:
-                        fixed(result.metrics.volatility.annual_variance, 4),
-                    },
-                  ]}
-                />
-                <MetricsGroup
-                  title="시장 대비 성과"
-                  icon={Target}
-                  badge={resultBenchmark ? `${resultBenchmark.label} 기준` : intradayNoBenchmark ? "분봉 벤치마크 없음" : "비교 지수 미제공"}
-                  metrics={[
-                    {
-                      label: "정보 비율",
-                      value: benchmarkMetric(result.metrics.benchmark.information_ratio, 2),
-                    },
-                    {
-                      label: "추적 오차",
-                      value: hasBenchmark && typeof result.metrics.benchmark.tracking_error === "number" ? formatPercent(trackingErrorPercent(result.metrics.benchmark.tracking_error, result.run_id, result.engine)) : "-",
-                    },
-                    {
-                      label: "트레이너 비율",
-                      value:
-                        hasBenchmark && result.metrics.benchmark.treynor_ratio !== 0
-                          ? benchmarkMetric(result.metrics.benchmark.treynor_ratio, 4)
-                          : "-",
-                    },
-                  ]}
-                />
-                <MetricsGroup
-                  title="거래 분석"
-                  icon={Repeat}
-                  metrics={[
-                    {
-                      label: "체결 거래",
-                      value: `${result.trades_count}회`,
-                      highlight: true,
-                    },
-                    {
-                      label: "승률",
-                      value: formatPercent(
-                        result.metrics.trading.win_rate,
-                        false,
-                      ),
-                      positive:
-                        result.metrics.trading.win_rate > 50
-                          ? true
-                          : result.metrics.trading.win_rate < 50
-                            ? false
-                            : null,
-                    },
-                    {
-                      label: "평균 수익",
-                      value: formatPercent(result.metrics.trading.avg_win),
-                      positive: true,
-                    },
-                    {
-                      label: "평균 손실",
-                      value: formatPercent(result.metrics.trading.avg_loss),
-                      positive: false,
-                    },
-                    {
-                      label: "손익비",
-                      value:
-                        fixed(result.metrics.trading.profit_loss_ratio, 2),
-                    },
-                    {
-                      label: "총이익/총손실 비율",
-                      value: fixed(result.metrics.trading.profit_factor, 2),
-                    },
-                    {
-                      label: "기대값",
-                      value: formatPercent(result.metrics.trading.expectancy),
-                    },
-                    {
-                      label: "평균 보유기간",
-                      value: formatAvgHolding(
-                        result.metrics.trading.avg_holding_days,
-                        result.metrics.trading.avg_holding_bars,
-                      ),
-                    },
-                  ]}
-                />
-                <MetricsGroup
-                  title="운용 정보 및 비용"
-                  icon={DollarSign}
-                  metrics={[
-                    {
-                      label: "총 수수료·세금",
-                      value: totalFeesRecorded(result) ? formatCurrency(result.metrics.other.total_fees) : "당시 비용 미기록",
-                    },
-                    {
-                      label: "추정 수용 규모",
-                      value: formatMarketMoney(result.metrics.other.estimated_capacity, resultMarket(result)),
-                    },
-                    {
-                      label: "회전율",
-                      value: formatPercent(
-                        result.metrics.other.portfolio_turnover,
-                        false,
-                      ),
-                    },
-                    {
-                      label: "낙폭 회복",
-                      value:
-                        result.metrics.other.drawdown_recovery === null
-                          ? "미복구"
-                          : typeof result.metrics.other.drawdown_recovery !== "number"
-                            ? "-"
-                          : result.metrics.other.drawdown_recovery > 0
-                            ? `${fixed(result.metrics.other.drawdown_recovery, 0)}${
-                                isDailyBacktestInterval(result.interval)
-                                  ? "일"
-                                  : "봉"
-                              }`
-                            : `0${isDailyBacktestInterval(result.interval) ? "일" : "봉"}`,
-                    },
-                  ]}
-                />
-              </div>
-
-              <MonthlyReturnsHeatmap monthly={result.monthly_returns} yearly={result.yearly_returns} />
-              <RebalanceHistoryTable
-                events={result.rebalance_events}
-                symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)}
-              />
-              <OpenPositionsTable
-                positions={result.open_positions}
-                market={resultMarket(result)}
-                symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)}
-              />
-
+                <div className="ds-backtest-metrics-grid">
+                  <MetricsGroup
+                    title="위험 대비 성과"
+                    icon={Shield}
+                    metrics={[
+                      {
+                        label: "샤프 비율",
+                        value: fixed(result.metrics.risk.sharpe_ratio, 2),
+                        highlight: true,
+                        title: "변동성 1단위당 초과수익. 높을수록 위험 대비 수익이 좋습니다.",
+                      },
+                      {
+                        label: "소르티노 비율",
+                        value: fixed(result.metrics.risk.sortino_ratio, 2),
+                        title: "하락 변동성만 기준으로 나눈 위험 대비 수익입니다.",
+                      },
+                      {
+                        label: "칼마 비율",
+                        value: fixed(result.metrics.risk.calmar_ratio, 2),
+                        title: "연수익률을 최대 낙폭으로 나눈 값입니다.",
+                      },
+                      {
+                        label: "확률적 샤프",
+                        value: `${fixed(result.metrics.risk.probabilistic_sharpe, 3)}%`,
+                        title: "관측 샤프 비율이 우연이 아니라 실제로 0보다 크다고 볼 확률입니다.",
+                      },
+                    ]}
+                  />
+                  <MetricsGroup
+                    title="시장 민감도"
+                    badge={intradayNoBenchmark ? "분봉 벤치마크 없음" : usesRequestWindow ? "요청 구간 기준" : "수익률 집계 기간 기준"}
+                    icon={Activity}
+                    metrics={[
+                      {
+                        label: "알파",
+                        value: benchmarkMetric(result.metrics.greeks.alpha, 4),
+                        title: "시장 움직임을 제외한 전략 고유의 초과 수익입니다.",
+                      },
+                      {
+                        label: "베타",
+                        value: benchmarkMetric(result.metrics.greeks.beta, 4),
+                        title: "시장이 1% 움직일 때 전략이 함께 움직이는 민감도입니다.",
+                      },
+                    ]}
+                  />
+                  <MetricsGroup
+                    title="변동성"
+                    icon={BarChart3}
+                    metrics={[
+                      {
+                        label: "연간 표준편차",
+                        value: formatPercent(
+                          volatilityPercent(result.metrics.volatility.annual_std_dev),
+                          false,
+                        ),
+                        title: "수익률이 연간 기준으로 얼마나 출렁였는지 나타냅니다.",
+                      },
+                      {
+                        label: "연간 분산",
+                        value:
+                          fixed(result.metrics.volatility.annual_variance, 4),
+                        title: "연간 표준편차를 제곱한 분산 값입니다.",
+                      },
+                    ]}
+                  />
+                  <MetricsGroup
+                    title="시장 대비 성과"
+                    icon={Target}
+                    badge={resultBenchmark ? `${resultBenchmark.label} 기준` : intradayNoBenchmark ? "분봉 벤치마크 없음" : "비교 지수 미제공"}
+                    metrics={[
+                      {
+                        label: "정보 비율",
+                        value: benchmarkMetric(result.metrics.benchmark.information_ratio, 2),
+                        title: "시장 대비 초과수익을 추적 오차로 나눈 값입니다.",
+                      },
+                      {
+                        label: "추적 오차",
+                        value: hasBenchmark && typeof result.metrics.benchmark.tracking_error === "number" ? formatPercent(trackingErrorPercent(result.metrics.benchmark.tracking_error, result.run_id, result.engine)) : "-",
+                        title: "벤치마크와 전략 수익률이 얼마나 다르게 움직였는지 나타냅니다.",
+                      },
+                      {
+                        label: "트레이너 비율",
+                        value:
+                          hasBenchmark && result.metrics.benchmark.treynor_ratio !== 0
+                            ? benchmarkMetric(result.metrics.benchmark.treynor_ratio, 4)
+                            : "-",
+                        title: "베타 1단위당 초과수익입니다.",
+                      },
+                    ]}
+                  />
+                  <MetricsGroup
+                    title="거래 분석"
+                    icon={Repeat}
+                    metrics={[
+                      {
+                        label: "체결 거래",
+                        value: `${result.trades_count}회`,
+                        highlight: true,
+                      },
+                      {
+                        label: "승률",
+                        value: formatPercent(
+                          result.metrics.trading.win_rate,
+                          false,
+                        ),
+                        positive:
+                          result.metrics.trading.win_rate > 50
+                            ? true
+                            : result.metrics.trading.win_rate < 50
+                              ? false
+                              : null,
+                      },
+                      {
+                        label: "평균 수익",
+                        value: formatPercent(result.metrics.trading.avg_win),
+                        positive: true,
+                      },
+                      {
+                        label: "평균 손실",
+                        value: formatPercent(result.metrics.trading.avg_loss),
+                        positive: false,
+                      },
+                      {
+                        label: "손익비",
+                        value:
+                          fixed(result.metrics.trading.profit_loss_ratio, 2),
+                      },
+                      {
+                        label: "총이익/총손실 비율",
+                        value: fixed(result.metrics.trading.profit_factor, 2),
+                      },
+                      {
+                        label: "기대값",
+                        value: formatPercent(result.metrics.trading.expectancy),
+                      },
+                      {
+                        label: "평균 보유기간",
+                        value: formatAvgHolding(
+                          result.metrics.trading.avg_holding_days,
+                          result.metrics.trading.avg_holding_bars,
+                        ),
+                      },
+                    ]}
+                  />
+                  <MetricsGroup
+                    title="운용 정보 및 비용"
+                    icon={DollarSign}
+                    metrics={[
+                      {
+                        label: "총 수수료·세금",
+                        value: totalFeesRecorded(result) ? formatCurrency(result.metrics.other.total_fees) : "당시 비용 미기록",
+                      },
+                      {
+                        label: "추정 수용 규모",
+                        value: formatMarketMoney(result.metrics.other.estimated_capacity, resultMarket(result)),
+                      },
+                      {
+                        label: "회전율",
+                        value: formatPercent(
+                          result.metrics.other.portfolio_turnover,
+                          false,
+                        ),
+                      },
+                      {
+                        label: "낙폭 회복",
+                        value:
+                          result.metrics.other.drawdown_recovery === null
+                            ? "미복구"
+                            : typeof result.metrics.other.drawdown_recovery !== "number"
+                              ? "-"
+                            : result.metrics.other.drawdown_recovery > 0
+                              ? `${fixed(result.metrics.other.drawdown_recovery, 0)}${
+                                  isDailyBacktestInterval(result.interval)
+                                    ? "일"
+                                    : "봉"
+                                }`
+                              : `0${isDailyBacktestInterval(result.interval) ? "일" : "봉"}`,
+                      },
+                    ]}
+                  />
+                </div>
+              </details>
             </>
           ) : (
             <div
@@ -2331,16 +2638,6 @@ export default function BacktestPage() {
             </div>
           )}
 
-          {result && activeYaml && !resultCollapsed && (
-            <div className="ds-card" data-testid="backtest-signal-preview">
-              <SignalPreviewPanel
-                key={`${result.run_id ?? ""}:${market}:${selectedStocks[0] ?? ""}:${interval}:${startDate}:${endDate}`}
-                yaml={activeYaml}
-                symbols={selectedStocks}
-                initial={{ market, symbol: selectedStocks[0], timeframe: interval, startDate, endDate }}
-              />
-            </div>
-          )}
           {/* 항상 존재하는 W5 거래 anchor: 결과 전에는 준비 상태, 거래 0건은
               명시적 empty state, 거래가 있으면 기존 접이식 표를 유지한다. */}
           <div
@@ -2389,8 +2686,27 @@ export default function BacktestPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {tradesView.items.map((trade, i) => (
-                          <tr key={tradesView.startIndex + i}>
+                        {tradesView.items.map((trade, i) => {
+                          const isFocusedTrade = Boolean(
+                            focusedTrade &&
+                            focusedTrade.from === (trade.entry_time || trade.time) &&
+                            focusedTrade.to === trade.time,
+                          );
+                          return (
+                          <tr
+                            key={tradesView.startIndex + i}
+                            tabIndex={0}
+                            title="클릭하면 차트에서 이 거래 구간을 확대합니다"
+                            aria-selected={isFocusedTrade}
+                            className={cn("ds-backtest-trade-row", isFocusedTrade && "is-selected")}
+                            onClick={() => focusTradeOnChart(trade)}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter" || event.key === " ") {
+                                event.preventDefault();
+                                focusTradeOnChart(trade);
+                              }
+                            }}
+                          >
                             <td className="ds-data-md">
                               {formatTradeTimestamp(trade.time, result.interval, result.assumptions?.market)}
                             </td>
@@ -2415,7 +2731,8 @@ export default function BacktestPage() {
                             <td className="ds-t-right ds-num">{trade.fee == null ? "미기록" : formatCurrency(trade.fee)}</td>
                             <td className="ds-t-right ds-num">{trade.profit == null ? "—" : formatCurrency(trade.profit)}</td>
                           </tr>
-                        ))}
+                          );
+                        })}
                       </tbody>
                     </table>
                     {tradesView.totalPages > 1 && (
