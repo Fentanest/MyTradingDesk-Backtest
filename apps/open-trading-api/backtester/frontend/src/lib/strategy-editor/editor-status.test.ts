@@ -43,9 +43,9 @@ test("BT-UI-11: WTS compatibility warning uses Korean explanation and keeps code
 });
 
 test("BT-UI-11: runtime parameter keys display friendly Korean labels without changing keys", () => {
-  assert.equal(runtimeParamLabel({ name: "fast_period" }), "단기 이동평균 기간 (fast_period)");
-  assert.equal(runtimeParamLabel({ name: "slow_period" }), "장기 이동평균 기간 (slow_period)");
-  assert.equal(runtimeParamLabel({ name: "custom_param", title: "사용자 기간" }), "사용자 기간 (custom_param)");
+  assert.equal(runtimeParamLabel({ name: "fast_period" }), "단기 이동평균 기간");
+  assert.equal(runtimeParamLabel({ name: "slow_period" }), "장기 이동평균 기간");
+  assert.equal(runtimeParamLabel({ name: "custom_param", title: "사용자 기간" }), "사용자 기간");
   assert.equal(runtimeParamLabel({ name: "unmapped" }), "unmapped");
 
   const html = renderToStaticMarkup(React.createElement(RuntimeParamInputs, {
@@ -56,6 +56,8 @@ test("BT-UI-11: runtime parameter keys display friendly Korean labels without ch
     values: {},
     onChange: () => {},
   }));
-  assert.match(html, /단기 이동평균 기간 \(fast_period\)/);
-  assert.match(html, /장기 이동평균 기간 \(slow_period\)/);
+  assert.match(html, /단기 이동평균 기간/);
+  assert.match(html, /장기 이동평균 기간/);
+  assert.ok(!html.includes("(fast_period)"));
+  assert.ok(!html.includes("(slow_period)"));
 });

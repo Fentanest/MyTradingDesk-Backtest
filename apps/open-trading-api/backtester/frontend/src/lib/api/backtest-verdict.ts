@@ -23,6 +23,16 @@ export interface BacktestKpiCaptions {
   sharpe: string;
 }
 
+export interface ZeroTradeCause {
+  rank: number;
+  kind: "warmup_shortage" | "no_signal_match";
+  title: string;
+  description: string;
+  suggestedStartDate?: string | null;
+  symbol?: string;
+  market?: "kr" | "us";
+}
+
 export interface BacktestVerdictSummary {
   isZeroTrade: boolean;
   tone: VerdictTone;
@@ -31,6 +41,7 @@ export interface BacktestVerdictSummary {
   sentences: string[];
   zeroTradeReason?: string;
   zeroTradeChecklist: string[];
+  zeroTradeCauses?: ZeroTradeCause[];
   excessReturnPct: number | null;
   benchmarkReturnPct: number | null;
   benchmarkLabel: string | null;
@@ -41,6 +52,124 @@ export interface BacktestVerdictSummary {
 
 function finite(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
+}
+
+type PrerollDiagnostic = NonNullable<BacktestResult["preroll_diagnostics"]>[number];
+
+/** 엔진의 초 단위 시각(또는 밀리초)을 `YYYY-MM-DD`로 정규화한다. */
+function prerollDate(value: number | null | undefined): string | null {
+  if (!finite(value)) return null;
+  const ms = Math.abs(value) < 1e12 ? value * 1000 : value;
+  const date = new Date(ms);
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : null;
+}
+
+function prerollUnit(timeframe: string | undefined): string {
+  const normalized = (timeframe ?? "").trim().toLowerCase();
+  if (/^\d+m$/.test(normalized) || normalized.endsWith("m")) return "봉치";
+  if (normalized === "1d" || normalized === "d" || normalized === "day" || normalized === "1day") return "일치";
+  if (normalized === "1w" || normalized === "w" || normalized === "week") return "주치";
+  if (normalized === "1mo" || normalized === "mo" || normalized === "month") return "월치";
+  if (normalized === "1y" || normalized === "y" || normalized === "year") return "년치";
+  return "봉치";
+}
+
+function parsePrerollSpan(text: string): { from: string; to: string } | null {
+  const match = /\((\d{4}-\d{2}-\d{2})\s*~\s*(\d{4}-\d{2}-\d{2})\)/.exec(text);
+  return match ? { from: match[1], to: match[2] } : null;
+}
+
+/**
+ * 엔진의 개발자 좌표·수치 문법을 사용자 문장으로 번역한다.
+ * 원시 좌표 문자열은 결과 화면에 절대 남기지 않는다.
+ */
+export function humanizePrerollDiagnostic(item: PrerollDiagnostic | string): string {
+  if (typeof item === "string") {
+    const raw = item.trim();
+    const requiredMatch = /요구\s*(\d+)/.exec(raw);
+    const timeframeCapture = /self\s+(\S+)/.exec(raw)?.[1]
+      ?? /\b(1?d|1?w|1?mo|1?y|\d+m)\b/.exec(raw)?.[1]
+      ?? "1d";
+    const timeframeMatch = timeframeCapture.toLowerCase();
+    const required = requiredMatch ? Number(requiredMatch[1]) : null;
+    const span = parsePrerollSpan(raw);
+    const spanText = span ? ` (${span.from} ~ ${span.to})` : "";
+    if (required && Number.isFinite(required) && required > 0) {
+      return `지표 계산에 필요한 앞쪽 데이터 ${required}${prerollUnit(timeframeMatch)}가 없어요${spanText}`;
+    }
+    return `지표 계산에 필요한 앞쪽 데이터가 부족해요${spanText}`;
+  }
+  const required = finite(item.required_bars) && item.required_bars > 0
+    ? item.required_bars
+    : Number(/요구\s*(\d+)/.exec(item.message ?? "")?.[1] ?? 0);
+  const timeframe = item.timeframe?.trim()
+    ? prerollUnit(item.timeframe)
+    : prerollUnit(/self\s+(\S+)/.exec(item.message ?? "")?.[1]);
+  const unit = timeframe;
+  const start = prerollDate(item.affected_start);
+  const end = prerollDate(item.affected_end);
+  const fromMessage = parsePrerollSpan(item.message ?? "");
+  const spanText = start && end
+    ? ` (${start} ~ ${end})`
+    : fromMessage
+      ? ` (${fromMessage.from} ~ ${fromMessage.to})`
+      : "";
+  if (required > 0) {
+    return `지표 계산에 필요한 앞쪽 데이터 ${required}${unit}가 없어요${spanText}`;
+  }
+  return `지표 계산에 필요한 앞쪽 데이터가 부족해요${spanText}`;
+}
+
+function isPrerollWarning(warning: string): boolean {
+  return /준비 자료 부족|preroll|shortfall|앞쪽 데이터|warmup/i.test(warning);
+}
+
+function suggestedStartDateOf(item: PrerollDiagnostic): string | null {
+  return prerollDate(item.first_ready_at)
+    ?? prerollDate(item.affected_end)
+    ?? parsePrerollSpan(item.message ?? "")?.to
+    ?? null;
+}
+
+function resolveWarmupDiagnostic(result: BacktestResult): PrerollDiagnostic | null {
+  const diagnostics = result.preroll_diagnostics ?? [];
+  return diagnostics.find((item) => item.shortfall_bars > 0)
+    ?? diagnostics.find((item) => isPrerollWarning(item.message ?? ""))
+    ?? null;
+}
+
+export function buildZeroTradeCauses(result: BacktestResult): ZeroTradeCause[] {
+  const market: "kr" | "us" = result.assumptions?.market === "us" ? "us" : "kr";
+  const symbol = result.assumptions?.symbols?.[0] ?? result.preroll_diagnostics?.[0]?.symbol;
+  const diagnostic = resolveWarmupDiagnostic(result);
+  const warning = result.data_warnings?.find(isPrerollWarning);
+  const causes: ZeroTradeCause[] = [];
+  if (diagnostic || warning) {
+    const description = diagnostic
+      ? humanizePrerollDiagnostic(diagnostic)
+      : humanizePrerollDiagnostic(warning!);
+    const suggested = diagnostic
+      ? suggestedStartDateOf(diagnostic)
+      : parsePrerollSpan(warning!)?.to ?? null;
+    causes.push({
+      rank: causes.length + 1,
+      kind: "warmup_shortage",
+      title: "데이터가 부족했어요",
+      description,
+      suggestedStartDate: suggested,
+      symbol: diagnostic?.symbol ?? symbol,
+      market: diagnostic?.market === "us" ? "us" : market,
+    });
+  }
+  causes.push({
+    rank: causes.length + 1,
+    kind: "no_signal_match",
+    title: "조건이 한 번도 맞지 않았어요",
+    description: "진입 조건이 기준값에 닿지 않았을 수 있어요. 조건을 완화하거나 기간을 넓혀 다시 확인해 보세요.",
+    symbol,
+    market,
+  });
+  return causes;
 }
 
 function fmtPct(value: number, digits = 2, sign = true): string {
@@ -257,9 +386,10 @@ export function buildBacktestVerdictSummary(
       isZeroTrade: false,
       tone: "neutral",
       headline: "아직 실행 결과가 없습니다.",
-      detail: "왼쪽에서 전략과 종목을 선택한 뒤 백테스트를 실행하세요.",
+      detail: "실행 설정에서 전략과 종목을 고른 뒤 백테스트를 실행하세요.",
       sentences: ["아직 실행 결과가 없습니다."],
       zeroTradeChecklist: [],
+      zeroTradeCauses: [],
       excessReturnPct: null,
       benchmarkReturnPct: null,
       benchmarkLabel: null,
@@ -274,21 +404,18 @@ export function buildBacktestVerdictSummary(
   const period = facts.period;
 
   if (facts.tradesCount === 0) {
-    const reason = "보유·청산 조건이 한 번도 충족되지 않아 체결된 매매가 없습니다.";
-    const headline = `${period} 기간 동안 매매가 발생하지 않았습니다.`;
-    const detail = `${reason} 타점 차트에서 지표와 진입·청산 조건이 실제로 언제 참이 되는지 확인해 보세요.`;
+    const causes = buildZeroTradeCauses(result);
+    const headline = "이 기간에는 매매가 한 번도 없었어요.";
+    const detail = "가능성이 높은 원인부터 확인해 보세요.";
     return {
       isZeroTrade: true,
       tone: "warning",
       headline,
       detail,
       sentences: [headline, detail],
-      zeroTradeReason: reason,
-      zeroTradeChecklist: [
-        "진입 조건이 너무 엄격하지 않은지 확인하세요.",
-        "조회 기간을 넓히거나 조건 기준값을 완화해 보세요.",
-        "타점 차트에서 지표 값과 신호가 계산되는지 확인하세요.",
-      ],
+      zeroTradeReason: causes[0]?.description ?? detail,
+      zeroTradeChecklist: causes.map((cause) => `${cause.title} — ${cause.description}`),
+      zeroTradeCauses: causes,
       excessReturnPct: facts.excessReturnPct,
       benchmarkReturnPct: facts.benchmarkReturnPct,
       benchmarkLabel: facts.benchmarkLabel,
@@ -331,6 +458,7 @@ export function buildBacktestVerdictSummary(
     detail,
     sentences: [headline, detail],
     zeroTradeChecklist: [],
+    zeroTradeCauses: [],
     excessReturnPct: facts.excessReturnPct,
     benchmarkReturnPct: facts.benchmarkReturnPct,
     benchmarkLabel: facts.benchmarkLabel,

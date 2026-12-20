@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { BacktestResult } from "@/types/backtest";
-import { buildBacktestKpiCaptions, buildBacktestVerdictSummary } from "./backtest-verdict";
+import {
+  buildBacktestVerdictSummary,
+  buildBacktestKpiCaptions,
+  buildZeroTradeCauses,
+  humanizePrerollDiagnostic,
+  type ZeroTradeCause,
+} from "./backtest-verdict";
 
 function makeResult(patch: Partial<BacktestResult> = {}): BacktestResult {
   return {
@@ -77,19 +83,111 @@ test("시장 대비 부진·단순 보유 대비 부진은 음수 톤과 함께 
   assert.match(summary.kpiCaptions.excessReturn, /비교 지수가 없어/);
 });
 
-test("0거래 결과는 원인 진단과 타점 차트 점검 안내를 만든다", () => {
+test("0거래 결과는 안내 문장 하나와 원인 순위 목록을 만든다", () => {
   const zero = makeResult({ trades_count: 0, trades: [], net_profit: 0, net_profit_percent: 0, final_capital: 100_000_000 });
   const summary = buildBacktestVerdictSummary(zero);
   assert.equal(summary.isZeroTrade, true);
   assert.equal(summary.tone, "warning");
-  assert.match(summary.headline, /매매가 발생하지 않았습니다/);
-  assert.match(summary.detail, /타점 차트/);
-  assert.ok(summary.zeroTradeReason && summary.zeroTradeReason.includes("한 번도 충족되지 않아"));
-  assert.ok(summary.zeroTradeChecklist.length >= 2);
+  assert.equal(summary.headline, "이 기간에는 매매가 한 번도 없었어요.");
+  assert.equal(summary.detail, "가능성이 높은 원인부터 확인해 보세요.");
+  assert.equal(summary.sentences.filter((line) => line === "이 기간에는 매매가 한 번도 없었어요.").length, 1);
+  assert.equal(summary.zeroTradeCauses?.[0]?.kind, "no_signal_match");
+  assert.equal(summary.zeroTradeCauses?.[0]?.rank, 1);
+  assert.ok(summary.zeroTradeChecklist.length >= 1);
   assert.match(summary.kpiCaptions.totalReturn, /자본이 변하지 않았습니다/);
   assert.match(summary.kpiCaptions.winRateTrades, /체결된 거래가 없습니다/);
   assert.match(summary.kpiCaptions.profitLossRatio, /계산할 수 없습니다/);
   assert.equal(buildBacktestKpiCaptions(zero).sharpe, summary.kpiCaptions.sharpe);
+});
+
+test("0거래에 준비 자료 부족이 있으면 데이터 원인을 무조건 1순위로 승격한다", () => {
+  const epoch = (date: string) => Date.parse(`${date}T00:00:00Z`) / 1000;
+  const diagnostic = {
+    market: "kr",
+    symbol: "000250",
+    timeframe: "1d",
+    session: "J",
+    target: "self",
+    required_bars: 21,
+    acquired_preroll_bars: 0,
+    shortfall_bars: 20,
+    affected_bars: 20,
+    affected_start: epoch("2026-11-10"),
+    affected_end: epoch("2026-12-07"),
+    first_ready_at: epoch("2026-12-08"),
+    excluded_after_end_bars: 0,
+    message: "준비 자료 부족: 000250 self 1d — 시작 전 확보 0 / 요구 21, 영향 20봉 (2026-11-10 ~ 2026-12-07)",
+  };
+  const zero = makeResult({
+    trades_count: 0,
+    trades: [],
+    net_profit: 0,
+    net_profit_percent: 0,
+    final_capital: 100_000_000,
+    data_warnings: ["구성 이력 경고"],
+    preroll_diagnostics: [diagnostic],
+  });
+  const summary = buildBacktestVerdictSummary(zero);
+  assert.equal(summary.isZeroTrade, true);
+  assert.equal(summary.headline, "이 기간에는 매매가 한 번도 없었어요.");
+  const causes = summary.zeroTradeCauses as ZeroTradeCause[];
+  // 우선순위가 뒤집히면 이 단언이 반드시 실패한다.
+  assert.equal(causes[0]?.kind, "warmup_shortage");
+  assert.equal(causes[0]?.rank, 1);
+  assert.equal(causes[0]?.title, "데이터가 부족했어요");
+  assert.equal(causes[0]?.description, "지표 계산에 필요한 앞쪽 데이터 21일치가 없어요 (2026-11-10 ~ 2026-12-07)");
+  assert.equal(causes[0]?.suggestedStartDate, "2026-12-08");
+  assert.equal(causes[0]?.symbol, "000250");
+  assert.equal(causes[0]?.market, "kr");
+  assert.equal(causes[1]?.kind, "no_signal_match");
+  assert.equal(causes[1]?.rank, 2);
+  assert.ok(!causes.some((cause) => /self 1d/.test(cause.description)));
+  assert.equal(buildZeroTradeCauses(zero)[0]?.kind, "warmup_shortage");
+});
+
+test("준비 자료 부족 경고 문자열만 있어도 1순위가 되고 개발자 문법을 남기지 않는다", () => {
+  const legacyWarning = "준비 자료 부족: 000250 self 1d — 시작 전 확보 0 / 요구 21, 영향 20봉 (2026-11-10 ~ 2026-12-07)";
+  const zero = makeResult({
+    trades_count: 0,
+    trades: [],
+    data_warnings: [legacyWarning],
+    preroll_diagnostics: undefined,
+  });
+  const summary = buildBacktestVerdictSummary(zero);
+  const first = summary.zeroTradeCauses?.[0];
+  assert.equal(first?.kind, "warmup_shortage");
+  assert.equal(first?.rank, 1);
+  assert.match(first?.description ?? "", /지표 계산에 필요한 앞쪽 데이터 21일치가 없어요 \(2026-11-10 ~ 2026-12-07\)/);
+  assert.ok(!summary.zeroTradeCauses?.some((cause) => cause.description.includes("self 1d")));
+  assert.ok(!summary.detail.includes("self 1d"));
+});
+
+test("humanizePrerollDiagnostic 은 일봉은 일치, 분봉은 봉치로 번역하고 first_ready_at 없으면 affected_end를 쓴다", () => {
+  const epoch = (date: string) => Date.parse(`${date}T00:00:00Z`) / 1000;
+  const minute = {
+    market: "us",
+    symbol: "AAPL",
+    timeframe: "5m",
+    session: "regular",
+    target: "self",
+    required_bars: 30,
+    acquired_preroll_bars: 5,
+    shortfall_bars: 25,
+    affected_bars: 25,
+    affected_start: epoch("2026-11-10"),
+    affected_end: epoch("2026-11-14"),
+    first_ready_at: null,
+    excluded_after_end_bars: 0,
+    message: "",
+  };
+  assert.equal(
+    humanizePrerollDiagnostic(minute),
+    "지표 계산에 필요한 앞쪽 데이터 30봉치가 없어요 (2026-11-10 ~ 2026-11-14)",
+  );
+  const causes = buildZeroTradeCauses(makeResult({ trades_count: 0, trades: [], assumptions: { ...makeResult().assumptions!, market: "us", symbols: ["AAPL"] }, preroll_diagnostics: [minute] }));
+  assert.equal(causes[0]?.kind, "warmup_shortage");
+  assert.equal(causes[0]?.suggestedStartDate, "2026-11-14");
+  assert.equal(causes[0]?.market, "us");
 });
 
 test("결과가 없으면 중립 안내를 돌려준다", () => {

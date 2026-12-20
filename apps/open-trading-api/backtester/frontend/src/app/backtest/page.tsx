@@ -49,8 +49,9 @@ import Link from "next/link";
 import { providerGapMessages } from "@/types/backtest";
 import { formatAvgHolding, formatMarketMoney, formatTradeHolding, resultMarket } from "@/lib/api/backtest-report";
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
-import { buildBacktestVerdictSummary } from "@/lib/api/backtest-verdict";
+import { buildBacktestVerdictSummary, humanizePrerollDiagnostic } from "@/lib/api/backtest-verdict";
 import { summarizeStrategyIntent } from "@/lib/strategy-editor/intent-summary";
+import { RunPopover } from "@/components/backtest/RunPopover";
 import { ScreenerDrawer } from "./ScreenerDrawer";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiGet } from "@/lib/api/client";
@@ -538,6 +539,9 @@ export default function BacktestPage() {
   const [paramOverrides, setParamOverrides] = useState<Record<string, number | string | boolean>>(
     {},
   );
+  const [runPopover, setRunPopover] = useState<"strategy" | "stock" | "period" | "settings" | null>(null);
+  const [executionDetailsOpen, setExecutionDetailsOpen] = useState(false);
+  const pendingRerunRef = useRef(false);
 
   const [restoredWithoutInputs, setRestoredWithoutInputs] = useState(false);
   // 선택된 전략 객체
@@ -566,6 +570,21 @@ export default function BacktestPage() {
     if (selectedId) void getStrategyYaml(selectedId).then(r => { if (active) setSavedYaml(r.data.yaml); }).catch(() => { if (active) setError("전략 내용을 불러오지 못했습니다. 다시 선택해 주세요."); });
     return () => { active = false; };
   }, [selectedId]);
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const queryMarket = url.searchParams.get("market");
+    const querySymbol = url.searchParams.get("symbol")?.trim();
+    if (queryMarket === "kr" || queryMarket === "us") {
+      setMarket(queryMarket);
+      setInitialCapital(DEFAULT_INITIAL_CAPITAL[queryMarket]);
+      setBenchmarkTarget("auto");
+      endDateEdited.current = false;
+    }
+    if (querySymbol) {
+      const symbols = [...new Set(querySymbol.split(",").map((value) => value.trim()).filter(Boolean))];
+      if (symbols.length > 0) setSelectedStocks(symbols);
+    }
+  }, []);
   useEffect(() => {
     const url = new URL(window.location.href);
     if (!url.searchParams.has("strategy_handoff")) return;
@@ -1220,6 +1239,15 @@ export default function BacktestPage() {
     restoreResult,
   ]);
 
+  useEffect(() => {
+    if (!pendingRerunRef.current) return;
+    pendingRerunRef.current = false;
+    void handleRun();
+  }, [startDate, paramOverrides, handleRun]);
+  useEffect(() => {
+    setExecutionDetailsOpen(false);
+  }, [result]);
+
   const resultDisplay = resultMarketDisplay(result);
   const resultBenchmark = benchmarkSeriesForResult(result);
   const formatCurrency = (value: number) => !Number.isFinite(value) ? "미제공" : resultDisplay.currency === "USD"
@@ -1273,6 +1301,42 @@ export default function BacktestPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [result, resultBenchmark, singleSymbolLabel],
   );
+  const relaxSuggestion = useMemo(() => {
+    const runtime = executionParams.find((param) =>
+      ["int", "float", "number"].includes(param.type ?? "number") &&
+      typeof param.defaultValue === "number" &&
+      Number.isFinite(param.defaultValue),
+    );
+    if (runtime) {
+      const current = typeof paramOverrides[runtime.name] === "number"
+        ? paramOverrides[runtime.name] as number
+        : runtime.defaultValue as number;
+      const next = /period|lookback|fast|slow/i.test(runtime.name)
+        ? Math.max(/fast/i.test(runtime.name) ? 2 : 3, Math.floor(current - Math.max(1, Math.min(2, Math.floor(current / 3)))))
+        : Math.round(current * 0.9 * 100) / 100;
+      if (next === current) return null;
+      return {
+        name: runtime.name,
+        next,
+        text: `${runtimeParamLabel(runtime)} ${current} → ${next}으로 다시 실행`,
+      };
+    }
+    const entry = Object.entries(selectedStrategy?.params ?? {}).find(([, definition]) =>
+      ["int", "float", "number"].includes(definition.type ?? "number") && typeof definition.default === "number",
+    );
+    if (!entry) return null;
+    const [name, definition] = entry;
+    const current = typeof paramOverrides[name] === "number" ? paramOverrides[name] as number : definition.default;
+    const next = /period|lookback|fast|slow/i.test(name)
+      ? Math.max(/fast/i.test(name) ? 2 : 3, Math.floor(current - Math.max(1, Math.min(2, Math.floor(current / 3)))))
+      : Math.round(current * 0.9 * 100) / 100;
+    if (next === current) return null;
+    return {
+      name,
+      next,
+      text: `${runtimeParamLabel({ name, label: definition.label })} ${current} → ${next}으로 다시 실행`,
+    };
+  }, [executionParams, selectedStrategy, paramOverrides]);
   const tradesRunId = result?.run_id;
   useEffect(() => { setTradesPage(0); }, [tradesRunId]);
   const tradesView = paginateTrades(result?.trades ?? [], tradesPage, TRADES_PAGE_SIZE);
@@ -1352,7 +1416,7 @@ export default function BacktestPage() {
   const runStatusCopy = isRunning
     ? `${jobStatusMessage} · ${jobProgress}%`
     : result
-      ? `마지막 실행 완료 · ${result.provider_gaps?.determinate ? `증권사 데이터 오류 미처리 빈칸 ${result.provider_gaps.unhandled_count}개 · 제외 확정 ${result.provider_gaps.approved_excluded_count}개` : "증권사 데이터 오류 빈칸 과거 미측정"} · 수익률 ${formatPercent(result.net_profit_percent)} · ${strategyText(result.strategy_name)}${
+      ? `마지막 실행 완료 · ${result.provider_gaps?.determinate ? `데이터 빈칸 미처리 ${result.provider_gaps.unhandled_count}개 · 제외 확정 ${result.provider_gaps.approved_excluded_count}개` : "이 실행은 빈 봉 영향을 측정하지 않았어요"} · 수익률 ${formatPercent(result.net_profit_percent)} · ${strategyText(result.strategy_name)}${
           isLowConfidence ? " · ⚠ 신뢰 낮음" : ""
         }`
       : error
@@ -1471,36 +1535,16 @@ export default function BacktestPage() {
         >
           <div className="ds-card ds-card--raised ds-backtest-loading-card">
             <div className="ds-backtest-spinner" aria-hidden="true" />
-
-            <p
-              data-testid="backtest-job-status-message"
-              className="ds-prose-title"
-            >
+            <p data-testid="backtest-job-status-message" className="ds-prose-title">
               {jobStatusMessage}
             </p>
-
-            <div
-              className="ds-backtest-progress"
-              role="progressbar"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={jobProgress}
-            >
+            <div className="ds-backtest-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={jobProgress}>
               <span style={{ width: `${jobProgress}%` }} />
             </div>
-
             <p className="ds-data-md ds-num">{jobProgress}% 완료</p>
-            <p className="ds-caption">
-              처음 실행 시 데이터 다운로드로 시간이 걸릴 수 있습니다.
-            </p>
+            <p className="ds-caption">처음 실행 시 데이터 다운로드로 시간이 걸릴 수 있습니다.</p>
             {activeJobId && (
-              <button
-                type="button"
-                data-testid="backtest-cancel-button"
-                className="ds-btn ds-btn--secondary"
-                disabled={cancelling}
-                onClick={() => { void handleCancel(); }}
-              >
+              <button type="button" data-testid="backtest-cancel-button" className="ds-btn ds-btn--secondary" disabled={cancelling} onClick={() => { void handleCancel(); }}>
                 {cancelling ? "취소하는 중..." : "실행 취소"}
               </button>
             )}
@@ -1508,140 +1552,77 @@ export default function BacktestPage() {
         </div>
       )}
 
-      {/* API 스택 미실행 경고 */}
       {backendDown && (
         <div className="ds-backtest-alert ds-backtest-alert--danger">
           <div className="ds-row ds-backtest-align-start">
             <AlertTriangle className="ds-icon ds-icon--md" />
             <div>
-              <p className="ds-prose-sm">
-                <strong>API 서버에 연결할 수 없습니다.</strong>
-              </p>
-              <p className="ds-caption">
-                백테스트 서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.
-              </p>
+              <p className="ds-prose-sm"><strong>API 서버에 연결할 수 없습니다.</strong></p>
+              <p className="ds-caption">백테스트 서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.</p>
             </div>
           </div>
         </div>
       )}
 
-      {/* 헤더 */}
-      <div className="ds-backtest-page-head">
+      <div className="ds-backtest-page-head se-bt-page-head">
         <div>
-          <div className="ds-eyebrow">전략 분석</div>
           <h1 className="ds-prose-h2">백테스트 실행</h1>
-          <p className="ds-prose-body">
-            저장된 전략이나 전략 파일을 선택하고 시장·거래 비용을 설정해 성과를 확인합니다.
-          </p>
         </div>
         <div className="ds-backtest-page-meta">
-          <span
-            className={`ds-badge ${backendDown ? "ds-badge--muted" : "ds-backtest-status-success"}`}
-          >
-            <span
-              className={`ds-dot ${backendDown ? "ds-dot--danger" : "ds-dot--live"}`}
-            />
+          <span className={`ds-badge ${backendDown ? "ds-badge--muted" : "ds-backtest-status-success"}`}>
+            <span className={`ds-dot ${backendDown ? "ds-dot--danger" : "ds-dot--live"}`} />
             {backendDown ? "서버 연결 필요" : "백테스트 설정"}
-          </span>
-          <span className="ds-caption">
-            작업은 새로고침 뒤에도 12시간 동안 재연결됩니다.
           </span>
         </div>
       </div>
 
       {error && <div role="alert" data-testid="backtest-input-error" className="ds-backtest-alert ds-backtest-alert--danger ds-backtest-input-alert">{error}</div>}
 
-      {/* 설정 1열 + 결과(와이드 모니터에서 더 넓게) */}
-      <div className="ds-backtest-grid">
-        {/* 왼쪽: 설정 */}
-        <div
-          ref={settingsSectionRef}
-          id="backtest-settings"
-          tabIndex={-1}
-          className="ds-stack ds-backtest-settings"
-        >
-          {/* 1. 전략·매개변수 */}
-          <section className="ds-card ds-stack se-setup-card" aria-label="1. 전략·매개변수">
-            <div className="ds-card-head se-setup-card-head">
-              <h2 className="ds-row ds-prose-title">
-                <Zap className="ds-icon ds-icon--sm ds-primary-icon" />
-                1. 전략·매개변수
-              </h2>
-              <div className="ds-backtest-yaml-import">
-                <FileDropZone
-                  onFileSelect={handleImport}
-                  onImportReset={handleImportReset}
-                  isImportActive={Boolean(importedYaml)}
-                  className="ds-backtest-file-drop ds-backtest-file-drop--compact"
-                />
-                <span className="ds-backtest-yaml-import-label" aria-hidden="true">YAML 불러오기</span>
-              </div>
-            </div>
+      <div
+        ref={settingsSectionRef}
+        id="backtest-settings"
+        tabIndex={-1}
+        data-testid="backtest-run-bar"
+        className="ds-card ds-backtest-sticky-run se-bt-runbar"
+        aria-label="백테스트 실행 설정"
+      >
+        <div className="se-bt-runbar-row">
+          <RunPopover
+            id="strategy"
+            dialogLabel="전략 선택"
+            open={runPopover === "strategy"}
+            onOpenChange={(next) => setRunPopover(next ? "strategy" : null)}
+            label={<><span className="se-bt-runbar-key">전략</span><span className="se-bt-runbar-value">{importedYaml ? (handoffName || "업로드한 전략") : selectedStrategy?.name || "전략 선택"}</span></>}
+          >
             {isLoading ? (
-              <Loader2 className="ds-icon ds-icon--md ds-backtest-spin" />
+              <div className="ds-row"><Loader2 className="ds-icon ds-icon--sm ds-backtest-spin" /><span className="ds-caption">전략 목록을 불러오는 중입니다.</span></div>
             ) : (
-              <select
-                data-testid="backtest-strategy-select"
-                value={selectedId || ""}
-                onChange={(e) => {
-                  setSelectedId(e.target.value || null);
-                  setParamOverrides({});
-                  setParameterGridText("");
-                  setImportedYaml(null); setHandoffName("");
-                }}
-                className="ds-select"
-              >
-                <option value="">
-                  전략을 선택하세요 ({allStrategies.length}개)
-                </option>
-                {allStrategies.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
+              <label className="ds-field">
+                <span className="ds-label">전략</span>
+                <select
+                  data-testid="backtest-strategy-select"
+                  value={selectedId || ""}
+                  onChange={(e) => {
+                    setSelectedId(e.target.value || null);
+                    setParamOverrides({});
+                    setParameterGridText("");
+                    setImportedYaml(null);
+                    setHandoffName("");
+                  }}
+                  className="ds-select"
+                >
+                  <option value="">전략을 선택하세요 ({allStrategies.length}개)</option>
+                  {allStrategies.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                </select>
+              </label>
             )}
             {importedYaml && (
-              <div className="ds-backtest-alert ds-backtest-alert--warning ds-data-md">
-                {handoffName || "업로드한 전략 파일을 사용합니다."}
-              </div>
+              <div className="ds-backtest-alert ds-backtest-alert--warning ds-data-md">{handoffName || "업로드한 전략 파일을 사용합니다."}</div>
             )}
-            {selectedStrategy && (
-              <p className="ds-caption">{selectedStrategy.description}</p>
-            )}
+            {selectedStrategy && <p className="ds-caption">{selectedStrategy.description}</p>}
             {activeStrategySummary && (
-              <p className="ds-caption se-strategy-oneline" data-testid="backtest-strategy-summary" title={activeStrategySummary}>
-                {activeStrategySummary}
-              </p>
+              <p className="ds-caption se-strategy-oneline" data-testid="backtest-strategy-summary" title={activeStrategySummary}>{activeStrategySummary}</p>
             )}
-            <div className="ds-row ds-backtest-wrap">
-              <Link className="ds-link" href="/strategies">전략 편집기에서 열기 ↗</Link>
-            </div>
-
-            {/* 파라미터 설정 (전략 선택 시만 표시) */}
-            {executionParams.length > 0 ? <RuntimeParamInputs params={executionParams} values={paramOverrides} onChange={handleParamChange} /> : !activeYaml && selectedStrategy?.params &&
-              Object.keys(selectedStrategy.params).length > 0 && (
-                <div className="ds-card ds-stack">
-                  <h3 className="ds-row ds-prose-title">
-                    <Activity className="ds-icon ds-icon--sm ds-primary-icon" />
-                    파라미터 설정
-                  </h3>
-                  <div className="ds-stack">
-                    {Object.entries(selectedStrategy.params).map(
-                      ([name, def]) => (
-                        <ParamSlider
-                          key={name}
-                          name={name}
-                          definition={def}
-                          value={typeof paramOverrides[name] === "number" ? paramOverrides[name] as number : def.default}
-                          onChange={(value) => handleParamChange(name, value)}
-                        />
-                      ),
-                    )}
-                  </div>
-                </div>
-              )}
-
             {activeYaml && (
               <div className="ds-card ds-stack ds-backtest-support-line">
                 <p role="status" className="ds-caption">
@@ -1650,15 +1631,27 @@ export default function BacktestPage() {
                 <StrategyCheckDetails documentError={support?.document?.first_error} executionError={support?.execution?.first_error} />
               </div>
             )}
-            <div className="ds-caption ds-backtest-gap-line" role="status">{gapPreview} <Link className="ds-link" href="/provider-bad-rows">잘못된 봉 처리</Link></div>
-          </section>
+            <div className="ds-row ds-backtest-wrap">
+              <Link className="ds-link" href="/strategies">전략 편집기에서 열기 ↗</Link>
+            </div>
+            <div className="ds-backtest-yaml-import se-bt-yaml-import">
+              <FileDropZone
+                onFileSelect={handleImport}
+                onImportReset={handleImportReset}
+                isImportActive={Boolean(importedYaml)}
+                className="ds-backtest-file-drop ds-backtest-file-drop--compact"
+              />
+              <span className="ds-backtest-yaml-import-label" aria-hidden="true">YAML 파일 불러오기</span>
+            </div>
+          </RunPopover>
 
-          {/* 2. 시장·종목·기간 */}
-          <section className="ds-card ds-stack se-setup-card" aria-label="2. 시장·종목·기간">
-            <h2 className="ds-row ds-prose-title">
-              <Target className="ds-icon ds-icon--sm ds-primary-icon" />
-              2. 시장·종목·기간
-            </h2>
+          <RunPopover
+            id="stock"
+            dialogLabel="종목 선택"
+            open={runPopover === "stock"}
+            onOpenChange={(next) => setRunPopover(next ? "stock" : null)}
+            label={<><span className="se-bt-runbar-key">종목</span><span className="se-bt-runbar-value">{selectedStocks.length > 0 ? `${symbolName(market, selectedStocks[0]) || selectedStocks[0]}${selectedStocks.length > 1 ? ` 외 ${selectedStocks.length - 1}` : ""}` : "종목 선택"}</span></>}
+          >
             <div className="ds-grid-2">
               <div className="ds-field">
                 <label className="ds-label" htmlFor="backtest-market">시장</label>
@@ -1679,72 +1672,52 @@ export default function BacktestPage() {
                   <option value="us">미국 주식</option>
                 </select>
               </div>
-              <div className="ds-field">
-                <label className="ds-label" htmlFor="backtest-interval">캔들 간격</label>
-                <select
-                  id="backtest-interval"
-                  value={interval}
-                  onChange={(e) => setSelectedInterval(e.target.value)}
-                  className="ds-select"
-                >
-                  {intervalSupport.options.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-                <p className="ds-hint">{intervalSupport.hint}</p>
-              </div>
+              {market === "kr" ? (
+                <div className="ds-field">
+                  <label className="ds-label" htmlFor="backtest-venue">거래소</label>
+                  <select id="backtest-venue" value={venue} onChange={(e) => setVenue(e.target.value)} className="ds-select">
+                    <option value="krx">KRX (정규장)</option>
+                    <option value="nxt">NXT (넥스트레이드)</option>
+                    <option value="unified">통합 (KRX+NXT)</option>
+                  </select>
+                </div>
+              ) : (
+                <div className="ds-field">
+                  <label className="ds-label" htmlFor="backtest-us-session">{usMinuteInput ? "주문·진입 허용 시간대" : "미국 거래 시간대"} (미국 동부시간)</label>
+                  <select
+                    id="backtest-us-session"
+                    value={usSession ?? ""}
+                    onChange={(event) => {
+                      const next = event.target.value as typeof usOrderWindow;
+                      setUsOrderWindow(next);
+                    }}
+                    className="ds-select"
+                  >
+                    {usMinuteInput && <option value="">미지정</option>}
+                    <option value="daytime">주간거래 (20:00~04:00)</option>
+                    <option value="premarket">프리마켓 (04:00~09:30)</option>
+                    <option value="regular">정규장 (09:30~16:00)</option>
+                    <option value="after">애프터마켓 (16:00~20:00)</option>
+                  </select>
+                </div>
+              )}
             </div>
-
-            {market === "kr" ? <div className="ds-field">
-              <label className="ds-label" htmlFor="backtest-venue">거래소</label>
-              <select
-                id="backtest-venue"
-                value={venue}
-                onChange={(e) => setVenue(e.target.value)}
-                className="ds-select"
-              >
-                <option value="krx">KRX (정규장)</option>
-                <option value="nxt">NXT (넥스트레이드)</option>
-                <option value="unified">통합 (KRX+NXT)</option>
-              </select>
-              <p className="ds-hint">
-                과거 봉을 어느 시장 기준으로 받을지. 한국거래소·넥스트레이드는 종가·거래량이
-                다릅니다(넥스트레이드는 2025-03 이후).
-              </p>
-            </div> : <div className="ds-field">
-              <label className="ds-label" htmlFor="backtest-us-session">
-                {usMinuteInput ? "주문·진입 허용 시간대" : "미국 거래 시간대"} (미국 동부시간)
-              </label>
-              <select
-                id="backtest-us-session"
-                value={usSession ?? ""}
-                onChange={(event) => {
-                  const next = event.target.value as typeof usOrderWindow;
-                  setUsOrderWindow(next);
-                }}
-                className="ds-select"
-              >
-                {usMinuteInput && <option value="">미지정</option>}
-                <option value="daytime">주간거래 (20:00~04:00)</option>
-                <option value="premarket">프리마켓 (04:00~09:30)</option>
-                <option value="regular">정규장 (09:30~16:00)</option>
-                <option value="after">애프터마켓 (16:00~20:00)</option>
-              </select>
-              <p className="ds-hint">미국 동부시간 기준이며 서머타임을 반영합니다.</p>
-            </div>}
-
-            <div className="ds-stack">
-              <div className="ds-backtest-stock-embed">
-                <StockInput key={market} market={market} stocks={selectedStocks} onChange={setSelectedStocks} />
-              </div>
-              <details className="ds-backtest-screener-drawer">
-                <summary>🔍 조건으로 종목 찾기 (스크리너)</summary>
-                <ScreenerDrawer market={market} stocks={selectedStocks} onApply={setSelectedStocks} />
-              </details>
+            <div className="ds-backtest-stock-embed">
+              <StockInput key={market} market={market} stocks={selectedStocks} onChange={setSelectedStocks} />
             </div>
+            <details className="ds-backtest-screener-drawer">
+              <summary>조건으로 종목 찾기 (스크리너)</summary>
+              <ScreenerDrawer market={market} stocks={selectedStocks} onApply={setSelectedStocks} />
+            </details>
+          </RunPopover>
 
+          <RunPopover
+            id="period"
+            dialogLabel="기간과 봉 주기"
+            open={runPopover === "period"}
+            onOpenChange={(next) => setRunPopover(next ? "period" : null)}
+            label={<><span className="se-bt-runbar-key">기간</span><span className="se-bt-runbar-value">{INTERVAL_OPTIONS.find((option) => option.value === interval)?.label ?? interval} · {startDate} ~ {endDate || "자동"}</span></>}
+          >
             <div className="ds-field">
               <span className="ds-label">기간 프리셋</span>
               <div className="ds-row ds-backtest-wrap">
@@ -1753,67 +1726,57 @@ export default function BacktestPage() {
                 ))}
               </div>
             </div>
-            <div className="ds-stack">
-              <div className="ds-grid-2">
-                <div className="ds-field">
-                  <label className="ds-label">시작일</label>
-                  <input
-                    type="date"
-                    value={startDate}
-                    onChange={(e) => setStartDate(e.target.value)}
-                    className="ds-input"
-                  />
-                </div>
-                <div className="ds-field">
-                  <label className="ds-label">종료일</label>
-                  <input
-                    type="date"
-                    value={endDate}
-                    onChange={(e) => { endDateEdited.current = true; setEndDate(e.target.value); }}
-                    data-testid="backtest-end-date"
-                    className="ds-input"
-                  />
-                </div>
-              </div>
-              <p className="ds-hint" role="status">{endDateHint}</p>
-              {startDate && endDate && startDate > endDate && <p role="alert">시작일은 종료일보다 늦을 수 없습니다.</p>}
+            <div className="ds-grid-2">
+              <label className="ds-field">
+                <span className="ds-label">시작일</span>
+                <input type="date" aria-label="시작일" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="ds-input" />
+              </label>
+              <label className="ds-field">
+                <span className="ds-label">종료일</span>
+                <input type="date" aria-label="종료일" value={endDate} onChange={(e) => { endDateEdited.current = true; setEndDate(e.target.value); }} data-testid="backtest-end-date" className="ds-input" />
+              </label>
             </div>
-
-            <div className="ds-field">
-              <label className="ds-label" htmlFor="backtest-benchmark-target">비교 지수</label>
-              <select
-                id="backtest-benchmark-target"
-                value={benchmarkTarget}
-                onChange={(e) => setBenchmarkTarget(e.target.value)}
-                className="ds-select"
-              >
-                <option value="auto">자동 (시장 기본)</option>
-                {market === "kr" ? <>
-                  <option value="kospi">KOSPI</option>
-                  <option value="kospi200">KOSPI 200</option>
-                  <option value="kosdaq">KOSDAQ</option>
-                </> : <option value="comp">NASDAQ Composite</option>}
-              </select>
-              <p className="ds-hint">
-                {market === "us" ? "미국 분봉의 S&P 500 지수는 제공하지 않아 NASDAQ Composite를 직접 고를 때만 비교합니다." : "비교 곡선과 알파·베타 계산에 쓸 지수입니다."}
-              </p>
+            <p className="ds-hint" role="status">{endDateHint}</p>
+            {startDate && endDate && startDate > endDate && <p role="alert" className="ds-hint ds-backtest-danger-text">시작일은 종료일보다 늦을 수 없습니다.</p>}
+            <div className="ds-grid-2">
+              <label className="ds-field" htmlFor="backtest-interval">
+                <span className="ds-label">캔들 간격</span>
+                <select id="backtest-interval" value={interval} onChange={(e) => setSelectedInterval(e.target.value)} className="ds-select">
+                  {intervalSupport.options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                </select>
+              </label>
+              <label className="ds-field" htmlFor="backtest-benchmark-target">
+                <span className="ds-label">비교 지수</span>
+                <select id="backtest-benchmark-target" value={benchmarkTarget} onChange={(e) => setBenchmarkTarget(e.target.value)} className="ds-select">
+                  <option value="auto">자동 (시장 기본)</option>
+                  {market === "kr" ? (
+                    <>
+                      <option value="kospi">KOSPI</option>
+                      <option value="kospi200">KOSPI 200</option>
+                      <option value="kosdaq">KOSDAQ</option>
+                    </>
+                  ) : <option value="comp">NASDAQ Composite</option>}
+                </select>
+              </label>
             </div>
-          </section>
+            <p className="ds-hint">{intervalSupport.hint}</p>
+            <p className="ds-hint">
+              {market === "us" ? "미국 분봉의 S&P 500 지수는 제공하지 않아 NASDAQ Composite를 직접 고를 때만 비교합니다." : "비교 곡선과 알파·베타 계산에 쓸 지수입니다. 거래소별 과거 봉 기준을 따릅니다."}
+            </p>
+          </RunPopover>
 
-          {/* 3. 투자 원금·거래 비용 */}
-          <section className="ds-card ds-stack se-setup-card" aria-label="3. 투자 원금·거래 비용">
-            <h2 className="ds-row ds-prose-title">
-              <Wallet className="ds-icon ds-icon--sm ds-primary-icon" />
-              3. 투자 원금·거래 비용
-            </h2>
+          <RunPopover
+            id="settings"
+            dialogLabel="매개변수와 비용 설정"
+            open={runPopover === "settings"}
+            onOpenChange={(next) => setRunPopover(next ? "settings" : null)}
+            label={<><span className="se-bt-runbar-key">⚙ 매개변수·비용</span><span className="se-bt-runbar-value">{broker ? BROKER_OPTIONS.find((option) => option.id === broker)?.label ?? broker : "증권사 선택"}</span></>}
+          >
             <div className="ds-field">
-              <label className="ds-label">초기 자본 ({market === "us" ? "USD" : "원"})</label>
-              <input
-                type="number"
-                value={initialCapital}
-                onChange={(e) => setInitialCapital(Number(e.target.value))}
-                className="ds-input ds-num"
-              />
+              <label className="ds-field">
+                <span className="ds-label">초기 자본 ({market === "us" ? "USD" : "원"})</span>
+                <input type="number" value={initialCapital} onChange={(e) => setInitialCapital(Number(e.target.value))} className="ds-input ds-num" />
+              </label>
               <div className="ds-row ds-backtest-wrap">
                 {(market === "us"
                   ? ([["1만 달러", 10_000], ["5만 달러", 50_000], ["10만 달러", 100_000]] as const)
@@ -1825,19 +1788,9 @@ export default function BacktestPage() {
             </div>
             <div className="ds-field">
               <label className="ds-label">거래 비용 기준 증권사</label>
-              <select
-                aria-label="증권사"
-                value={broker}
-                onChange={(e) => setBroker(e.target.value)}
-                className="ds-select"
-                required
-              >
+              <select aria-label="증권사" value={broker} onChange={(e) => setBroker(e.target.value)} className="ds-select" required>
                 <option value="">선택</option>
-                {BROKER_OPTIONS.map((option) => (
-                  <option key={option.id} value={option.id}>
-                    {option.label}
-                  </option>
-                ))}
+                {BROKER_OPTIONS.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
               </select>
             </div>
             {!broker && <p className="ds-hint ds-backtest-danger-text">실행 전에 거래 비용 기준(증권사)을 선택하세요.</p>}
@@ -1851,42 +1804,18 @@ export default function BacktestPage() {
                 <div className="ds-grid-2">
                   <div className="ds-field">
                     <label className="ds-label">수수료 (%)</label>
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.001"
-                      value={commissionRate}
-                      placeholder="기본 요율"
-                      onChange={(e) => setCommissionRate(e.target.value)}
-                      className="ds-input ds-num"
-                    />
+                    <input type="number" min="0" step="0.001" value={commissionRate} placeholder="기본 요율" onChange={(e) => setCommissionRate(e.target.value)} className="ds-input ds-num" />
                   </div>
                   {market === "kr" ? (
                     <div className="ds-field">
                       <label className="ds-label">거래세 (%)</label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        value={taxRate}
-                        placeholder="기본 요율"
-                        onChange={(e) => setTaxRate(e.target.value)}
-                        className="ds-input ds-num"
-                      />
+                      <input type="number" min="0" step="0.01" value={taxRate} placeholder="기본 요율" onChange={(e) => setTaxRate(e.target.value)} className="ds-input ds-num" />
                     </div>
                   ) : null}
                 </div>
                 <div className="ds-field">
                   <label className="ds-label">슬리피지 (%)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={slippage}
-                    placeholder="0"
-                    onChange={(e) => setSlippage(e.target.value)}
-                    className="ds-input ds-num"
-                  />
+                  <input type="number" min="0" step="0.01" value={slippage} placeholder="0" onChange={(e) => setSlippage(e.target.value)} className="ds-input ds-num" />
                 </div>
                 <p className="ds-hint">
                   {market === "kr"
@@ -1895,135 +1824,159 @@ export default function BacktestPage() {
                 </p>
               </div>
             </details>
-          </section>
-
-          {/* 고급 검증·체결·최적화 설정 */}
-          <details className="ds-card ds-stack ds-backtest-advanced-settings">
-            <summary>고급 검증·체결·최적화 설정</summary>
-            <div className="ds-stack">
-              <div className="ds-field">
-                <span className="ds-label">설정값 탐색 · 워크포워드</span>
-                <OptimizationControls
-                  params={importedYaml
-                    ? yamlParamNames(importedYaml).map(name => ({ name, label: runtimeParamLabel({ name }) }))
-                    : Object.entries(selectedStrategy?.params ?? {}).map(([name, definition]) => ({ name, label: runtimeParamLabel({ name, label: definition.label }) }))}
-                  drafts={parameterGridDraft}
-                  onDraftsChange={next => setParameterGridText(Object.keys(next).length ? JSON.stringify(next) : "")}
-                  objective={optimizationObjective}
-                  onObjectiveChange={setOptimizationObjective}
-                  walk={walkForwardDraft}
-                  onWalkChange={setWalkForwardDraft}
-                />
+            {executionParams.length > 0 ? (
+              <RuntimeParamInputs params={executionParams} values={paramOverrides} onChange={handleParamChange} />
+            ) : !activeYaml && selectedStrategy?.params && Object.keys(selectedStrategy.params).length > 0 ? (
+              <div className="ds-card ds-stack">
+                <h3 className="ds-row ds-prose-title">
+                  <Activity className="ds-icon ds-icon--sm ds-primary-icon" />
+                  파라미터 설정
+                </h3>
+                <div className="ds-stack">
+                  {Object.entries(selectedStrategy.params).map(([name, def]) => (
+                    <ParamSlider
+                      key={name}
+                      name={name}
+                      definition={def}
+                      value={typeof paramOverrides[name] === "number" ? paramOverrides[name] as number : def.default}
+                      onChange={(value) => handleParamChange(name, value)}
+                    />
+                  ))}
+                </div>
               </div>
-              <div className="ds-grid-2">
+            ) : null}
+            <details className="ds-card ds-stack ds-backtest-advanced-settings">
+              <summary>고급 검증·체결·최적화 설정</summary>
+              <div className="ds-stack">
                 <div className="ds-field">
-                  <label className="ds-label" title="과최적화 검증을 위해 기간 후반부를 검증 전용으로 떼어 둡니다">과최적화 검증 · 후반 검증 구간 (%)</label>
-                  <input type="number" min="5" max="90" value={oosFractionPct} onChange={(e) => setOosFractionPct(Number(e.target.value))} className="ds-input ds-num" />
+                  <span className="ds-label">설정값 탐색 · 워크포워드</span>
+                  <OptimizationControls
+                    params={importedYaml
+                      ? yamlParamNames(importedYaml).map(name => ({ name, label: runtimeParamLabel({ name }) }))
+                      : Object.entries(selectedStrategy?.params ?? {}).map(([name, definition]) => ({ name, label: runtimeParamLabel({ name, label: definition.label }) }))}
+                    drafts={parameterGridDraft}
+                    onDraftsChange={next => setParameterGridText(Object.keys(next).length ? JSON.stringify(next) : "")}
+                    objective={optimizationObjective}
+                    onObjectiveChange={setOptimizationObjective}
+                    walk={walkForwardDraft}
+                    onWalkChange={setWalkForwardDraft}
+                  />
                 </div>
-                <div className="ds-field">
-                  <label className="ds-label" title="무작위 거래 순서 복원력 시뮬레이션 횟수">무작위 복원력 시뮬레이션 횟수</label>
-                  <input type="number" min="0" max="100000" value={bootstrapSamples} onChange={(e) => setBootstrapSamples(Number(e.target.value))} className="ds-input ds-num" />
-                </div>
-                <div className="ds-field">
-                  <label className="ds-label">결과 재현 기준값(시드)</label>
-                  <input type="number" min="1" value={validationSeed} onChange={(e) => setValidationSeed(Number(e.target.value))} className="ds-input ds-num" />
-                </div>
-                <div className="ds-field">
-                  <label className="ds-label">봉 거래량 참여 상한 (%)</label>
-                  <input type="number" min="0.01" max="100" step="0.01" value={volumeParticipationPct} onChange={(e) => setVolumeParticipationPct(Number(e.target.value))} className="ds-input ds-num" />
-                </div>
-                <div className="ds-field ds-backtest-wide-field">
-                  <label className="ds-label">거래 당시 상장 여부 확인</label>
-                  <select value={membershipMode} onChange={(e) => setMembershipMode(e.target.value as "off" | "warn" | "strict")} className="ds-select">
-                    <option value="warn">증거 부족 경고</option>
-                    <option value="strict">기존 설정 호환 (경고)</option>
-                    <option value="off">검증 끄기</option>
-                  </select>
-                </div>
-                <div className="ds-field ds-backtest-wide-field">
-                  <label className="ds-label" htmlFor="backtest-fill-model">체결 모델</label>
-                  <select id="backtest-fill-model" value={fillModel} onChange={(e) => setFillModel(restoreFillModel(e.target.value))} className="ds-select">
-                    {FILL_MODEL_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value} disabled={!!option.disabledReason}>
-                        {option.label}{option.disabledReason ? ` — ${option.disabledReason}` : ""}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="ds-hint">{FILL_MODEL_OPTIONS.find((option) => option.value === fillModel)?.hint}</p>
-                  {routesToRust(fillModel, activeYaml) ? (
-                    <span className="ds-badge ds-badge--muted" data-testid="backtest-rust-routing-notice">{FILL_MODEL_RUST_ROUTING_NOTICE}</span>
+                <div className="ds-grid-2">
+                  <div className="ds-field">
+                    <label className="ds-label" title="과최적화 검증을 위해 기간 후반부를 검증 전용으로 떼어 둡니다">과최적화 검증 · 후반 검증 구간 (%)</label>
+                    <input type="number" min="5" max="90" value={oosFractionPct} onChange={(e) => setOosFractionPct(Number(e.target.value))} className="ds-input ds-num" />
+                  </div>
+                  <div className="ds-field">
+                    <label className="ds-label" title="무작위 거래 순서 복원력 시뮬레이션 횟수">무작위 복원력 시뮬레이션 횟수</label>
+                    <input type="number" min="0" max="100000" value={bootstrapSamples} onChange={(e) => setBootstrapSamples(Number(e.target.value))} className="ds-input ds-num" />
+                  </div>
+                  <div className="ds-field">
+                    <label className="ds-label">결과 재현 기준값(시드)</label>
+                    <input type="number" min="1" value={validationSeed} onChange={(e) => setValidationSeed(Number(e.target.value))} className="ds-input ds-num" />
+                  </div>
+                  <div className="ds-field">
+                    <label className="ds-label">봉 거래량 참여 상한 (%)</label>
+                    <input type="number" min="0.01" max="100" step="0.01" value={volumeParticipationPct} onChange={(e) => setVolumeParticipationPct(Number(e.target.value))} className="ds-input ds-num" />
+                  </div>
+                  <div className="ds-field ds-backtest-wide-field">
+                    <label className="ds-label">거래 당시 상장 여부 확인</label>
+                    <select value={membershipMode} onChange={(e) => setMembershipMode(e.target.value as "off" | "warn" | "strict")} className="ds-select">
+                      <option value="warn">증거 부족 경고</option>
+                      <option value="strict">기존 설정 호환 (경고)</option>
+                      <option value="off">검증 끄기</option>
+                    </select>
+                  </div>
+                  <div className="ds-field ds-backtest-wide-field">
+                    <label className="ds-label" htmlFor="backtest-fill-model">체결 모델</label>
+                    <select id="backtest-fill-model" value={fillModel} onChange={(e) => setFillModel(restoreFillModel(e.target.value))} className="ds-select">
+                      {FILL_MODEL_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value} disabled={!!option.disabledReason}>
+                          {option.label}{option.disabledReason ? ` — ${option.disabledReason}` : ""}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="ds-hint">{FILL_MODEL_OPTIONS.find((option) => option.value === fillModel)?.hint}</p>
+                    {routesToRust(fillModel, activeYaml) ? (
+                      <span className="ds-badge ds-badge--muted" data-testid="backtest-rust-routing-notice">{FILL_MODEL_RUST_ROUTING_NOTICE}</span>
+                    ) : null}
+                  </div>
+                  <div className="ds-field ds-backtest-wide-field">
+                    <label className="ds-label">다종목 자본배분</label>
+                    <select value={portfolioAllocation} onChange={(e) => setPortfolioAllocation(e.target.value as PortfolioAllocation)} className="ds-select">
+                      {PORTFOLIO_ALLOCATION_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                    <p className="ds-hint">{PORTFOLIO_ALLOCATION_OPTIONS.find((option) => option.value === portfolioAllocation)?.hint}</p>
+                  </div>
+                  {portfolioAllocation === "dynamic_universe" ? (
+                    <div className="ds-field ds-backtest-wide-field">
+                      <DynamicUniverseSettings draft={dynamicUniverseDraft} onChange={setDynamicUniverseDraft} candidateCount={selectedStocks.length} />
+                    </div>
+                  ) : null}
+                  {portfolioAllocation === "equal_rebalance" ? (
+                    <div className="ds-field">
+                      <label className="ds-label">리밸런싱 봉 간격</label>
+                      <input type="number" min="1" value={rebalanceEveryBars} onChange={(e) => setRebalanceEveryBars(Math.max(1, Number(e.target.value)))} className="ds-input ds-num" />
+                    </div>
                   ) : null}
                 </div>
-                <div className="ds-field ds-backtest-wide-field">
-                  <label className="ds-label">다종목 자본배분</label>
-                  <select value={portfolioAllocation} onChange={(e) => setPortfolioAllocation(e.target.value as PortfolioAllocation)} className="ds-select">
-                    {PORTFOLIO_ALLOCATION_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>{option.label}</option>
-                    ))}
-                  </select>
-                  <p className="ds-hint">{PORTFOLIO_ALLOCATION_OPTIONS.find((option) => option.value === portfolioAllocation)?.hint}</p>
-                </div>
-                {portfolioAllocation === "dynamic_universe" ? (
-                  <div className="ds-field ds-backtest-wide-field">
-                    <DynamicUniverseSettings draft={dynamicUniverseDraft} onChange={setDynamicUniverseDraft} candidateCount={selectedStocks.length} />
-                  </div>
-                ) : null}
-                {portfolioAllocation === "equal_rebalance" ? (
-                  <div className="ds-field">
-                    <label className="ds-label">리밸런싱 봉 간격</label>
-                    <input type="number" min="1" value={rebalanceEveryBars} onChange={(e) => setRebalanceEveryBars(Math.max(1, Number(e.target.value)))} className="ds-input ds-num" />
-                  </div>
-                ) : null}
+                <p className="ds-hint">훈련·검증 구간을 나누어 기록합니다. 같은 기준값으로 거래 순서를 재추출합니다. 주문 수량은 설정한 봉 거래량 비율을 넘지 않습니다.</p>
               </div>
-              <p className="ds-hint">훈련·검증 구간을 나누어 기록합니다. 같은 기준값으로 거래 순서를 재추출합니다. 주문 수량은 설정한 봉 거래량 비율을 넘지 않습니다.</p>
-            </div>
-          </details>
+            </details>
+            <div className="ds-caption ds-backtest-gap-line" role="status">{gapPreview} <Link className="ds-link" href="/provider-bad-rows">잘못된 봉 처리</Link></div>
+          </RunPopover>
 
-          <div className="ds-backtest-sticky-run">
-            <div
-              data-testid="backtest-desktop-run-feedback"
-              className="ds-row ds-backtest-desktop-run-feedback"
-            >
-              <p
-                role="status"
-                title={runStatusCopy}
-                className={cn("ds-caption ds-backtest-grow ds-backtest-min-width", error && !isRunning && "ds-backtest-danger-text")}
-              >
-                {error && !isRunning && <span aria-hidden="true">⚠ </span>}
-                {runStatusCopy}
-              </p>
-              <button
-                type="button"
-                disabled={isRunning || (!result && !error)}
-                onClick={() => focusBacktestAnchor("backtest-results")}
-                className="ds-btn ds-btn--secondary ds-btn--sm"
-              >
-                {resultActionLabel}
-              </button>
-            </div>
+          <RecentBacktests
+            currentRun={result?.run_id}
+            busy={isRunning}
+            onOpen={jobId => {
+              pendingResultScrollRef.current = true;
+              const url = new URL(window.location.href);
+              url.searchParams.set("run", jobId);
+              window.history.replaceState(null, "", url);
+              void resolveBacktestJob(jobId, { restoring: true });
+            }}
+          />
 
-            <button
-              data-testid="backtest-run-button"
-              onClick={handleRun}
-              disabled={!canRun || isRunning}
-              className="ds-btn ds-btn--primary ds-backtest-run-button"
-            >
-              {isRunning ? (
-                <>
-                  <Loader2 className="ds-icon ds-icon--md ds-backtest-spin" />
-                  실행 중...
-                </>
-              ) : (
-                <>
-                  <Play className="ds-icon ds-icon--md" />
-                  백테스트 실행
-                </>
-              )}
-            </button>
-          </div>
+          <button
+            data-testid="backtest-run-button"
+            onClick={handleRun}
+            disabled={!canRun || isRunning}
+            className="ds-btn ds-btn--primary ds-btn--sm se-bt-run-button"
+          >
+            {isRunning ? (
+              <>
+                <Loader2 className="ds-icon ds-icon--md ds-backtest-spin" />
+                실행 중...
+              </>
+            ) : (
+              <>
+                <Play className="ds-icon ds-icon--md" />
+                실행
+              </>
+            )}
+          </button>
         </div>
 
-        {/* 오른쪽: 결과 */}
+        <div data-testid="backtest-desktop-run-feedback" className="ds-row ds-backtest-wrap ds-backtest-desktop-run-feedback se-bt-feedback">
+          <p role="status" title={runStatusCopy} className={cn("ds-caption ds-backtest-grow ds-backtest-min-width", error && !isRunning && "ds-backtest-danger-text")}>
+            {error && !isRunning && <span aria-hidden="true">⚠ </span>}
+            {runStatusCopy}
+          </p>
+          <button
+            type="button"
+            disabled={isRunning || (!result && !error)}
+            onClick={() => focusBacktestAnchor("backtest-results")}
+            className="ds-btn ds-btn--secondary ds-btn--sm"
+          >
+            {resultActionLabel}
+          </button>
+        </div>
+      </div>
+
+      <div className="ds-backtest-grid se-bt-main-grid">
         <div
           ref={resultSectionRef}
           id="backtest-results"
@@ -2031,28 +1984,16 @@ export default function BacktestPage() {
           tabIndex={-1}
           aria-label="백테스트 성과 분석"
           className={cn(
-            "ds-stack ds-backtest-results",
+            "ds-stack ds-backtest-results se-bt-result-stage",
             highlightedAnchor === "backtest-results" && !result && "ds-backtest-anchor-highlight",
           )}
         >
-          <RecentBacktests currentRun={result?.run_id} busy={isRunning} onOpen={jobId => {
-            pendingResultScrollRef.current = true;
-            const url = new URL(window.location.href);
-            url.searchParams.set("run", jobId);
-            window.history.replaceState(null, "", url);
-            void resolveBacktestJob(jobId, { restoring: true });
-          }} />
           {error && (
-            <div role="alert"
-              data-testid="backtest-error-card"
-              className="ds-backtest-alert ds-backtest-alert--danger"
-            >
+            <div role="alert" data-testid="backtest-error-card" className="ds-backtest-alert ds-backtest-alert--danger">
               <div className="ds-row ds-backtest-align-start">
                 <AlertTriangle className="ds-icon ds-icon--md" />
                 <div className="ds-stack ds-backtest-grow">
-                  <p className="ds-prose-sm">
-                    <strong>{error}</strong>
-                  </p>
+                  <p className="ds-prose-sm"><strong>{error}</strong></p>
                   <p className="ds-data-md">종목·기간·전략 설정을 확인한 뒤 다시 시도해 주세요. 연결 오류가 계속되면 관리자에게 문의해 주세요.</p>
                 </div>
               </div>
@@ -2070,7 +2011,7 @@ export default function BacktestPage() {
                 tabIndex={-1}
                 data-testid="backtest-result-header"
                 className={cn(
-                  "ds-card ds-card--sunken ds-backtest-result-head",
+                  "ds-card ds-card--sunken ds-backtest-result-head se-bt-result-head",
                   highlightedAnchor === "backtest-results" && "ds-backtest-anchor-highlight",
                 )}
               >
@@ -2079,67 +2020,16 @@ export default function BacktestPage() {
                   {isLowConfidence && (
                     <span className="ds-badge ds-badge--warning" data-testid="backtest-result-low-confidence">⚠ 신뢰 낮음</span>
                   )}
-                  <span className="ds-caption">실행 번호 {result.run_id}</span>
-                  {restoredWithoutInputs && <p className="ds-caption">이전 결과: 기록된 전략·기간·비용만 복원했습니다. 미기록 세부 입력은 실행 전 확인하세요.</p>}
-                  <span>
-                    기간 {result.start_date} ~ {result.end_date}
-                  </span>
-                  <span>
-                    간격{" "}
-                    {INTERVAL_OPTIONS.find(
-                      (option) => option.value === result.interval,
-                    )?.label ?? result.interval}
-                  </span>
-                  <span className="ds-badge ds-badge--muted">
-                    {result.assumptions
-                      ? result.assumptions.input_minute_mode
-                        ? `미국 주식 · ${US_CHRONOLOGICAL_MINUTE_LABEL} · 주문·진입 허용 시간대 ${result.assumptions.order_window ? sessionLabel(result.assumptions.order_window) : "미지정"}`
-                        : `${result.assumptions.market === "us" ? "미국 주식" : "국내 주식"} · ${sessionLabel(result.assumptions.session)}`
-                      : "시장·거래 시간대 미기록 (이전 결과)"}
-                  </span>
-                  {result.assumptions ? (
-                    <span className="ds-badge ds-badge--muted">
-                      {formatAppliedCosts(result.assumptions)}
-                    </span>
-                  ) : null}
-                  {fillModelResultLabel(result.assumptions?.fill_model) ? (
-                    <span className="ds-badge ds-badge--muted" data-testid="backtest-result-fill-model">
-                      {fillModelResultLabel(result.assumptions?.fill_model)}
-                    </span>
-                  ) : null}
-                  {portfolioAllocationResultLabel(result.assumptions?.portfolio_allocation) ? (
-                    <span className="ds-badge ds-badge--muted" data-testid="backtest-result-portfolio-allocation">
-                      {portfolioAllocationResultLabel(result.assumptions?.portfolio_allocation)}
-                    </span>
-                  ) : null}
-
+                  <span className="ds-caption">기간 {result.start_date} ~ {result.end_date}</span>
+                  <span className="ds-caption">간격 {INTERVAL_OPTIONS.find((option) => option.value === result.interval)?.label ?? result.interval}</span>
+                  {restoredWithoutInputs && <span className="ds-caption">이전 결과: 기록된 전략·기간·비용만 복원했습니다. 미기록 세부 입력은 실행 전 확인하세요.</span>}
                 </div>
               </div>
-
-              {portfolioRiskSummaryRows(result.portfolio_risk_summary) ? (
-                <div className="ds-stack" data-testid="backtest-portfolio-risk-summary">
-                  <strong className="ds-label">포트폴리오 위험 한도 발동 요약</strong>
-                  <div className="ds-row">
-                    {portfolioRiskSummaryRows(result.portfolio_risk_summary)?.map((row) => (
-                      <span
-                        key={row.key}
-                        className={cn("ds-badge", row.count > 0 ? "ds-badge--solid" : "ds-badge--muted")}
-                        data-testid={`backtest-portfolio-risk-${row.key}`}
-                      >
-                        {row.label} {row.count.toLocaleString("ko-KR")}회
-                      </span>
-                    ))}
-                  </div>
-                  <p className="ds-hint">한도가 발동해도 신규 진입만 막고 보유 종목의 청산은 허용합니다.</p>
-                </div>
-              ) : null}
 
               {isLowConfidence ? (
                 <div className="ds-backtest-alert ds-backtest-alert--danger ds-stack">
                   <div className="ds-prose-sm">
-                    <strong>
-                      신뢰 낮음 — 데이터 문제로 이 결과의 수익률을 그대로 신뢰할 수 없습니다.
-                    </strong>
+                    <strong>신뢰 낮음 — 데이터 문제로 이 결과의 수익률을 그대로 신뢰할 수 없습니다.</strong>
                   </div>
                   <ul className="ds-backtest-list ds-data-md">
                     {result.data_warnings && result.data_warnings.map((warning) => {
@@ -2149,34 +2039,19 @@ export default function BacktestPage() {
                         us_historical_ticker_lifecycle_selected: "미국 종목의 과거 티커 이력을 기준으로 계산해 상장·상폐 시점에 차이가 있을 수 있습니다.",
                         us_ticker_delisted_before_end_date: "미국 종목이 조회 기간 중 상장폐지되어 이후 구간 자료가 없을 수 있습니다.",
                       } as Record<string, string>)[warning];
-                      return <li key={warning}>{friendly ?? warning}</li>;
+                      if (friendly) return <li key={warning}>{friendly}</li>;
+                      if (/준비 자료 부족|(?:^|\s)self\s+\S+/.test(warning)) {
+                        const needed = /요구\s*(\d+)/.exec(warning)?.[1];
+                        const span = /\((\d{4}-\d{2}-\d{2})\s*~\s*(\d{4}-\d{2}-\d{2})\)/.exec(warning);
+                        return <li key={warning}>{`지표 계산에 필요한 앞쪽 데이터 ${needed ? `${needed}일치` : "일부"}가 없어요${span ? ` (${span[1]} ~ ${span[2]})` : ""}`}</li>;
+                      }
+                      return <li key={warning}>{warning}</li>;
                     })}
                     {!result.data_warnings?.length && <li>구성 이력 읽기 실패</li>}
                   </ul>
                 </div>
               ) : null}
 
-              <div className="ds-backtest-alert" role="status">
-                {result.provider_gaps?.schema_version === 1 && result.provider_gaps.determinate ? <>
-                  {providerGapMessages(result.provider_gaps).map(message => <p key={message}>{message}</p>)}
-                  <p>실행 시점 기준</p>
-                  {result.provider_gaps.items.map(g => <Link className="ds-link" key={[g.market,g.venue,g.session,g.symbol,g.period,g.bucket].join(":")}
-                    href={`/provider-bad-rows?${new URLSearchParams({ market: g.market, venue: g.venue, session: g.session, symbol: g.symbol, period: g.period, ...(g.warmup ? {} : { date_from: result.start_date, date_to: result.end_date }) })}`}>
-                    {g.symbol} {g.period} {g.bucket} {g.warmup ? "워밍업" : ""} · 오류 관리 </Link>)}
-                </> : <p>{providerGapMessages()[0]}</p>}
-              </div>
-
-              {result.preroll_diagnostics?.some(item => item.shortfall_bars > 0) && (
-                <section aria-label="준비 자료 부족" className="ds-card ds-stack">
-                  <ul className="ds-backtest-list ds-data-md">
-                    {result.preroll_diagnostics.filter(item => item.shortfall_bars > 0).map((item, index) => (
-                      <li key={`${item.market}:${item.symbol}:${item.timeframe}:${item.session}:${item.target}:${index}`}>{item.message}</li>
-                    ))}
-                  </ul>
-                </section>
-              )}
-
-              {/* 한 줄 성과 판정 배너 */}
               <section
                 className={`ds-card ds-stack se-verdict-card se-verdict-card--${verdictSummary.tone}`}
                 aria-label="한 줄 성과 판정"
@@ -2185,157 +2060,136 @@ export default function BacktestPage() {
               >
                 <div className="ds-row ds-backtest-between ds-backtest-wrap ds-backtest-align-start">
                   <div className="ds-backtest-min-width">
-                    <span className="ds-eyebrow">한 줄 성과 판정</span>
-                    <p className="ds-prose-title se-verdict-headline" data-testid="backtest-verdict-headline">
-                      {verdictSummary.headline}
-                    </p>
+                    <span className="ds-eyebrow">성과 요약</span>
+                    <p className="ds-prose-title se-verdict-headline" data-testid="backtest-verdict-headline">{verdictSummary.headline}</p>
                   </div>
-                  <button
-                    type="button"
-                    className="ds-btn ds-btn--sm ds-btn--secondary"
-                    onClick={() => void handleFactsheetDownload()}
-                  >
-                    <Download className="ds-icon ds-icon--sm" /> PDF 팩트시트
+                  <button type="button" className="ds-btn ds-btn--sm ds-btn--secondary" onClick={() => void handleFactsheetDownload()}>
+                    <Download className="ds-icon ds-icon--sm" /> PDF
                   </button>
                 </div>
-                <p className="ds-prose-sm se-verdict-detail" data-testid="backtest-verdict-detail">
-                  {verdictSummary.detail}
-                </p>
+                <p className="ds-prose-sm se-verdict-detail" data-testid="backtest-verdict-detail">{verdictSummary.detail}</p>
                 {verdictSummary.isZeroTrade && (
                   <div className="ds-backtest-alert ds-backtest-alert--warning ds-stack se-zero-trade" data-testid="backtest-zero-trade-diagnosis">
-                    <strong>0거래 원인 진단</strong>
-                    <p className="ds-data-md">{verdictSummary.zeroTradeReason}</p>
-                    <ul className="ds-backtest-list ds-data-md">
-                      {verdictSummary.zeroTradeChecklist.map((item) => <li key={item}>{item}</li>)}
-                    </ul>
-                    <div>
-                      <button
-                        type="button"
-                        className="ds-btn ds-btn--secondary ds-btn--sm"
-                        onClick={() => {
-                          setResultTab("signals");
-                          window.requestAnimationFrame(() => {
-                            document.getElementById("backtest-signal-preview")?.scrollIntoView({ behavior: "smooth", block: "center" });
-                          });
-                        }}
-                      >
-                        타점 차트에서 원인 보기
-                      </button>
-                    </div>
+                    <strong>가능성이 높은 원인부터</strong>
+                    <ol className="ds-backtest-list se-zero-causes">
+                      {(verdictSummary.zeroTradeCauses ?? []).map((cause) => (
+                        <li key={`${cause.rank}-${cause.kind}`} className="se-zero-cause" data-cause-kind={cause.kind}>
+                          <span className="se-zero-rank" aria-hidden="true">{cause.rank}</span>
+                          <div className="se-zero-body">
+                            <strong>{cause.rank}. {cause.title}</strong>
+                            <p>{cause.description}</p>
+                            <div className="ds-row ds-backtest-wrap">
+                              {cause.kind === "warmup_shortage" && cause.suggestedStartDate && (
+                                <button
+                                  type="button"
+                                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                                  onClick={() => {
+                                    pendingRerunRef.current = true;
+                                    setStartDate(cause.suggestedStartDate!);
+                                  }}
+                                >
+                                  기간을 데이터에 맞춰 다시 실행
+                                </button>
+                              )}
+                              {cause.kind === "warmup_shortage" && (
+                                <Link
+                                  className="ds-link"
+                                  href={`/markets/candle-reimport?${new URLSearchParams({ symbol: cause.symbol ?? selectedStocks[0] ?? "", market: cause.market ?? market }).toString()}`}
+                                >
+                                  과거 데이터 받기
+                                </Link>
+                              )}
+                              {cause.kind === "no_signal_match" && relaxSuggestion && (
+                                <button
+                                  type="button"
+                                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                                  onClick={() => {
+                                    pendingRerunRef.current = true;
+                                    setParamOverrides((previous) => ({ ...previous, [relaxSuggestion.name]: relaxSuggestion.next }));
+                                  }}
+                                >
+                                  {relaxSuggestion.text}
+                                </button>
+                              )}
+                              {cause.kind === "no_signal_match" && (
+                                <button
+                                  type="button"
+                                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                                  onClick={() => {
+                                    setResultTab("signals");
+                                    window.requestAnimationFrame(() => {
+                                      document.getElementById("backtest-signal-preview")?.scrollIntoView({ behavior: "smooth", block: "center" });
+                                    });
+                                  }}
+                                >
+                                  타점 차트에서 보기
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </li>
+                      ))}
+                    </ol>
                   </div>
                 )}
               </section>
 
-              {/* 투자자 6대 핵심 KPI */}
-              <div className="ds-backtest-kpi-grid" data-testid="backtest-kpi-grid">
-                <StatCard
-                  label="총 수익률"
-                  value={formatPercent(result.net_profit_percent)}
-                  subValue={formatCurrency(result.net_profit)}
-                  caption={verdictSummary.kpiCaptions.totalReturn}
-                  icon={TrendingUp}
-                  positive={result.net_profit >= 0}
-                  iconColor="text-emerald-500"
-                />
-                <StatCard
-                  label="시장 대비 초과"
-                  value={verdictSummary.excessReturnPct === null ? "-" : `${verdictSummary.excessReturnPct > 0 ? "+" : ""}${fixed(verdictSummary.excessReturnPct, 2)}%p`}
-                  subValue={
-                    resultBenchmark && verdictSummary.benchmarkReturnPct !== null
+              <section className="ds-card se-bt-kpi-strip" data-testid="backtest-kpi-grid" aria-label="핵심 성과 지표">
+                <div className="se-bt-kpi-item">
+                  <span className="se-bt-kpi-label">수익률</span>
+                  <strong className={cn("se-bt-kpi-value ds-num", result.net_profit >= 0 ? "ds-up" : "ds-down")}>{formatPercent(result.net_profit_percent)}</strong>
+                  <span className="ds-caption ds-num">{formatCurrency(result.net_profit)}</span>
+                </div>
+                <div className="se-bt-kpi-item">
+                  <span className="se-bt-kpi-label">시장 대비</span>
+                  <strong className={cn("se-bt-kpi-value ds-num", verdictSummary.excessReturnPct === null ? undefined : verdictSummary.excessReturnPct >= 0 ? "ds-up" : "ds-down")}>
+                    {verdictSummary.excessReturnPct === null ? "-" : `${verdictSummary.excessReturnPct > 0 ? "+" : ""}${fixed(verdictSummary.excessReturnPct, 2)}%p`}
+                  </strong>
+                  <span className="ds-caption ds-num">
+                    {resultBenchmark && verdictSummary.benchmarkReturnPct !== null
                       ? `${resultBenchmark.label} ${formatPercent(verdictSummary.benchmarkReturnPct, false)}`
-                      : intradayNoBenchmark
-                        ? "분봉 벤치마크 없음"
-                        : resultBenchmark
-                          ? resultBenchmark.label
-                          : "비교 지수 미제공"
-                  }
-                  caption={verdictSummary.kpiCaptions.excessReturn}
-                  icon={Target}
-                  positive={verdictSummary.excessReturnPct === null ? null : verdictSummary.excessReturnPct >= 0}
-                  iconColor="text-blue-500"
-                />
-                <StatCard
-                  label="최대 낙폭 (MDD)"
-                  value={formatPercent(-Math.abs(result.metrics.basic.max_drawdown))}
-                  subValue={verdictSummary.kpiCaptions.maxDrawdown}
-                  icon={AlertTriangle}
-                  positive={false}
-                  iconColor="text-amber-500"
-                />
-                <StatCard
-                  label="승률 · 거래수"
-                  value={formatPercent(result.metrics.trading.win_rate, false)}
-                  subValue={`${result.trades_count.toLocaleString("ko-KR")}회 매매`}
-                  caption={verdictSummary.kpiCaptions.winRateTrades}
-                  icon={Repeat}
-                  positive={
-                    result.metrics.trading.win_rate > 50
-                      ? true
-                      : result.metrics.trading.win_rate < 50
-                        ? false
-                        : null
-                  }
-                  iconColor="text-emerald-500"
-                />
-                <StatCard
-                  label="손익비"
-                  value={fixed(result.metrics.trading.profit_loss_ratio, 2)}
-                  subValue={`평균 이익 ${formatPercent(result.metrics.trading.avg_win)} · 평균 손실 ${formatPercent(result.metrics.trading.avg_loss)}`}
-                  caption={verdictSummary.kpiCaptions.profitLossRatio}
-                  icon={BarChart3}
-                  positive={result.metrics.trading.profit_loss_ratio >= 1 ? true : null}
-                  iconColor="text-blue-500"
-                />
-                <StatCard
-                  label="샤프 비율"
-                  value={fixed(result.metrics.risk.sharpe_ratio, 2)}
-                  subValue="변동성 대비 초과수익"
-                  caption={verdictSummary.kpiCaptions.sharpe}
-                  icon={Shield}
-                  positive={
-                    result.metrics.risk.sharpe_ratio > 1
-                      ? true
-                      : result.metrics.risk.sharpe_ratio < 0.5
-                        ? false
-                        : null
-                  }
-                  iconColor="text-purple-500"
-                />
-              </div>
+                      : intradayNoBenchmark ? "분봉 벤치마크 없음" : resultBenchmark?.label ?? "비교 지수 미제공"}
+                  </span>
+                </div>
+                <div className="se-bt-kpi-item">
+                  <span className="se-bt-kpi-label">최대 낙폭</span>
+                  <strong className="se-bt-kpi-value ds-num ds-down">{formatPercent(-Math.abs(result.metrics.basic.max_drawdown))}</strong>
+                  <span className="ds-caption">고점 대비 최대 하락</span>
+                </div>
+                <div className="se-bt-kpi-item">
+                  <span className="se-bt-kpi-label">거래 횟수·승률</span>
+                  <strong className="se-bt-kpi-value ds-num">{result.trades_count.toLocaleString("ko-KR")}회 · {formatPercent(result.metrics.trading.win_rate, false)}</strong>
+                  <span className="ds-caption">체결 거래와 승률</span>
+                </div>
+                <div className="se-bt-kpi-actions">
+                  <button type="button" className="ds-btn ds-btn--sm ds-btn--secondary" onClick={() => void handleFactsheetDownload()}>
+                    <Download className="ds-icon ds-icon--sm" /> PDF
+                  </button>
+                  <button
+                    type="button"
+                    className="ds-btn ds-btn--sm ds-btn--secondary se-bt-more-btn"
+                    aria-label="결과 더보기"
+                    onClick={() => document.querySelector<HTMLElement>('[data-testid="backtest-advanced-analysis"]')?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                  >
+                    ⋯
+                  </button>
+                </div>
+              </section>
 
-              {/* 시각 분석 & 거래 내역 통합 탭 */}
-              <div className="ds-card ds-stack se-result-tabs-card">
-                <div className="ds-row ds-backtest-wrap se-result-tabs" role="tablist" aria-label="시각 분석과 거래 내역">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={resultTab === "equity"}
-                    className={`ds-btn ds-btn--sm ${resultTab === "equity" ? "ds-btn--primary" : "ds-btn--secondary"}`}
-                    onClick={() => setResultTab("equity")}
-                  >
-                    📈 자산 추이 · 낙폭
+              <div className="ds-card ds-stack se-result-tabs-card se-bt-chart-card">
+                <div className="se-bt-underline-tabs" role="tablist" aria-label="결과 차트">
+                  <button type="button" role="tab" aria-selected={resultTab === "signals"} aria-controls="se-bt-panel-signals" className={`se-bt-tab${resultTab === "signals" ? " is-active" : ""}`} onClick={() => setResultTab("signals")}>
+                    타점 차트
                   </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={resultTab === "signals"}
-                    className={`ds-btn ds-btn--sm ${resultTab === "signals" ? "ds-btn--primary" : "ds-btn--secondary"}`}
-                    onClick={() => setResultTab("signals")}
-                  >
-                    🕯 캔들 타점 · 거래 대조 ({result.trades_count.toLocaleString("ko-KR")}건)
+                  <button type="button" role="tab" aria-selected={resultTab === "equity"} aria-controls="se-bt-panel-equity" className={`se-bt-tab${resultTab === "equity" ? " is-active" : ""}`} onClick={() => setResultTab("equity")}>
+                    자산 곡선
                   </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={resultTab === "monthly"}
-                    className={`ds-btn ds-btn--sm ${resultTab === "monthly" ? "ds-btn--primary" : "ds-btn--secondary"}`}
-                    onClick={() => setResultTab("monthly")}
-                  >
-                    📅 월별 수익률 · 보유
+                  <button type="button" role="tab" aria-selected={resultTab === "monthly"} aria-controls="se-bt-panel-monthly" className={`se-bt-tab${resultTab === "monthly" ? " is-active" : ""}`} onClick={() => setResultTab("monthly")}>
+                    월별 수익률
                   </button>
                 </div>
 
-                <div role="tabpanel" hidden={resultTab !== "equity"} className="ds-stack">
+                <div role="tabpanel" id="se-bt-panel-equity" hidden={resultTab !== "equity"} className="ds-stack se-bt-chart-stage">
                   {chartData.length > 0 && (
                     <EquityChart
                       key={result.run_id}
@@ -2351,7 +2205,7 @@ export default function BacktestPage() {
                   )}
                 </div>
 
-                <div role="tabpanel" hidden={resultTab !== "signals"} className="ds-stack">
+                <div role="tabpanel" id="se-bt-panel-signals" hidden={resultTab !== "signals"} className="ds-stack se-bt-chart-stage">
                   {activeYaml && (
                     <div className="ds-card ds-backtest-signal-card" data-testid="backtest-signal-preview" id="backtest-signal-preview">
                       <SignalPreviewPanel
@@ -2364,31 +2218,84 @@ export default function BacktestPage() {
                       />
                     </div>
                   )}
-                  <p className="ds-caption">
-                    거래 내역 표에서 매수·매도 행을 클릭하면 해당 거래의 진입~청산 구간으로 차트가 자동 확대됩니다.
-                  </p>
+                  <p className="ds-caption">거래 내역 표에서 매수·매도 행을 클릭하면 해당 거래의 진입~청산 구간으로 차트가 자동 확대됩니다.</p>
                 </div>
 
-                <div role="tabpanel" hidden={resultTab !== "monthly"} className="ds-stack">
+                <div role="tabpanel" id="se-bt-panel-monthly" hidden={resultTab !== "monthly"} className="ds-stack se-bt-chart-stage">
                   <MonthlyReturnsHeatmap monthly={result.monthly_returns} yearly={result.yearly_returns} />
-                  <RebalanceHistoryTable
-                    events={result.rebalance_events}
-                    symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)}
-                  />
-                  <OpenPositionsTable
-                    positions={result.open_positions}
-                    market={resultMarket(result)}
-                    symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)}
-                  />
+                  <RebalanceHistoryTable events={result.rebalance_events} symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)} />
+                  <OpenPositionsTable positions={result.open_positions} market={resultMarket(result)} symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)} />
                 </div>
               </div>
 
+              <details className="ds-card ds-stack ds-backtest-execution-details" onToggle={(event) => setExecutionDetailsOpen(event.currentTarget.open)}>
+                <summary>실행 조건 자세히</summary>
+                {executionDetailsOpen && (
+                  <div className="ds-stack se-bt-execution-body">
+                    <p className="ds-caption">실행 번호 {result.run_id}</p>
+                    <div className="ds-row ds-backtest-wrap">
+                      <span className="ds-badge ds-badge--muted">
+                        {result.assumptions
+                          ? result.assumptions.input_minute_mode
+                            ? `미국 주식 · ${US_CHRONOLOGICAL_MINUTE_LABEL} · 주문·진입 허용 시간대 ${result.assumptions.order_window ? sessionLabel(result.assumptions.order_window) : "미지정"}`
+                            : `${result.assumptions.market === "us" ? "미국 주식" : "국내 주식"} · ${sessionLabel(result.assumptions.session)}`
+                          : "시장·거래 시간대 미기록"}
+                      </span>
+                      {result.assumptions ? <span className="ds-badge ds-badge--muted">{formatAppliedCosts(result.assumptions)}</span> : null}
+                      {fillModelResultLabel(result.assumptions?.fill_model) ? (
+                        <span className="ds-badge ds-badge--muted" data-testid="backtest-result-fill-model">{fillModelResultLabel(result.assumptions?.fill_model)}</span>
+                      ) : null}
+                      {portfolioAllocationResultLabel(result.assumptions?.portfolio_allocation) ? (
+                        <span className="ds-badge ds-badge--muted" data-testid="backtest-result-portfolio-allocation">{portfolioAllocationResultLabel(result.assumptions?.portfolio_allocation)}</span>
+                      ) : null}
+                    </div>
+                    {portfolioRiskSummaryRows(result.portfolio_risk_summary) ? (
+                      <div className="ds-stack" data-testid="backtest-portfolio-risk-summary">
+                        <strong className="ds-label">포트폴리오 위험 한도 발동 요약</strong>
+                        <div className="ds-row ds-backtest-wrap">
+                          {portfolioRiskSummaryRows(result.portfolio_risk_summary)?.map((row) => (
+                            <span key={row.key} className={cn("ds-badge", row.count > 0 ? "ds-badge--solid" : "ds-badge--muted")} data-testid={`backtest-portfolio-risk-${row.key}`}>
+                              {row.label} {row.count.toLocaleString("ko-KR")}회
+                            </span>
+                          ))}
+                        </div>
+                        <p className="ds-hint">한도가 발동해도 신규 진입만 막고 보유 종목의 청산은 허용합니다.</p>
+                      </div>
+                    ) : null}
+                    <div className="ds-backtest-alert" role="status">
+                      {result.provider_gaps?.schema_version === 1 && result.provider_gaps.determinate ? (
+                        <>
+                          {providerGapMessages(result.provider_gaps).map(message => <p key={message}>{message}</p>)}
+                          <p>실행 시점 기준</p>
+                          {result.provider_gaps.items.map(g => (
+                            <Link className="ds-link" key={[g.market, g.venue, g.session, g.symbol, g.period, g.bucket].join(":")}
+                              href={`/provider-bad-rows?${new URLSearchParams({ market: g.market, venue: g.venue, session: g.session, symbol: g.symbol, period: g.period, ...(g.warmup ? {} : { date_from: result.start_date, date_to: result.end_date }) })}`}>
+                              {g.symbol} {g.period} {g.bucket} {g.warmup ? "워밍업" : ""} · 오류 관리
+                            </Link>
+                          ))}
+                        </>
+                      ) : <p>이 실행은 빈 봉 영향을 측정하지 않았어요</p>}
+                    </div>
+                    {result.preroll_diagnostics?.some(item => item.shortfall_bars > 0) && (
+                      <div className="ds-stack" aria-label="준비 자료 부족">
+                        <strong className="ds-label">지표 계산 준비 자료</strong>
+                        <ul className="ds-backtest-list ds-data-md">
+                          {result.preroll_diagnostics.filter(item => item.shortfall_bars > 0).map((item, index) => (
+                            <li key={`${item.market}:${item.symbol}:${item.timeframe}:${item.session}:${item.target}:${index}`}>{humanizePrerollDiagnostic(item)}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </details>
+
               {result.validation ? (
-                <div className="ds-card ds-stack">
-                  <strong>구간 분리·거래 순서 검증</strong>
+                <details className="ds-card ds-stack">
+                  <summary>구간 분리·거래 순서 검증</summary>
                   {result.validation.rolling_oos ? <p className="ds-data-sm">확장형 {result.validation.rolling_oos.fold_count}회 분할 · 최초 훈련 {result.validation.rolling_oos.train_start}~{result.validation.rolling_oos.train_end}: {formatPercent(result.validation.rolling_oos.train_return_pct)} · 검증 구간 누적 성과 {formatPercent(result.validation.rolling_oos.aggregate_oos_return_pct)} · {boundaryTimezoneLabel(result.validation.rolling_oos.boundary_timezone)}<span className="ds-caption" style={{ display: "block" }}>현재 설정을 검증한 결과입니다. 최적 설정 선택은 설정값 탐색을 실행한 경우에만 표시합니다.</span></p> : null}
                   {result.validation.bootstrap ? <p className="ds-data-sm">재현 기준 {result.validation.seed} · {result.validation.bootstrap.samples.toLocaleString()}회 · 손익 하위 5% / 중앙값 / 상위 5% {formatCurrency(result.validation.bootstrap.p05_profit)} / {formatCurrency(result.validation.bootstrap.median_profit)} / {formatCurrency(result.validation.bootstrap.p95_profit)} · 파산확률 {formatPercent(result.validation.bootstrap.ruin_probability_pct)}</p> : null}
-                </div>
+                </details>
               ) : null}
 
               {result.walk_forward ? (
@@ -2399,15 +2306,15 @@ export default function BacktestPage() {
               ) : null}
 
               {result.grid_search ? (
-                <div className="ds-card ds-stack">
-                  <strong>최적 설정 탐색 결과</strong>
+                <details className="ds-card ds-stack">
+                  <summary>최적 설정 탐색 결과</summary>
                   <p className="ds-data-sm">
                     {result.grid_search.candidate_count}개 후보 · 훈련 구간만으로 후보 #{result.grid_search.selected_candidate} 선택 · 병렬 {result.grid_search.max_parallelism}
                   </p>
                   <p className="ds-caption">
                     선택 설정 {Object.entries(result.grid_search.selected_params).map(([name, value]) => `${resolveGridParamLabel(allStrategies, result.strategy_id ?? selectedId, strategyText(result.strategy_name), name)}: ${value}`).join(" · ")} · 검증 구간은 설정 선택에 사용하지 않았습니다.
                   </p>
-                </div>
+                </details>
               ) : null}
 
               {/* 상세 퀀트·위험 분석 & 다른 실행과 비교 */}
@@ -2662,19 +2569,13 @@ export default function BacktestPage() {
               </details>
             </>
           ) : (
-            <div
-              data-testid="backtest-empty-result"
-              className="ds-card ds-empty ds-backtest-empty-result"
-            >
+            <div data-testid="backtest-empty-result" className="ds-card ds-empty ds-backtest-empty-result">
               <BarChart3 className="ds-icon ds-icon--lg" />
               <p className="ds-prose-title">실행 결과가 없습니다.</p>
-              <p className="ds-caption">
-                왼쪽에서 전략과 종목을 선택하면 이곳에 성과 곡선과 지표가
-                표시됩니다.
-              </p>
+              <p className="ds-caption">위 실행 바에서 전략과 종목을 고르면 이곳에 성과 곡선과 지표가 표시됩니다.</p>
               <button
                 type="button"
-                className="ds-btn ds-btn--primary"
+                className="ds-btn ds-btn--secondary"
                 onClick={() => {
                   settingsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
                   settingsSectionRef.current?.focus({ preventScroll: true });

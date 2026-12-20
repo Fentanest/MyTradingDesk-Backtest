@@ -186,8 +186,8 @@ test("BT-UI-11: optimization controls show Korean parameter labels with key suff
     walk: { mode: "off", folds: 3, oosRatioPct: 20 },
     onWalkChange: () => {},
   }));
-  assert.ok(html.includes("단기 이동평균 기간 (fast_period) 탐색 후보"));
-  assert.ok(html.includes("장기 이동평균 기간 (slow_period) 탐색 후보"));
+  assert.ok(html.includes("단기 이동평균 기간 탐색 후보"));
+  assert.ok(html.includes("장기 이동평균 기간 탐색 후보"));
 });
 
 test("BT-UI-04: mobile nav fits four tabs without 88px fixed columns and scrolls active item into view", () => {
