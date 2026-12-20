@@ -6,8 +6,13 @@ import { strategyText, statusTimestamp } from "@/lib/display";
 import type { BacktestJobStatus } from "@/types";
 
 const stateLabel: Record<string, string> = {
-  completed: "완료", failed: "실패", queued: "대기 중", running: "실행 중",
+  completed: "완료", failed: "실패", queued: "대기 중", pending: "대기 중", running: "실행 중",
+  cancelled: "취소됨",
 };
+
+export function backtestJobStateLabel(state: string): string {
+  return stateLabel[state] ?? "처리 중";
+}
 
 export function RecentBacktests({ currentRun, busy, onOpen }: {
   currentRun?: string;
@@ -42,7 +47,7 @@ export function RecentBacktests({ currentRun, busy, onOpen }: {
     {loading && jobs.length === 0 ? <p className="ds-caption">불러오는 중…</p> : !error && jobs.length === 0 ? <p className="ds-caption">저장된 실행 결과가 없습니다.</p> : null}
     {jobs.map(job => <div key={job.job_id} className="ds-row ds-backtest-wrap" style={{ justifyContent: "space-between", overflowWrap: "anywhere" }}>
       <div style={{ minWidth: 0 }}>
-        <p>{strategyText(job.strategy_name) || "백테스트"} · {stateLabel[job.state] ?? "처리 중"}</p>
+        <p>{strategyText(job.strategy_name) || "백테스트"} · {backtestJobStateLabel(job.state)}</p>
         {job.state === "completed" && ((job.data_warnings_count ?? 0) > 0 || job.membership_ledger_unavailable) && (
           <div className="ds-row ds-backtest-wrap">
             <span className="ds-badge ds-badge--warning" data-testid="recent-backtest-low-confidence">⚠ 신뢰 낮음</span>

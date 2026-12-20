@@ -3,14 +3,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "@/lib/api/client";
 import { previewStrategySignals, type PreviewMarket, type SignalPreviewResponse } from "@/lib/api/signal-preview";
 import {
+  SIGNAL_PREVIEW_KR_VENUES,
+  SIGNAL_PREVIEW_US_SESSIONS,
   applySignalPreviewInitial,
+  buildSignalPreviewRequest,
   resolveSignalPreviewInitial,
+  resolveSignalPreviewSessionContext,
   signalPreviewSyncSignature,
+  type SignalPreviewKrVenue,
+  type SignalPreviewUsSession,
 } from "@/lib/strategy-editor/signal-preview-sync";
+import { BACKTEST_INTERVAL_OPTIONS } from "@/lib/api/backtest-intervals";
 import { formatKstYmd } from "@/lib/markets/shared/desk-format";
 import { PriceSignalChart, type SignalChartFocusRange } from "./PriceSignalChart";
-
-const TIMEFRAMES = ["1d", "60m", "30m", "15m", "5m", "1m"] as const;
 
 export interface SignalPreviewQuickSymbol {
   code: string;
@@ -34,7 +39,15 @@ const PERIOD_PRESETS = [
 interface Props {
   yaml: string;
   disabled?: boolean;
-  initial?: { market?: PreviewMarket; symbol?: string; timeframe?: string; startDate?: string; endDate?: string };
+  initial?: {
+    market?: PreviewMarket;
+    symbol?: string;
+    timeframe?: string;
+    startDate?: string;
+    endDate?: string;
+    venue?: string;
+    session?: string;
+  };
   symbols?: string[];
   /** true면 yaml·종목·기간이 바뀔 때 디바운스 후 자동으로 타점 미리보기를 다시 조회한다. */
   autoRun?: boolean;
@@ -81,6 +94,7 @@ export function SignalPreviewPanel({
   focusRange,
 }: Props) {
   const initialValues = resolveSignalPreviewInitial(initial, symbols);
+  const initialContext = resolveSignalPreviewSessionContext(initialValues.market, initialValues.venue, initialValues.session);
   const initialKey = signalPreviewSyncSignature(initialValues);
   const latestInitialRef = useRef(initialValues);
   latestInitialRef.current = initialValues;
@@ -90,6 +104,12 @@ export function SignalPreviewPanel({
   const [timeframe, setTimeframe] = useState(initialValues.timeframe);
   const [start, setStart] = useState(initialValues.startDate);
   const [end, setEnd] = useState(initialValues.endDate);
+  const [krVenue, setKrVenue] = useState<SignalPreviewKrVenue>(
+    initialValues.market === "kr" ? (initialContext.venue as SignalPreviewKrVenue) : "krx",
+  );
+  const [usSession, setUsSession] = useState<SignalPreviewUsSession>(
+    initialValues.market === "us" ? (initialContext.session as SignalPreviewUsSession) : "regular",
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [data, setData] = useState<SignalPreviewResponse | null>(null);
@@ -99,7 +119,15 @@ export function SignalPreviewPanel({
     if (appliedInitialKeyRef.current === initialKey) return;
     appliedInitialKeyRef.current = initialKey;
     const applied = applySignalPreviewInitial(
-      { market, symbol, timeframe, startDate: start, endDate: end },
+      {
+        market,
+        symbol,
+        timeframe,
+        startDate: start,
+        endDate: end,
+        venue: market === "kr" ? krVenue : "us",
+        session: market === "kr" ? resolveSignalPreviewSessionContext("kr", krVenue).session : usSession,
+      },
       latestInitialRef.current,
     );
     if (!applied.resetResult) return;
@@ -108,12 +136,15 @@ export function SignalPreviewPanel({
     setTimeframe(applied.state.timeframe);
     setStart(applied.state.startDate);
     setEnd(applied.state.endDate);
+    const context = resolveSignalPreviewSessionContext(applied.state.market, applied.state.venue, applied.state.session);
+    if (applied.state.market === "kr") setKrVenue(context.venue as SignalPreviewKrVenue);
+    else setUsSession(context.session as SignalPreviewUsSession);
     // 이전 결과·오류·진행 중 요청이 새 결과의 입력에 붙지 않게 무효화한다.
     seq.current += 1;
     setData(null);
     setError("");
     setBusy(false);
-  }, [initialKey, market, symbol, timeframe, start, end]);
+  }, [initialKey, market, symbol, timeframe, start, end, krVenue, usSession]);
 
   const ready = Boolean(symbol.trim() && start && end && yaml);
 
@@ -122,14 +153,23 @@ export function SignalPreviewPanel({
     const mine = ++seq.current;
     setBusy(true); setError("");
     try {
-      const response = await previewStrategySignals({ strategy_yaml: yaml, market, symbol: symbol.trim(), timeframe, start_date: start, end_date: end });
+      const response = await previewStrategySignals(buildSignalPreviewRequest({
+        strategy_yaml: yaml,
+        market,
+        symbol: symbol.trim(),
+        timeframe,
+        start_date: start,
+        end_date: end,
+        venue: krVenue,
+        session: usSession,
+      }));
       if (mine === seq.current) setData(response);
     } catch (e) {
       if (mine !== seq.current) return;
       setData(null);
       setError(e instanceof ApiError || e instanceof Error ? e.message : "미리보기를 만들지 못했습니다.");
     } finally { if (mine === seq.current) setBusy(false); }
-  }, [yaml, market, symbol, timeframe, start, end]);
+  }, [yaml, market, symbol, timeframe, start, end, krVenue, usSession]);
 
   useEffect(() => {
     const focusSymbol = focusRange?.symbol?.trim();
@@ -222,9 +262,14 @@ export function SignalPreviewPanel({
     )}
     <div className="ds-row ds-signal-preview-fields">
       <label className="ds-field"><span className="ds-label">시장</span><select className="ds-select" value={market} onChange={e => setMarket(e.target.value as PreviewMarket)}><option value="kr">국장</option><option value="us">미장</option></select></label>
+      {market === "kr" ? (
+        <label className="ds-field"><span className="ds-label">거래소</span><select className="ds-select" aria-label="국내 거래소" value={krVenue} onChange={e => setKrVenue(e.target.value as SignalPreviewKrVenue)}>{SIGNAL_PREVIEW_KR_VENUES.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+      ) : (
+        <label className="ds-field"><span className="ds-label">거래 시간대</span><select className="ds-select" aria-label="미국 거래 시간대" value={usSession} onChange={e => setUsSession(e.target.value as SignalPreviewUsSession)}>{SIGNAL_PREVIEW_US_SESSIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+      )}
       <label className="ds-field"><span className="ds-label">종목</span><input className="ds-input" list="signal-preview-symbols" value={symbol} onChange={e => setSymbol(e.target.value)} /></label>
       {symbols && <datalist id="signal-preview-symbols">{symbols.map(s => <option key={s} value={s} />)}</datalist>}
-      <label className="ds-field"><span className="ds-label">주기</span><select className="ds-select" value={timeframe} onChange={e => setTimeframe(e.target.value)}>{TIMEFRAMES.map(t => <option key={t} value={t}>{t}</option>)}</select></label>
+      <label className="ds-field"><span className="ds-label">주기</span><select className="ds-select" value={timeframe} onChange={e => setTimeframe(e.target.value)}>{BACKTEST_INTERVAL_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
       <label className="ds-field"><span className="ds-label">시작일</span><input className="ds-input" type="date" value={start} onChange={e => setStart(e.target.value)} /></label>
       <label className="ds-field"><span className="ds-label">종료일</span><input className="ds-input" type="date" value={end} onChange={e => setEnd(e.target.value)} /></label>
       <button type="button" className="ds-btn ds-btn--secondary" disabled={disabled || busy || !ready} onClick={() => void run()}>{busy ? "계산 중…" : "미리보기 실행"}</button>

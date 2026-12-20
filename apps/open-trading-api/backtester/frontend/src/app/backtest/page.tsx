@@ -97,7 +97,7 @@ import { FileDropZone } from "@/components/file";
 import { RecentBacktests } from "@/components/backtest/RecentBacktests";
 import { StockInput } from "@/components/symbols";
 import { CHART_COLORS, DynamicUniverseSettings, EquityChart, MonthlyReturnsHeatmap, OpenPositionsTable, RebalanceHistoryTable } from "@/components/backtest";
-import { DEFAULT_DYNAMIC_UNIVERSE_DRAFT, buildDynamicUniverse, dynamicUniverseDraftFrom, type DynamicUniverseDraft } from "@/lib/api/backtest-dynamic-universe";
+import { DEFAULT_DYNAMIC_UNIVERSE_DRAFT, dynamicUniverseDraftFrom, type DynamicUniverseDraft } from "@/lib/api/backtest-dynamic-universe";
 import {
   compareBacktestChartKeys,
   formatTradeTimestamp,
@@ -105,6 +105,7 @@ import {
   normalizeTradeMarkerDate,
 } from "@/lib/backtest-time";
 import { SignalPreviewPanel } from "@/components/charts/SignalPreviewPanel";
+import { buildBacktestCheckRequest, buildBacktestSettingsKey } from "./check-request";
 import type {
   ChartDataPoint,
   SymbolCurveSeries,
@@ -574,17 +575,48 @@ export default function BacktestPage() {
     url.searchParams.delete("strategy_handoff"); url.searchParams.delete("run"); window.history.replaceState(null, "", url);
     void consumeHandoff(sessionStorage).then(value => { setImportedYaml(value.yaml); setSelectedId(null); setHandoffName(`${value.name}${value.unsaved ? " · 저장하지 않은 전략" : ""}`); setParamOverrides({}); }).catch(e => setError(e.message));
   }, []);
-  const checkRequest: BacktestRequest = {
-    ...(importedYaml ? { yaml_content: importedYaml } : { strategy_id: selectedId ?? undefined, ...(savedYaml ? { yaml_content: savedYaml } : {}) }),
-    symbols: selectedStocks, start_date: startDate, end_date: endDate, interval, market,
-    ...benchmarkOption,
-    venue: resolveBacktestVenue(market, venue),
-    session: resolveBacktestSession(market, venue, usSession),
-    initial_capital: initialCapital, param_overrides: paramOverrides,
-    ...(portfolioAllocation === "dynamic_universe" ? { dynamic_universe: buildDynamicUniverse(dynamicUniverseDraft, market) } : {}),
-  };
+  const checkRequest: BacktestRequest = buildBacktestCheckRequest({
+    importedYaml,
+    selectedId,
+    savedYaml,
+    selectedStocks,
+    startDate,
+    endDate,
+    interval,
+    market,
+    benchmarkOption,
+    venue,
+    usSession,
+    initialCapital,
+    paramOverrides,
+    portfolioAllocation,
+    rebalanceEveryBars,
+    dynamicUniverseDraft,
+    fillModel,
+    parameterGridText,
+    walkForwardDraft,
+    optimizationObjective,
+  });
   const checkKey = JSON.stringify(checkRequest);
-  const settingsKey = JSON.stringify([checkKey, parameterGridText, broker, commissionRate, taxRate, slippage, fillModel]);
+  const settingsKey = buildBacktestSettingsKey({
+    checkKey,
+    parameterGridText,
+    broker,
+    commissionRate,
+    taxRate,
+    slippage,
+    fillModel,
+    oosFractionPct,
+    bootstrapSamples,
+    validationSeed,
+    volumeParticipationPct,
+    membershipMode,
+    optimizationObjective,
+    walkForwardDraft,
+    portfolioAllocation,
+    rebalanceEveryBars,
+    dynamicUniverseDraft,
+  });
   const latestCheckKey = useRef(settingsKey); latestCheckKey.current = settingsKey;
   const checkSequence = useRef(0);
   useEffect(() => {
@@ -622,8 +654,17 @@ export default function BacktestPage() {
   }, [checkKey, settingsKey, activeYaml, selectedStocks.length, startDate, endDate]);
 
   // The API keeps its grid object; the form edits labelled candidate lists.
-  const parameterGridDraft: Record<string, string | Array<number | string | boolean>> =
-    parameterGridText ? JSON.parse(parameterGridText) : {};
+  const parameterGridDraft: Record<string, string | Array<number | string | boolean>> = (() => {
+    if (!parameterGridText) return {};
+    try {
+      const parsed: unknown = JSON.parse(parameterGridText);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, string | Array<number | string | boolean>>)
+        : {};
+    } catch {
+      return {};
+    }
+  })();
 
   // Explicit selection clears overrides; result restoration sets its own values.
   // Keeping this in the user event avoids a late effect replacing restored inputs.
@@ -2317,7 +2358,7 @@ export default function BacktestPage() {
                         key={`${result.run_id ?? ""}:${market}:${selectedStocks[0] ?? ""}:${interval}:${startDate}:${endDate}`}
                         yaml={activeYaml}
                         symbols={selectedStocks}
-                        initial={{ market, symbol: selectedStocks[0], timeframe: interval, startDate, endDate }}
+                        initial={{ market, symbol: selectedStocks[0], timeframe: interval, startDate, endDate, venue: resolveBacktestVenue(market, venue), session: resolveBacktestSession(market, venue, usSession) }}
                         autoRun
                         focusRange={focusedTrade}
                       />
