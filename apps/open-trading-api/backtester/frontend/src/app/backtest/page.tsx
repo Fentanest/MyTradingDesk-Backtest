@@ -2084,8 +2084,12 @@ export default function BacktestPage() {
                                   type="button"
                                   className="ds-btn ds-btn--secondary ds-btn--sm"
                                   onClick={() => {
-                                    pendingRerunRef.current = true;
-                                    setStartDate(cause.suggestedStartDate!);
+                                    if (cause.suggestedStartDate === startDate) {
+                                      void handleRun();
+                                    } else {
+                                      pendingRerunRef.current = true;
+                                      setStartDate(cause.suggestedStartDate!);
+                                    }
                                   }}
                                 >
                                   기간을 데이터에 맞춰 다시 실행
@@ -2104,8 +2108,12 @@ export default function BacktestPage() {
                                   type="button"
                                   className="ds-btn ds-btn--secondary ds-btn--sm"
                                   onClick={() => {
-                                    pendingRerunRef.current = true;
-                                    setParamOverrides((previous) => ({ ...previous, [relaxSuggestion.name]: relaxSuggestion.next }));
+                                    if (paramOverrides[relaxSuggestion.name] === relaxSuggestion.next) {
+                                      void handleRun();
+                                    } else {
+                                      pendingRerunRef.current = true;
+                                      setParamOverrides((previous) => ({ ...previous, [relaxSuggestion.name]: relaxSuggestion.next }));
+                                    }
                                   }}
                                 >
                                   {relaxSuggestion.text}
