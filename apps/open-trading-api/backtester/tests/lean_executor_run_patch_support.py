@@ -13,7 +13,7 @@ def install_successful_run_capture(monkeypatch: Any, results_dir: Path) -> dict[
         stdout = ""
         stderr = ""
 
-    def fake_run(cmd, capture_output, text, timeout):
+    def fake_run(cmd, capture_output, text, timeout, encoding=None, errors=None):
         captured["cmd"] = cmd
         (results_dir / "Algorithm.json").write_text(
             json.dumps({"statistics": {}, "orders": {}, "charts": {}})

@@ -123,7 +123,7 @@ class LeanRun:
 
         result_file = self.result_json
         if result_file and result_file.exists():
-            self.raw_result = json.loads(result_file.read_text())
+            self.raw_result = json.loads(result_file.read_text(encoding="utf-8"))
             return self.raw_result
 
         return {}
@@ -172,6 +172,8 @@ class LeanExecutor:
                 ["docker", "inspect", container_id, "--format", "{{json .Mounts}}"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
                 check=True,
             )
@@ -216,6 +218,8 @@ class LeanExecutor:
                 ["docker", "rm", "-f", container_name],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
         except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -229,6 +233,8 @@ class LeanExecutor:
                 ["docker", "ps", "-aq", "--filter", f"label={LEAN_CONTAINER_LABEL}"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             ids = [item for item in found.stdout.split() if item]
@@ -238,6 +244,8 @@ class LeanExecutor:
                 ["docker", "rm", "-f", *ids],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=60,
             )
             if removed.returncode != 0:
@@ -336,7 +344,7 @@ class LeanExecutor:
             "environment": "backtesting"
         }
 
-        config_path.write_text(json.dumps(lean_config, indent=2))
+        config_path.write_text(json.dumps(lean_config, indent=2), encoding="utf-8")
 
         # Docker 명령어 구성
         cmd = [
@@ -362,12 +370,14 @@ class LeanExecutor:
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
 
             finished_at = datetime.now()
             duration = (finished_at - started_at).total_seconds()
-            stdout = result.stdout + result.stderr
+            stdout = (result.stdout or "") + (result.stderr or "")
 
             if result.returncode != 0:
                 error_msg = f"Lean 백테스트 실패 (exit code: {result.returncode})\n{stdout[-2000:]}"
@@ -411,6 +421,8 @@ class LeanExecutor:
                 ["docker", "pull", lean_image()],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
             return result.returncode == 0
@@ -426,6 +438,8 @@ class LeanExecutor:
                 ["docker", "info"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
             return result.returncode == 0
@@ -442,6 +456,8 @@ class LeanExecutor:
                 ["docker", "images", "-q", lean_image()],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
             return bool(result.stdout.strip())

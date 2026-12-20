@@ -73,3 +73,28 @@
 ### 결과 포크 커밋
 
 - `a14c02ff` — `보안: open-trading-api 선별 패치 반영`
+
+---
+
+## Sync #2 — `2077773` → `f098dc7` (2026-12-21)
+
+- **기준**: 포크 `2077773` 이후 upstream `f098dc7`까지 8개 커밋
+- **범위 기준**: BT-P4 현재 저장소(공개 예제 `examples_llm`·`examples_user`·`legacy`·`MCP`·`stocks_info` 제거 상태). 제거된 디렉터리는 복원하지 않는다.
+
+### upstream 커밋 판정
+
+| SHA | 판정 | 근거 |
+| --- | --- | --- |
+| `cd63cae` | 기각 | `README.md` 신규 서비스 안내 문구 추가. BT-P4 범위 외 문서 표면(예제·MCP) 기준으로 해당없음 |
+| `f89a8cc` | 기각 | `MCP/Kis Trading MCP/tools/base.py` 주문 API `CANO` TypeError 수정. BT에는 MCP가 없어 해당없음 |
+| `3a9be59` | 조정수용 | `backtester/kis_auth.py` 실전/모의 토큰 파일 분리(`_last_svr`·`_token_path(svr)`·`save_token/read_token(svr)`), 단 로컬 보안 계약 유지: import 시 파일시스템 side effect 없음(`_ensure_token_file(path)` 저장 시점 생성·읽기 실패는 `None`), `yaml.safe_load` 유지, `svr`·`_last_svr` 모두 `None`인 기존 호출은 `token_tmp` 하위호환. `kis_backtest/client.py`·`lean/project_manager.py`·`lean/executor.py`의 UTF-8 인코딩 명시(`write_text`/`read_text`/`subprocess.run`의 `encoding="utf-8"`, `errors="replace"`) 반영. `stocks_info/`는 BT-P4 부재로 기각, `examples_llm`·`examples_user`·`MCP`·`backend/routes`·`examples/expert_strategies`도 각각 부재/제거 범위라 제외 |
+| `4a51f91` | 기각 | `ccnl_nxt` `H0NXCNT0` 컬럼은 upstream이 `H0NXASP0` 호가로 덮어쓴 버그. BT에는 KIS WS 파서·예제가 없어 해당없음 |
+| `605df1c` | 기각 | 해외주식 예제/WS 파서 응답 바디 필드 수정이나 `examples_llm`·`examples_user` 부재로 해당없음 |
+| `74b0a08` | 기각 | 국내 종목 예제/WS 파서 응답 바디 필드 수정이나 `examples_llm`·`examples_user` 부재로 해당없음 |
+| `b0a0d33` | 조정수용 | 실시간 구독 해제 `tr_type` 안내 `"0"`→`"2"` 교정. `examples_llm`·`examples_user`·`MCP`는 BT-P4 부재로 제외하고 `apps/open-trading-api/examples.md:34`의 `'0'` 해제 오기재를 `'2'`로 교정 |
+| `f098dc7` | 기각 | 종목마스터정보 헤더 `info_type` 설명 추가. `stocks_info` 부재(제거 범위)로 해당없음 |
+
+### 범위 확인
+
+- `lightweight-charts`: BT `apps/open-trading-api/backtester/frontend/package.json`은 이미 `"^5.4.0"` 적용 상태이므로 무수정.
+- 기타 브로커 refer 6종(`KiwoomRestApi.Net`, `kiwoom-rest-api`, `Kiwoom-REST-API`, `tossinvest-cli`, `finnhub-go`, `krsec`): BT에는 키움·토스 어댑터가 없으며 Finnhub는 `/api/v1/stock/market-holiday`만 직접 HTTP 호출하므로 무수정.
