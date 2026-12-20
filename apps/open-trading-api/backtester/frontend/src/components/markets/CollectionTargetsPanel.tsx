@@ -4,11 +4,14 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { CapacityProjectionCard } from "./CapacityProjectionCard";
 import { candlePeriodLabel, candleMarketLabel, coordinateStateLabel } from "@/lib/api/ingestion-observability";
 import { ApiError } from "@/lib/api/client";
-import { changeTargets, coordinateLabels, displayTargetSymbol, getStoredData, getTargetProgress, getTargets, getTrash, searchTargetSymbols, type Action, type BatchResult, type DataPage, type Market, type MinutePolicyChange, type TargetView, type TrashPage } from "@/lib/api/collection-targets";
+import { changeTargets, coordinateLabels, displayTargetSymbol, getStoredData, getTargetProgress, getTargets, getTrash, searchTargetSymbols, summarizeCapacityProjection, type Action, type BatchResult, type DataPage, type Market, type MinutePolicyChange, type TargetView, type TrashPage } from "@/lib/api/collection-targets";
 import { formatOperatorError } from "@/lib/api/system-status";
 import { statusTimestamp } from "@/lib/display";
 import { formatCollectionDateLabel as dateLabel } from "@/lib/backtest-time";
 import { useSymbolNames } from "@/lib/use-symbol-names";
+
+type PanelTab = "targets" | "data" | "trash";
+const TAB_LABELS: Record<PanelTab, string> = { targets: "수집 대상 설정", data: "보관 데이터 용량·삭제", trash: "삭제 이력" };
 
 const progressLabel = (state?: string) => ({ waiting: "대기", queued: "대기", new: "대기", running: "진행", completed: "완료", failed: "실패", unknown: "미확인" }[state ?? ""] ?? "미확인");
 const minuteOnLabel = "분봉도 수집";
@@ -30,21 +33,37 @@ export function CollectionTargetsPanel() {
   const [market, setMarket] = useState<Market>("kr");
   const [token, setToken] = useState("");
   const [mutating, setMutating] = useState(false);
-  return <div style={{ maxWidth: 1500, margin: "0 auto", padding: 24 }}>
-    <h1 className="ds-prose-h1" style={{ marginBottom: 12 }}>봉 수집 설정</h1>
-    <p className="ds-muted" style={{ marginBottom: 16 }}>수집할 종목과 분봉 주기를 설정하고 저장 데이터를 확인합니다.</p>
-    <label className="ds-stack">운영자 토큰
-      <input className="ds-input" type="password" autoComplete="off" aria-label="수집 대상 운영자 토큰" value={token} onChange={e => setToken(e.target.value)} />
-    </label>
-    <div role="tablist" aria-label="시장" style={{ ...rowStyle, margin: "16px 0" }}>
-      {(["kr", "us"] as const).map(value => <button key={value} role="tab" aria-selected={market === value} className={`ds-btn ${market === value ? "ds-btn--primary" : "ds-btn--secondary"}`} disabled={mutating} onClick={() => setMarket(value)}>{value === "kr" ? "국내 주식" : "미국 주식"}</button>)}
+  const [tab, setTab] = useState<PanelTab>("targets");
+  useEffect(() => { void import("./markets-redesign.css"); }, []);
+  return <div className="mr-page">
+    <header className="mr-header">
+      <div>
+        <h1 className="ds-prose-h1" style={{ margin: 0 }}>수집 종목 설정</h1>
+        <p className="ds-muted" style={{ margin: "4px 0 0" }}>수집할 종목과 분봉 주기를 설정하고 저장 데이터를 확인합니다.</p>
+      </div>
+      <details className="mr-details mr-auth">
+        <summary>고급 인증 (운영자 토큰)</summary>
+        <div className="mr-details-body">
+          <label className="ds-stack">운영자 토큰
+            <input className="ds-input" type="password" autoComplete="off" aria-label="수집 대상 운영자 토큰" value={token} onChange={e => setToken(e.target.value)} />
+          </label>
+          <p className="mr-caption" style={{ margin: 0 }}>토큰은 현재 화면 메모리에만 유지되며 브라우저 저장소에 저장하지 않습니다.</p>
+        </div>
+      </details>
+    </header>
+    <div className="mr-row mr-row--between">
+      <div role="tablist" aria-label="시장" className="mr-row">
+        {(["kr", "us"] as const).map(value => <button key={value} type="button" role="tab" aria-selected={market === value} className={`ds-btn ${market === value ? "ds-btn--primary" : "ds-btn--secondary"}`} disabled={mutating} onClick={() => setMarket(value)}>{value === "kr" ? "국내 주식" : "미국 주식"}</button>)}
+      </div>
+      <div role="tablist" aria-label="데이터 관리" className="mr-row">
+        {(["targets", "data", "trash"] as const).map(value => <button key={value} type="button" className={`ds-btn ds-btn--sm ${tab === value ? "ds-btn--primary" : "ds-btn--secondary"}`} role="tab" aria-selected={tab === value} disabled={mutating} onClick={() => setTab(value)}>{TAB_LABELS[value]}</button>)}
+      </div>
     </div>
-    <MarketPanel key={market} market={market} token={token} onBusy={setMutating} />
+    <MarketPanel key={market} market={market} token={token} onBusy={setMutating} tab={tab} onTabChange={setTab} />
   </div>;
 }
 
-function MarketPanel({ market, token, onBusy }: { market: Market; token: string; onBusy: (busy: boolean) => void }) {
-  const [tab, setTab] = useState<"targets" | "data" | "trash">("targets");
+function MarketPanel({ market, token, onBusy, tab, onTabChange }: { market: Market; token: string; onBusy: (busy: boolean) => void; tab: PanelTab; onTabChange: (tab: PanelTab) => void }) {
   const [targets, setTargets] = useState<TargetView | null>(null);
   const [progress, setProgress] = useState<TargetView["progress"]>();
   const [data, setData] = useState<DataPage | null>(null);
@@ -82,6 +101,7 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
     : tab === "data" ? data?.items.map(displayTargetSymbol) ?? []
     : trash?.items.map(displayTargetSymbol) ?? []).map(code => ({ market, code })));
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => { setData(null); setTrash(null); setOffset(0); setSelected([]); setResult(null); setError(""); setNotice(""); }, [tab]);
 
   useEffect(() => {
     let active = true;
@@ -166,15 +186,17 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
   }
   const total = tab === "data" ? data?.total : trash?.total;
   function changePage(value: number) { setData(null); setTrash(null); setOffset(value); }
-  function switchTab(value: typeof tab) {
-    if (value === tab) return;
-    setData(null); setTrash(null); setTab(value); setOffset(0); setSelected([]);
-  }
+  const projection = targets?.capacity_projection ?? null;
+  const capacitySummary = summarizeCapacityProjection(projection);
+  const capacityBadge: [string, string] = !capacitySummary ? ["ds-badge--muted", "용량 추정 전"]
+    : capacitySummary.severity === "ok" ? ["ds-badge--success", "예산 내"]
+    : capacitySummary.severity === "warn" ? ["ds-badge--warning", "1키 초과 · 2키 가능"]
+    : ["ds-badge--danger", "예산 초과"];
 
-  return <section className="ds-card" style={{ padding: 16 }} aria-busy={loading || busy}>
-    <div role="tablist" aria-label="데이터 관리" style={rowStyle}>
-      {(["targets", "data", "trash"] as const).map(value => <button key={value} className={`ds-btn ${tab === value ? "ds-btn--primary" : "ds-btn--secondary"}`} role="tab" aria-selected={tab === value} disabled={busy || loading} onClick={() => switchTab(value)}>{{ targets: "수집 대상", data: "저장 데이터", trash: "삭제 이력" }[value]}</button>)}
-      <button className="ds-btn ds-btn--secondary" disabled={loading || busy} onClick={() => setRevision(value => value + 1)}>새로고침</button>
+  return <section className="ds-card mr-card" style={{ display: "grid", gap: 12 }} aria-busy={loading || busy}>
+    <div className="mr-row mr-row--between">
+      <span className="mr-caption">수집 대상 변경: {statusTimestamp(targets?.targets.updated_at)} · 이번 조회: {statusTimestamp(targets?.observed_at)}</span>
+      <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={loading || busy} onClick={() => setRevision(value => value + 1)}>새로고침</button>
     </div>
     {loading && !data && !trash && <p role="status">불러오는 중…</p>}
     {busy && <p role="status">처리 중…</p>}
@@ -187,14 +209,32 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
       <p>미실행: {result.pending?.join(", ") || "없음"}</p>
       {!!result.pending?.length && <button className="ds-btn ds-btn--secondary" disabled={blocked} onClick={() => void mutate({ kind: batchKind, codes: result.pending! })}>미실행 종목만 새 요청</button>}
     </div>}
-    {tab === "targets" && <>
-      <h2 className="ds-prose-h2" style={{ margin: "20px 0 12px" }}>수집 대상 · {market === "kr" ? "국내 주식" : "미국 주식"}</h2>
-      <div style={rowStyle}><span>모드: {targets ? targets.targets.mode === "all" ? "전체" : "목록" : "미확인"}</span>
-        {(["all", "list"] as const).map(mode => <button key={mode} className={`ds-btn ${targets?.targets.mode === mode ? "ds-btn--primary" : "ds-btn--secondary"}`} aria-pressed={targets?.targets.mode === mode} disabled={blocked || targets?.targets.mode === mode} onClick={() => void mutate({ kind: "mode", mode })}>{mode === "all" ? "전체 종목" : "지정 목록"}</button>)}
+    {tab === "targets" && <div className="mr-stack">
+      <div className="mr-row mr-row--between">
+        <h2 className="ds-prose-h2" style={{ margin: 0 }}>수집 대상 · {market === "kr" ? "국내 주식" : "미국 주식"}</h2>
+        <span className="ds-stat-value" style={{ margin: 0, fontSize: 16 }} aria-label="수집 대상 수">수집 대상 {targets?.effective_symbols?.length.toLocaleString() ?? "미확인"}종목</span>
       </div>
-      <p className="ds-stat-value" style={{ margin: "12px 0" }} aria-label="수집 대상 수">수집 대상 {targets?.effective_symbols?.length.toLocaleString() ?? "미확인"}종목</p>
-      <section className="ds-card ds-stack" style={{ padding: 12, margin: "12px 0", gap: 10 }} aria-labelledby="minute-policy-title">
-        <h3 id="minute-policy-title" className="ds-prose-h3">분봉 수집</h3>
+      <div className="mr-mode-grid" role="radiogroup" aria-label="수집 대상 선택 방식">
+        {(["all", "list"] as const).map(mode => {
+          const selected = targets?.targets.mode === mode;
+          const count = mode === "all" ? (targets?.effective_symbols?.length ?? null) : (targets?.targets.symbols.length ?? null);
+          return <button type="button" key={mode} role="radio" aria-checked={selected} className={`mr-mode-card ${selected ? "is-selected" : ""}`} disabled={blocked || selected} onClick={() => void mutate({ kind: "mode", mode })}>
+            <span className="mr-row mr-row--between">
+              <span className="mr-mode-card-title">{mode === "all" ? "전체 종목" : "지정 목록"}</span>
+              {selected ? <span className="ds-badge ds-badge--success">사용 중</span> : <span className="ds-badge ds-badge--muted">선택</span>}
+            </span>
+            <span className="mr-mode-card-meta">{mode === "all" ? "한국투자증권 전체 종목 중 수집 제외·휴지통 종목을 뺀 대상입니다." : "직접 지정한 종목만 수집하고 나머지는 제외합니다. 지정 목록은 별도로 보존됩니다."}</span>
+            <span className="mr-mode-card-meta">예상 종목 수 {count === null ? "미확인" : `${count.toLocaleString("ko-KR")}종목`}{projection ? ` · 일봉 ${projection.effective_daily_symbols.toLocaleString("ko-KR")} · 분봉 ${projection.effective_minute_symbols.toLocaleString("ko-KR")}` : ""}</span>
+            <span className="mr-row">
+              <span className={`ds-badge ${capacityBadge[0]}`}>{capacityBadge[1]}</span>
+              {projection?.daily?.estimated_calls !== undefined ? <span className="mr-caption">예상 일봉 호출 {projection.daily.estimated_calls.toLocaleString("ko-KR")}회</span> : null}
+              {capacitySummary?.advice ? <span className="mr-caption" style={{ flexBasis: "100%" }}>{capacitySummary.advice}</span> : null}
+            </span>
+          </button>;
+        })}
+      </div>
+      <section className="ds-card ds-stack" style={{ padding: 12, gap: 10, minWidth: 0 }} aria-labelledby="minute-policy-title">
+        <h3 id="minute-policy-title" className="ds-prose-h3" style={{ margin: 0 }}>분봉 수집</h3>
         <div style={rowStyle}>
           <span>기본값 {minuteDefault === undefined ? "미확인" : minuteLabel(minuteDefault)}</span>
           <button className="ds-btn ds-btn--secondary" disabled={policyBlocked}
@@ -210,11 +250,11 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
             onClick={() => changeMinutePolicy({ action: "bulk_all", enabled: false })}>전체 일·주·월·연봉만</button>
           <span className="ds-muted">전체 적용 시 종목별 설정 초기화</span>
         </div>
-        {targets?.effective_minute_count !== undefined && <p>분봉 수집 대상 {targets.effective_minute_count.toLocaleString()}종목</p>}
-        <p className="ds-muted">수집 설정을 바꿔도 저장한 봉은 계속 열람할 수 있습니다.</p>
-        {market === "kr" ? <p>한투 1분봉을 수집해 3·5·15·60분 등으로 조립합니다 (KRX/NXT).</p>
+        {targets?.effective_minute_count !== undefined && <p style={{ margin: 0 }}>분봉 수집 대상 {targets.effective_minute_count.toLocaleString()}종목</p>}
+        <p className="ds-muted" style={{ margin: 0 }}>수집 설정을 바꿔도 저장한 봉은 계속 열람할 수 있습니다.</p>
+        {market === "kr" ? <p style={{ margin: 0 }}>한국투자증권 1분봉을 수집해 3·5·15·60분 등으로 조립합니다 (한국거래소·넥스트레이드).</p>
           : <>
-            {!!targets?.minute_supported_periods?.length && <fieldset>
+            {!!targets?.minute_supported_periods?.length && <fieldset style={{ border: 0, padding: 0, margin: 0 }}>
               <legend>수집 분봉 주기</legend>
               <div style={rowStyle}>
                 {targets.minute_supported_periods.map(period => <label key={period}>
@@ -231,11 +271,11 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
           </>}
         <CapacityProjectionCard market={market} projection={targets?.capacity_projection} scenario={scenario} />
       </section>
-      {targets?.targets.mode === "all" && <p>전체 모드 · 종목 원본 목록에서 수집 제외·휴지통 종목을 뺀 대상입니다. 지정 목록은 별도로 보존됩니다.</p>}
+      {targets?.targets.mode === "all" && <p className="ds-muted" style={{ margin: 0 }}>전체 종목 모드 · 종목 원본 목록에서 수집 제외·휴지통 종목을 뺀 대상입니다. 지정 목록은 별도로 보존됩니다.</p>}
       <form onSubmit={search} style={rowStyle}><input className="ds-input" aria-label="수집 종목 검색" placeholder="종목명·코드" value={query} onChange={e => { setQuery(e.target.value); setMatches([]); setNotice(""); searchSequence.current++; }} /><button className="ds-btn ds-btn--secondary" disabled={searching || !query.trim()}>검색</button></form>
       {searching && <p role="status">검색 중…</p>}
       <ul>{matches.map(item => <li key={item.code}>{item.code} {item.name} <button className="ds-btn ds-btn--secondary" disabled={blocked || targets?.targets.mode !== "list" || targets.targets.symbols.some(row => row.code === item.code)} onClick={() => void mutate({ kind: "add", codes: [item.code] })}>추가</button></li>)}</ul>
-      <div style={{ ...rowStyle, margin: "12px 0" }}>
+      <div style={{ ...rowStyle, margin: "4px 0" }}>
         <label style={rowStyle}>분봉 수집 필터
           <select className="ds-input" value={minuteFilter}
             onChange={event => { setMinuteFilter(event.target.value as MinuteFilter); setTargetOffset(0); }}>
@@ -244,7 +284,7 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
             <option value="period">{minuteOffLabel}</option>
           </select>
         </label>
-        <fieldset>
+        <fieldset style={{ border: 0, padding: 0, margin: 0 }}>
           <legend>선택 종목 일괄 적용 ({selected.length})</legend>
           <div style={rowStyle}>
             {[true, false].map(enabled => <button key={String(enabled)} className="ds-btn ds-btn--secondary"
@@ -254,7 +294,7 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
           </div>
         </fieldset>
       </div>
-      <div className="ds-table-scroll"><table className="ds-table" style={{ width: "100%" }}>
+      <div className="mr-table-scroll"><table className="ds-table" style={{ width: "100%" }}>
         <thead><tr><th>선택</th><th>종목</th><th>분봉 설정</th><th>진행</th><th>봉별 진행</th><th>수집</th></tr></thead>
         <tbody>{visibleTargets.map(item => {
           const row = progress?.symbols.find(row => row.code === item.code);
@@ -275,10 +315,9 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
           </tr>;
         })}</tbody>
       </table></div>
-      <div style={{ ...rowStyle, marginTop: 12 }}><b>표시 목록 {targetRows.length.toLocaleString()}종목 · {targetRows.length ? `${targetOffset + 1}–${Math.min(targetOffset + 50, targetRows.length)}` : "0"}번째</b><button className="ds-btn ds-btn--secondary" disabled={targetOffset === 0} onClick={() => setTargetOffset(n => Math.max(0, n - 50))}>이전 대상</button><button className="ds-btn ds-btn--secondary" disabled={targetOffset + 50 >= targetRows.length} onClick={() => setTargetOffset(n => n + 50)}>다음 대상 (50종목씩)</button></div>
+      <div className="mr-row"><b>표시 목록 {targetRows.length.toLocaleString()}종목 · {targetRows.length ? `${targetOffset + 1}–${Math.min(targetOffset + 50, targetRows.length)}` : "0"}번째</b><button className="ds-btn ds-btn--secondary" disabled={targetOffset === 0} onClick={() => setTargetOffset(n => Math.max(0, n - 50))}>이전 대상</button><button className="ds-btn ds-btn--secondary" disabled={targetOffset + 50 >= targetRows.length} onClick={() => setTargetOffset(n => n + 50)}>다음 대상 (50종목씩)</button></div>
       {!loading && targets?.targets.mode === "all" && !targets.effective_symbols && <p>이 서버는 전체 종목 목록을 제공하지 않습니다. 수동 지정 목록 {targets.targets.symbols.length}개와 전체 수집 대상 수는 다릅니다.</p>}
-      <p className="ds-muted">대상 설정 변경: {statusTimestamp(targets?.targets.updated_at)} · 이번 조회: {statusTimestamp(targets?.observed_at)}</p>
-    </>}
+    </div>}
     {tab === "data" && <>
       <h2>저장 데이터</h2>
       <p>선택한 저장 데이터를 바로 삭제합니다. 수집 대상 목록은 유지됩니다.</p>

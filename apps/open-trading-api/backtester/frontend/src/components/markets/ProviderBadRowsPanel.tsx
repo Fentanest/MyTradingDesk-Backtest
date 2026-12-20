@@ -6,8 +6,8 @@ import { ApiError } from "@/lib/api/client";
 import { searchTargetSymbols } from "@/lib/api/collection-targets";
 import { candleMarketLabel, candlePeriodLabel } from "@/lib/api/ingestion-observability";
 import {
-  changeBadRows, getBadRowDetail, getBadRowHistory, getBadRowNeighbors, getBadRows, getBadRowSummary, getRefetchStatus, workerNotice,
-  type BadRowAction, type Detail, type Filters, type HistoryEvent, type ListPage, type Neighbors, type PublicItem, type Summary,
+  changeBadRowsInChunks, dateFromYearsAgo, getBadRowDetail, getBadRowHistory, getBadRowNeighbors, getBadRows, getBadRowSummary, getRefetchStatus, workerNotice,
+  type BadRowAction, type BadRowChunkProgress, type Detail, type Filters, type HistoryEvent, type ListPage, type Neighbors, type PublicItem, type Summary,
 } from "@/lib/api/provider-bad-rows";
 import { formatOperatorError } from "@/lib/api/system-status";
 import { filtersFromSearch, keepSelection, refreshList, resolveOpen, symbolQueryFor } from "@/lib/api/provider-bad-rows-view";
@@ -25,9 +25,16 @@ const KIND_LABEL: Record<string, string> = {
   nonpositive_timestamp: "시각 오류", timestamp_not_strictly_increasing: "시각 순서 오류", nonfinite_price: "가격 숫자 아님", nonpositive_price: "가격 0 이하",
   nonfinite_volume: "거래량 숫자 아님", negative_volume: "거래량 음수", ohlc_outside_range: "고가·저가 범위 위반",
 };
+const QUICK_KINDS: Array<[string, string]> = [
+  ["nonpositive_price", "가격 0 이하"],
+  ["ohlc_outside_range", "고가·저가 범위 위반"],
+  ["nonpositive_timestamp", "시각 오류"],
+  ["negative_volume", "거래량 음수"],
+];
+const REASON_PRESETS = ["증권사 원천 이상치 결손 확정", "상장 초기/구형 데이터 오류 제외", "증권사 정정 여부 재조회"];
 const REFETCH_LABEL: Record<string, string> = { queued: "등록됨", running: "진행 중", completed: "완료", failed: "실패", deferred: "창 대기", unconfirmed: "미확인" };
 const OUTCOME_LABEL: Record<string, string> = {
-  still_invalid: "계속 불량", normal_stored_wal_pending: "정상값 저장 · 정산 대기", normal_stored_finality_pending: "정상값 저장 · 확정 대기", resolved_by_provider: "정정 저장 완료",
+  still_invalid: "계속 불량", normal_stored_wal_pending: "정상값 저장 · 저장 반영 중", normal_stored_finality_pending: "정상값 저장 · 저장 완료", resolved_by_provider: "정정 저장 완료",
   row_absent: "원문 미출현", range_not_reached: "범위 미도달", provider_retention_expired: "공급자 보관 기간 만료", blocked: "차단", failed: "실패",
 };
 const fmt = (v: number | null) => v === null ? "해석 불가" : v.toLocaleString("ko-KR", { maximumFractionDigits: 6 });
@@ -41,12 +48,11 @@ const SESSIONS: Record<string, string[]> = { kr: ["J", "NX", "UN"], us: ["premar
 const US_MINUTE_PERIODS = ["1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"];
 const isMinutePeriod = (period: string) => US_MINUTE_PERIODS.includes(period);
 const kindText = (k: string) => KIND_LABEL[k] ?? "기타 오류";
-const SESSION_LABEL: Record<string, string> = { J: "한국거래소", NX: "넥스트레이드", UN: "통합", regular: "정규장", premarket: "프리마켓", after: "애프터마켓", daytime: "주간거래" };
+const SESSION_LABEL: Record<string, string> = { J: "한국거래소", NX: "넥스트레이드", UN: "통합", regular: "정규장", premarket: "프리마켓", after: "애터마켓", daytime: "주간거래" };
 /** `11/03 19:44` (KST) from the shared full timestamp; invalid values keep the shared fallback. */
 const statusTimestamp = (value: unknown, fallback = "미확인") => { const t = fullTimestamp(value, ""); return t ? `${t.slice(5, 7)}/${t.slice(8, 10)} ${t.slice(11, 16)}` : fallback; };
 const venueLabel = (v: string) => v === "unified" ? "통합" : candleMarketLabel(v) === "시장 미확인" ? v : candleMarketLabel(v);
-const row = { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" } as const;
-const problemStyle = { background: "var(--ds-negative-soft, rgba(220,38,38,.15))", fontWeight: 700 } as const;
+const row = { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", minWidth: 0 } as const;
 
 /** Human summary such as `고가 504가 시가 4,700보다 낮음`. Only describes what the typed fields prove. */
 export function problemText(item: PublicItem): string {
@@ -75,7 +81,7 @@ function refetchText(item: PublicItem): string {
 function impactText(item: PublicItem): string {
   if (item.canonical_present) return "수신 오류가 있으나 기존 저장 봉 유지";
   if (item.canonical_present === null) return "저장 봉 유무 미확인";
-  return "이 날짜의 봉은 없습니다";
+  return "이 날짜의 봉은 저장되지 않습니다";
 }
 
 function errorText(cause: unknown): string {
@@ -108,6 +114,7 @@ export function ProviderBadRowsPanel() {
   const [openId, setOpenId] = useState<string | null>(null);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
+  const [chunkProgress, setChunkProgress] = useState<BadRowChunkProgress | null>(null);
   const [confirm, setConfirm] = useState<BadRowAction | null>(null);
   const [revision, setRevision] = useState(0);
   const [ready, setReady] = useState(false);
@@ -120,6 +127,7 @@ export function ProviderBadRowsPanel() {
   const [tick, setTick] = useState(0);
   const pending = useRef<{ key: string; sig: string } | null>(null);
 
+  useEffect(() => { void import("./markets-redesign.css"); }, []);
   useEffect(() => { const f = filtersFromSearch(window.location.search); setFilters(f); setDraft(f); setSymbolQuery(symbolQueryFor(f)); setShowMore(!!(f.violation_kind || f.venue || f.session || f.date_from || f.date_to)); setReady(true); }, []);
 
   useEffect(() => {
@@ -190,8 +198,8 @@ export function ProviderBadRowsPanel() {
 
   const picked = Object.values(selected);
   const first = picked[0];
-  const sameGroup = (a: PublicItem, b: PublicItem) => a.market === b.market && a.period === b.period && a.date === b.date && a.date !== null;
-  const canAct = (action: BadRowAction) => picked.length > 0 && picked.length <= 20 && !!token && !busy
+  const recentCutoff = dateFromYearsAgo(3);
+  const canAct = (action: BadRowAction) => picked.length > 0 && !!token && !busy
     && picked.every(i => action === "approve" ? i.status === "detected_unhandled" : action === "revoke" ? i.status === "approved_excluded" : i.status !== "resolved_by_provider");
 
   function toggle(item: PublicItem, on: boolean) {
@@ -199,21 +207,27 @@ export function ProviderBadRowsPanel() {
     setSelected(prev => { const next = { ...prev }; if (on) next[item.id] = item; else delete next[item.id]; return next; });
   }
 
+  function applyQuick(patch: Partial<Filters>) {
+    const next = { ...draft, ...patch, page: 1 };
+    setConfirm(null); setCandidates([]); setDraft(next); setFilters(next);
+  }
+
   async function run(action: BadRowAction) {
     if (lock.current || !canAct(action) || !reason.trim()) return;
-    lock.current = true; setBusy(true); setError(""); setNotice("");
+    lock.current = true; setBusy(true); setError(""); setNotice(""); setChunkProgress(null);
     const sig = `${action}|${picked.map(i => `${i.id}:${i.revision}`).sort().join(",")}|${reason.trim()}`;
     // Same request after an ambiguous failure reuses its idempotency key.
     const key = pending.current?.sig === sig ? pending.current.key : `badrow-${crypto.randomUUID()}`;
     pending.current = { key, sig };
     try {
-      const result = await changeBadRows(action, token, picked.map(i => ({ id: i.id, revision: i.revision, raw_row_sha256: i.raw_row_sha256 })), reason, key);
+      await changeBadRowsInChunks(action, token, picked.map(i => ({ id: i.id, revision: i.revision, raw_row_sha256: i.raw_row_sha256 })), reason, key, progress => setChunkProgress(progress));
       pending.current = null;
-      setNotice("deduplicated" in result ? "이미 처리된 요청입니다. 목록을 새로고침했습니다." : `${picked.length}건 ${action === "approve" ? "예외 처리" : action === "revoke" ? "예외 취소" : "다시 받아보기 등록"} 완료`);
+      setNotice(`${picked.length}건 ${action === "approve" ? "예외 처리" : action === "revoke" ? "예외 취소" : "다시 받아보기 등록"} 완료`);
       setConfirm(null); setReason(""); setRevision(v => v + 1);
     } catch (c) {
       if (c instanceof ApiError && c.statusCode < 500) pending.current = null;
-      setError(errorText(c)); setConfirm(null);
+      const failed = chunkProgress && chunkProgress.failedChunk ? ` (청크 ${chunkProgress.failedChunk}/${chunkProgress.totalChunks}에서 실패)` : "";
+      setError(`${errorText(c)}${failed}`); setConfirm(null);
     } finally { lock.current = false; setBusy(false); }
   }
 
@@ -237,32 +251,51 @@ export function ProviderBadRowsPanel() {
   const r = summary?.refetch;
 
   const tile = (label: string, value: number, unit: string, sub?: string, tone?: "danger" | "success") =>
-    <div className="ds-stat" key={label}>
+    <div className="ds-stat" key={label} style={{ minWidth: 0 }}>
       <span className="ds-stat-label">{label}</span>
-      <span className="ds-stat-value" style={tone && value > 0 ? { color: `var(--ds-${tone})` } : undefined}>{value.toLocaleString("ko-KR")}<small style={{ fontSize: 13, fontWeight: 500 }}> {unit}</small></span>
+      <span className="ds-stat-value" style={tone && value > 0 ? { color: tone === "danger" ? "var(--ds-danger)" : "var(--ds-success)" } : undefined}>{value.toLocaleString("ko-KR")}<small style={{ fontSize: 13, fontWeight: 500 }}> {unit}</small></span>
       {sub && <small className="ds-muted">{sub}</small>}
     </div>;
   const warn = summary && (stale || summary.old_unhandled_count > 0 || (r && (!r.connected || workerNotice(r, summary.checked_at) === "stopped" || r.failure_count > 0)));
+  const progressChunk = chunkProgress && busy ? Math.min(chunkProgress.totalChunks, chunkProgress.completedChunks + 1) : chunkProgress?.completedChunks ?? 0;
+  const progressRangeStart = chunkProgress ? chunkProgress.processedItems + 1 : 0;
+  const progressRangeEnd = chunkProgress ? Math.min(chunkProgress.totalItems, chunkProgress.processedItems + 20) : 0;
 
-  return <div data-market={draft.market === "us" ? "us" : "kr"} style={{ maxWidth: 1200, margin: "0 auto", padding: 24, display: "flex", flexDirection: "column", gap: 16 }}>
-    <header>
-      <div style={{ ...row, justifyContent: "space-between" }}><h1 style={{ margin: 0, fontSize: 24, fontWeight: 700 }}>잘못된 봉 처리</h1><Link className="ds-btn ds-btn--secondary" href="/markets/candle-reimport">이력 다시 적재</Link></div>
-      <p className="ds-muted" style={{ margin: "4px 0 0" }}>일·주·월·연봉과 분봉의 원문 오류를 확인합니다. 행을 선택해 예외 처리하거나 다시 받아볼 수 있습니다.</p>
-    </header>
-    <div style={{ ...row, justifyContent: "space-between" }}>
-      <div role="tablist" aria-label="시장" style={row}>
-        {(["kr", "us"] as const).map(m => <button key={m} role="tab" aria-selected={filters.market === m} className={`ds-btn ${filters.market === m ? "ds-btn--primary" : "ds-btn--secondary"}`} onClick={() => setMarket(m)}>{m === "kr" ? "국내 주식" : "미국 주식"}</button>)}
+  return <div data-market={draft.market === "us" ? "us" : "kr"} className="mr-page mr-page--narrow">
+    <header className="mr-header">
+      <div>
+        <h1>오류·누락 봉 점검</h1>
+        <p className="ds-muted" style={{ margin: "4px 0 0" }}>증권사가 보낸 원본 봉의 오류와 누락을 확인합니다. 잘못된 봉은 저장소 진입 전에 자동 차단되므로 미처리 상태여도 백테스트 가격은 오염되지 않습니다.</p>
       </div>
-      <label style={{ ...row, flexWrap: "nowrap" }}><span className="ds-muted">운영자 토큰</span>
-        <input className="ds-input" type="password" autoComplete="off" aria-label="공급자 오류 운영자 토큰" placeholder="처리·원문 열람 시 입력" value={token} onChange={e => setToken(e.target.value)} style={{ width: 240 }} />
-      </label>
+      <div className="mr-header-actions">
+        <Link className="ds-btn ds-btn--secondary ds-btn--sm" href="/markets/candle-reimport">데이터 다시 받기</Link>
+        <details className="mr-details mr-auth" style={{ padding: 0, border: 0, background: "transparent" }}>
+          <summary>고급 인증 (운영자 토큰)</summary>
+          <label style={{ ...row, flexWrap: "nowrap", marginTop: 6 }}><span className="ds-muted">운영자 토큰</span>
+            <input className="ds-input" type="password" autoComplete="off" aria-label="공급자 오류 운영자 토큰" placeholder="처리·원문 열람 시 입력" value={token} onChange={e => setToken(e.target.value)} style={{ width: 220, maxWidth: "100%" }} />
+          </label>
+        </details>
+      </div>
+    </header>
+
+    <div className="mr-banner mr-banner--safe" role="note" aria-label="백테스트 오염 자동 차단 안내">
+      <div className="mr-banner-body">
+        <strong>백테스트 오염 자동 차단됨</strong>
+        <p className="mr-muted">고가가 저가보다 낮거나 가격이 0 이하인 등 물리적으로 잘못된 봉은 저장소에 들어오기 전에 자동으로 걸러집니다. 미처리 상태로 두어도 잘못된 가격이 백테스트에 섞이지 않으며, 해당 날짜의 봉만 비어 있음을 결과에서 알려줍니다.</p>
+      </div>
     </div>
 
-    <section className="ds-card" style={{ padding: 16 }} aria-label="요약">
+    <div className="mr-row mr-row--between">
+      <div role="tablist" aria-label="시장" className="mr-row">
+        {(["kr", "us"] as const).map(m => <button key={m} type="button" role="tab" aria-selected={filters.market === m} className={`ds-btn ${filters.market === m ? "ds-btn--primary" : "ds-btn--secondary"}`} onClick={() => setMarket(m)}>{m === "kr" ? "국내 주식" : "미국 주식"}</button>)}
+      </div>
+    </div>
+
+    <section className="ds-card mr-card" aria-label="요약">
       {summaryError && <p role="alert" className="ds-negative">요약을 불러오지 못했습니다. {summaryError}</p>}
       {!summary && !summaryError && <p role="status">요약 불러오는 중…</p>}
       {summary && <>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 16 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 16 }}>
           {tile("미처리 오류", summary.unhandled_count, "건", "아직 처리하지 않은 항목", "danger")}
           {tile("미처리 빈칸", summary.unhandled_gap_count, "곳", "봉이 없는 날짜·주기 수")}
           {tile("제외 확정", summary.approved_excluded_count, "건", `확정 결손 ${summary.approved_excluded_gap_count.toLocaleString("ko-KR")}곳`)}
@@ -277,15 +310,21 @@ export function ProviderBadRowsPanel() {
           {r && workerNotice(r, summary.checked_at) === "stopped" && <p role="alert" className="ds-negative" style={{ margin: "4px 0" }} title={`상태 값: ${r.worker_status}`}>자동 확인 작업이 동작 중이 아닙니다.</p>}
           {r && r.failure_count > 0 && <p role="alert" className="ds-negative" style={{ margin: "4px 0" }}>자동 확인 실패 {r.failure_count}건 · 마지막 실패 {statusTimestamp(r.last_failure_at)}</p>}
         </div>}
-        {r && <details style={{ marginTop: 8 }}><summary>자동 다시 받기 현황</summary>
+        {r && <details className="mr-details" style={{ marginTop: 8 }}><summary>자동 다시 받기 현황</summary>
           {workerNotice(r, summary.checked_at) === "booting" && <p role="status" className="ds-muted">자동 확인 작업이 기동 대기 중입니다. 첫 확인 주기(최대 약 1분) 전까지 정상일 수 있습니다.</p>}
           <p className="ds-muted">확인 대기 {r.due_count} · 등록 {r.queued_count} · 진행 {r.running_count} · 지연 {r.delayed_count} · 마지막 시도 {statusTimestamp(r.last_attempt_at)}</p>
         </details>}
       </>}
     </section>
 
-    <form className="ds-card" style={{ padding: 16 }} aria-label="필터" onSubmit={e => { e.preventDefault(); void applyDraft(); }}>
-      <div style={{ ...row, alignItems: "flex-end" }}>
+    <form className="ds-card mr-card" aria-label="필터" onSubmit={e => { e.preventDefault(); void applyDraft(); }}>
+      <div className="mr-chip-row" aria-label="빠른 필터" style={{ marginBottom: 12 }}>
+        <button type="button" className={`mr-chip ${draft.date_from === recentCutoff ? "mr-chip--active" : ""}`} aria-pressed={draft.date_from === recentCutoff} onClick={() => applyQuick({ date_from: draft.date_from === recentCutoff ? undefined : recentCutoff })}>최근 3년 오류만</button>
+        <button type="button" className={`mr-chip ${draft.period === "D" ? "mr-chip--active" : ""}`} aria-pressed={draft.period === "D"} onClick={() => applyQuick({ period: draft.period === "D" ? undefined : "D" })}>일봉만</button>
+        <span className="mr-caption" style={{ alignSelf: "center" }}>오류 유형별</span>
+        {QUICK_KINDS.map(([kind, label]) => <button key={kind} type="button" className={`mr-chip ${draft.violation_kind === kind ? "mr-chip--active" : ""}`} aria-pressed={draft.violation_kind === kind} onClick={() => applyQuick({ violation_kind: draft.violation_kind === kind ? undefined : kind })}>{label}</button>)}
+      </div>
+      <div className="mr-row mr-row--end">
         <label className="ds-stack">처리 상태
           <select className="ds-select" value={draft.status ?? ""} onChange={e => setDraft({ ...draft, status: e.target.value || undefined })}>
             <option value="">전체</option>{Object.entries(STATUS_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
@@ -300,7 +339,7 @@ export function ProviderBadRowsPanel() {
         <button type="button" className="ds-btn ds-btn--secondary" disabled={loading || busy} onClick={() => setRevision(v => v + 1)}>새로고침</button>
         <button type="button" className="ds-btn ds-btn--secondary" aria-expanded={showMore} onClick={() => setShowMore(v => !v)}>{showMore ? "접기" : "더 보기"}</button>
       </div>
-      {showMore && <div style={{ ...row, alignItems: "flex-end", marginTop: 12 }}>
+      {showMore && <div className="mr-row mr-row--end" style={{ marginTop: 12 }}>
         <label className="ds-stack">오류 종류
           <select className="ds-select" value={draft.violation_kind ?? ""} onChange={e => setDraft({ ...draft, violation_kind: e.target.value || undefined })}>
             <option value="">전체</option>{Object.entries(KIND_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
@@ -327,43 +366,50 @@ export function ProviderBadRowsPanel() {
     {notice && <p role="status">{notice}</p>}
 
     {picked.length === 0
-      ? <p className="ds-muted" aria-label="처리 작업" style={{ margin: 0 }}>행을 선택하면 예외 처리·다시 받아보기를 할 수 있습니다. 같은 날짜·같은 주기 항목만 최대 20건까지 고를 수 있습니다.</p>
-      : <section className="ds-card" style={{ padding: 16, borderColor: "var(--ds-primary)" }} aria-label="처리 작업">
-        <div style={row}>
-          <strong>선택 {picked.length}건{first?.date ? ` · ${first.date} · ${candlePeriodLabel(first.period)}` : ""}</strong>
+      ? <p className="ds-muted" aria-label="처리 작업" style={{ margin: 0 }}>행을 선택하면 예외 처리·다시 받아보기를 할 수 있습니다. 날짜·주기가 다른 항목도 함께 선택할 수 있으며 20건 단위로 자동 나누어 처리합니다.</p>
+      : <section className="ds-card mr-card" style={{ borderColor: "var(--ds-primary)", display: "grid", gap: 10 }} aria-label="처리 작업">
+        <div className="mr-row">
+          <strong>선택 {picked.length}건{first?.date ? ` · ${first.date}${picked.length > 1 ? " 외" : ""}` : ""}</strong>
           <input className="ds-input" aria-label="처리 사유" placeholder="사유 (필수, 1000자 이하)" value={reason} onChange={e => { setReason(e.target.value); setConfirm(null); }} style={{ flex: "1 1 240px" }} />
           <button className="ds-btn ds-btn--primary" disabled={!canAct("approve") || !reason.trim()} onClick={() => setConfirm("approve")}>예외 처리</button>
           <button className="ds-btn ds-btn--secondary" disabled={!canAct("revoke") || !reason.trim()} onClick={() => setConfirm("revoke")}>예외 취소</button>
           <button className="ds-btn ds-btn--secondary" disabled={!canAct("refetch") || !reason.trim()} onClick={() => setConfirm("refetch")}>다시 받아보기</button>
           <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => { setSelected({}); setConfirm(null); }}>선택 해제</button>
         </div>
-        {confirm && <div role="alertdialog" aria-label="처리 확인" className="ds-card ds-card--sunken" style={{ padding: 12, marginTop: 12 }}>
+        <div className="mr-chip-row" aria-label="사유 프리셋">
+          <span className="mr-caption" style={{ alignSelf: "center" }}>사유 프리셋</span>
+          {REASON_PRESETS.map(preset => <button key={preset} type="button" className={`mr-chip ${reason === preset ? "mr-chip--active" : ""}`} aria-pressed={reason === preset} onClick={() => { setReason(preset); setConfirm(null); }}>{preset}</button>)}
+        </div>
+        {chunkProgress ? <div className="mr-progress-panel" role="status" aria-label="일괄 처리 진행">
+          <strong>{busy ? `청크 ${progressChunk} / ${chunkProgress.totalChunks} 처리 중 (${progressRangeStart}~${progressRangeEnd} / ${chunkProgress.totalItems}건)` : `청크 ${chunkProgress.completedChunks} / ${chunkProgress.totalChunks} 완료 (${chunkProgress.processedItems} / ${chunkProgress.totalItems}건)`}</strong>
+          <progress max={Math.max(1, chunkProgress.totalItems)} value={chunkProgress.processedItems} style={{ width: "100%" }} />
+        </div> : null}
+        {confirm && <div role="alertdialog" aria-label="처리 확인" className="ds-card ds-card--sunken" style={{ padding: 12 }}>
           <p>{confirm === "approve" ? "이 행은 저장하지 않고 결손으로 확정합니다." : confirm === "revoke" ? "제외 확정을 취소하고 미처리로 되돌립니다. 저장 데이터는 바뀌지 않습니다." : "공급자에서 해당 구간을 다시 받아 확인합니다. 값은 보정하지 않습니다."}</p>
-          <p>대상 {picked.length}건 · {first?.date ?? "날짜 미확인"} · {picked.map(i => i.symbol).join(", ")}</p>
+          <p>대상 {picked.length}건{picked.length > 20 ? ` · 20건 단위 ${Math.ceil(picked.length / 20)}개 청크로 자동 처리` : ""} · {first?.date ?? "날짜 미확인"} · {Array.from(new Set(picked.map(i => i.symbol))).join(", ")}</p>
           <p>사유: {reason.trim()}</p>
           <div style={row}>
             <button className="ds-btn ds-btn--primary" disabled={busy} autoFocus onClick={() => void run(confirm)}>{busy ? "처리 중…" : "확인하고 실행"}</button>
             <button className="ds-btn ds-btn--secondary" disabled={busy} onClick={() => setConfirm(null)}>취소</button>
           </div>
         </div>}
-        {!token && <p className="ds-muted" style={{ margin: "8px 0 0" }}>처리와 원문·이력 열람에는 운영자 토큰이 필요합니다.</p>}
+        {!token && <p className="ds-muted" style={{ margin: 0 }}>처리와 원문·이력 열람에는 고급 인증의 운영자 토큰이 필요합니다.</p>}
       </section>}
 
-    {list && <section className="ds-card" style={{ padding: 16 }} aria-label="오류 행 목록">
-      <div style={{ ...row, justifyContent: "space-between", marginBottom: 8 }}>
-        <strong>잘못된 봉 {list.total.toLocaleString("ko-KR")}건</strong>
-        <span className="ds-muted"><small>{list.page}/{pages}쪽 · 미처리는 백테스트에 경고로 표시되며 예외 처리 후에도 봉을 만들지 않습니다</small></span>
+    {list && <section className="ds-card mr-card" aria-label="오류 행 목록">
+      <div className="mr-row mr-row--between" style={{ marginBottom: 8 }}>
+        <strong>오류·누락 봉 {list.total.toLocaleString("ko-KR")}건</strong>
+        <span className="ds-muted"><small>{list.page}/{pages}쪽 · 미처리 항목은 이미 저장이 차단되어 백테스트 가격을 오염시키지 않습니다</small></span>
       </div>
       {list.total === 0 && <p>조건에 맞는 오류 행이 없습니다.</p>}
-      {list.total > 0 && <div className="ds-table-scroll"><table className="ds-table" style={{ width: "100%" }}>
+      {list.total > 0 && <div className="mr-table-scroll"><table className="ds-table" style={{ width: "100%" }}>
         <thead><tr><th style={{ width: 40 }}>선택</th><th>종목</th><th>날짜</th><th>문제</th><th>상태</th><th style={{ width: 70 }}>상세</th></tr></thead>
         <tbody>{list.items.map(item => {
-          const disabled = !item.date || (first !== undefined && !selected[item.id] && !sameGroup(first, item)) || (!selected[item.id] && picked.length >= 20);
           const refetch = refetchText(item);
           const where = [venueLabel(item.venue), item.market === "us" ? SESSION_LABEL[item.session] ?? item.session : "", candlePeriodLabel(item.period)].filter(Boolean).join(" · ");
           return <tr key={item.id} aria-selected={openId === item.id} style={selected[item.id] ? { background: "var(--ds-surface-sunken)" } : undefined}>
-            <td><input type="checkbox" aria-label={`${item.symbol} ${item.date ?? "날짜 미확인"} 선택`} checked={!!selected[item.id]} disabled={disabled} onChange={e => toggle(item, e.target.checked)} /></td>
-            <td title={`${item.venue} · 세션 ${item.session}`}><strong>{nameOf(item) || item.symbol}</strong><br /><small className="ds-muted">{nameOf(item) ? `${item.symbol} · ` : ""}{where}</small></td>
+            <td><input type="checkbox" aria-label={`${item.symbol} ${item.date ?? "날짜 미확인"} 선택`} checked={!!selected[item.id]} disabled={busy} onChange={e => toggle(item, e.target.checked)} /></td>
+            <td title={`${venueLabel(item.venue)} · 세션 ${SESSION_LABEL[item.session] ?? item.session}`}><strong>{nameOf(item) || item.symbol}</strong><br /><small className="ds-muted">{nameOf(item) ? `${item.symbol} · ` : ""}{where}</small></td>
             <td style={{ fontVariantNumeric: "tabular-nums" }}>{item.date ?? "날짜 미확인"}{isMinutePeriod(item.period) && item.timestamp !== null ? <small className="ds-muted"><br />{marketTime(item.timestamp, item.market, false)}</small> : null}</td>
             <td><span style={{ fontWeight: 600 }}>{problemText(item)}</span><br /><small className="ds-muted">{impactText(item)}{item.conflict_count > 0 ? ` · 같은 시각 다른 원문 ${item.conflict_count}건 추가` : ""}</small></td>
             <td><span className={`ds-badge ${item.status === "detected_unhandled" ? "ds-badge--warning" : item.status === "resolved_by_provider" ? "ds-badge--success" : "ds-badge--muted"}`}>{STATUS_LABEL[item.status]}</span>{refetch && <><br /><small className="ds-muted">{refetch}</small></>}</td>
@@ -404,37 +450,40 @@ function DetailPanel({ item, token, name, detailRef }: { item: PublicItem; token
   const ts = (t: number) => minute ? marketTime(t, item.market) : new Date(t * 1000).toISOString().slice(0, 10);
   const line = (key: string, label: string, c: { ts: number; open: number; high: number; low: number; close: number; volume: number } | null) =>
     <tr key={key}><td>{label}</td><td>{c ? ts(c.ts) : item.date ?? "날짜 미확인"}</td>
-      {(["open", "high", "low", "close", "volume"] as const).map(f => <td key={f} style={{ textAlign: "right", fontVariantNumeric: "tabular-nums", ...(!c && bad.has(f) ? problemStyle : {}) }}>{c ? c[f].toLocaleString("ko-KR") : `${fmt(item.parsed_ohlcv[f])}${bad.has(f) ? " ⚠" : ""}`}</td>)}</tr>;
-  return <section ref={detailRef} className="ds-card" style={{ padding: 16, marginTop: 16 }} aria-label="상세">
-    <h2>{name ? `${name} (${item.symbol})` : item.symbol} · {item.date ?? "날짜 미확인"} 상세</h2>
-    <p className="ds-muted" title={`${item.venue} · 세션 ${item.session}`}><small>{venueLabel(item.venue)} · {item.market === "us" ? `${SESSION_LABEL[item.session] ?? item.session} · ` : ""}{candlePeriodLabel(item.period)}{minute && item.timestamp !== null ? ` · ${marketTime(item.timestamp, item.market)}` : ""}</small></p>
+      {(["open", "high", "low", "close", "volume"] as const).map(f => <td key={f} className={!c && bad.has(f) ? "mr-compare-bad" : undefined} style={{ textAlign: "right", fontVariantNumeric: "tabular-nums", ...(!c && bad.has(f) ? { background: "color-mix(in srgb, var(--ds-danger) 15%, transparent)", fontWeight: 700 } : {}) }}>{c ? c[f].toLocaleString("ko-KR") : `${fmt(item.parsed_ohlcv[f])}${bad.has(f) ? " ⚠" : ""}`}</td>)}</tr>;
+  return <section ref={detailRef} className="ds-card mr-card" aria-label="상세">
+    <h2 style={{ margin: 0 }}>{name ? `${name} (${item.symbol})` : item.symbol} · {item.date ?? "날짜 미확인"} 상세</h2>
+    <p className="ds-muted" title={`${venueLabel(item.venue)} · 세션 ${item.session}`}><small>{venueLabel(item.venue)} · {item.market === "us" ? `${SESSION_LABEL[item.session] ?? item.session} · ` : ""}{candlePeriodLabel(item.period)}{minute && item.timestamp !== null ? ` · ${marketTime(item.timestamp, item.market)}` : ""}</small></p>
     <p><strong>{problemText(item)}</strong> — {impactText(item)}</p>
-    {item.status === "detected_unhandled" && <p className="ds-muted"><small>미처리는 백테스트 결과에 경고하며, 예외 처리 후에도 봉을 만들지 않습니다.</small></p>}
+    {item.status === "detected_unhandled" && <p className="ds-muted"><small>미처리 상태여도 잘못된 가격은 백테스트에 반영되지 않으며, 이 날짜의 봉은 비어 있습니다.</small></p>}
+    {item.correction && <p>정상값 저장 상태: {{ wal_pending: "저장 반영 중", finality_pending: "저장 완료", eligible_settled: "저장 완료" }[item.correction.state]}</p>}
     <p className="ds-muted"><small>최근 확인 {statusTimestamp(item.last_checked_at, "확인 이력 없음")}</small></p>
-    {item.correction && <p>정상값 저장 상태: {{ wal_pending: "저장 완료 · 정산 대기", finality_pending: "정산 완료 · 확정 대기", eligible_settled: "정산·확정 완료" }[item.correction.state]}</p>}
     <h3>앞뒤 3봉 비교 <small className="ds-muted">(참고용 · 보정 값으로 쓰지 않음)</small></h3>
     {nErr && <p role="alert" className="ds-negative">{nErr}</p>}
     {!neighbors && !nErr && <p role="status">불러오는 중…</p>}
-    {neighbors && <div className="ds-table-scroll"><table className="ds-table" style={{ width: "100%" }}>
+    {neighbors && <div className="mr-table-scroll"><table className="ds-table" style={{ width: "100%" }}>
       <thead><tr><th>위치</th><th>일시</th><th>시가</th><th>고가</th><th>저가</th><th>종가</th><th>거래량</th></tr></thead>
       <tbody>{neighbors.before.map((n, i) => line(`b${i}`, "앞", n.candle))}{line("self", "문제 봉", null)}{neighbors.after.map((n, i) => line(`a${i}`, "뒤", n.candle))}</tbody>
     </table>{neighbors.before.length + neighbors.after.length === 0 && <p>비교할 저장 봉이 없습니다.</p>}</div>}
-    <h3>원문·이력</h3>
-    {!token && <p>원문과 처리 이력은 운영자 토큰을 입력하면 볼 수 있습니다.</p>}
+    {!token && <p className="ds-muted">고급 인증의 운영자 토큰을 입력하면 원문과 처리 이력을 볼 수 있습니다.</p>}
     {dErr && <p role="alert" className="ds-negative">{dErr}</p>}
-    <p><small className="ds-muted">공급자 {item.provider} · {item.tr_id} · 가격 기준 {item.price_basis}</small></p>
-    <details><summary>원문 SHA·JSON 보기</summary>
-      <p style={{ wordBreak: "break-all" }}>행 SHA-256: {item.raw_row_sha256}</p>
-      {detail && <>
-        <p style={{ wordBreak: "break-all" }}>응답 SHA-256: {detail.observation.response_sha256} · 쪽 {detail.observation.source_evidence.page_index}{detail.observation.row_index !== null ? ` · 행 ${detail.observation.row_index}` : ""}</p>
-        <pre style={{ overflowX: "auto" }}>{JSON.stringify(detail.observation.raw_row, null, 2)}</pre>
-        {detail.conflicting_observations.map(o => <pre key={o.raw_row_sha256} style={{ overflowX: "auto" }}>{JSON.stringify(o.raw_row, null, 2)}</pre>)}
-        {detail.decision && <p>현재 결정: {detail.decision.reason} ({statusTimestamp(detail.decision.at)})</p>}
-      </>}
-    </details>
-    <details><summary>처리 이력 {history ? `(${history.length}건)` : ""}</summary>
+    <details className="mr-details">
+      <summary>처리 이력 {history ? `(${history.length}건)` : ""}</summary>
       {history?.length === 0 && <p>이력이 없습니다.</p>}
       <ul>{history?.map(e => <li key={e.sequence}>{statusTimestamp(e.at)} · {e.kind}{e.reason ? ` · ${e.reason}` : ""}</li>)}</ul>
+    </details>
+    <details className="mr-details">
+      <summary>기술 진단 원문 (개발자용)</summary>
+      <div className="mr-details-body">
+        <p style={{ margin: 0 }}><small className="ds-muted">공급자 {item.provider} · {item.tr_id} · 가격 기준 {item.price_basis}</small></p>
+        <p style={{ wordBreak: "break-all", margin: 0 }}>행 SHA-256: {item.raw_row_sha256}</p>
+        {detail && <>
+          <p style={{ wordBreak: "break-all", margin: 0 }}>응답 SHA-256: {detail.observation.response_sha256} · 쪽 {detail.observation.source_evidence.page_index}{detail.observation.row_index !== null ? ` · 행 ${detail.observation.row_index}` : ""}</p>
+          <pre className="mr-pre" style={{ margin: 0 }}>{JSON.stringify(detail.observation.raw_row, null, 2)}</pre>
+          {detail.conflicting_observations.map(o => <pre key={o.raw_row_sha256} className="mr-pre" style={{ margin: 0 }}>{JSON.stringify(o.raw_row, null, 2)}</pre>)}
+          {detail.decision && <p style={{ margin: 0 }}>현재 결정: {detail.decision.reason} ({statusTimestamp(detail.decision.at)})</p>}
+        </>}
+      </div>
     </details>
   </section>;
 }

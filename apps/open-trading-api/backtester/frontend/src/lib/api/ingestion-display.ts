@@ -1,5 +1,166 @@
 /** 수집 현황 화면의 표시 전용 변환. 내부 식별자를 사람이 읽는 말로 바꾸고 원본 값은 바꾸지 않는다. */
 import { statusTimestamp } from "../display";
+import type { MarketProgress, TimeframeProgress } from "./timeframe-progress";
+import type { ObservationView } from "./ingestion-observability";
+
+/** 거래소·시장 원시 코드를 투자자용 한국어 이름으로 바꾼다. 원시 코드는 노출하지 않는다. */
+export function formatVenueDisplay(value: string, market?: string): string {
+  const key = value.trim().toLowerCase();
+  const labels: Record<string, string> = {
+    krx: "국내 · 한국거래소",
+    nxt: "국내 · 넥스트레이드",
+    unified: "국내 · 통합",
+    "index/krx": "국내 · 한국거래소 지수",
+    us: "미국 · 정규장",
+    regular: "미국 · 정규장",
+    premarket: "미국 · 프리마켓",
+    after: "미국 · 애터마켓",
+    daytime: "미국 · 주간거래",
+    kr: "국내 주식",
+  };
+  if (Object.hasOwn(labels, key)) return labels[key];
+  if (market === "kr") return "국내 · 시장 미확인";
+  if (market === "us") return "미국 · 시장 미확인";
+  return "시장 미확인";
+}
+
+/** 봉 주기 원시 코드를 한국어 이름으로 바꾼다. `Y` 는 연봉으로 통일한다. */
+export function formatTimeframeDisplay(value: string): string {
+  const upper = value.trim().toUpperCase();
+  const labels: Record<string, string> = { D: "일봉", W: "주봉", M: "월봉", Y: "연봉" };
+  if (Object.hasOwn(labels, upper)) return labels[upper];
+  const minute = /^(\d+)M$/.exec(upper);
+  return minute ? `${Number(minute[1])}분봉` : "주기 미확인";
+}
+
+/** 1분봉에서 런타임에 조립되는 분봉 주기(3m~240m). 1분봉 원본과 일·주·월·연봉은 제외한다. */
+export function isAssembledMinuteTimeframe(value: string): boolean {
+  const match = /^(\d+)m$/i.exec(value.trim());
+  return !!match && Number(match[1]) > 1;
+}
+
+export type CoverageMatrixRow = {
+  market: "kr" | "us";
+  venue: string;
+  timeframe: string;
+  venueLabel: string;
+  timeframeLabel: string;
+  targetCount: number;
+  storedCount: number;
+  remainingCount: number;
+  heldCount: number;
+  inProgressCount: number;
+  securedPct: number;
+  inProgressPct: number;
+  heldPct: number;
+  oldestDate: string | null;
+  newestDate: string | null;
+  assembled: boolean;
+  assembledUnstored: boolean;
+  status: "complete" | "partial" | "held" | "assembled" | "empty";
+  owner: "kr_incremental" | "us_incremental" | "us_period_incremental";
+};
+
+function ownerForRow(market: "kr" | "us", timeframe: string): CoverageMatrixRow["owner"] {
+  if (market === "kr") return "kr_incremental";
+  return ["W", "M", "Y"].includes(timeframe.toUpperCase()) ? "us_period_incremental" : "us_incremental";
+}
+
+function heldForTimeframe(observations: ObservationView | null | undefined, owner: CoverageMatrixRow["owner"], timeframe: string): number {
+  if (!observations) return 0;
+  const block = observations[owner];
+  if (!block || block.status !== "ok") return 0;
+  const byTimeframe = block.value.issue_counts_by_timeframe;
+  if (byTimeframe) {
+    const match = byTimeframe[timeframe] ?? byTimeframe[timeframe.toUpperCase()] ?? byTimeframe[timeframe.toLowerCase()];
+    if (match) return Object.values(match).reduce((sum, count) => sum + (count > 0 ? count : 0), 0);
+  }
+  return 0;
+}
+
+/**
+ * 시장×거래소×주기 진행률을 3색 분포(정상 확보 / 진행·대기 / 보류·오류)로 집계한다.
+ * 대상이 0이거나 값이 없어도 0으로 나누지 않고 안전한 0%를 돌려준다.
+ */
+export function aggregateCoverageMatrix(
+  input: TimeframeProgress | MarketProgress[] | null | undefined,
+  observations?: ObservationView | null,
+): CoverageMatrixRow[] {
+  const markets = Array.isArray(input) ? input : input?.markets ?? [];
+  const rows: CoverageMatrixRow[] = [];
+  for (const marketBlock of markets) {
+    for (const row of marketBlock.rows) {
+      const market = marketBlock.market;
+      const storedCount = Math.max(0, row.stored_count);
+      const baseTarget = row.target_count === null || row.target_count === undefined ? null : Math.max(0, row.target_count);
+      const remaining = row.remaining_count === null || row.remaining_count === undefined
+        ? (baseTarget === null ? 0 : Math.max(0, baseTarget - storedCount))
+        : Math.max(0, row.remaining_count);
+      const issueHeld = heldForTimeframe(observations, ownerForRow(market, row.timeframe), row.timeframe);
+      const total = baseTarget === null
+        ? storedCount + remaining + issueHeld
+        : Math.max(baseTarget, storedCount + remaining, storedCount + issueHeld);
+      const heldCount = Math.min(issueHeld, total);
+      const inProgressCount = Math.max(0, total - storedCount - heldCount);
+      const pct = (count: number) => total > 0 ? (count / total) * 100 : 0;
+      const assembled = isAssembledMinuteTimeframe(row.timeframe);
+      const assembledUnstored = assembled && storedCount === 0;
+      const status: CoverageMatrixRow["status"] = assembledUnstored
+        ? "assembled"
+        : total === 0 ? "empty"
+        : heldCount > 0 ? "held"
+        : inProgressCount > 0 ? "partial"
+        : "complete";
+      rows.push({
+        market,
+        venue: row.venue,
+        timeframe: row.timeframe,
+        venueLabel: formatVenueDisplay(row.venue, market),
+        timeframeLabel: formatTimeframeDisplay(row.timeframe),
+        targetCount: baseTarget ?? storedCount + remaining + issueHeld,
+        storedCount,
+        remainingCount: remaining,
+        heldCount,
+        inProgressCount,
+        securedPct: pct(storedCount),
+        inProgressPct: pct(inProgressCount),
+        heldPct: pct(heldCount),
+        oldestDate: row.oldest_date,
+        newestDate: row.newest_date,
+        assembled,
+        assembledUnstored,
+        status,
+        owner: ownerForRow(market, row.timeframe),
+      });
+    }
+  }
+  return rows;
+}
+
+/** 15초 스냅샷 만료 여부와 현재 상태를 보고 재수집 전에 최신 스냅샷을 다시 받아야 하는지 판정한다. */
+export function expectedRetryNeedsFreshSnapshot(input: {
+  hasSnapshot: boolean;
+  expired: boolean;
+  untrusted: boolean;
+  projectionStale?: boolean | null;
+}): boolean {
+  return !input.hasSnapshot || input.expired || input.untrusted || input.projectionStale === true;
+}
+
+/** 최신 기대 좌표 목록에서 같은 항목(행 ID 우선, 없으면 좌표 ID)을 찾는다. */
+export function findFreshExpectedRow<T extends { row_id?: unknown; coordinate_id?: unknown }>(
+  rows: readonly T[],
+  target: { row_id?: unknown; coordinate_id?: unknown },
+): T | null {
+  if (target.row_id !== undefined && target.row_id !== null) {
+    const byRow = rows.find(row => row.row_id === target.row_id);
+    if (byRow) return byRow;
+  }
+  if (target.coordinate_id !== undefined && target.coordinate_id !== null) {
+    return rows.find(row => row.coordinate_id === target.coordinate_id) ?? null;
+  }
+  return null;
+}
 
 /** `kr-equity-2026-11-02-1793617800003` → `국장 11/02 수집`. 읽을 수 없으면 일반 이름을 쓴다. */
 export function campaignLabel(id: unknown): string {

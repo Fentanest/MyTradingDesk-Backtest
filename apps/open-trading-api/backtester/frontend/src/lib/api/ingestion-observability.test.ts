@@ -705,8 +705,8 @@ test("B26 truncated isolated ledger is labelled as a partial aggregate", () => {
     observations: decodeIngestionObservability(payload),
     freshness: { receivedAtMs: performance.now(), readFailed: false },
   }));
-  assert.match(unknown, /이월 보류 총수를 확인할 수 없습니다/);
-  assert.ok(!unknown.includes("이월 보류 0건"));
+  assert.match(unknown, /자동 재시도 대기 총수를 확인할 수 없습니다/);
+  assert.ok(!unknown.includes("자동 재시도 대기 0건"));
   assert.equal(decodeObservationBlock(block({ isolated_truncated: "yes" })).status, "protocol_error");
   assert.equal(decodeObservationBlock(block({ isolated_total_count: -1 })).status, "protocol_error");
 });
@@ -715,7 +715,7 @@ test("BT-FIX-QA excluded membership retains historical totals without a completi
   const v = decodeIngestionObservability(envelope(block({ total: null, processed_count: null, processing_rate_percent: null, coverage_rate_percent: null, coverage_complete: false, coverage_state: "unavailable", blocker_count: null, reason: "collection_targets_filtered", recorded_totals: { total: 100, processed_count: 80, processing_rate_percent: 80 }, excluded_count: 4 })));
   assert.equal(v.kr_incremental.status, "ok");
   const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: v, freshness: { receivedAtMs: performance.now(), readFailed: false } }));
-  assert.match(html, /80.*100.*처리/);
+  assert.match(html, /80.*100/);
   assert.match(html, /당시 전체 범위 누적 기록/);
   assert.equal(observationPresentation(v.kr_incremental).complete, false);
   for (const recorded_totals of [{ total: -1, processed_count: 3, processing_rate_percent: 80 }, { total: 3 }]) assert.equal(decodeObservationBlock(block({ recorded_totals })).status, "protocol_error");

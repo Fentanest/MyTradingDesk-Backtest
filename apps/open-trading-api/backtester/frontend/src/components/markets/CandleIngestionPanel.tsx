@@ -4,7 +4,8 @@ import Link from "next/link";
 import { userMessage } from "@/lib/api/user-message";
 import { statusTimestamp } from "@/lib/display";
 import { useSymbolNames } from "@/lib/use-symbol-names";
-import { attemptsText, shortTime, bucketLabel } from "@/lib/api/ingestion-display";
+import { attemptsText, shortTime, bucketLabel, expectedRetryNeedsFreshSnapshot, findFreshExpectedRow, formatVenueDisplay } from "@/lib/api/ingestion-display";
+import "./markets-redesign.css";
 
 /**
  * 전 자산군 캔들 수집 및 보관 현황 보드.
@@ -13,9 +14,13 @@ import { attemptsText, shortTime, bucketLabel } from "@/lib/api/ingestion-displa
  *
  * SPLIT-P5G: 표시 셸·테마는 backtester 루트 레이아웃이 소유한다.
  * 관측·operator challenge와 단일 좌표 재시도 계약은 원본을 유지한다.
+ *
+ * Wave 2: 상단 4대 KPI 스트립 + 시장×봉 주기 매트릭스 + 단일 탭 드릴다운.
+ * 15초 스냅샷이 만료되면 다시 수집 클릭 시 최신 스냅샷을 자동 재조회한다.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
 
 import { ApiError } from "@/lib/api/client";
@@ -37,15 +42,26 @@ import { formatOperatorError, issueOperatorChallenge } from "@/lib/api/system-st
 import { collectSymbolMaster } from "@/lib/api/symbols";
 import { collectorAction, getCollectors, type Collectors } from "@/lib/api/candle-reimport";
 import { INGESTION_TIMEFRAMES, SUMMARY_POLL_INTERVAL_MS, autoBasisReimportMaintenanceText, expectedAutoRefreshDelayMs, expectedEvidencePresentation, formatTxIdDisplay, summaryShowsPaused } from "@/lib/api/ingestion-controls";
+import { getBadRowSummary } from "@/lib/api/provider-bad-rows";
+import type { CoverageMatrixRow } from "@/lib/api/ingestion-display";
 import { CollectorControlBar } from "./CollectorControlBar";
-import { IngestionObservationCards } from "./IngestionObservationCards";
-import { TimeframeProgressTable } from "./TimeframeProgressTable";
+import { IngestionObservationCards, type BadRowSummaryState } from "./IngestionObservationCards";
+import { TimeframeProgressTable, useTimeframeProgress } from "./TimeframeProgressTable";
 import { ReimportFailureDetails } from "./ReimportFailureDetails";
 import { CoordinateIssuesPanel } from "./CoordinateIssuesPanel";
 import { BasisChangePanel } from "./BasisChangePanel";
 import { ManualIngestionPanel } from "./ManualIngestionPanel";
 
+type DrillTab = "issues" | "expected" | "history";
+
 export function CandleIngestionPanel() {
+  const search = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const [activeTab, setActiveTab] = useState<DrillTab>("issues");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const progressPoll = useTimeframeProgress();
+  const [badRows, setBadRows] = useState<BadRowSummaryState | null>(null);
   const summaryPoll = useStablePoll<ObservationView>();
   const { recordSuccess: recordSummarySuccess, recordFailure: recordSummaryFailure } = summaryPoll;
   const status = summaryPoll.data;
@@ -133,6 +149,48 @@ export function CandleIngestionPanel() {
       window.clearInterval(timer);
     };
   }, [refresh]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    const loadBadRows = async () => {
+      try {
+        const [kr, us] = await Promise.all([
+          getBadRowSummary({ market: "kr" }, controller.signal),
+          getBadRowSummary({ market: "us" }, controller.signal),
+        ]);
+        if (!active || controller.signal.aborted) return;
+        setBadRows({ status: "ready", kr: kr.unhandled_count, us: us.unhandled_count });
+      } catch {
+        if (!active || controller.signal.aborted) return;
+        setBadRows({ status: "failed", kr: null, us: null });
+      }
+    };
+    setBadRows(previous => previous ?? { status: "loading", kr: null, us: null });
+    void loadBadRows();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadBadRows();
+    }, 60_000);
+    return () => { active = false; controller.abort(); window.clearInterval(timer); };
+  }, []);
+
+  const queryTab = search?.get("tab") ?? null;
+  const queryOwner = search?.get("owner");
+  const queryKind = search?.get("kind");
+  useEffect(() => {
+    if (queryTab === "issues" || queryTab === "expected" || queryTab === "history") setActiveTab(queryTab);
+    else if (queryOwner || queryKind) setActiveTab("issues");
+  }, [queryTab, queryOwner, queryKind]);
+
+  function openIssues(owner: CoverageMatrixRow["owner"], timeframe: string) {
+    setActiveTab("issues");
+    const query = new URLSearchParams(search?.toString() ?? "");
+    query.set("owner", owner);
+    query.delete("kind");
+    if (timeframe) query.set("timeframe", timeframe); else query.delete("timeframe");
+    router.replace(`${pathname}?${query}#coordinate-issues`, { scroll: false });
+    window.setTimeout(() => document.getElementById("coordinate-issues")?.scrollIntoView(), 0);
+  }
 
   const detailGate = ownerDetailGate(status, observationFreshness, detailOwner);
   const loadPage = useCallback(async (cursor?: string, signal?: AbortSignal) => {
@@ -302,31 +360,74 @@ export function CandleIngestionPanel() {
   const collectorsPendingPerf = collectorsPoll.failureSincePerfMs !== null && !collectorsPoll.failed ? collectorsPoll.failureSincePerfMs : null;
   const collectorsDisplayPerfNow = stablePresentationPerfNow(collectorsPoll.displayPerfMs, collectorsPendingPerf, performance.now());
 
+  async function fetchFreshExpectedRow(row: ExpectedCoordinateRow): Promise<{ page: ExpectedCoordinatePage; row: ExpectedCoordinateRow }> {
+    const filters: Record<string, string> = {};
+    if (expectedSymbol.trim()) filters.symbol = expectedSymbol.trim();
+    if (expectedTimeframe) filters.timeframe = expectedTimeframe;
+    const fetchPage = async (query: Record<string, string>, cursor?: string) => {
+      try { return await getExpectedCoordinates(expectedOwner, query, cursor); }
+      catch (cause) {
+        if (!cursor || !(cause instanceof ApiError) || cause.statusCode !== 410) throw cause;
+        return await getExpectedCoordinates(expectedOwner, query, undefined);
+      }
+    };
+    expectedSequence.current += 1;
+    let fresh = await fetchPage(filters, expCur.current);
+    let found = findFreshExpectedRow(fresh.rows, row);
+    if (!found) {
+      fresh = await fetchPage({ ...filters, symbol: row.identity.symbol, timeframe: row.identity.timeframe }, undefined);
+      found = findFreshExpectedRow(fresh.rows, row);
+    }
+    if (fresh.projection_stale) {
+      recordExpectedFailure("수집 스냅샷을 최신으로 갱신하지 못했습니다. 잠시 후 새로고침해 주세요.", performance.now(), fresh);
+      throw new Error("수집 스냅샷을 최신으로 갱신하지 못했습니다. 잠시 후 다시 시도해 주세요.");
+    }
+    if (!found) throw new Error("최신 수집 목록에서 해당 항목을 찾지 못했습니다. 새로고침 후 다시 시도해 주세요.");
+    recordExpectedSuccess(fresh);
+    setExpectedActionError("");
+    setExpectedNotice("최신 스냅샷으로 갱신한 뒤 다시 수집을 요청했습니다.");
+    setClock(Date.now());
+    return { page: fresh, row: found };
+  }
+
   async function retryCoordinate(row: ExpectedCoordinateRow) {
-    const revision = row.retry.coordinate_revision;
-    if (!operatorToken || !revision || !expected || expectedLocked) return;
+    if (!operatorToken || retryBusy) return;
     setRetryBusy(row.coordinate_id); setExpectedActionError("");
     try {
+      let snapshot = expected;
+      let target = row;
+      if (expectedRetryNeedsFreshSnapshot({
+        hasSnapshot: expected !== null,
+        expired: expectedAgeExpired,
+        untrusted: expectedUntrusted,
+        projectionStale: expected?.projection_stale ?? null,
+      })) {
+        const fresh = await fetchFreshExpectedRow(row);
+        snapshot = fresh.page;
+        target = fresh.row;
+      }
+      const revision = target.retry.coordinate_revision;
+      if (!snapshot || !revision) throw new Error("이 항목은 지금 다시 수집할 수 없습니다. 목록을 새로고침해 주세요.");
       const idempotencyKey = `coordinate-retry-${crypto.randomUUID()}`;
       const challenge = await issueOperatorChallenge(operatorToken, {
         operation_class: "ingestion_coordinate_retry",
-        scope: { coordinate_ref: await coordinateRetryRef(row) },
+        scope: { coordinate_ref: await coordinateRetryRef(target) },
         idempotency_key: idempotencyKey,
       });
       const receipt = await requestCoordinateRetry(operatorToken, {
         schema_version: 1,
-        owner: row.owner,
-        origin_campaign_id: row.snapshot_campaign_id,
-        coordinate_id: row.coordinate_id,
+        owner: target.owner,
+        origin_campaign_id: target.snapshot_campaign_id,
+        coordinate_id: target.coordinate_id,
         coordinate_revision: revision,
-        snapshot_id: expected.snapshot_id,
+        snapshot_id: snapshot.snapshot_id,
         idempotency_key: idempotencyKey,
         challenge_id: challenge.challenge_id,
       });
-      setRetryByCoordinate(previous => ({ ...previous, [row.coordinate_id]: receipt }));
+      setRetryByCoordinate(previous => ({ ...previous, [target.coordinate_id]: receipt }));
       await loadExpected();
     } catch (cause) {
-      setExpectedActionError(formatOperatorError(cause));
+      setExpectedActionError(cause instanceof ApiError ? formatOperatorError(cause) : cause instanceof Error ? cause.message : formatOperatorError(cause));
       if (cause instanceof ApiError && [409, 410].includes(cause.statusCode)) await loadExpected();
     } finally {
       setRetryBusy("");
@@ -372,146 +473,166 @@ export function CandleIngestionPanel() {
 
   const secondary = { margin: 0 } as const;
   const tile = (name: string, value: unknown, tone?: string) => <div className="ds-stat"><div className="ds-stat-label">{name}</div><div className="ds-stat-value" style={tone ? { color: tone } : undefined}>{typeof value === "number" ? value.toLocaleString("ko-KR") : "—"}</div></div>;
-  const sectionStyle = { padding: 16, marginTop: 14, display: "flex", flexDirection: "column", gap: 12 } as const;
   const tableStyle = { width: "100%", tableLayout: "fixed", overflowWrap: "anywhere" } as const;
   const maintenanceNotice = autoBasisReimportMaintenanceText(status?.autoBasisReimportMaintenance, clock || Date.now());
   const summaryLoading = status === null && !summaryPoll.failed && summaryPoll.failureSincePerfMs === null;
   return (
-      <div style={{ width: "100%", maxWidth: 1500, margin: "0 auto", padding: "clamp(12px, 3vw, 24px)" }}>
+      <div className="mr-page">
         <style>{".ing-table td, .ing-table th { white-space: normal; }"}</style>
-        <header style={{ marginBottom: 18, display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+        <header className="mr-header">
           <div>
-            <h1 style={{ margin: 0 }}>수집 현황</h1>
-            <p className="ds-muted" style={{ margin: "4px 0 0" }}>수집 요청의 처리 내역과 저장 기록을 확인합니다. 요청이 끝나도 저장된 데이터에 누락이 있을 수 있습니다.</p>
+            <h1>시세 데이터 현황</h1>
+            <p className="ds-muted" style={{ margin: "4px 0 0" }}>정상 확보된 봉, 현재 수집 중인 봉, 보류·재시도 대기 항목과 차단된 이상치 봉을 한눈에 확인합니다.</p>
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><Link href="/provider-bad-rows" className="ds-btn ds-btn--secondary ds-btn--sm">잘못된 봉 처리</Link><Link href="/markets/candle-reimport" className="ds-btn ds-btn--secondary ds-btn--sm">이력 다시 적재</Link></div>
+          <div className="mr-header-actions">
+            <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" aria-expanded={drawerOpen} aria-controls="manual-controls-drawer" onClick={() => setDrawerOpen(value => !value)}>{drawerOpen ? "수동 수집·목록 갱신 닫기" : "수동 수집·목록 갱신"}</button>
+            <Link href="/provider-bad-rows" className="ds-btn ds-btn--secondary ds-btn--sm">오류·누락 봉 점검</Link>
+            <Link href="/markets/candle-reimport" className="ds-btn ds-btn--secondary ds-btn--sm">데이터 다시 받기</Link>
+          </div>
         </header>
 
-        {summaryPoll.failed && summaryPoll.pendingError ? <div className="ds-card ds-negative" role="alert" style={{ padding: 12, marginBottom: 14 }}>{summaryPoll.pendingError} · {lastSuccessLabel(summaryPoll.lastSuccessAtMs)}</div> : null}
+        {summaryPoll.failed && summaryPoll.pendingError ? <div className="ds-card ds-negative" role="alert" style={{ padding: 12 }}>{summaryPoll.pendingError} · {lastSuccessLabel(summaryPoll.lastSuccessAtMs)}</div> : null}
 
-        <IngestionObservationCards observations={status} freshness={observationFreshness} loading={summaryLoading} />
+        <section id="manual-controls-drawer" className="ds-card mr-drawer" aria-label="수동 수집·목록 갱신" hidden={!drawerOpen}>
+          <details className="mr-details mr-auth">
+            <summary>고급 인증 (운영자 토큰)</summary>
+            <div className="mr-details-body">
+              <label className="ds-stack">운영자 토큰
+                <input className="ds-input" aria-label="운영자 토큰" type="password" autoComplete="off" value={operatorToken} onChange={event => setOperatorToken(event.target.value)} placeholder="목록 갱신·재수집용 운영자 토큰" />
+              </label>
+              <p className="mr-caption" style={{ margin: 0 }}>토큰은 현재 화면 메모리에만 유지되며 브라우저 저장소에 저장하지 않습니다.</p>
+            </div>
+          </details>
 
-        {maintenanceNotice ? <section className="ds-card" style={sectionStyle} role="status">
+          <section className="ds-card mr-card mr-stack">
+            <div>
+              <h2 style={{ margin: 0, fontSize: 16 }}>종목 목록 갱신</h2>
+              <details>
+                <summary className="ds-muted" style={{ cursor: "pointer" }}>안내 보기</summary>
+                <p className="ds-muted" style={{ margin: "6px 0 0" }}>한국투자증권 종목 목록을 갱신합니다. 국내 목록은 수집 대상에 즉시 반영됩니다. 넥스트레이드 거래 종목은 별도로 관리합니다.</p>
+              </details>
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button className="ds-btn ds-btn--secondary" disabled={!operatorToken || !!masterBusy} onClick={() => void refreshMaster("kr")}>{masterBusy === "kr" ? "국내 주식 목록 갱신 중" : "국내 주식 종목 목록 갱신"}</button>
+              <button className="ds-btn ds-btn--secondary" disabled={!operatorToken || !!masterBusy} onClick={() => void refreshMaster("us")}>{masterBusy === "us" ? "미국 주식 목록 갱신 중" : "미국 주식 종목 목록 갱신"}</button>
+            </div>
+            <div role="status" aria-live="polite">
+              {masterResults.kr ? <p style={secondary}>국내 주식: {masterResults.kr}</p> : null}
+              {masterResults.us ? <p style={secondary}>미국 주식: {masterResults.us}</p> : null}
+            </div>
+          </section>
+
+          <section className="ds-card mr-card mr-stack">
+            <h2 style={{ margin: 0, fontSize: 16 }}>수집기 제어</h2>
+            <CollectorControlBar hasToken={operatorToken !== ""} collectors={collectors} fresh={collectors !== null && !collectorsPoll.failed && collectorsPoll.displayPerfMs !== null && collectorsDisplayPerfNow - collectorsPoll.displayPerfMs < INGESTION_FAILURE_GRACE_MS} busy={collectorBusy} summaryPausedFallback={!observationFreshness.readFailed && summaryShowsPaused(status)} onDrain={() => void runCollector("drain")} onResume={() => void runCollector("resume")} onRefresh={() => setCollectorTick(t => t + 1)} />
+            {collectorsPoll.failed && collectorsPoll.pendingError ? <p role="alert" className="ds-negative" style={secondary}>{collectorsPoll.pendingError} · {lastSuccessLabel(collectorsPoll.lastSuccessAtMs)}</p> : null}
+            {collectorNotice ? <p role="status" style={secondary}>{collectorNotice}</p> : null}
+          </section>
+
+          <ManualIngestionPanel token={operatorToken} />
+        </section>
+
+        <IngestionObservationCards observations={status} freshness={observationFreshness} loading={summaryLoading} progress={progressPoll.data} badRows={badRows} />
+
+        {maintenanceNotice ? <section className="ds-card mr-card" role="status">
           <p style={secondary}>{maintenanceNotice.headline}</p>
           {maintenanceNotice.detail ? <p className="ds-muted" style={secondary}>{maintenanceNotice.detail}</p> : null}
         </section> : null}
 
         <BasisChangePanel observations={status} />
 
-        <TimeframeProgressTable />
+        <TimeframeProgressTable observations={status} poll={progressPoll} onOpenIssues={openIssues} />
 
-        <CoordinateIssuesPanel observations={status} freshness={observationFreshness} operatorToken={operatorToken} />
+        <section className="ds-card mr-card" style={{ display: "grid", gap: 12 }} aria-label="종목·구간 상세 조회 및 재수집">
+          <div className="mr-tabs" role="tablist" aria-label="데이터 상세 보기">
+            <button type="button" role="tab" aria-selected={activeTab === "issues"} className={`ds-btn ds-btn--sm ${activeTab === "issues" ? "ds-btn--primary" : "ds-btn--secondary"}`} onClick={() => setActiveTab("issues")}>보류·누락 항목</button>
+            <button type="button" role="tab" aria-selected={activeTab === "expected"} className={`ds-btn ds-btn--sm ${activeTab === "expected" ? "ds-btn--primary" : "ds-btn--secondary"}`} onClick={() => setActiveTab("expected")}>종목별 보관 데이터 확인</button>
+            <button type="button" role="tab" aria-selected={activeTab === "history"} className={`ds-btn ds-btn--sm ${activeTab === "history" ? "ds-btn--primary" : "ds-btn--secondary"}`} onClick={() => setActiveTab("history")}>고급: 요청 처리 이력</button>
+          </div>
 
-        <section className="ds-card" style={sectionStyle}>
-          <div>
-            <h2 style={{ margin: 0 }}>종목 목록 갱신</h2>
-            <details>
-              <summary className="ds-muted" style={{ cursor: "pointer" }}>안내 보기</summary>
-              <p className="ds-muted" style={{ margin: "6px 0 0" }}>한국투자증권 종목 목록을 갱신합니다. 국내 목록은 수집 대상에 즉시 반영됩니다. 넥스트레이드 거래 종목은 별도로 관리합니다.</p>
-            </details>
-          </div>
-          <label className="ds-stack">
-            운영자 토큰
-            <input className="ds-input" aria-label="운영자 토큰" type="password" autoComplete="off" value={operatorToken} onChange={event => setOperatorToken(event.target.value)} placeholder="목록 갱신·재수집용 운영자 토큰" />
-          </label>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button className="ds-btn ds-btn--secondary" disabled={!operatorToken || !!masterBusy} onClick={() => void refreshMaster("kr")}>{masterBusy === "kr" ? "국내 주식 목록 갱신 중" : "국내 주식 종목 목록 갱신"}</button>
-            <button className="ds-btn ds-btn--secondary" disabled={!operatorToken || !!masterBusy} onClick={() => void refreshMaster("us")}>{masterBusy === "us" ? "미국 주식 목록 갱신 중" : "미국 주식 종목 목록 갱신"}</button>
-          </div>
-          <div role="status" aria-live="polite">
-            {masterResults.kr ? <p style={secondary}>국내 주식: {masterResults.kr}</p> : null}
-            {masterResults.us ? <p style={secondary}>미국 주식: {masterResults.us}</p> : null}
-          </div>
-        </section>
+          {activeTab === "issues" ? <CoordinateIssuesPanel embedded observations={status} freshness={observationFreshness} operatorToken={operatorToken} /> : null}
 
-        <section className="ds-card" style={sectionStyle}>
-          <h2 style={{ margin: 0 }}>수집기 제어</h2>
-          <CollectorControlBar hasToken={operatorToken !== ""} collectors={collectors} fresh={collectors !== null && !collectorsPoll.failed && collectorsPoll.displayPerfMs !== null && collectorsDisplayPerfNow - collectorsPoll.displayPerfMs < INGESTION_FAILURE_GRACE_MS} busy={collectorBusy} summaryPausedFallback={!observationFreshness.readFailed && summaryShowsPaused(status)} onDrain={() => void runCollector("drain")} onResume={() => void runCollector("resume")} onRefresh={() => setCollectorTick(t => t + 1)} />
-          {collectorsPoll.failed && collectorsPoll.pendingError ? <p role="alert" className="ds-negative" style={secondary}>{collectorsPoll.pendingError} · {lastSuccessLabel(collectorsPoll.lastSuccessAtMs)}</p> : null}
-          {collectorNotice ? <p role="status" style={secondary}>{collectorNotice}</p> : null}
-        </section>
+          {activeTab === "expected" ? <div className="mr-stack">
+            <div>
+              <h2 style={{ margin: 0, fontSize: 16 }}>종목별 보관 데이터 확인</h2>
+              <p className="ds-muted" style={{ margin: "4px 0 0" }}>종목별 수집 내역과 저장된 자료를 확인합니다. 코드를 지우면 당시 전체 목록을 봅니다. 수집 기록의 건수와 현재 저장된 자료의 건수는 다를 수 있습니다.</p>
+            </div>
+            <div className="mr-row">
+              <select className="ds-select" aria-label="수집 항목 시장" value={expectedOwner} onChange={event => { setExpectedOwner(event.target.value as ExpectedCoordinatePage["owner"]); setExpectedSymbol(event.target.value === "kr_incremental" ? "005930" : "AAPL"); }}>
+                <option value="kr_incremental">국내 주식 전체 수집 항목</option><option value="us_incremental">미국 주식 전체 수집 항목</option><option value="us_period_incremental">미국 주식 주·월·연봉 수집 항목</option>
+              </select>
+              <input className="ds-input" aria-label="수집 항목 종목 코드" maxLength={128} value={expectedSymbol} onChange={event => setExpectedSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />
+              <select className="ds-select" aria-label="수집 항목 봉 주기" value={expectedTimeframe} onChange={event => setExpectedTimeframe(event.target.value)}>
+                <option value="">모든 주기</option>{INGESTION_TIMEFRAMES.map(value => <option key={value} value={value}>{candlePeriodLabel(value)}</option>)}
+              </select>
+              <button className="ds-btn ds-btn--secondary" disabled={expectedLoading} onClick={() => void loadExpected()}>최신 상태 새로고침</button>
+            </div>
+            {expectedNotice && <p role="status" style={secondary}>{expectedNotice}</p>}
+            {expected?.authority === "campaign_scope_blocked" ? <p role="status" style={secondary}>수집이 막혀 있어 조회 대상이 아직 없습니다: {coordinateStateLabel(expected.reason ?? "campaign_scope_blocked")} · {expected.blocker_count ?? 0}건</p> : null}
+            {expectedPoll.failed && expectedPoll.pendingError ? <p role="alert" className="ds-negative" style={secondary}>{expectedPoll.pendingError} · {lastSuccessLabel(expectedPoll.lastSuccessAtMs)}</p> : null}
+            {expectedActionError ? <p role="alert" className="ds-negative" style={secondary}>{expectedActionError}</p> : null}
+            <div role="status" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 12 }}>
+              {tile("조회 대상", expected?.total)}{tile("자료 확인 완료", expected?.counts.certified)}{tile("미완료", expected?.counts.incomplete)}{tile("자료 확인 필요", expected?.counts.unavailable)}{tile("충돌", expected?.counts.conflict, expected?.counts.conflict ? "var(--ds-danger)" : undefined)}
+            </div>
+            {expectedAgeExpired && expected && !expectedPoll.failed ? <p className="mr-muted" style={secondary}>스냅샷이 오래되었습니다. 다시 수집을 누르면 최신 상태를 자동으로 다시 확인한 뒤 요청합니다.</p> : null}
+            <div className="mr-table-scroll"><table className="ds-table ing-table" style={tableStyle}>
+              <thead><tr><th style={{ width: "26%" }}>수집 항목</th><th style={{ width: "22%" }}>진행 상태</th><th style={{ width: "26%" }}>저장 자료</th><th style={{ width: "26%" }}>재수집</th></tr></thead>
+              <tbody>{expected?.rows.map(row => {
+                const retry = retryByCoordinate[row.coordinate_id];
+                const terminalStale = retry && ["superseded", "expired"].includes(retry.state);
+                const activeRetry = retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state);
+                return <tr key={row.row_id}>
+                  <td><b>{nameOf(row.identity.market, row.identity.symbol, row.identity.asset) || "종목명 미확인"}</b><br /><small className="ds-muted">{`${row.identity.symbol} · `}{formatVenueDisplay(row.identity.venue, row.identity.market)} · {candlePeriodLabel(row.identity.timeframe)} · {bucketLabel(row.identity.bucket_id)}</small></td>
+                  <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{row.reported.execution_state == null ? "개별 처리 기록 없음" : coordinateStateLabel(row.reported.execution_state)}</span><br /><small className="ds-muted">{row.reported.coverage_state == null ? "수집 결과 기록 없음" : coordinateStateLabel(row.reported.coverage_state)}</small><ReimportFailureDetails identity={row.identity} errorClass={row.reported.last_error_class} token={operatorToken} /></td>
+                  <td>{(() => { const ev = expectedEvidencePresentation(row.evidence, expectedUntrusted); return <>{ev.scopeTooLarge ? <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setExpectedSymbol(row.identity.symbol)}>이 종목 자료 확인</button> : null}<span style={{ whiteSpace: "normal" }} className={`ds-badge ds-badge--${ev.tone}`}>{ev.badge}</span><br /><small className="ds-muted">{ev.note}</small></>; })()}</td>
+                  <td>
+                    {retry ? <div><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(retry.state)}</span>{retry.reason ? ` ${coordinateStateLabel(retry.reason)}` : ""}<br /><small className="ds-muted">{attemptsText(retry.attempts, row.retry.native_owner)}</small></div> : null}
+                    {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn ds-btn--secondary ds-btn--sm" disabled={!operatorToken || retryBusy === row.coordinate_id || Boolean(activeRetry)} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <small className="ds-muted">{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</small>}
+                    {retry?.not_before ? <small className="ds-muted"><br />다음 가능 {shortTime(retry.not_before, retry.not_before)}</small> : null}
+                  </td>
+                </tr>;
+              })}</tbody>
+            </table></div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><button className="ds-btn ds-btn--secondary" disabled={expectedLoading || expTrail.length === 0} onClick={() => { const prev = expTrail[expTrail.length - 1]; setExpTrail(t => t.slice(0, -1)); expCur.current = prev; void loadExpected(prev); }}>이전</button><button className="ds-btn ds-btn--secondary" disabled={expectedLoading || !expected?.next_cursor} onClick={() => { const from = expCur.current; setExpTrail(t => [...t, from]); expCur.current = expected?.next_cursor ?? undefined; void loadExpected(expected?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
+          </div> : null}
 
-        <ManualIngestionPanel token={operatorToken} />
-
-        <section className="ds-card" style={sectionStyle}>
-          <div>
-            <h2 style={{ margin: 0 }}>전체 수집 항목</h2>
-            <p className="ds-muted" style={{ margin: "4px 0 0" }}>종목별 수집 내역과 저장된 자료를 확인합니다. 코드를 지우면 당시 전체 목록을 봅니다. 수집 기록의 건수와 현재 저장된 자료의 건수는 다를 수 있습니다.</p>
-          </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <select className="ds-select" aria-label="수집 항목 시장" value={expectedOwner} onChange={event => { setExpectedOwner(event.target.value as ExpectedCoordinatePage["owner"]); setExpectedSymbol(event.target.value === "kr_incremental" ? "005930" : "AAPL"); }}>
-              <option value="kr_incremental">국내 주식 전체 수집 항목</option><option value="us_incremental">미국 주식 전체 수집 항목</option><option value="us_period_incremental">미국 주식 주·월·년봉 수집 항목</option>
-            </select>
-            <input className="ds-input" aria-label="수집 항목 종목 코드" maxLength={128} value={expectedSymbol} onChange={event => setExpectedSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />
-            <select className="ds-select" aria-label="수집 항목 봉 주기" value={expectedTimeframe} onChange={event => setExpectedTimeframe(event.target.value)}>
-              <option value="">모든 주기</option>{INGESTION_TIMEFRAMES.map(value => <option key={value} value={value}>{candlePeriodLabel(value)}</option>)}
-            </select>
-            <button className="ds-btn ds-btn--secondary" disabled={expectedLoading} onClick={() => void loadExpected()}>최신 상태 새로고침</button>
-          </div>
-          {expectedNotice && <p role="status" style={secondary}>{expectedNotice}</p>}
-          {expected?.authority === "campaign_scope_blocked" ? <p role="status" style={secondary}>수집이 막혀 있어 조회 대상이 아직 없습니다: {coordinateStateLabel(expected.reason ?? "campaign_scope_blocked")} · {expected.blocker_count ?? 0}건</p> : null}
-          {expectedPoll.failed && expectedPoll.pendingError ? <p role="alert" className="ds-negative" style={secondary}>{expectedPoll.pendingError} · {lastSuccessLabel(expectedPoll.lastSuccessAtMs)}</p> : null}
-          {expectedActionError ? <p role="alert" className="ds-negative" style={secondary}>{expectedActionError}</p> : null}
-          <div role="status" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 12 }}>
-            {tile("조회 대상", expected?.total)}{tile("자료 확인 완료", expected?.counts.certified)}{tile("미완료", expected?.counts.incomplete)}{tile("자료 확인 필요", expected?.counts.unavailable)}{tile("충돌", expected?.counts.conflict, expected?.counts.conflict ? "var(--ds-down)" : undefined)}
-          </div>
-          {expectedUntrusted && expected ? <p className="ds-muted" style={secondary}>스냅샷 유효기간(15초)이 지나 재수집 버튼이 잠겼습니다.{expectedPoll.failed ? ` · ${lastSuccessLabel(expectedPoll.lastSuccessAtMs)}` : ""} <button className="ds-btn ds-btn--secondary ds-btn--sm" disabled={expectedLoading} onClick={() => void loadExpected()}>지금 새로고침</button></p> : null}
-          <div className="ds-table-scroll"><table className="ds-table ing-table" style={tableStyle}>
-            <thead><tr><th style={{ width: "26%" }}>수집 항목</th><th style={{ width: "22%" }}>진행 상태</th><th style={{ width: "26%" }}>저장 자료</th><th style={{ width: "26%" }}>재수집</th></tr></thead>
-            <tbody>{expected?.rows.map(row => {
-              const retry = retryByCoordinate[row.coordinate_id];
-              const terminalStale = retry && ["superseded", "expired"].includes(retry.state);
-              return <tr key={row.row_id}>
-                <td><b>{nameOf(row.identity.market, row.identity.symbol, row.identity.asset) || "종목명 미확인"}</b><br /><small className="ds-muted">{`${row.identity.symbol} · `}{candleMarketLabel(row.identity.venue)} · {candlePeriodLabel(row.identity.timeframe)} · {bucketLabel(row.identity.bucket_id)}</small></td>
-                <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{row.reported.execution_state == null ? "개별 처리 기록 없음" : coordinateStateLabel(row.reported.execution_state)}</span><br /><small className="ds-muted">{row.reported.coverage_state == null ? "수집 결과 기록 없음" : coordinateStateLabel(row.reported.coverage_state)}</small><ReimportFailureDetails identity={row.identity} errorClass={row.reported.last_error_class} token={operatorToken} /></td>
-                <td>{(() => { const ev = expectedEvidencePresentation(row.evidence, expectedUntrusted); return <>{ev.scopeTooLarge ? <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setExpectedSymbol(row.identity.symbol)}>이 종목 자료 확인</button> : null}<span style={{ whiteSpace: "normal" }} className={`ds-badge ds-badge--${ev.tone}`}>{ev.badge}</span><br /><small className="ds-muted">{ev.note}</small></>; })()}</td>
-                <td>
-                  {retry ? <div><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(retry.state)}</span>{retry.reason ? ` ${coordinateStateLabel(retry.reason)}` : ""}<br /><small className="ds-muted">{attemptsText(retry.attempts, row.retry.native_owner)}</small></div> : null}
-                  {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn ds-btn--secondary ds-btn--sm" disabled={expectedLocked || !operatorToken || retryBusy === row.coordinate_id || Boolean(retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state))} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <small className="ds-muted">{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</small>}
-                  {retry?.not_before ? <small className="ds-muted"><br />다음 가능 {shortTime(retry.not_before, retry.not_before)}</small> : null}
-                </td>
-              </tr>;
-            })}</tbody>
-          </table></div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><button className="ds-btn ds-btn--secondary" disabled={expectedLoading || expTrail.length === 0} onClick={() => { const prev = expTrail[expTrail.length - 1]; setExpTrail(t => t.slice(0, -1)); expCur.current = prev; void loadExpected(prev); }}>이전</button><button className="ds-btn ds-btn--secondary" disabled={expectedLoading || !expected?.next_cursor} onClick={() => { const from = expCur.current; setExpTrail(t => [...t, from]); expCur.current = expected?.next_cursor ?? undefined; void loadExpected(expected?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
-        </section>
-
-        <section className="ds-card" style={sectionStyle}>
-          <div>
-            <h2 style={{ margin: 0 }}>수집 기록·예외 목록</h2>
-            <p className="ds-muted" style={{ margin: "4px 0 0" }}>{detailOwner !== "ectl" ? "수집기가 보관한 항목별 기록입니다. 재시도 횟수는 현재 재시도 기간 기준입니다." : "행 수는 수집 요청에 기록된 저장 건수로, 현재 파일의 행 수와 다를 수 있습니다."}</p>
-          </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <select className="ds-select" aria-label="관측 원천" value={detailOwner} onChange={event => { setDetailOwner(event.target.value as ObservationOwner); setFilterState(""); }}>
-              <option value="ectl">요청 이력</option><option value="kr_incremental">국내 주식 수집 기록</option><option value="us_incremental">미국 주식 수집 기록</option><option value="us_period_incremental">미국 주식 주·월·년봉 수집 기록</option>
-            </select>
-            <input className="ds-input" aria-label="목록 종목 코드" maxLength={128} value={filterSymbol} onChange={event => setFilterSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />
-            <select className="ds-select" aria-label="목록 상태 필터" value={filterState} onChange={event => setFilterState(event.target.value)}>
-              <option value="">모든 상태</option>
-              {(detailOwner === "ectl" ? ["new", "queued", "running", "pausing", "paused", "completed", "failed"] : ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable", "target_removed", "provider_gap_unhandled", "provider_gap_excluded"]).map(value => <option key={value} value={value}>{coordinateStateLabel(value)}</option>)}
-            </select>
-          </div>
-          {detailNotice && <p role="status" style={secondary}>{detailNotice}</p>}
-          {detailPoll.failed && detailPoll.pendingError ? <p role="alert" style={secondary}>{detailPoll.pendingError} · {lastSuccessLabel(detailPoll.lastSuccessAtMs)}</p> : null}
-          <div className="ds-muted">조건에 맞는 수집 기록 <b>{page?.total?.toLocaleString("ko-KR") ?? "—"}</b>건 · 이번 페이지 {page?.returned_count ?? "—"}건</div>
-          <div className="ds-table-scroll"><table className="ds-table ing-table" style={tableStyle}>
-            <thead><tr><th style={{ width: "24%" }}>종목·시장·주기</th><th style={{ width: "20%" }}>상태</th><th style={{ width: "14%" }}>수집 출처</th><th style={{ width: "26%" }}>저장 내역</th><th style={{ width: "16%" }}>오류 원인</th></tr></thead>
-            <tbody>{page?.rows.map(row => {
-              const key = (row.key ?? row) as Record<string, unknown>;
-              return <tr key={String(row.row_id)}><td><b>{nameOf(key.market, String(key.symbol), key.asset) || "종목명 미확인"}</b><br /><small className="ds-muted">{`${String(key.symbol)} · `}{candleMarketLabel(String(key.venue ?? key.market))} · {candlePeriodLabel(String(key.timeframe))}</small></td>
-                <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(row.state ?? row.execution_state)}</span>{row.coverage_state ? <><br /><small className="ds-muted">{coordinateStateLabel(row.coverage_state)}</small></> : null}</td>
-                <td>{row.source === "ls" ? "LS 증권" : row.source === "kis" ? "한국투자증권" : "기록 없음"}</td>
-                <td>{detailOwner === "ectl" ? `저장 ${Number(row.durable_rows_written).toLocaleString("ko-KR")}행` : <details><summary>수집 자료 {Array.isArray(row.proof_ids) ? row.proof_ids.length : "—"}개</summary>
-                  <small className="ds-muted">{attemptsText(row.attempts, row.owner)}<br />다음 시도 {shortTime(row.next_retry_at, "없음")} · 해결 {shortTime(row.resolved_at, "없음")}<br />격리 이력 {row.was_isolated === true ? "있음" : "없음"} · {formatTxIdDisplay(row.tx_id, row.tx_id_reason)}</small>
-                </details>}</td>
-                <td>{detailOwner === "ectl" ? coordinateStateLabel(row.last_error_class) : coordinateFailureText(row)}</td></tr>;
-            })}</tbody>
-          </table></div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button className="ds-btn ds-btn--secondary" disabled={detailLoading} onClick={() => void loadPage()}>처음부터 갱신</button>
-            <button className="ds-btn ds-btn--secondary" disabled={detailLoading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void loadPage(prev); }}>이전</button>
-            <button className="ds-btn ds-btn--secondary" disabled={detailLoading || !page?.next_cursor} onClick={() => { const from = cur.current; setTrail(t => [...t, from]); cur.current = page?.next_cursor ?? undefined; void loadPage(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button>
-          </div>
+          {activeTab === "history" ? <div className="mr-stack">
+            <div>
+              <h2 style={{ margin: 0, fontSize: 16 }}>고급: 요청 처리 이력</h2>
+              <p className="ds-muted" style={{ margin: "4px 0 0" }}>{detailOwner !== "ectl" ? "수집기가 보관한 항목별 기록입니다. 재시도 횟수는 현재 재시도 기간 기준입니다." : "행 수는 수집 요청에 기록된 저장 건수로, 현재 파일의 행 수와 다를 수 있습니다."}</p>
+            </div>
+            <div className="mr-row">
+              <select className="ds-select" aria-label="관측 원천" value={detailOwner} onChange={event => { setDetailOwner(event.target.value as ObservationOwner); setFilterState(""); }}>
+                <option value="ectl">요청 처리 이력</option><option value="kr_incremental">국내 주식 수집 기록</option><option value="us_incremental">미국 주식 수집 기록</option><option value="us_period_incremental">미국 주식 기간봉 수집 기록</option>
+              </select>
+              <input className="ds-input" aria-label="목록 종목 코드" maxLength={128} value={filterSymbol} onChange={event => setFilterSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />
+              <select className="ds-select" aria-label="목록 상태 필터" value={filterState} onChange={event => setFilterState(event.target.value)}>
+                <option value="">모든 상태</option>
+                {(detailOwner === "ectl" ? ["new", "queued", "running", "pausing", "paused", "completed", "failed"] : ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable", "target_removed", "provider_gap_unhandled", "provider_gap_excluded"]).map(value => <option key={value} value={value}>{coordinateStateLabel(value)}</option>)}
+              </select>
+            </div>
+            {detailNotice && <p role="status" style={secondary}>{detailNotice}</p>}
+            {detailPoll.failed && detailPoll.pendingError ? <p role="alert" style={secondary}>{detailPoll.pendingError} · {lastSuccessLabel(detailPoll.lastSuccessAtMs)}</p> : null}
+            <div className="ds-muted">조건에 맞는 수집 기록 <b>{page?.total?.toLocaleString("ko-KR") ?? "—"}</b>건 · 이번 페이지 {page?.returned_count ?? "—"}건</div>
+            <div className="mr-table-scroll"><table className="ds-table ing-table" style={tableStyle}>
+              <thead><tr><th style={{ width: "24%" }}>종목·시장·주기</th><th style={{ width: "20%" }}>상태</th><th style={{ width: "14%" }}>수집 출처</th><th style={{ width: "26%" }}>저장 내역</th><th style={{ width: "16%" }}>오류 원인</th></tr></thead>
+              <tbody>{page?.rows.map(row => {
+                const key = (row.key ?? row) as Record<string, unknown>;
+                return <tr key={String(row.row_id)}><td><b>{nameOf(key.market, String(key.symbol), key.asset) || "종목명 미확인"}</b><br /><small className="ds-muted">{`${String(key.symbol)} · `}{formatVenueDisplay(String(key.venue ?? key.market), String(key.market ?? ""))} · {candlePeriodLabel(String(key.timeframe))}</small></td>
+                  <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(row.state ?? row.execution_state)}</span>{row.coverage_state ? <><br /><small className="ds-muted">{coordinateStateLabel(row.coverage_state)}</small></> : null}</td>
+                  <td>{row.source === "ls" ? "LS 증권" : row.source === "kis" ? "한국투자증권" : "기록 없음"}</td>
+                  <td>{detailOwner === "ectl" ? `저장 ${Number(row.durable_rows_written).toLocaleString("ko-KR")}행` : <details><summary>수집 자료 {Array.isArray(row.proof_ids) ? row.proof_ids.length : "—"}개</summary>
+                    <small className="ds-muted">{attemptsText(row.attempts, row.owner)}<br />다음 시도 {shortTime(row.next_retry_at, "없음")} · 해결 {shortTime(row.resolved_at, "없음")}<br />자동 재시도 대기 {row.was_isolated === true ? "있음" : "없음"} · {formatTxIdDisplay(row.tx_id, row.tx_id_reason)}</small>
+                  </details>}</td>
+                  <td>{detailOwner === "ectl" ? coordinateStateLabel(row.last_error_class) : coordinateFailureText(row)}</td></tr>;
+              })}</tbody>
+            </table></div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button className="ds-btn ds-btn--secondary" disabled={detailLoading} onClick={() => void loadPage()}>처음부터 갱신</button>
+              <button className="ds-btn ds-btn--secondary" disabled={detailLoading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void loadPage(prev); }}>이전</button>
+              <button className="ds-btn ds-btn--secondary" disabled={detailLoading || !page?.next_cursor} onClick={() => { const from = cur.current; setTrail(t => [...t, from]); cur.current = page?.next_cursor ?? undefined; void loadPage(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button>
+            </div>
+          </div> : null}
         </section>
       </div>
   );

@@ -166,6 +166,83 @@ export function normalizeBatch(items: Selection[], reason: string) {
   return { items: sorted, reason: trimmed };
 }
 
+export const BAD_ROW_CHUNK_SIZE = 20;
+export type BadRowChunkProgress = {
+  completedChunks: number;
+  totalChunks: number;
+  processedItems: number;
+  totalItems: number;
+  failedChunk?: number;
+};
+
+/** Collapse exact duplicate ids, reject conflicting revisions/hashes, sort by id and split into API-sized chunks. */
+export function chunkBadRowSelections(items: Selection[], chunkSize = BAD_ROW_CHUNK_SIZE): Selection[][] {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < 1 || chunkSize > 20) {
+    throw new BadRowBatchError("한 번에 1~20건까지 처리할 수 있습니다.");
+  }
+  const byId = new Map<string, Selection>();
+  for (const item of items) {
+    const prior = byId.get(item.id);
+    if (prior && (prior.revision !== item.revision || prior.raw_row_sha256 !== item.raw_row_sha256)) {
+      throw new BadRowBatchError("같은 항목이 다른 상태로 중복 선택되었습니다.");
+    }
+    byId.set(item.id, { id: item.id, revision: item.revision, raw_row_sha256: item.raw_row_sha256 });
+  }
+  const sorted = [...byId.values()].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const chunks: Selection[][] = [];
+  for (let index = 0; index < sorted.length; index += chunkSize) chunks.push(sorted.slice(index, index + chunkSize));
+  return chunks;
+}
+
+/**
+ * Run a bad-row mutation sequentially over 1..20-item chunks.
+ * Each chunk gets its own idempotency key (`keyPrefix-chunk-1`, ...) and progress is reported
+ * before the first chunk and after every completed chunk. A failed chunk reports progress and
+ * rethrows the original error so callers keep HTTP status semantics.
+ */
+export async function changeBadRowsInChunks(
+  action: BadRowAction,
+  token: string,
+  items: Selection[],
+  reason: string,
+  keyPrefix: string,
+  onProgress?: (progress: BadRowChunkProgress) => void,
+): Promise<MutationResult[]> {
+  const trimmed = reason.trim();
+  if (!trimmed || [...trimmed].length > 1000) throw new BadRowBatchError("사유는 1~1000자로 입력해 주세요.");
+  const chunks = chunkBadRowSelections(items, BAD_ROW_CHUNK_SIZE);
+  if (chunks.length === 0) throw new BadRowBatchError("한 번에 1~20건까지 처리할 수 있습니다.");
+  const totalItems = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const progress: BadRowChunkProgress = {
+    completedChunks: 0,
+    totalChunks: chunks.length,
+    processedItems: 0,
+    totalItems,
+  };
+  onProgress?.({ ...progress });
+  const results: MutationResult[] = [];
+  for (let index = 0; index < chunks.length; index += 1) {
+    const chunk = chunks[index];
+    try {
+      const result = await changeBadRows(action, token, chunk, trimmed, `${keyPrefix}-chunk-${index + 1}`);
+      results.push(result);
+      progress.completedChunks += 1;
+      progress.processedItems += chunk.length;
+      onProgress?.({ ...progress });
+    } catch (error) {
+      onProgress?.({ ...progress, failedChunk: index + 1 });
+      throw error;
+    }
+  }
+  return results;
+}
+
+/** YYYY-MM-DD cutoff `years` before `now` (UTC date), used by the recent-window quick filter. */
+export function dateFromYearsAgo(years: number, now = new Date()): string {
+  const cutoff = new Date(Date.UTC(now.getUTCFullYear() - years, now.getUTCMonth(), now.getUTCDate()));
+  return cutoff.toISOString().slice(0, 10);
+}
+
 export async function badRowBinding(action: BadRowAction, items: Selection[], reason: string, key: string) {
   const batch = normalizeBatch(items, reason);
   const itemJson = batch.items.map(i => `{"id":${goJsonString(i.id)},"revision":${i.revision},"raw_row_sha256":${goJsonString(i.raw_row_sha256)}}`).join(",");

@@ -246,7 +246,7 @@ const issueNotes: Partial<Record<ObservationIssueKind, string>> = {
   provider_response_invalid: "증권사 응답 형식이 올바르지 않아 봉을 읽지 못했습니다.",
   recovery_conflict: "저장 기록이 서로 일치하지 않아 복구를 보류했습니다.",
   generation_busy: "저장소 점유로 보류된 기록입니다. 재시도 여부는 상태·다음 가능 시각에 따릅니다.",
-  ls_missing_outblock: "LS 가 성공 코드로 응답했지만 필요한 봉 응답 블록이 없었습니다. 증권사 자료 부재인지 요청 문제인지 아직 확정되지 않았습니다. 재시도 대상·시점은 수집 정책과 현재 상태에 따릅니다. 오류 응답 보관 기능이 있으나 이 좌표의 보관 여부·원문 연결은 화면에서 확인할 수 없습니다.",
+  ls_missing_outblock: "LS 가 성공 코드로 응답했지만 필요한 봉 응답 블록이 없었습니다. 증권사 자료 부재인지 요청 문제인지 아직 확정되지 않았습니다. 재시도 대상·시점은 수집 정책과 현재 상태에 따릅니다. 오류 응답 보관 기능이 있으나 이 종목·주기 항목의 보관 여부·원문 연결은 화면에서 확인할 수 없습니다.",
 };
 export const issueKindNote = (value: unknown) => typeof value === "string" && Object.hasOwn(issueNotes, value) ? issueNotes[value as ObservationIssueKind] ?? null : null;
 const haltStatusLabels = {
@@ -318,8 +318,20 @@ export function coordinateFailureText(row: ObservationRow): string {
   const detail = hasError && !sameReason ? coordinateStateLabel(error) : null;
   return [label, halt, detail].filter(Boolean).join(" · ") || "—";
 }
-export const candlePeriodLabel = (value: string) => ({ D: "일봉", W: "주봉", M: "월봉", Y: "년봉" }[value] ?? (/^\d+m$/.test(value) ? `${value.slice(0, -1)}분봉` : "주기 미확인"));
-export const candleMarketLabel = (value: string) => ({ kr: "국내 주식", us: "미국 주식", krx: "한국거래소", nxt: "넥스트레이드", regular: "정규장" }[value] ?? "시장 미확인");
+export const candlePeriodLabel = (value: string) => {
+  const upper = value.toUpperCase();
+  const labels: Record<string, string> = { D: "일봉", W: "주봉", M: "월봉", Y: "연봉" };
+  if (Object.hasOwn(labels, upper)) return labels[upper];
+  const minute = /^(\d+)M$/i.exec(value);
+  return minute ? `${Number(minute[1])}분봉` : "주기 미확인";
+};
+export const candleMarketLabel = (value: string) => {
+  const labels: Record<string, string> = {
+    kr: "국내 주식", us: "미국 주식", krx: "한국거래소", nxt: "넥스트레이드", regular: "정규장",
+    unified: "통합", premarket: "프리마켓", after: "애터마켓", daytime: "주간거래", "index/krx": "한국거래소 지수",
+  };
+  return labels[value.toLowerCase()] ?? "시장 미확인";
+};
 export function observationError(cause: unknown): string {
   const payload = cause instanceof ApiError ? cause.payload as { error?: { code?: string } } | undefined : undefined;
   const code = payload?.error?.code ?? (cause instanceof Error ? cause.message : "");
