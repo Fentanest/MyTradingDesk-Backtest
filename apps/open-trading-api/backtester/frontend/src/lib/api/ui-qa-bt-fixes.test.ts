@@ -196,3 +196,13 @@ test("BT-UI-04: mobile nav fits six tabs without 88px fixed columns and scrolls 
   assert.match(shell, /activeItemRef\.current\?\.scrollIntoView\(\{ inline: "nearest", block: "nearest" \}\)/);
   assert.match(css, /\.ds-backtester-mobile-nav\s*\{[^}]*repeat\(6, minmax\(0, 1fr\)\)/);
 });
+
+test("BT-UI-R2-01: screener fields wrap and backtest workbench does not overflow narrow viewports", () => {
+  const css = fs.readFileSync(new URL("../../app/globals.css", import.meta.url), "utf8");
+  assert.match(css, /\.ds-screener-fields\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(css, /\.ds-screener-fields\s*\{[^}]*min-width:\s*0/);
+  assert.match(css, /\.ds-screener-fields\s*\{[^}]*max-width:\s*100%/);
+  assert.match(css, /\.ds-screener-fields \.ds-field\s*\{[^}]*max-width:\s*100%/);
+  assert.match(css, /\.ds-backtest-settings\s*\{[^}]*min-width:\s*0/);
+  assert.match(css, /@media\s*\(max-width:\s*900px\)[\s\S]*?\.ds-backtest-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+});

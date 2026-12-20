@@ -338,6 +338,7 @@ body {
   top: calc(var(--ds-topbar-h) + var(--ds-space-md));
   max-height: calc(100vh - var(--ds-topbar-h) - var(--ds-space-xl));
   overflow: auto;
+  min-width: 0;
   padding-right: var(--ds-space-xxs);
   scrollbar-width: thin;
 }
@@ -884,7 +885,7 @@ body {
   }
 
   .ds-backtest-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .ds-backtest-settings {
@@ -1078,7 +1079,7 @@ body {
 .ds-backtest-trades-table td { white-space: nowrap; }
 
 /* BT-UI-10: 유니버스 스크리너 필드 캡션. */
-.ds-screener-fields { align-items: flex-end; gap: 8px; }
-.ds-screener-fields .ds-field { flex: 1 1 120px; min-width: 110px; }
+.ds-screener-fields { align-items: flex-end; flex-wrap: wrap; gap: 8px; min-width: 0; max-width: 100%; }
+.ds-screener-fields .ds-field { flex: 1 1 120px; min-width: 110px; max-width: 100%; }
 .ds-screener-fields .ds-input,
 .ds-screener-fields .ds-select { width: 100%; min-width: 0; }
