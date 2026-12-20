@@ -17,12 +17,12 @@ import { attemptsText, campaignLabel, shortTime, bucketLabel } from "@/lib/api/i
 import { lastSuccessLabel, useStablePoll } from "@/lib/api/ingestion-stability";
 
 type CoordinateOwner = Exclude<ObservationOwner, "ectl">;
-const OWNERS: Array<[CoordinateOwner, string]> = [["kr_incremental", "국내"], ["us_incremental", "미국"], ["us_period_incremental", "미국 주·월·년봉"]];
+const OWNERS: Array<[CoordinateOwner, string]> = [["kr_incremental", "국내"], ["us_incremental", "미국"], ["us_period_incremental", "미국 주·월·연봉"]];
 const isOwner = (value: string | null): value is CoordinateOwner => OWNERS.some(([owner]) => owner === value);
 
 const STATUS_LABEL: Record<RetryItemOutcome["status"], string> = { queued: "접수", skipped: "건너뜀", failed: "실패", cancelled: "중단" };
 
-export function CoordinateIssuesPanel({ observations, freshness, operatorToken = "" }: { observations: ObservationView | null; freshness: ObservationFreshness; operatorToken?: string }) {
+export function CoordinateIssuesPanel({ observations, freshness, operatorToken = "", embedded = false }: { observations: ObservationView | null; freshness: ObservationFreshness; operatorToken?: string; embedded?: boolean }) {
   const [owner, setOwner] = useState<CoordinateOwner>("kr_incremental");
   const [kind, setKind] = useState("");
   const [timeframe, setTimeframe] = useState("");
@@ -53,21 +53,24 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
   const router = useRouter();
   const pathname = usePathname();
   // 탭·사유 칩 조작도 URL query 를 갱신해 URL 을 단일 원천으로 둔다(같은 배지 재클릭이 다시 반영됨).
-  const select = (nextOwner: CoordinateOwner, nextKind: string) => {
+  const select = (nextOwner: CoordinateOwner, nextKind: string, nextTimeframe = timeframe) => {
     const query = new URLSearchParams(search?.toString() ?? "");
     query.set("owner", nextOwner);
     if (nextKind) query.set("kind", nextKind); else query.delete("kind");
-    setOwner(nextOwner); setKind(nextKind);
+    if (nextTimeframe) query.set("timeframe", nextTimeframe); else query.delete("timeframe");
+    setOwner(nextOwner); setKind(nextKind); setTimeframe(nextTimeframe);
     router.replace(`${pathname}?${query}#coordinate-issues`, { scroll: false });
   };
   const queryOwner = search?.get("owner") ?? null;
   const queryKind = search?.get("kind") ?? "";
+  const queryTimeframe = search?.get("timeframe") ?? "";
   useEffect(() => {
     if (isOwner(queryOwner)) setOwner(queryOwner);
     setKind(queryKind);
+    setTimeframe(INGESTION_TIMEFRAMES.includes(queryTimeframe as typeof INGESTION_TIMEFRAMES[number]) ? queryTimeframe : "");
     setReady(true);
     if (window.location.hash === "#coordinate-issues") document.getElementById("coordinate-issues")?.scrollIntoView();
-  }, [queryOwner, queryKind]);
+  }, [queryOwner, queryKind, queryTimeframe]);
 
   const gate = ownerDetailGate(observations, freshness, owner);
   const load = useCallback(async (cursor?: string, signal?: AbortSignal) => {
@@ -147,13 +150,13 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
   const note = issueKindNote(kind);
 
   return (
-    <section id="coordinate-issues" className="ds-card" style={{ padding: 16, marginTop: 14, display: "flex", flexDirection: "column", gap: 12 }}>
+    <section id="coordinate-issues" className={embedded ? "mr-stack" : "ds-card mr-card"} style={embedded ? undefined : { marginTop: 14 }}>
       <div>
-        <h2 style={{ margin: 0 }}>보류된 수집 항목</h2>
-        <p className="ds-muted" style={{ margin: "4px 0 0" }}>종목·주기·구간 단위로 보류된 항목입니다. 운영자 토큰을 입력하면 단건 또는 일괄(최대 20건) 재수집을 요청할 수 있습니다.</p>
+        <h2 style={{ margin: 0, fontSize: 16 }}>보류·누락 항목</h2>
+        <p className="ds-muted" style={{ margin: "4px 0 0" }}>종목·봉 주기·데이터 구간 단위로 보류된 항목입니다. 운영자 토큰을 입력하면 단건 또는 일괄(최대 20건) 재수집을 요청할 수 있습니다.</p>
         <details>
           <summary className="ds-muted" style={{ cursor: "pointer" }}>안내 보기</summary>
-          <p className="ds-muted" style={{ margin: "6px 0 0" }}>증권사가 보낸 봉 단위 오류는 잘못된 봉 처리 화면에서 확인합니다. <Link className="ds-link" href="/provider-bad-rows">잘못된 봉 처리 열기</Link><br />미국 보류 항목은 과거 수집 기록도 포함합니다. 새 수집 이후 달라질 수 있으며, 요약과 목록의 조회 시각이 다를 수 있습니다.</p>
+          <p className="ds-muted" style={{ margin: "6px 0 0" }}>증권사가 보낸 봉 단위 오류는 오류·누락 봉 점검 화면에서 확인합니다. <Link className="ds-link" href="/provider-bad-rows">오류·누락 봉 점검 열기</Link><br />미국 보류 항목은 과거 수집 기록도 포함합니다. 새 수집 이후 달라질 수 있으며, 요약과 목록의 조회 시각이 다를 수 있습니다.</p>
         </details>
       </div>
       {operatorToken ? <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -174,7 +177,7 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
       </div> : <p className="ds-muted" style={{ margin: 0 }}>재수집은 운영자 토큰 입력 후 사용할 수 있습니다.</p>}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
         {OWNERS.map(([value, label]) => <button key={value} className={`ds-btn ds-btn--sm ${owner === value ? "ds-btn--primary" : "ds-btn--secondary"}`} aria-pressed={owner === value} onClick={() => select(value, "")}>{label}</button>)}
-        <select className="ds-select" aria-label="보류 항목 봉 주기" value={timeframe} onChange={event => setTimeframe(event.target.value)}>
+        <select className="ds-select" aria-label="보류 항목 봉 주기" value={timeframe} onChange={event => select(owner, kind, event.target.value)}>
           <option value="">모든 주기</option>{INGESTION_TIMEFRAMES.map(value => <option key={value} value={value}>{candlePeriodLabel(value)}</option>)}
         </select>
         <input className="ds-input" aria-label="보류 항목 종목 코드" maxLength={128} value={symbol} onChange={event => setSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />

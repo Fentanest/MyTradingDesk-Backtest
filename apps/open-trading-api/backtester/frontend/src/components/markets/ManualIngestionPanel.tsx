@@ -1,11 +1,13 @@
 "use client";
 
-/** BT #70 B2 — 국장·미장 공용 수동 백필·증분 갱신·딥닝 패널. 토큰이 없으면 API 를 부르지 않는다. */
+/** BT #70 B2 — 국장·미장 공용 수동 수집(과거 데이터 채우기·최신 봉 업데이트·미국 과거 1분봉 기간 넓히기) 패널.
+ * 토큰이 없으면 API 를 부르지 않는다. */
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
 import { formatOperatorError } from "@/lib/api/system-status";
+import { formatTimeframeDisplay } from "@/lib/api/ingestion-display";
 import {
   MANUAL_BACKFILL_PERIODS,
   getManualRunsStatus,
@@ -19,16 +21,17 @@ import {
 
 const POLL_MS = 5000;
 const ACTION_LABEL: Record<ManualAction, string> = {
-  update: "증분 갱신 시작",
-  backfill: "백필 시작",
-  deepen: "미장 1분봉 심도 딥닝 시작",
+  update: "최신 봉 업데이트 시작",
+  backfill: "과거 데이터 채우기 시작",
+  deepen: "미국 과거 1분봉 기간 넓히기 시작",
 };
 
 function RunCard({ title, raw, market, kind }: { title: string; raw: unknown; market: ManualMarket; kind: ManualRunKind }) {
   const s = summarizeManualRun(raw, market, kind);
   const retryVisible = s.retryPending || s.retryAttempts > 0 || s.retryNextAt !== "";
+  const deepenText = s.deepen ? s.deepen.replace(/딥닝/g, "기간 넓히기") : "";
   return (
-    <div className="ds-card" style={{ padding: 10, flex: "1 1 240px" }}>
+    <div className="ds-card" style={{ padding: 10, flex: "1 1 240px", minWidth: 0 }}>
       <strong>{title}</strong>: {s.running ? "실행 중" : "대기"}
       <div className="ds-muted">
         {s.done.toLocaleString()} / {s.total.toLocaleString()}{s.progressPct === null ? "" : ` (${s.progressPct}%)`} · 오류 {s.errors}건
@@ -36,7 +39,7 @@ function RunCard({ title, raw, market, kind }: { title: string; raw: unknown; ma
       {s.currentKey ? <div className="ds-muted">현재 대상: {s.currentKey}</div> : null}
       {s.updatedAt ? <div className="ds-muted">마지막 갱신: {s.updatedAt}</div> : null}
       {s.stoppedBecause ? <div className="ds-muted">중단 사유: {s.stoppedBecause}</div> : null}
-      {s.deepen ? <div className="ds-muted">심도 딥닝: {s.deepen}</div> : null}
+      {deepenText ? <div className="ds-muted">미국 과거 1분봉 기간 넓히기: {deepenText}</div> : null}
       {s.lastError ? <div className="ds-negative" style={{ marginTop: 6 }}>실패 사유: {s.lastError}</div> : null}
       {s.retryNotice ? <div className="ds-muted" style={{ marginTop: 4 }}>{s.retryNotice}</div> : null}
       {retryVisible ? (
@@ -47,7 +50,7 @@ function RunCard({ title, raw, market, kind }: { title: string; raw: unknown; ma
       {s.needsReimport ? (
         <div style={{ marginTop: 6 }}>
           <span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal", marginRight: 6 }}>다시 받기 필요</span>
-          <Link className="ds-btn ds-btn--sm" href={s.reimportHref}>다시 받기</Link>
+          <Link className="ds-btn ds-btn--secondary ds-btn--sm" href={s.reimportHref}>다시 받기</Link>
         </div>
       ) : null}
     </div>
@@ -116,28 +119,28 @@ export function ManualIngestionPanel({ token }: { token: string }) {
   const actions: ManualAction[] = market === "us" ? ["update", "backfill", "deepen"] : ["update", "backfill"];
 
   return (
-    <section className="ds-card" aria-label="수동 백필·증분 갱신" style={{ padding: 16, display: "grid", gap: 10 }}>
-      <h2 style={{ margin: 0 }}>수동 백필·증분 갱신</h2>
-      <div role="tablist" style={{ display: "flex", gap: 8 }}>
+    <section className="ds-card" aria-label="수동 수집" style={{ padding: 16, display: "grid", gap: 10, minWidth: 0 }}>
+      <h2 style={{ margin: 0, fontSize: 16 }}>수동 수집 (과거 데이터 채우기 · 최신 봉 업데이트)</h2>
+      <div role="tablist" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         {(["kr", "us"] as const).map(value => (
           <button key={value} role="tab" aria-selected={market === value} className={market === value ? "ds-btn ds-btn--primary" : "ds-btn ds-btn--secondary"} onClick={() => setMarket(value)}>
             {value === "kr" ? "국내 주식" : "미국 주식"}
           </button>
         ))}
       </div>
-      {!token ? <p className="ds-muted" style={{ margin: 0 }}>운영자 토큰을 입력하면 수동 백필·증분 갱신 상태를 조회하고 실행할 수 있습니다.</p> : null}
+      {!token ? <p className="ds-muted" style={{ margin: 0 }}>고급 인증의 운영자 토큰을 입력하면 수동 수집 상태를 조회하고 실행할 수 있습니다.</p> : null}
       {statusError ? <p role="alert" className="ds-negative" style={{ margin: 0 }}>{statusError}</p> : null}
       {runs ? (
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <RunCard title="백필" raw={runs.backfill} market={market} kind="backfill" />
-          <RunCard title="증분 갱신" raw={runs.update} market={market} kind="update" />
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+          <RunCard title="과거 데이터 채우기" raw={runs.backfill} market={market} kind="backfill" />
+          <RunCard title="최신 봉 업데이트" raw={runs.update} market={market} kind="update" />
         </div>
       ) : null}
-      <fieldset style={{ border: 0, padding: 0, margin: 0 }} disabled={!token}>
-        <legend className="ds-muted">백필 주기(선택 없으면 기본 전체)</legend>
+      <fieldset style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }} disabled={!token}>
+        <legend className="ds-muted">과거 데이터 채우기 주기(선택 없으면 기본 전체)</legend>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           {MANUAL_BACKFILL_PERIODS[market].map(period => (
-            <label key={period}><input type="checkbox" checked={periods.includes(period)} onChange={() => toggle(period)} /> {period}</label>
+            <label key={period}><input type="checkbox" checked={periods.includes(period)} onChange={() => toggle(period)} /> {formatTimeframeDisplay(period)}</label>
           ))}
         </div>
       </fieldset>
