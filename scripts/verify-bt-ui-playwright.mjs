@@ -1241,8 +1241,10 @@ async function runStrategiesGraphChecks(browser) {
             const rect = port.getBoundingClientRect();
             const style = getComputedStyle(port);
             return {
-              width: rect.width,
-              height: rect.height,
+              offsetWidth: port.offsetWidth,
+              offsetHeight: port.offsetHeight,
+              renderedWidth: rect.width,
+              renderedHeight: rect.height,
               borderRadius: style.borderRadius,
             };
           });
@@ -1279,9 +1281,10 @@ async function runStrategiesGraphChecks(browser) {
         initial.ports.every((port) => {
           const radius = parseFloat(port.borderRadius);
           return (
-            Math.abs(port.width - 14) <= 1 &&
-            Math.abs(port.height - 14) <= 1 &&
-            Math.abs(port.width - port.height) <= 1 &&
+            Math.abs(port.offsetWidth - 14) <= 1 &&
+            Math.abs(port.offsetHeight - 14) <= 1 &&
+            port.renderedWidth > 0 &&
+            Math.abs(port.renderedWidth - port.renderedHeight) <= 1 &&
             Number.isFinite(radius) &&
             radius >= 6.5
           );
