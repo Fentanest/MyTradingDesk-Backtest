@@ -22,6 +22,7 @@ const OPS_SESSION_PATH = "/api/system/ops-session";
 
 let cachedSession: OpsSessionState | null = null;
 let inFlight: Promise<OpsSessionState> | null = null;
+let inFlightPrompt: Promise<boolean> | null = null;
 let passwordPrompt: (() => Promise<boolean>) | null = null;
 
 function sessionIsUsable(session: OpsSessionState | null): session is OpsSessionState {
@@ -98,13 +99,23 @@ export function registerOpsPasswordPrompt(handler: (() => Promise<boolean>) | nu
   };
 }
 
-/** Opens the registered modal. Returns false when no UI handler exists. */
+/** Opens the registered modal once for concurrent callers. Returns false when no UI handler exists. */
 export async function requestOpsPasswordUnlock(): Promise<boolean> {
   if (!passwordPrompt) return false;
+  if (inFlightPrompt) return inFlightPrompt;
+  const prompt = passwordPrompt;
+  const request = (async () => {
+    try {
+      return await prompt();
+    } catch {
+      return false;
+    }
+  })();
+  inFlightPrompt = request;
   try {
-    return await passwordPrompt();
-  } catch {
-    return false;
+    return await request;
+  } finally {
+    if (inFlightPrompt === request) inFlightPrompt = null;
   }
 }
 
@@ -147,5 +158,6 @@ export async function withOpsSession<T>(
 export function resetOpsSessionForTests(): void {
   cachedSession = null;
   inFlight = null;
+  inFlightPrompt = null;
   passwordPrompt = null;
 }

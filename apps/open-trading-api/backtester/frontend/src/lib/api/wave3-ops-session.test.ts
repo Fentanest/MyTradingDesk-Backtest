@@ -148,6 +148,81 @@ test("password_required never auto-POSTs and unlocks through the registered pass
   assert.equal(ran, false);
 });
 
+test("concurrent password_required calls share one password prompt and both settle", async (t) => {
+  resetOpsSessionForTests();
+  let sessionGets = 0;
+  let sessionPosts = 0;
+  const mock = mockFetch(call => {
+    if (call.url.pathname === "/api/system/ops-session" && (call.init?.method ?? "GET") === "GET") {
+      sessionGets += 1;
+      return json({ authenticated: false, mode: "password_required" });
+    }
+    if (call.url.pathname === "/api/system/ops-session" && call.init?.method === "POST") {
+      sessionPosts += 1;
+      return json({ authenticated: true, mode: "password_required", expires_at: future() });
+    }
+    throw new Error(`unexpected request ${call.url.pathname}`);
+  });
+  t.after(() => { mock.restore(); resetOpsSessionForTests(); });
+
+  // Success: two concurrent requests share one prompt; both complete.
+  let promptCalls = 0;
+  let releasePrompt!: (ok: boolean) => void;
+  let markOpened!: () => void;
+  const opened = new Promise<void>(resolve => { markOpened = resolve; });
+  const unregister = registerOpsPasswordPrompt(async () => {
+    promptCalls += 1;
+    markOpened();
+    const ok = await new Promise<boolean>(resolve => { releasePrompt = resolve; });
+    if (ok) await submitOpsPassword("synthetic-password");
+    return ok;
+  });
+  const first = withOpsSession(async () => "first");
+  const second = withOpsSession(async () => "second");
+  await opened;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(promptCalls, 1, "one prompt for concurrent callers");
+  releasePrompt(true);
+  assert.deepEqual(await Promise.all([first, second]), ["first", "second"]);
+  assert.equal(promptCalls, 1);
+  assert.equal(sessionGets, 1);
+  assert.equal(sessionPosts, 1);
+  unregister();
+  resetOpsSessionForTests();
+
+  // Cancel: both concurrent requests reject with 401 after one prompt.
+  let cancelPromptCalls = 0;
+  let releaseCancel!: (ok: boolean) => void;
+  let markCancelOpened!: () => void;
+  const cancelOpened = new Promise<void>(resolve => { markCancelOpened = resolve; });
+  const unregisterCancel = registerOpsPasswordPrompt(async () => {
+    cancelPromptCalls += 1;
+    markCancelOpened();
+    return await new Promise<boolean>(resolve => { releaseCancel = resolve; });
+  });
+  t.after(() => unregisterCancel());
+  let ran = 0;
+  const cancelled = Promise.allSettled([
+    withOpsSession(async () => { ran += 1; return "a"; }),
+    withOpsSession(async () => { ran += 1; return "b"; }),
+  ]);
+  await cancelOpened;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(cancelPromptCalls, 1, "one prompt for concurrent cancelled callers");
+  releaseCancel(false);
+  const outcomes = await cancelled;
+  assert.equal(cancelPromptCalls, 1);
+  assert.equal(ran, 0);
+  for (const outcome of outcomes) {
+    assert.equal(outcome.status, "rejected");
+    if (outcome.status === "rejected") {
+      assert.ok(outcome.reason instanceof ApiError);
+      assert.equal(outcome.reason.statusCode, 401);
+      assert.match(outcome.reason.message, /관리 비밀번호/);
+    }
+  }
+});
+
 test("operator clients send X-MTD-CSRF + same-origin credentials without Authorization when token is empty", async (t) => {
   resetOpsSessionForTests();
   const mock = mockFetch(call => {
