@@ -27,7 +27,7 @@ def test_timeout_force_removes_the_exact_run_container(monkeypatch, tmp_path) ->
     project, _, _ = prepare_translated_mount_project(monkeypatch, tmp_path)
     removed: list[str] = []
 
-    def time_out(cmd, capture_output, text, timeout):
+    def time_out(cmd, capture_output, text, timeout, encoding=None, errors=None):
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
 
     monkeypatch.setattr("subprocess.run", time_out)
@@ -52,7 +52,7 @@ def test_stale_cleanup_targets_only_owned_label(monkeypatch) -> None:
             self.returncode = returncode
             self.stderr = ""
 
-    def fake_run(cmd, capture_output, text, timeout):
+    def fake_run(cmd, capture_output, text, timeout, encoding=None, errors=None):
         calls.append(cmd)
         return Result("abc\ndef\n") if cmd[1:3] == ["ps", "-aq"] else Result()
 

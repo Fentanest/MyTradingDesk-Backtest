@@ -31,7 +31,7 @@
 | `auth_ws(svr='prod', ...)` | WebSocket `approval_key` 발급. `_base_headers_ws['approval_key']` 에 보관. |
 | `getTREnv()` | 앱키·시크릿·계좌·HTS ID·도메인 등을 담은 `KISEnv` namedtuple 반환. 모든 `chk_*.py` 에서 `trenv.my_acct`, `trenv.my_prod` 형태로 사용. |
 | `_url_fetch(api_url, ptr_id, tr_cont, params, postFlag=False)` | REST 호출 공통 래퍼. `tr_id` 에 따라 실전(`T/J/C` 시작)→모의(`V…`) 자동 변환, `tr_cont` 헤더로 연속조회 지원. `APIResp`(성공) 또는 `APIRespError`(실패) 반환. |
-| `data_fetch(tr_id, tr_type, params)` | WebSocket 구독/해지 메시지(`{header, body.input}`) 생성. `tr_type='1'` 등록, `'0'` 해제. |
+| `data_fetch(tr_id, tr_type, params)` | WebSocket 구독/해지 메시지(`{header, body.input}`) 생성. `tr_type='1'` 등록, `'2'` 해제. |
 | `KISWebSocket(api_url)` | WebSocket 매니저 — 다중 구독, 자동 PINGPONG 응답, AES-CBC 복호화, `on_result(ws, tr_id, df, meta)` 콜백. 최대 41개 미만 구독. |
 | `APIResp` | `getBody().output / output1 / output2`, `isOK()`, `getHeader().tr_cont` 등 응답 접근자. |
 

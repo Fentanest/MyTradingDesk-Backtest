@@ -72,3 +72,18 @@ def test_read_token_does_not_execute_yaml_python_objects(tmp_path, monkeypatch) 
     assert not marker.exists()
     with open(mod.token_tmp, encoding="utf-8") as f, pytest.raises(yaml.YAMLError):
         yaml.safe_load(f)
+
+
+def test_kis_auth_separates_prod_and_vps_token_files(tmp_path, monkeypatch) -> None:
+    mod = _fresh_kis_auth(monkeypatch, tmp_path / "tokens")
+    mod.save_token("prod_tok", "2099-01-01 00:00:00", svr="prod")
+    mod.save_token("vps_tok", "2099-01-01 00:00:00", svr="vps")
+
+    prod_path = mod._token_path("prod")
+    vps_path = mod._token_path("vps")
+    assert prod_path != vps_path
+    assert prod_path.rsplit("/", 1)[-1].endswith("_prod")
+    assert vps_path.rsplit("/", 1)[-1].endswith("_vps")
+    assert mod.read_token("prod") == "prod_tok"
+    assert mod.read_token("vps") == "vps_tok"
+    assert mod.read_token() is None
