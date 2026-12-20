@@ -294,6 +294,21 @@ async function settlePage(page, timeout = 6000) {
   await page.waitForTimeout(350);
 }
 
+async function waitForThemeHydration(page, theme, timeout = 10000) {
+  await page
+    .waitForFunction(
+      (expectedTheme) =>
+        Boolean(
+          document.querySelector(
+            '.ds-global-frame[data-theme="' + expectedTheme + '"]',
+          ),
+        ),
+      theme,
+      { timeout },
+    )
+    .catch(() => {});
+}
+
 async function checkMobileNav(page, label, route) {
   const geometry = await page.evaluate(() => {
     const nav = document.querySelector(".ds-backtester-mobile-nav");
@@ -436,6 +451,7 @@ async function runRouteMatrix(browser) {
         const result = { profile: profile.id, route, url: `${BASE_URL}${route}` };
         try {
           const response = await page.goto(`${BASE_URL}${route}`, { waitUntil: "domcontentloaded", timeout: 30000 });
+          await waitForThemeHydration(page, profile.theme);
           await settlePage(page);
           if (profile.mobile) {
             await page.waitForSelector(".ds-backtester-mobile-nav-badge", { timeout: 3500 }).catch(() => {});
@@ -785,11 +801,13 @@ async function runBacktestChecks(browser) {
           });
           result.priceSignalChart = {
             ...pixels,
-            ok: pixels.canvasCount > 0 && pixels.nonBackgroundPixels > 0 && pixels.uniqueColors > 0,
+            ok: pixels.canvasCount > 0 && pixels.nonBackgroundPixels > 0 && pixels.uniqueColors >= 2,
           };
           if (pixels.canvasCount === 0) fail("backtest price signal chart", "no <canvas> elements");
           if (pixels.nonBackgroundPixels <= 0) fail("backtest price signal chart", "no non-background pixels");
-          if (pixels.uniqueColors <= 0) fail("backtest price signal chart", "no distinct colors");
+          if (pixels.uniqueColors < 2) {
+            fail("backtest price signal chart", `expected >= 2 distinct colors, got ${pixels.uniqueColors}`);
+          }
           if (!result.priceSignalChart.ok) {
             fail("backtest price signal chart", JSON.stringify(result.priceSignalChart));
           }
@@ -826,6 +844,7 @@ async function runStrategiesGraphChecks(browser) {
     const result = { theme, ok: false };
     try {
       await page.goto(`${BASE_URL}/backtest/strategies`, { waitUntil: "domcontentloaded", timeout: 30000 });
+      await waitForThemeHydration(page, theme);
       await settlePage(page);
       await page.getByRole("button", { name: "노드·연결", exact: true }).click();
       const switchButton = page.getByRole("button", { name: "노드 편집으로 전환", exact: true });

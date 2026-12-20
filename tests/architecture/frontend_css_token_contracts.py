@@ -299,72 +299,313 @@ def test_inline_styles_do_not_mix_border_shorthand_with_side_borders():
     assert not conflicts, "React inline style border shorthand/side conflict: " + "; ".join(conflicts)
 
 
-def _collect_class_literals(expr: str) -> list[str]:
-    """Collect string/template-literal class text from a className expression."""
-    literals: list[str] = []
+VISUAL_BTN_VARIANTS = frozenset(
+    {
+        "ds-btn--primary",
+        "ds-btn--secondary",
+        "ds-btn--utility",
+        "ds-btn--ghost",
+        "ds-btn--danger",
+    }
+)
+
+
+def _tokenize_class_expr(expr: str) -> list[dict]:
+    """Tokenize a className expression, keeping string/template literals structured."""
+    tokens: list[dict] = []
     i = 0
     n = len(expr)
+    multi_ops = ("===", "!==", "==", "!=", ">=", "<=", "&&", "||", "??", "?.", "=>")
     while i < n:
         ch = expr[i]
+        if ch.isspace():
+            i += 1
+            continue
         if ch in "\"'":
             quote = ch
             j = i + 1
             buf: list[str] = []
             while j < n:
-                if expr[j] == "\\":
-                    if j + 1 < n:
-                        buf.append(expr[j + 1])
+                if expr[j] == "\\" and j + 1 < n:
+                    buf.append(expr[j + 1])
                     j += 2
                     continue
                 if expr[j] == quote:
                     break
                 buf.append(expr[j])
                 j += 1
-            literals.append("".join(buf))
+            tokens.append({"kind": "string", "value": "".join(buf)})
             i = j + 1
             continue
         if ch == "`":
-            j = i + 1
+            parts: list[tuple[str, object]] = []
             buf = []
+            j = i + 1
             while j < n:
-                if expr[j] == "\\":
-                    if j + 1 < n:
-                        buf.append(expr[j + 1])
+                c = expr[j]
+                if c == "\\" and j + 1 < n:
+                    buf.append(expr[j + 1])
                     j += 2
                     continue
-                if expr[j] == "`":
+                if c == "`":
                     j += 1
                     break
-                if expr[j] == "$" and j + 1 < n and expr[j + 1] == "{":
-                    literals.append("".join(buf))
+                if c == "$" and j + 1 < n and expr[j + 1] == "{":
+                    parts.append(("text", "".join(buf)))
                     buf = []
-                    # Collect quoted strings inside the interpolation expression.
-                    depth = 0
-                    k = j + 1
-                    start = k + 1
-                    while k < n:
-                        if expr[k] == "{":
+                    depth = 1
+                    k = j + 2
+                    while k < n and depth > 0:
+                        ck = expr[k]
+                        if ck in "\"'":
+                            quote = ck
+                            k += 1
+                            while k < n:
+                                if expr[k] == "\\":
+                                    k += 2
+                                    continue
+                                if expr[k] == quote:
+                                    k += 1
+                                    break
+                                k += 1
+                            continue
+                        if ck == "`":
+                            k += 1
+                            while k < n:
+                                if expr[k] == "\\":
+                                    k += 2
+                                    continue
+                                if expr[k] == "`":
+                                    k += 1
+                                    break
+                                k += 1
+                            continue
+                        if ck == "{":
                             depth += 1
-                        elif expr[k] == "}":
+                        elif ck == "}":
                             depth -= 1
                             if depth == 0:
                                 break
                         k += 1
-                    literals.extend(_collect_class_literals(expr[start:k]))
+                    parts.append(("expr", _tokenize_class_expr(expr[j + 2 : k])))
                     j = k + 1
                     continue
-                buf.append(expr[j])
+                buf.append(c)
                 j += 1
-            literals.append("".join(buf))
+            parts.append(("text", "".join(buf)))
+            tokens.append({"kind": "template", "parts": parts})
             i = j
             continue
+        if ch.isalpha() or ch in "_$":
+            j = i + 1
+            while j < n and (expr[j].isalnum() or expr[j] in "_$"):
+                j += 1
+            tokens.append({"kind": "ident", "value": expr[i:j]})
+            i = j
+            continue
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (expr[j].isdigit() or expr[j] in "._"):
+                j += 1
+            tokens.append({"kind": "ident", "value": expr[i:j]})
+            i = j
+            continue
+        matched = False
+        for op in multi_ops:
+            if expr.startswith(op, i):
+                tokens.append({"kind": "op", "value": op})
+                i += len(op)
+                matched = True
+                break
+        if matched:
+            continue
+        tokens.append({"kind": "op", "value": ch})
         i += 1
-    return literals
+    return tokens
 
 
-def _has_bare_ds_btn(literals: list[str]) -> bool:
-    tokens = [token for literal in literals for token in literal.split()]
-    return "ds-btn" in tokens and not any(token.startswith("ds-btn--") for token in tokens)
+def _is_op(token: dict, value: str) -> bool:
+    return token.get("kind") == "op" and token.get("value") == value
+
+
+def _matching_token(tokens: list[dict], start: int, open_value: str, close_value: str) -> int | None:
+    depth = 0
+    for index in range(start, len(tokens)):
+        token = tokens[index]
+        if _is_op(token, open_value):
+            depth += 1
+        elif _is_op(token, close_value):
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _find_top_level_op(tokens: list[dict], value: str) -> int | None:
+    paren = bracket = brace = 0
+    for index, token in enumerate(tokens):
+        if token.get("kind") == "op":
+            op = token.get("value")
+            if op == "(":
+                paren += 1
+            elif op == ")":
+                paren -= 1
+            elif op == "[":
+                bracket += 1
+            elif op == "]":
+                bracket -= 1
+            elif op == "{":
+                brace += 1
+            elif op == "}":
+                brace -= 1
+            elif op == value and paren == 0 and bracket == 0 and brace == 0:
+                return index
+    return None
+
+
+def _find_matching_colon(tokens: list[dict], start: int) -> int | None:
+    nested = 0
+    for index in range(start, len(tokens)):
+        token = tokens[index]
+        if _is_op(token, "?"):
+            nested += 1
+        elif _is_op(token, ":"):
+            if nested == 0:
+                return index
+            nested -= 1
+    return None
+
+
+def _dedupe_outcomes(outcomes: list[frozenset[str]]) -> list[frozenset[str]]:
+    result: list[frozenset[str]] = []
+    for outcome in outcomes:
+        if outcome not in result:
+            result.append(outcome)
+    return result
+
+
+def _combine_outcomes(groups: list[list[frozenset[str]]]) -> list[frozenset[str]]:
+    result = [frozenset()]
+    for group in groups:
+        combined: list[frozenset[str]] = []
+        for base in result:
+            for addition in group:
+                merged = base | addition
+                if merged not in combined:
+                    combined.append(merged)
+        result = combined
+    return _dedupe_outcomes(result)
+
+
+def _split_top_level(tokens: list[dict], separator: str) -> list[list[dict]]:
+    parts: list[list[dict]] = []
+    start = 0
+    paren = bracket = brace = 0
+    for index, token in enumerate(tokens):
+        if token.get("kind") == "op":
+            op = token.get("value")
+            if op == "(":
+                paren += 1
+            elif op == ")":
+                paren -= 1
+            elif op == "[":
+                bracket += 1
+            elif op == "]":
+                bracket -= 1
+            elif op == "{":
+                brace += 1
+            elif op == "}":
+                brace -= 1
+            elif op == separator and paren == 0 and bracket == 0 and brace == 0:
+                parts.append(tokens[start:index])
+                start = index + 1
+    parts.append(tokens[start:])
+    return parts
+
+
+def _eval_class_tokens(tokens: list[dict]) -> list[frozenset[str]]:
+    if not tokens:
+        return [frozenset()]
+    while tokens and _is_op(tokens[0], "("):
+        close = _matching_token(tokens, 0, "(", ")")
+        if close is None or close != len(tokens) - 1:
+            break
+        tokens = tokens[1:-1]
+        if not tokens:
+            return [frozenset()]
+
+    question = _find_top_level_op(tokens, "?")
+    if question is not None:
+        colon = _find_matching_colon(tokens, question + 1)
+        if colon is not None:
+            return _dedupe_outcomes(
+                _eval_class_tokens(tokens[question + 1 : colon])
+                + _eval_class_tokens(tokens[colon + 1 :])
+            )
+
+    or_index = _find_top_level_op(tokens, "||")
+    if or_index is not None:
+        return _dedupe_outcomes(
+            _eval_class_tokens(tokens[:or_index])
+            + _eval_class_tokens(tokens[or_index + 1 :])
+        )
+
+    and_index = _find_top_level_op(tokens, "&&")
+    if and_index is not None:
+        left = _eval_class_tokens(tokens[:and_index])
+        right = _eval_class_tokens(tokens[and_index + 1 :])
+        return _dedupe_outcomes([frozenset()] + _combine_outcomes([left, right]))
+
+    if len(tokens) == 1:
+        token = tokens[0]
+        if token.get("kind") == "string":
+            return [frozenset(str(token["value"]).split())]
+        if token.get("kind") == "template":
+            outcomes = [frozenset()]
+            for kind, payload in token["parts"]:
+                if kind == "text":
+                    additions = frozenset(str(payload).split())
+                    outcomes = [outcome | additions for outcome in outcomes]
+                else:
+                    outcomes = _combine_outcomes([outcomes, _eval_class_tokens(payload)])
+            return _dedupe_outcomes(outcomes)
+        return [frozenset()]
+
+    # Function calls such as cn(...) / clsx(...): combine all argument outcomes.
+    call_open = _find_top_level_op(tokens, "(")
+    if call_open is not None and tokens[0].get("kind") == "ident":
+        call_close = _matching_token(tokens, call_open, "(", ")")
+        if call_close == len(tokens) - 1:
+            args = _split_top_level(tokens[call_open + 1 : call_close], ",")
+            if args:
+                return _combine_outcomes([_eval_class_tokens(arg) for arg in args])
+            return [frozenset()]
+
+    plus_index = _find_top_level_op(tokens, "+")
+    if plus_index is not None:
+        return _combine_outcomes(
+            [
+                _eval_class_tokens(tokens[:plus_index]),
+                _eval_class_tokens(tokens[plus_index + 1 :]),
+            ]
+        )
+
+    literal_groups: list[list[frozenset[str]]] = []
+    for token in tokens:
+        if token.get("kind") == "string":
+            literal_groups.append([frozenset(str(token["value"]).split())])
+        elif token.get("kind") == "template":
+            literal_groups.append(_eval_class_tokens([token]))
+    if literal_groups:
+        return _combine_outcomes(literal_groups)
+    return [frozenset()]
+
+
+def _has_bare_ds_btn(outcomes: list[frozenset[str]]) -> bool:
+    return any(
+        "ds-btn" in outcome and not (outcome & VISUAL_BTN_VARIANTS)
+        for outcome in outcomes
+    )
 
 
 def test_no_button_uses_bare_ds_btn_without_variant():
@@ -389,13 +630,42 @@ def test_no_button_uses_bare_ds_btn_without_variant():
                     if text[j] == quote:
                         break
                     j += 1
-                literals = [text[i + 1 : j]]
+                outcomes = [frozenset(text[i + 1 : j].split())]
             elif text[i] == "{":
                 close_index = _find_matching_brace(text, i)
-                literals = _collect_class_literals(text[i + 1 : close_index])
+                expr = text[i + 1 : close_index]
+                outcomes = _eval_class_tokens(_tokenize_class_expr(expr))
             else:
                 continue
-            if _has_bare_ds_btn(literals):
+            if _has_bare_ds_btn(outcomes):
                 line = text[:match.start()].count("\n") + 1
                 bare.append(f"{path.relative_to(BACKTESTER)}:{line}")
-    assert not bare, "bare ds-btn className without a ds-btn--* variant: " + ", ".join(bare)
+    assert not bare, (
+        "bare ds-btn className without a visual variant "
+        f"({', '.join(sorted(VISUAL_BTN_VARIANTS))}): "
+        + ", ".join(bare)
+    )
+
+
+def test_class_name_visual_variant_branch_analysis_catches_ternary_bare_branch():
+    bare_ternary = _eval_class_tokens(
+        _tokenize_class_expr('cond ? "ds-btn ds-btn--primary" : "ds-btn"')
+    )
+    assert _has_bare_ds_btn(bare_ternary)
+
+    size_only = _eval_class_tokens(
+        _tokenize_class_expr('"ds-btn ds-btn--sm ds-btn--pill"')
+    )
+    assert _has_bare_ds_btn(size_only)
+
+    template_variants = _eval_class_tokens(
+        _tokenize_class_expr(
+            '`ds-btn ds-btn--sm ${cond ? "ds-btn--primary" : "ds-btn--secondary"}`'
+        )
+    )
+    assert not _has_bare_ds_btn(template_variants)
+
+    conditional_extra = _eval_class_tokens(
+        _tokenize_class_expr('cn("ds-btn ds-btn--secondary", cond && "ds-btn--primary")')
+    )
+    assert not _has_bare_ds_btn(conditional_extra)
