@@ -32,6 +32,16 @@ export function quickCheckVerdict(input: { receiving: boolean; storedAvailable: 
   return "ok";
 }
 
+/** Match only the exact queried symbol so legacy backends that ignore `?symbol=` never display another stock's dates. */
+export function matchStoredSymbol(items: StoredSymbol[] | undefined, code: string): StoredSymbol | null {
+  if (!items || items.length === 0) return null;
+  const normalized = normalizeTargetCode(code);
+  return items.find(item =>
+    normalizeTargetCode(displayTargetSymbol(item)) === normalized
+    || normalizeTargetCode(item.symbol) === normalized,
+  ) ?? null;
+}
+
 type SearchMatch = { code: string; name: string };
 type AnalysisResult = {
   market: Market;
@@ -160,7 +170,7 @@ export function SymbolQuickCheckCard({ observations = null }: { observations?: O
           ? overrides[match.code]
           : minuteDefault;
       const minuteSetting = minuteValue === undefined ? "분봉 설정 확인 중" : minuteValue ? "분봉도 받기" : "일봉만";
-      const storedItem = stored?.items.find(item => normalizeTargetCode(displayTargetSymbol(item)) === normalized) ?? stored?.items[0] ?? null;
+      const storedItem = matchStoredSymbol(stored?.items, match.code);
       const storedBars = storedItem ? storedItem.coordinates.length : 0;
       const storedAvailable = storedBars > 0;
       const basisChanges = observations?.basisChanges;

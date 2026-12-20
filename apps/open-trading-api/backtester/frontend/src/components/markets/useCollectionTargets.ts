@@ -339,21 +339,36 @@ export function useCollectionTargets(market: Market, tab: CollectionTab) {
   async function confirmDraftSwitch(codes: string[]): Promise<{ ok: boolean }> {
     if (!codes.length) return { ok: false };
     if (mutationLock.current || loading || uncertain) return { ok: false };
-    const existing = new Set((targets?.targets.symbols ?? []).map(item => item.code));
+    const existingList = (targets?.targets.symbols ?? []).map(item => item.code);
+    const existing = new Set(existingList);
+    const desired = new Set(codes);
     const toAdd = codes.filter(code => !existing.has(code));
+    const toRemove = existingList.filter(code => !desired.has(code));
+    let listChanged = false;
     if (toAdd.length > 0) {
-      const added = await mutate({ kind: "add", codes: toAdd });
+      const added = await mutate({ kind: "add", codes: toAdd }, undefined, { skipReload: true });
       if (!added.ok) return { ok: false };
       if (added.partial) {
         setToast({ message: "일부 종목만 추가되어 받는 범위는 전 종목 자동 그대로예요. 남은 종목을 다시 확인해 주세요." });
+        setRevision(value => value + 1);
         return { ok: false };
       }
+      listChanged = true;
+    }
+    for (const code of toRemove) {
+      const removed = await mutate({ kind: "remove", codes: [code] }, undefined, { skipReload: true });
+      if (!removed.ok) {
+        if (listChanged) setRevision(value => value + 1);
+        return { ok: false };
+      }
+      listChanged = true;
     }
     const switched = await mutate({ kind: "mode", mode: "list" }, undefined, {
       toast: { message: `고른 ${codes.length}종목만 받도록 바꿨어요.` },
     });
     if (!switched.ok) {
-      setToast({ message: "종목은 추가됐지만 받는 범위는 전 종목 자동 그대로예요. 다시 시도해 주세요." });
+      if (listChanged) setRevision(value => value + 1);
+      setToast({ message: "목록 변경은 반영됐지만 받는 범위는 전 종목 자동 그대로예요. 다시 시도해 주세요." });
       return { ok: false };
     }
     return { ok: true };

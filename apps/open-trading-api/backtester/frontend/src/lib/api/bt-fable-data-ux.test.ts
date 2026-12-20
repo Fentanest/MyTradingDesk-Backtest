@@ -19,7 +19,7 @@ import { ScopeBar } from "../../components/markets/ScopeBar";
 import { ActivityStrip } from "../../components/markets/ActivityStrip";
 import { RosterTable } from "../../components/markets/RosterTable";
 import { StoredDataView } from "../../components/markets/StoredDataView";
-import { SymbolQuickCheckCard, quickCheckVerdict, QUICK_CHECK_LABELS } from "../../components/markets/SymbolQuickCheckCard";
+import { SymbolQuickCheckCard, matchStoredSymbol, quickCheckVerdict, QUICK_CHECK_LABELS } from "../../components/markets/SymbolQuickCheckCard";
 import { IngestionObservationCards } from "../../components/markets/IngestionObservationCards";
 
 const MARKET_COMPONENTS = new URL("../../components/markets/", import.meta.url);
@@ -269,6 +269,15 @@ test("A-10/A-19/A-22: 데이터 상태 카드·탭·빠른 체크는 스켈레�
   assert.equal(QUICK_CHECK_LABELS.ok, "백테스트 가능");
   assert.equal(QUICK_CHECK_LABELS.recheck, "다시 받기 권장");
   assert.equal(QUICK_CHECK_LABELS.empty, "데이터 없음");
+  assert.equal(
+    matchStoredSymbol([{ market: "kr", symbol: "000020", coordinates: [], collection_target: true, delete_allowed: true, delete_reason: null }], "005930"),
+    null,
+    "legacy unfiltered /data response must never attach another symbol's storage range",
+  );
+  assert.equal(
+    matchStoredSymbol([{ market: "us", symbol: "cik-0000320193__sym-AAPL", display_symbol: "AAPL", coordinates: [], collection_target: true, delete_allowed: true, delete_reason: null }], "aapl")?.display_symbol,
+    "AAPL",
+  );
   const quick = renderToStaticMarkup(React.createElement(SymbolQuickCheckCard));
   assert.match(quick, /role="combobox"/);
   assert.match(quick, /종목을 입력하면 백테스트할 수 있는지 바로 알려 드려요/);

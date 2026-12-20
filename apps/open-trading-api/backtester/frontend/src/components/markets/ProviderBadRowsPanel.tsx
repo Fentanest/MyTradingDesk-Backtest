@@ -123,7 +123,12 @@ export function ProviderBadRowsPanel() {
     setReady(true);
   }, []);
 
-  const requestFilters: Filters = { ...filters, status: segment === "done" ? undefined : "detected_unhandled" };
+  const requestFilters: Filters = {
+    ...filters,
+    status: segment === "done"
+      ? (filters.status === "approved_excluded" || filters.status === "resolved_by_provider" ? filters.status : undefined)
+      : "detected_unhandled",
+  };
 
   useEffect(() => {
     if (!ready) return;
@@ -246,6 +251,11 @@ export function ProviderBadRowsPanel() {
   async function applyDraft() {
     const text = symbolQuery.trim(); setCandidates([]);
     const seq = ++draftSeq.current; const market = draft.market;
+    if (draft.status === "approved_excluded" || draft.status === "resolved_by_provider") {
+      setSegment("done");
+    } else if (draft.status === "detected_unhandled" && segment === "done") {
+      setSegment("needs");
+    }
     if (!text) { setFilters({ ...draft, symbol: undefined, page: 1 }); return; }
     try {
       const found = await searchTargetSymbols(market, text);
