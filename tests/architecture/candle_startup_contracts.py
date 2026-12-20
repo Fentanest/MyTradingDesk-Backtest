@@ -276,6 +276,22 @@ def _nginx_allows():
     return allowed
 
 
+def test_collection_targets_nginx_allows_exclusions_but_rejects_other_markets_and_nesting():
+    allowed = _nginx_allows()
+    for path, method in (
+        ("/api/collection-targets/kr/exclusions", "POST"),
+        ("/api/collection-targets/us/exclusions", "POST"),
+        ("/api/collection-targets/kr/exclusions/005930", "DELETE"),
+        ("/api/collection-targets/us/exclusions/cik-0001500435__sym-GPRO__g-001", "DELETE"),
+    ):
+        assert allowed(path, method), f"{method} {path}"
+    for path, method in (
+        ("/api/collection-targets/jp/exclusions", "POST"),
+        ("/api/collection-targets/kr/exclusions/005930/extra", "DELETE"),
+    ):
+        assert not allowed(path, method), f"{method} {path}"
+
+
 def test_ops_session_nginx_is_exact_get_post_only_and_registered():
     nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
     route = "location = /api/system/ops-session {"
