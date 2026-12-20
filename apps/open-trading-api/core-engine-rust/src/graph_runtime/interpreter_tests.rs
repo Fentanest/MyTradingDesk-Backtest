@@ -7,7 +7,7 @@ mod tests {
 
     use super::*;
     use crate::graph_runtime::model::{
-        RuntimeGraphEdge, RuntimeGraphNode, RuntimeRiskSettings,
+        build_plan, RuntimeGraphEdge, RuntimeGraphNode, RuntimeRiskSettings,
     };
     use crate::graph_runtime::state::apply_graph_state_updates;
 
@@ -2535,6 +2535,355 @@ use chrono::TimeZone;
         let mut date_bars = state.clone();
         date_bars.insert("__historical_date_bars".into(), json!(true));
         assert!(session_time_window_guard_cache(&plan, &candles, None, &date_bars, &base).is_none());
+    }
+
+    fn operand_condition(
+        left_type: &str,
+        left_key: &str,
+        left_value: &str,
+        operator: &str,
+        right_value: f64,
+    ) -> Map<String, Value> {
+        Map::from_iter([
+            ("mode".into(), Value::String("condition".into())),
+            ("left_type".into(), Value::String(left_type.into())),
+            (left_key.into(), Value::String(left_value.into())),
+            ("operator".into(), Value::String(operator.into())),
+            ("right_type".into(), Value::String("value".into())),
+            ("right_value".into(), Value::from(right_value)),
+        ])
+    }
+
+    fn indicator_condition(alias: &str, operator: &str, right_value: f64) -> Map<String, Value> {
+        operand_condition(
+            "indicator",
+            "left_indicator_alias",
+            alias,
+            operator,
+            right_value,
+        )
+    }
+
+    fn price_condition(operator: &str, right_value: f64) -> Map<String, Value> {
+        operand_condition("price", "left_price_field", "close", operator, right_value)
+    }
+
+    fn branch_condition_plan(condition: Map<String, Value>, include_sma: bool) -> RuntimeGraphPlan {
+        let mut nodes = vec![
+            RuntimeGraphNode {
+                id: "trigger".into(),
+                kind: "trigger".into(),
+                title: "bar_close".into(),
+                data: Map::from_iter([("trigger".into(), Value::String("bar_close".into()))]),
+            },
+            RuntimeGraphNode {
+                id: "cond".into(),
+                kind: "condition".into(),
+                title: "cond".into(),
+                data: condition,
+            },
+            RuntimeGraphNode {
+                id: "buy".into(),
+                kind: "action".into(),
+                title: "buy".into(),
+                data: Map::from_iter([("action".into(), Value::String("buy".into()))]),
+            },
+            RuntimeGraphNode {
+                id: "sell".into(),
+                kind: "action".into(),
+                title: "sell".into(),
+                data: Map::from_iter([("action".into(), Value::String("sell".into()))]),
+            },
+        ];
+        if include_sma {
+            nodes.push(indicator_node(
+                "n_sma",
+                "sma5",
+                "sma",
+                Some("value"),
+                &[("period", json!(5))],
+            ));
+        }
+        let edges = vec![
+            RuntimeGraphEdge { source: "trigger".into(), target: "cond".into(), branch: None },
+            RuntimeGraphEdge {
+                source: "cond".into(),
+                target: "buy".into(),
+                branch: Some("true".into()),
+            },
+            RuntimeGraphEdge {
+                source: "cond".into(),
+                target: "sell".into(),
+                branch: Some("false".into()),
+            },
+        ];
+        build_plan(
+            "bar_close".into(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Default::default(),
+            nodes,
+            edges,
+        )
+        .expect("plan")
+    }
+
+    fn logic_group_branch_plan(
+        logic: &str,
+        condition: Map<String, Value>,
+        include_sma: bool,
+    ) -> RuntimeGraphPlan {
+        let mut nodes = vec![
+            RuntimeGraphNode {
+                id: "trigger".into(),
+                kind: "trigger".into(),
+                title: "bar_close".into(),
+                data: Map::from_iter([("trigger".into(), Value::String("bar_close".into()))]),
+            },
+            RuntimeGraphNode {
+                id: "child".into(),
+                kind: "condition".into(),
+                title: "child".into(),
+                data: condition,
+            },
+            RuntimeGraphNode {
+                id: "group".into(),
+                kind: "condition".into(),
+                title: "group".into(),
+                data: Map::from_iter([
+                    ("mode".into(), Value::String("logic_group".into())),
+                    ("logic".into(), Value::String(logic.into())),
+                ]),
+            },
+            RuntimeGraphNode {
+                id: "buy".into(),
+                kind: "action".into(),
+                title: "buy".into(),
+                data: Map::from_iter([("action".into(), Value::String("buy".into()))]),
+            },
+            RuntimeGraphNode {
+                id: "sell".into(),
+                kind: "action".into(),
+                title: "sell".into(),
+                data: Map::from_iter([("action".into(), Value::String("sell".into()))]),
+            },
+        ];
+        if include_sma {
+            nodes.push(indicator_node(
+                "n_sma",
+                "sma5",
+                "sma",
+                Some("value"),
+                &[("period", json!(5))],
+            ));
+        }
+        let edges = vec![
+            RuntimeGraphEdge { source: "trigger".into(), target: "child".into(), branch: None },
+            RuntimeGraphEdge { source: "child".into(), target: "group".into(), branch: None },
+            RuntimeGraphEdge {
+                source: "group".into(),
+                target: "buy".into(),
+                branch: Some("true".into()),
+            },
+            RuntimeGraphEdge {
+                source: "group".into(),
+                target: "sell".into(),
+                branch: Some("false".into()),
+            },
+        ];
+        build_plan(
+            "bar_close".into(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Default::default(),
+            nodes,
+            edges,
+        )
+        .expect("plan")
+    }
+
+    #[test]
+    fn unknown_three_valued_condition_does_not_fire_false_branch() {
+        let row = WatchBotStockRuntime::default();
+        let one_candle = vec![Candle::new(1, 50.0, 50.0, 50.0, 50.0, 1.0)];
+        let unknown = branch_condition_plan(indicator_condition("sma5", "greater_than", 0.0), true);
+        let signal =
+            evaluate_graph_plan_with_context(&unknown, &row, &one_candle, None, &BTreeMap::new())
+                .unwrap();
+        assert!(
+            matches!(signal.action, Action::Hold),
+            "Unknown must not fire either branch: {:?}",
+            signal.action
+        );
+        let confirmed_false =
+            branch_condition_plan(price_condition("greater_than", 100.0), false);
+        let signal = evaluate_graph_plan_with_context(
+            &confirmed_false,
+            &row,
+            &one_candle,
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            matches!(signal.action, Action::Sell),
+            "confirmed false must fire false branch: {:?}",
+            signal.action
+        );
+        let confirmed_true = branch_condition_plan(price_condition("greater_than", 10.0), false);
+        let signal = evaluate_graph_plan_with_context(
+            &confirmed_true,
+            &row,
+            &one_candle,
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            matches!(signal.action, Action::Buy),
+            "confirmed true must fire true branch: {:?}",
+            signal.action
+        );
+    }
+
+    #[test]
+    fn unknown_logic_group_does_not_fire_false_branch() {
+        let row = WatchBotStockRuntime::default();
+        let one_candle = vec![Candle::new(1, 50.0, 50.0, 50.0, 50.0, 1.0)];
+        for logic in ["AND", "OR"] {
+            let unknown = logic_group_branch_plan(
+                logic,
+                indicator_condition("sma5", "greater_than", 0.0),
+                true,
+            );
+            let signal = evaluate_graph_plan_with_context(
+                &unknown,
+                &row,
+                &one_candle,
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert!(
+                matches!(signal.action, Action::Hold),
+                "{logic}: Unknown must not fire either branch: {:?}",
+                signal.action
+            );
+            let confirmed_false = logic_group_branch_plan(
+                logic,
+                price_condition("greater_than", 100.0),
+                false,
+            );
+            let signal = evaluate_graph_plan_with_context(
+                &confirmed_false,
+                &row,
+                &one_candle,
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert!(
+                matches!(signal.action, Action::Sell),
+                "{logic}: confirmed false must fire false branch: {:?}",
+                signal.action
+            );
+            let confirmed_true = logic_group_branch_plan(
+                logic,
+                price_condition("greater_than", 10.0),
+                false,
+            );
+            let signal = evaluate_graph_plan_with_context(
+                &confirmed_true,
+                &row,
+                &one_candle,
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert!(
+                matches!(signal.action, Action::Buy),
+                "{logic}: confirmed true must fire true branch: {:?}",
+                signal.action
+            );
+        }
+    }
+
+    #[test]
+    fn text_scalar_not_equal_matches_equal_semantics() {
+        let node = |operator: &str| RuntimeGraphNode {
+            id: "text_cmp".into(),
+            kind: "condition".into(),
+            title: "text".into(),
+            data: Map::from_iter([
+                ("mode".into(), Value::String("condition".into())),
+                ("left_type".into(), Value::String("event".into())),
+                ("left_event_field".into(), Value::String("side".into())),
+                ("operator".into(), Value::String(operator.into())),
+                ("right_type".into(), Value::String("value".into())),
+                ("right_value".into(), Value::String("BUY".into())),
+            ]),
+        };
+        let candles = vec![Candle::new(1, 100.0, 100.0, 100.0, 100.0, 1.0)];
+        let eval = |operator: &str, side: &str| {
+            let state =
+                BTreeMap::from([("event.side".to_string(), Value::String(side.to_string()))]);
+            evaluate_condition_node(
+                &node(operator),
+                &candles,
+                &HashMap::new(),
+                &state,
+                &BTreeMap::new(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        };
+        assert!(eval("not_equal", "SELL"));
+        assert!(!eval("not_equal", "BUY"));
+        assert!(!eval("not_equal", "buy"));
+        assert!(eval("equal", "buy"));
+        assert!(!eval("equal", "SELL"));
+    }
+
+    #[test]
+    fn expression_node_applies_closed_offset_cursor() {
+        let node = |reference: Option<&str>, offset: Option<u64>| {
+            let mut data = Map::from_iter([
+                ("mode".to_string(), Value::String("expression".to_string())),
+                ("expression".to_string(), Value::String("close > 25".to_string())),
+            ]);
+            if let Some(reference) = reference {
+                data.insert("candle_reference".into(), Value::String(reference.into()));
+            }
+            if let Some(offset) = offset {
+                data.insert("candle_offset_bars".into(), Value::from(offset));
+            }
+            RuntimeGraphNode {
+                id: "expr".into(),
+                kind: "condition".into(),
+                title: "expr".into(),
+                data,
+            }
+        };
+        let candles = closes(&[(1, 10.0), (2, 20.0), (3, 30.0)]);
+        let empty_cache = HashMap::new();
+        let empty_state = BTreeMap::new();
+        let empty_fundamentals = BTreeMap::new();
+        let eval = |node: &RuntimeGraphNode| {
+            evaluate_condition_tri(
+                node,
+                &candles,
+                &empty_cache,
+                &empty_state,
+                &empty_state,
+                None,
+                &empty_fundamentals,
+            )
+            .unwrap()
+        };
+        assert_eq!(eval(&node(None, None)), Some(true));
+        assert_eq!(eval(&node(Some("closed_offset"), Some(1))), Some(false));
+        assert_eq!(eval(&node(Some("closed_offset"), Some(5))), None);
     }
 }
 

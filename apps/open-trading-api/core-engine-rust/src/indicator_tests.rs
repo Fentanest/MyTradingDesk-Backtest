@@ -380,11 +380,25 @@ mod tests {
     }
 
     #[test]
-    fn momentum_reports_price_delta() {
+    fn momentum_reports_percent_change() {
+        // P1-01: UI/LEAN MomentumPercent parity — 10 -> 15 over 2 bars is +50%, not +5.
         let m = momentum(&[10.0, 11.0, 15.0], 2);
         assert!(m[0].is_nan());
         assert!(m[1].is_nan());
-        assert!(approx(m[2], 5.0, 1e-9));
+        assert!(approx(m[2], 50.0, 1e-9));
+    }
+
+    #[test]
+    fn momentum_keeps_zero_or_non_finite_base_unknown() {
+        let zero_base = momentum(&[0.0, 5.0, 10.0], 1);
+        assert!(zero_base[1].is_nan(), "zero base must stay NaN");
+        assert!(approx(zero_base[2], 100.0, 1e-9));
+        let non_finite = momentum(&[f64::NAN, 10.0, 20.0, f64::INFINITY], 1);
+        assert!(non_finite[1].is_nan(), "NaN base must stay NaN");
+        assert!(approx(non_finite[2], 100.0, 1e-9));
+        assert!(non_finite[3].is_nan(), "INF current must stay NaN");
+        let inf_base = momentum(&[f64::INFINITY, 10.0], 1);
+        assert!(inf_base[1].is_nan(), "INF base must stay NaN");
     }
 
     #[test]

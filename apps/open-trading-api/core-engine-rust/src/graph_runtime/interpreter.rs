@@ -856,6 +856,19 @@ pub(crate) fn build_replay_indicator_cache(
     candles: &[Candle],
     series_context: Option<&RuntimeSeriesContext>,
 ) -> ReplayIndicatorCache {
+    build_replay_indicator_cache_with_state(plan, candles, series_context, None)
+}
+
+/// Same replay cache with the run's evaluation state (`__n2_session_timezone`,
+/// `__n2_market_session`, `__historical_date_bars`). Session-scoped indicators
+/// (`opening_range_*`, `time_window_guard_*`, minute `obv`/divergence/`higher_tf_*`,
+/// `session_vwap`) use it instead of the session-blind defaults.
+pub(crate) fn build_replay_indicator_cache_with_state(
+    plan: &RuntimeGraphPlan,
+    candles: &[Candle],
+    series_context: Option<&RuntimeSeriesContext>,
+    state: Option<&BTreeMap<String, Value>>,
+) -> ReplayIndicatorCache {
     let base_timeframe = series_context
         .map(|context| context.base_timeframe.as_str())
         .unwrap_or("1d");
@@ -907,7 +920,7 @@ pub(crate) fn build_replay_indicator_cache(
         let stable = stable && source_chain_prefix_stable(&node.data, &plan.params, 0);
         if stable {
             if let Some((alias, series)) =
-                indicator_node_series(node, &plan.params, candles, series_context)
+                indicator_node_series_with_state(node, &plan.params, candles, series_context, None, state, 0)
             {
                 cache.insert(alias, series);
             }
@@ -933,6 +946,16 @@ impl ReplayIndicatorCache {
         prefix: &[Candle],
         series_context: Option<&RuntimeSeriesContext>,
     ) -> &HashMap<String, Vec<f64>> {
+        self.for_prefix_with_state(plan, prefix, series_context, None)
+    }
+
+    pub(crate) fn for_prefix_with_state(
+        &mut self,
+        plan: &RuntimeGraphPlan,
+        prefix: &[Candle],
+        series_context: Option<&RuntimeSeriesContext>,
+        state: Option<&BTreeMap<String, Value>>,
+    ) -> &HashMap<String, Vec<f64>> {
         for node_id in &self.prefix_dependent {
             let Some(node) = plan.nodes.get(node_id) else {
                 continue;
@@ -942,7 +965,7 @@ impl ReplayIndicatorCache {
                 .get(node_id)
                 .map_or(0, |offset| tail_offsets::tail_start(prefix.len(), *offset));
             if let Some((alias, series)) = indicator_node_series_with_state(
-                node, &plan.params, prefix, series_context, None, None, tail_from,
+                node, &plan.params, prefix, series_context, None, state, tail_from,
             ) {
                 self.cache.insert(alias, series);
             }
@@ -1452,8 +1475,14 @@ fn evaluate_scoped_condition_tri(
     };
     // Expressions refer to aliases directly, without left/right alias fields.
     let expression = read_string(&node.data, "mode").as_deref() == Some("expression");
-    let aliases: Vec<_> = ["left_indicator_alias", "right_indicator_alias"].iter()
-        .filter_map(|key| read_string(&node.data, key)).collect();
+    let aliases: Vec<_> = [
+        "left_indicator_alias",
+        "right_indicator_alias",
+        "low_indicator_alias",
+        "high_indicator_alias",
+    ]
+    .iter()
+    .filter_map(|key| read_string(&node.data, key)).collect();
     let scoped_cache: HashMap<String, Vec<f64>> = plan.nodes.values()
         .filter(|n| n.kind == "indicator")
         .filter(|n| expression || read_string(&n.data, "alias").is_some_and(|a| aliases.contains(&a)))
@@ -1521,6 +1550,9 @@ fn evaluate_condition_core(
     if mode == "expression" {
         let expression = read_string(&node.data, "expression")
             .ok_or_else(|| format!("expression node {} is missing expression", node.id))?;
+        let Some(cursor) = condition_cursor_index(&node.data, candles) else {
+            return Ok(None);
+        };
         return eval_to_tri(
             &expression,
             &ExpressionContext {
@@ -1529,7 +1561,7 @@ fn evaluate_condition_core(
                 params,
                 indicator_series: indicator_cache,
                 fundamentals,
-                cursor: candles.len().saturating_sub(1),
+                cursor,
             },
         );
     }
@@ -1560,11 +1592,15 @@ fn evaluate_condition_core(
         let Some(right) = scalar_right else {
             return Ok(None);
         };
-        return Ok(Some(operator == "equal"
-            && match (left.as_str(), right.as_str()) {
-                (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
-                _ => left == right,
-            }));
+        let matches = match (left.as_str(), right.as_str()) {
+            (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+            _ => left == right,
+        };
+        return Ok(Some(match operator {
+            "equal" => matches,
+            "not_equal" => !matches,
+            _ => false,
+        }));
     }
     let series_of = |prefix: &str| {
         operand_series(
@@ -2277,9 +2313,16 @@ impl<'a> EvalSession<'a> {
     }
 
     fn edge_reaches_target(&mut self, source: &NodeEvaluation, branch: Option<&str>) -> bool {
+        // Condition/group nodes carry a Kleene result: `Unknown` (`Some(None)`) must
+        // satisfy neither the true nor the false branch. Flow/risk nodes have no
+        // tri-state and keep their boolean predicate.
+        let branch_matches = |wanted: bool| match source.tri_state {
+            Some(tri) => tri == Some(wanted),
+            None => source.predicate == Some(wanted),
+        };
         match branch.unwrap_or("default") {
-            "true" => source.reached && source.predicate == Some(true),
-            "false" => source.reached && source.predicate == Some(false),
+            "true" => source.reached && branch_matches(true),
+            "false" => source.reached && branch_matches(false),
             "loop" => false,
             _ => source.reached,
         }

@@ -181,6 +181,56 @@ fn rising_falling_and_slope() {
 }
 
 #[test]
+fn between_indicator_bounds_evaluate_in_historical_replay_and_trade() {
+    let body = "  indicators:\n    - {id: sma, alias: low_band, params: {period: 2}}\n    - {id: sma, alias: high_band, params: {period: 3}}\n  entry:\n    conditions:\n      - {indicator: close, operator: between, compare_low: low_band, compare_high: high_band}\n";
+    let plan = plan_of(body);
+    let candles = bars(&[10.0, 10.0, 10.0, 10.0]);
+    let mut row = WatchBotStockRuntime {
+        code: "T".into(),
+        name: "T".into(),
+        strategy_qty: Some(0),
+        ..WatchBotStockRuntime::default()
+    };
+    seed_graph_state_defaults(&mut row, &plan.state_defaults);
+    sync_builtin_state_from_price(&mut row, None);
+    row.graph_state.insert("__historical_replay".into(), json!(true));
+    let signal = evaluate_graph_plan_with_context(&plan, &row, &candles, None, &BTreeMap::new())
+        .expect("historical replay evaluates");
+    assert!(
+        matches!(signal.action, Action::Buy),
+        "between indicator bounds must evaluate: {:?}",
+        signal.action
+    );
+    // The portfolio backtest always sets __historical_replay=true and must trade.
+    let backtest_candles: Vec<Candle> = (0..4)
+        .map(|i| Candle::new(1_704_153_600 + i * DAY, 10.0, 10.0, 10.0, 10.0, 1_000.0))
+        .collect();
+    let req = crate::backtester::RunRequest {
+        market: "us".into(),
+        interval: "1d".into(),
+        symbols: vec!["AAA".into()],
+        start_date: "2024-01-02".into(),
+        end_date: "2024-01-31".into(),
+        initial_capital: 10_000.0,
+        ..Default::default()
+    };
+    let result = crate::backtester::run(
+        &req,
+        &std::collections::HashMap::from([("AAA".to_string(), backtest_candles)]),
+        None,
+        None,
+        Some(&plan),
+        None,
+    )
+    .expect("backtest runs");
+    assert!(
+        result.trades.iter().any(|trade| trade.direction == "Buy"),
+        "{:?}",
+        result.trades
+    );
+}
+
+#[test]
 fn weekday_uses_the_trading_date() {
     let plan = plan_of("  entry:\n    conditions:\n      - {indicator: weekday, operator: equal, value: 1}\n");
     let day_bar = |ts: i64| vec![Candle::new(ts, 1.0, 1.0, 1.0, 1.0, 1.0)];

@@ -13,7 +13,11 @@ use serde_json::{json, Value};
 use crate::{
     backtester::{self, RunRequest},
     candle::Candle,
-    graph_runtime::{self, replay::replay_with_trace},
+    graph_runtime::{
+        self,
+        model::{normalize_series_timeframe, RuntimeSeriesContext, RuntimeGraphPlan},
+        replay::replay_with_trace_with_state,
+    },
     state::EngineState,
     strategy::Action,
 };
@@ -170,8 +174,66 @@ pub(crate) fn build_preview(
     let start = window_bound(&market, intraday, &req.start_date, false)?;
     let end = window_bound(&market, intraday, &req.end_date, true)?;
     let mut warnings = summary.data_warnings.clone();
-    assemble(&plan, &run, candles, start, end, max_bars, &mut warnings)
-        .map_err(|message| unprocessable("PREVIEW_EVALUATION_FAILED", message))
+    let mut context = preview_series_context(&run);
+    if graph_runtime::model::plan_uses_investor_flow(&plan) {
+        let coverage = crate::investor_flow_store::validate_kis_flow_coverage(
+            data_root,
+            &run.venue_label(),
+            &run.symbols[0],
+            &req.start_date,
+            &req.end_date,
+        )
+        .map_err(|message| unprocessable("INVESTOR_FLOW_UNAVAILABLE", message))?;
+        if let Some(warning) = coverage.warning {
+            warnings.push(warning);
+        }
+        context.investor_flow = Some(coverage.rows);
+    }
+    let state = preview_eval_state(&run, intraday)
+        .map_err(|message| unprocessable("SESSION_INVALID", message))?;
+    assemble_with_context(
+        &plan,
+        &run,
+        candles,
+        Some(&context),
+        &state,
+        start,
+        end,
+        max_bars,
+        &mut warnings,
+    )
+    .map_err(|message| unprocessable("PREVIEW_EVALUATION_FAILED", message))
+}
+
+fn preview_series_context(run: &RunRequest) -> RuntimeSeriesContext {
+    RuntimeSeriesContext {
+        base_timeframe: normalize_series_timeframe(&run.interval, "1d"),
+        market: Some(crate::indicator_context::EvalMarket::new(run.is_us())),
+        ..Default::default()
+    }
+}
+
+/// Session/evaluation keys shared by the backtest portfolio replay and preview.
+fn preview_eval_state(
+    run: &RunRequest,
+    intraday: bool,
+) -> Result<BTreeMap<String, Value>, String> {
+    let (timezone, session) = match run.session.as_deref() {
+        Some(session) => {
+            let contracts = crate::session_evaluation::SessionContracts::load()
+                .map_err(|error| error.to_string())?;
+            let definition = contracts.session(session)?;
+            (definition.timezone.name().to_string(), definition.code.clone())
+        }
+        None if run.is_us() => ("America/New_York".to_string(), "regular".to_string()),
+        None => ("Asia/Seoul".to_string(), "J".to_string()),
+    };
+    Ok(BTreeMap::from([
+        ("__n2_session_timezone".to_string(), Value::String(timezone)),
+        ("__n2_market_session".to_string(), Value::String(session)),
+        ("__historical_replay".to_string(), Value::Bool(true)),
+        ("__historical_date_bars".to_string(), Value::Bool(!intraday)),
+    ]))
 }
 
 /// 표시 구간 경계. 일봉 이상은 날짜 라벨(UTC 자정), 분봉은 시장 현지 벽시계(KST/ET)다.
@@ -215,7 +277,7 @@ fn finite(value: f64) -> Value {
 
 /// 순수 조립부: 읽은 봉 → 응답. 무거래 봉을 만들지 않고 지표 결측은 `null` 로 둔다.
 pub(crate) fn assemble(
-    plan: &graph_runtime::model::RuntimeGraphPlan,
+    plan: &RuntimeGraphPlan,
     run: &RunRequest,
     candles: &[Candle],
     start: i64,
@@ -224,10 +286,53 @@ pub(crate) fn assemble(
     warnings: &mut Vec<String>,
 ) -> Result<Value, String> {
     let intraday = run.candle_interval().map_err(|e| e.to_string())?.is_intraday();
+    let context = preview_series_context(run);
+    let state = preview_eval_state(run, intraday)?;
+    assemble_with_context(
+        plan,
+        run,
+        candles,
+        Some(&context),
+        &state,
+        start,
+        end,
+        max_bars,
+        warnings,
+    )
+}
+
+/// Same assembly with an explicit series context (including investor flow) and
+/// session evaluation state, so preview shares backtest indicator semantics.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_with_context(
+    plan: &RuntimeGraphPlan,
+    run: &RunRequest,
+    candles: &[Candle],
+    series_context: Option<&RuntimeSeriesContext>,
+    state: &BTreeMap<String, Value>,
+    start: i64,
+    end: i64,
+    max_bars: usize,
+    warnings: &mut Vec<String>,
+) -> Result<Value, String> {
+    let intraday = run.candle_interval().map_err(|e| e.to_string())?.is_intraday();
     let market = run.market_label();
-    let (_, trace) = replay_with_trace(plan, &run.symbols[0], candles, None)?;
-    let mut cache = graph_runtime::interpreter::build_replay_indicator_cache(plan, candles, None);
-    let series_by_alias = cache.for_prefix(plan, candles, None).clone();
+    let (_, trace) = replay_with_trace_with_state(
+        plan,
+        &run.symbols[0],
+        candles,
+        series_context,
+        Some(state),
+    )?;
+    let mut cache = graph_runtime::interpreter::build_replay_indicator_cache_with_state(
+        plan,
+        candles,
+        series_context,
+        Some(state),
+    );
+    let series_by_alias = cache
+        .for_prefix_with_state(plan, candles, series_context, Some(state))
+        .clone();
 
     let visible: Vec<usize> = (0..candles.len())
         .filter(|&i| candles[i].ts >= start && candles[i].ts <= end)
@@ -447,5 +552,362 @@ strategy:
         std::fs::remove_dir_all(&dir).ok();
         let err = result.unwrap_err();
         assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    fn plan_for_market(yaml: &str, interval: &str, market: &str) -> graph_runtime::model::RuntimeGraphPlan {
+        let doc = crate::strategy_check::document(yaml).expect("document");
+        let (_, _, plan) =
+            crate::backtest_api::prepare_strategy_on(&doc, &BTreeMap::new(), interval, market, None)
+                .expect("prepare");
+        plan.expect("graph plan")
+    }
+
+    #[test]
+    fn preview_injects_investor_flow_series_and_signals() {
+        let yaml = r#"
+metadata:
+  name: "flow preview"
+strategy:
+  id: flow_preview
+  indicators:
+    - id: foreign_net_buy
+      alias: flow
+      params:
+        period: 1
+  entry:
+    logic: AND
+    conditions:
+      - indicator: flow
+        operator: greater_than
+        value: 0
+  exit:
+    logic: AND
+    conditions:
+      - indicator: flow
+        operator: less_than
+        value: 0
+"#;
+        let plan = plan_for(yaml);
+        let day = |d: u32| {
+            chrono::NaiveDate::from_ymd_opt(2026, 1, d)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+        };
+        let candles = vec![
+            Candle::new(day(2), 100.0, 101.0, 99.0, 100.0, 1000.0),
+            Candle::new(day(5), 100.0, 101.0, 99.0, 100.0, 1000.0),
+            Candle::new(day(6), 100.0, 101.0, 99.0, 100.0, 1000.0),
+        ];
+        let run = RunRequest {
+            symbols: vec!["005930".into()],
+            start_date: "2026-01-01".into(),
+            end_date: "2026-01-31".into(),
+            interval: "1d".into(),
+            market: "kr".into(),
+            ..RunRequest::default()
+        };
+        let flow_row = |date: &str, amount: f64| {
+            crate::graph_runtime::model::RuntimeInvestorFlowRow {
+                date: date.to_string(),
+                foreign_amount: amount,
+                foreign_qty: amount,
+                inst_amount: 0.0,
+                inst_qty: 0.0,
+                retail_amount: 0.0,
+                retail_qty: 0.0,
+            }
+        };
+        let mut context = preview_series_context(&run);
+        context.investor_flow = Some(vec![
+            flow_row("20260102", 10.0),
+            flow_row("20260105", -5.0),
+            flow_row("20260106", 20.0),
+        ]);
+        let state = preview_eval_state(&run, false).unwrap();
+        let mut warnings = Vec::new();
+        let body = assemble_with_context(
+            &plan,
+            &run,
+            &candles,
+            Some(&context),
+            &state,
+            0,
+            i64::MAX,
+            100,
+            &mut warnings,
+        )
+        .unwrap();
+        let indicator = &body["indicators"][0];
+        assert_eq!(indicator["alias"], "flow");
+        let values: Vec<_> = indicator["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| point["value"].as_f64())
+            .collect();
+        assert_eq!(values, vec![Some(10.0), Some(-5.0), Some(20.0)]);
+        let actions: Vec<&str> = body["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|signal| signal["action"].as_str().unwrap())
+            .collect();
+        assert!(actions.contains(&"BUY"), "{actions:?}");
+        assert!(actions.contains(&"SELL"), "{actions:?}");
+    }
+
+    #[test]
+    fn preview_intraday_obv_uses_session_reset_definition() {
+        let yaml = r#"
+metadata:
+  name: "obv preview"
+strategy:
+  id: obv_preview
+  indicators:
+    - id: obv
+      alias: obv5
+  entry:
+    logic: AND
+    conditions:
+      - indicator: obv5
+        operator: greater_than
+        value: 0
+"#;
+        let plan = plan_for_market(yaml, "5m", "kr");
+        let kst = |day: u32, hour: u32, minute: u32| {
+            chrono::NaiveDate::from_ymd_opt(2026, 1, day)
+                .unwrap()
+                .and_hms_opt(hour, minute, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                - 9 * 3600
+        };
+        let candles = vec![
+            Candle::new(kst(2, 9, 0), 10.0, 10.0, 10.0, 10.0, 100.0),
+            Candle::new(kst(2, 9, 5), 10.0, 11.0, 10.0, 11.0, 50.0),
+            Candle::new(kst(5, 9, 0), 12.0, 12.0, 12.0, 12.0, 70.0),
+        ];
+        let run = RunRequest {
+            symbols: vec!["005930".into()],
+            start_date: "2026-01-01".into(),
+            end_date: "2026-01-31".into(),
+            interval: "5m".into(),
+            market: "kr".into(),
+            ..RunRequest::default()
+        };
+        let context = preview_series_context(&run);
+        let state = preview_eval_state(&run, true).unwrap();
+        let mut warnings = Vec::new();
+        let body = assemble_with_context(
+            &plan,
+            &run,
+            &candles,
+            Some(&context),
+            &state,
+            0,
+            i64::MAX,
+            100,
+            &mut warnings,
+        )
+        .unwrap();
+        let values: Vec<_> = body["indicators"][0]["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| point["value"].as_f64())
+            .collect();
+        assert_eq!(
+            values,
+            vec![Some(0.0), Some(50.0), Some(0.0)],
+            "minute obv must reset at the market-local trading-day boundary"
+        );
+    }
+
+    #[test]
+    fn preview_us_intraday_uses_market_timezone_and_selected_session() {
+        use chrono::TimeZone;
+        let yaml = r#"
+metadata:
+  name: "us session preview"
+strategy:
+  id: us_session_preview
+  indicators:
+    - id: session_vwap
+      alias: sv
+    - id: opening_range
+      alias: orb
+      output: high
+      params:
+        opening_bars: 3
+    - id: time_window_guard
+      alias: guard
+      output: allow_entry
+      params:
+        allow_entry_after_hhmm: 930
+        allow_entry_before_hhmm: 1530
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: greater_than
+        value: 0
+"#;
+        let plan = plan_for_market(yaml, "5m", "us");
+        let et = |hour: u32, minute: u32| {
+            chrono_tz::America::New_York
+                .with_ymd_and_hms(2026, 1, 5, hour, minute, 0)
+                .unwrap()
+                .timestamp()
+        };
+        let mut candles: Vec<Candle> = (0..66)
+            .map(|i| {
+                let high = 500.0 + i as f64;
+                Candle::new(
+                    et(4, 0) + 300 * i,
+                    high - 1.0,
+                    high,
+                    high - 2.0,
+                    high - 0.5,
+                    1.0,
+                )
+            })
+            .collect();
+        // Regular session 09:30..10:00 ET: 10:00 ET is already Tuesday 00:00 KST.
+        candles.extend((0..7).map(|i| {
+            let high = 100.0 + i as f64;
+            Candle::new(
+                et(9, 30) + 300 * i,
+                high - 0.5,
+                high,
+                high - 1.0,
+                high - 0.25,
+                2.0,
+            )
+        }));
+        let run = RunRequest {
+            symbols: vec!["AAPL".into()],
+            start_date: "2026-01-01".into(),
+            end_date: "2026-01-31".into(),
+            interval: "5m".into(),
+            market: "us".into(),
+            session: Some("regular".into()),
+            ..RunRequest::default()
+        };
+        let context = preview_series_context(&run);
+        let state = preview_eval_state(&run, true).unwrap();
+        assert_eq!(state["__n2_session_timezone"], "America/New_York");
+        assert_eq!(state["__n2_market_session"], "regular");
+        assert_eq!(state["__historical_replay"], true);
+        assert_eq!(state["__historical_date_bars"], false);
+        let mut warnings = Vec::new();
+        let body = assemble_with_context(
+            &plan,
+            &run,
+            &candles,
+            Some(&context),
+            &state,
+            0,
+            i64::MAX,
+            200,
+            &mut warnings,
+        )
+        .unwrap();
+        let series = |alias: &str| -> Vec<Option<f64>> {
+            body["indicators"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|indicator| indicator["alias"] == alias)
+                .unwrap_or_else(|| panic!("missing indicator {alias}"))["series"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|point| point["value"].as_f64())
+                .collect()
+        };
+        let orb = series("orb");
+        assert!(orb[..68].iter().all(Option::is_none), "{:?}", &orb[..68]);
+        assert_eq!(orb[68], Some(102.0), "regular opening range ignores premarket");
+        let guard = series("guard");
+        assert_eq!(guard[0], Some(0.0), "04:00 ET is before 09:30");
+        assert_eq!(guard[66], Some(1.0), "09:30 ET enters the allow-entry window");
+        let sv = series("sv");
+        let total_pv: f64 = candles
+            .iter()
+            .map(|c| ((c.high + c.low + c.close) / 3.0) * c.volume)
+            .sum();
+        let total_vol: f64 = candles.iter().map(|c| c.volume).sum();
+        let expected_sv = total_pv / total_vol;
+        assert!(
+            (sv[72].unwrap() - expected_sv).abs() < 1e-9,
+            "session_vwap must stay on the ET trading date across KST midnight: {:?} vs {expected_sv}",
+            sv[72]
+        );
+    }
+
+    #[test]
+    fn preview_us_intraday_weekday_uses_market_timezone() {
+        use chrono::TimeZone;
+        let yaml = r#"
+metadata:
+  name: "us weekday preview"
+strategy:
+  id: us_weekday_preview
+  entry:
+    logic: AND
+    conditions:
+      - indicator: weekday
+        operator: equal
+        value: 1
+"#;
+        let plan = plan_for_market(yaml, "5m", "us");
+        // Monday 10:00 ET is Tuesday 00:00 KST.
+        let ts = chrono_tz::America::New_York
+            .with_ymd_and_hms(2026, 1, 5, 10, 0, 0)
+            .unwrap()
+            .timestamp();
+        let candles = vec![Candle::new(ts, 100.0, 101.0, 99.0, 100.0, 100.0)];
+        let run = RunRequest {
+            symbols: vec!["AAPL".into()],
+            start_date: "2026-01-01".into(),
+            end_date: "2026-01-31".into(),
+            interval: "5m".into(),
+            market: "us".into(),
+            session: Some("regular".into()),
+            ..RunRequest::default()
+        };
+        let context = preview_series_context(&run);
+        let state = preview_eval_state(&run, true).unwrap();
+        let mut warnings = Vec::new();
+        let body = assemble_with_context(
+            &plan,
+            &run,
+            &candles,
+            Some(&context),
+            &state,
+            0,
+            i64::MAX,
+            100,
+            &mut warnings,
+        )
+        .unwrap();
+        let signals = body["signals"].as_array().unwrap();
+        assert!(
+            signals
+                .iter()
+                .any(|signal| signal["ts"].as_i64() == Some(ts) && signal["action"] == "BUY"),
+            "Monday 10:00 ET must be weekday 1, not KST Tuesday: {signals:?}"
+        );
+    }
+
+    #[test]
+    fn preview_state_rejects_unknown_session() {
+        let mut run = run_request("1d");
+        run.session = Some("no_such_session".into());
+        assert!(preview_eval_state(&run, false).is_err());
     }
 }

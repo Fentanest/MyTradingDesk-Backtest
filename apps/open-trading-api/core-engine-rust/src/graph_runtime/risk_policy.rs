@@ -334,8 +334,9 @@ impl EffectiveRiskPolicy {
     }
 
     pub fn needs_clock(&self) -> bool {
-        self.entry_after.is_some() || self.entry_before.is_some()
-            || (!self.allow_overnight && self.force_exit.is_some())
+        self.entry_after.is_some()
+            || self.entry_before.is_some()
+            || self.force_exit.is_some()
     }
 
     /// WTS protection pass precedes the ordinary graph pass, independently of auto_sell.
@@ -350,7 +351,7 @@ impl EffectiveRiskPolicy {
         if self.protective_take_profit_price.filter(|p| p.is_finite() && *p > 0.0).is_some_and(|p| price >= p) {
             return Some("보호 익절가 도달");
         }
-        if !self.allow_overnight && self.force_exit.zip(minutes).is_some_and(|(force, now)| now >= force) {
+        if self.force_exit.zip(minutes).is_some_and(|(force, now)| now >= force) {
             return Some("FORCE_SELL");
         }
         None
@@ -473,5 +474,102 @@ mod overnight_tests {
             assert_eq!(policy.force_exit, Some(15 * 60 + 20), "{name}");
             policy.validate(true).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
+    }
+
+    #[test]
+    fn time_stop_force_exit_alone_works_with_default_allow_overnight() {
+        let yaml = r#"
+metadata: {name: force-exit-only}
+strategy:
+  id: force-exit-only
+  entry:
+    conditions:
+      - {indicator: close, operator: greater_than, value: 0}
+risk:
+  time_stop: {enabled: true, force_exit_at_hhmm: '15:20'}
+"#;
+        let doc = crate::parser::parse_yaml_str(yaml).unwrap();
+        let resolved = EffectiveRiskPolicy::resolve(&doc, &JobRiskPolicy::default());
+        assert!(resolved.allow_overnight);
+        assert_eq!(resolved.force_exit, Some(15 * 60 + 20));
+        assert!(resolved.needs_clock());
+        assert!(resolved
+            .validate(false)
+            .unwrap_err()
+            .contains("RISK_POLICY_UNRESOLVED"));
+        assert!(resolved.validate(true).is_ok());
+        assert_eq!(
+            resolved.priority_exit(1, 100.0, Some(15 * 60 + 19)),
+            None
+        );
+        assert_eq!(
+            resolved.priority_exit(1, 100.0, Some(15 * 60 + 20)),
+            Some("FORCE_SELL")
+        );
+        // Daily preparation refuses the same time-only strategy; intraday accepts it.
+        assert!(crate::backtest_api::prepare_risk_strategy(
+            &doc,
+            &BTreeMap::new(),
+            "1d",
+            &JobRiskPolicy::default(),
+            "kr"
+        )
+        .is_err());
+        let (_, _, plan) = crate::backtest_api::prepare_risk_strategy(
+            &doc,
+            &BTreeMap::new(),
+            "1m",
+            &JobRiskPolicy::default(),
+            "kr",
+        )
+        .unwrap();
+        let plan = plan.unwrap();
+        assert_eq!(plan.risk.policy.force_exit, Some(15 * 60 + 20));
+        // Actual backtest: entry at 15:15, force exit only when 15:20 is reached.
+        let start = chrono::DateTime::parse_from_rfc3339("2026-07-01T15:15:00+09:00")
+            .unwrap()
+            .timestamp();
+        let candles: Vec<crate::candle::Candle> = (0..6)
+            .map(|i| {
+                let ts = start + i as i64 * 60;
+                crate::candle::Candle::new(ts, 100.0, 100.0, 100.0, 100.0, 1000.0)
+            })
+            .collect();
+        let req = crate::backtester::RunRequest {
+            krx_instruments: BTreeMap::from([(
+                "fixture".to_string(),
+                crate::backtester::krx_tick::KrxInstrument {
+                    market: "KOSPI".into(),
+                    product: "STOCK".into(),
+                },
+            )]),
+            strategy_id: "force-exit-only".into(),
+            symbols: vec!["fixture".into()],
+            interval: "1m".into(),
+            market: "kr".into(),
+            session: Some("J".into()),
+            venue: Some("krx".into()),
+            start_date: "2026-07-01".into(),
+            end_date: "2026-07-01".into(),
+            initial_capital: 1_000_000.0,
+            ..Default::default()
+        };
+        let result = crate::backtester::run(
+            &req,
+            &std::collections::HashMap::from([("fixture".to_string(), candles)]),
+            None,
+            None,
+            Some(&plan),
+            None,
+        )
+        .unwrap();
+        let sells: Vec<_> = result
+            .trades
+            .iter()
+            .filter(|trade| trade.direction == "Sell")
+            .collect();
+        assert_eq!(sells.len(), 1, "{:?}", result.trades);
+        assert_eq!(sells[0].reason, "FORCE_SELL");
+        assert_eq!(sells[0].time, "2026-07-01T15:20:00+09:00");
     }
 }
