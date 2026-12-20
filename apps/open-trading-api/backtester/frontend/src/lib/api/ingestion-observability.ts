@@ -328,7 +328,7 @@ export const candlePeriodLabel = (value: string) => {
 export const candleMarketLabel = (value: string) => {
   const labels: Record<string, string> = {
     kr: "국내 주식", us: "미국 주식", krx: "한국거래소", nxt: "넥스트레이드", regular: "정규장",
-    unified: "통합", premarket: "프리마켓", after: "애터마켓", daytime: "주간거래", "index/krx": "한국거래소 지수",
+    unified: "통합", premarket: "프리마켓", after: "애프터마켓", daytime: "주간거래", "index/krx": "한국거래소 지수",
   };
   return labels[value.toLowerCase()] ?? "시장 미확인";
 };

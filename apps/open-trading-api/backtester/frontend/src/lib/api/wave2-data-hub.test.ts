@@ -174,6 +174,7 @@ test("venue/timeframe display helpers and assembled-minute predicate never expos
   assert.equal(formatVenueDisplay("krx"), "국내 · 한국거래소");
   assert.equal(formatVenueDisplay("nxt"), "국내 · 넥스트레이드");
   assert.equal(formatVenueDisplay("us"), "미국 · 정규장");
+  assert.equal(formatVenueDisplay("after"), "미국 · 애프터마켓");
   assert.equal(formatVenueDisplay("KRX"), "국내 · 한국거래소");
   assert.equal(formatVenueDisplay("US"), "미국 · 정규장");
   for (const raw of ["KRX", "NXT", "US"]) assert.ok(!formatVenueDisplay(raw).includes(raw));
@@ -281,8 +282,8 @@ test("Wave 2 component sources keep token inputs in collapsed auth details and n
   assert.ok(!read("../../components/markets/CandleIngestionPanel.tsx").includes("스냅샷 유효기간(15초)이 지나 재수집 버튼이 잠겼습니다"));
   assert.match(read("../../components/markets/CandleIngestionPanel.tsx"), /expectedRetryNeedsFreshSnapshot/);
   assert.match(read("../../components/markets/CandleIngestionPanel.tsx"), /import "\.\/markets-redesign\.css";/);
-  assert.match(read("../../components/markets/CollectionTargetsPanel.tsx"), /import\("\.\/markets-redesign\.css"\)/);
-  assert.match(read("../../components/markets/CandleReimportPanel.tsx"), /import\("\.\/markets-redesign\.css"\)/);
+  assert.match(read("../../components/markets/CollectionTargetsPanel.tsx"), /import "\.\/markets-redesign\.css";/);
+  assert.match(read("../../components/markets/CandleReimportPanel.tsx"), /import "\.\/markets-redesign\.css";/);
   assert.match(read("../../components/markets/ProviderBadRowsPanel.tsx"), /import\("\.\/markets-redesign\.css"\)/);
 });
 

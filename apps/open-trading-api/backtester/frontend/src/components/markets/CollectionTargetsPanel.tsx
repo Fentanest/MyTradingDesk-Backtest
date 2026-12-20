@@ -9,6 +9,7 @@ import { formatOperatorError } from "@/lib/api/system-status";
 import { statusTimestamp } from "@/lib/display";
 import { formatCollectionDateLabel as dateLabel } from "@/lib/backtest-time";
 import { useSymbolNames } from "@/lib/use-symbol-names";
+import "./markets-redesign.css";
 
 type PanelTab = "targets" | "data" | "trash";
 const TAB_LABELS: Record<PanelTab, string> = { targets: "수집 대상 설정", data: "보관 데이터 용량·삭제", trash: "삭제 이력" };
@@ -34,7 +35,6 @@ export function CollectionTargetsPanel() {
   const [token, setToken] = useState("");
   const [mutating, setMutating] = useState(false);
   const [tab, setTab] = useState<PanelTab>("targets");
-  useEffect(() => { void import("./markets-redesign.css"); }, []);
   return <div className="mr-page">
     <header className="mr-header">
       <div>

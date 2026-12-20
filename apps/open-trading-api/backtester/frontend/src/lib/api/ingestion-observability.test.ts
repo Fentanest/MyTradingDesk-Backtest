@@ -304,13 +304,13 @@ test("BT #166 permanent degraded_reason stays isolated without discarding normal
   assert.equal(decoded.basisChanges?.status, "ok", "basis changes are not discarded with the degraded owner");
 });
 
-test("BT #166 initial/reset stale expected snapshot stays expired, untrusted and locked", () => {
+test("BT #166 initial/reset stale expected snapshot stays expired and untrusted", () => {
   const source = fs.readFileSync(new URL("../../components/markets/CandleIngestionPanel.tsx", import.meta.url), "utf8");
   const start = source.indexOf("  const expectedPendingPerf");
-  const endMarker = "  const expectedLocked = expectedUntrusted || expected === null || expectedPoll.failureSincePerfMs !== null;";
+  const endMarker = "  const expectedUntrusted = expectedPoll.failed || expectedActionError !== \"\" || expectedAgeExpired;";
   const end = source.indexOf(endMarker, start) + endMarker.length;
   assert.ok(start >= 0 && end > start, "expected guard source selected");
-  const js = ts.transpile(`const guards = (() => {\n${source.slice(start, end)}\n  return { expectedAgeExpired, expectedUntrusted, expectedLocked };\n})();`, { target: ts.ScriptTarget.ES2022 }).replace(/^const guards = /, "return ");
+  const js = ts.transpile(`const guards = (() => {\n${source.slice(start, end)}\n  return { expectedAgeExpired, expectedUntrusted };\n})();`, { target: ts.ScriptTarget.ES2022 }).replace(/^const guards = /, "return ");
   const stalePage = { projection_stale: true, projection_age_ms: 25_000 } as never;
   let state = initialStablePoll<typeof stalePage>();
   state = stablePollFailure(state, "수집 스냅샷을 최신으로 갱신하지 못했습니다. 잠시 후 새로고침해 주세요.", 10_000, INGESTION_FAILURE_GRACE_MS, stalePage);
@@ -319,21 +319,20 @@ test("BT #166 initial/reset stale expected snapshot stays expired, untrusted and
   assert.equal(state.displayPerfMs, 10_000);
   const guards = new Function("expected", "expectedPoll", "clock", "performance", "stablePresentationPerfNow", "expectedSnapshotExpired", "expectedActionError", js)(
     stalePage, state, 0, { now: () => 10_000 }, stablePresentationPerfNow, expectedSnapshotExpired, "",
-  ) as { expectedAgeExpired: boolean; expectedUntrusted: boolean; expectedLocked: boolean };
+  ) as { expectedAgeExpired: boolean; expectedUntrusted: boolean };
   assert.equal(guards.expectedAgeExpired, true);
   assert.equal(guards.expectedUntrusted, true);
-  assert.equal(guards.expectedLocked, true);
 });
 
-test("BT #166 실제 패널 경로: TTL 적응형 갱신 중 파동·단발 stale은 깜빡이지 않고 지속 실패는 배너·잠금을 유지한다", () => {
+test("BT #166 실제 패널 경로: TTL 적응형 갱신 중 파동·단발 stale은 깜빡이지 않고 지속 실패는 배너를 유지한다", () => {
   const source = fs.readFileSync(new URL("../../components/markets/CandleIngestionPanel.tsx", import.meta.url), "utf8");
   assert.match(source, /expectedAutoRefreshDelayMs\(\{/);
   assert.doesNotMatch(source, /EXPECTED_AUTO_REFRESH_INTERVAL_MS/);
   const start = source.indexOf("  const expectedPendingPerf");
-  const endMarker = "  const expectedLocked = expectedUntrusted || expected === null || expectedPoll.failureSincePerfMs !== null;";
+  const endMarker = "  const expectedUntrusted = expectedPoll.failed || expectedActionError !== \"\" || expectedAgeExpired;";
   const end = source.indexOf(endMarker, start) + endMarker.length;
   assert.ok(start >= 0 && end > start, "expected guard source selected");
-  const js = ts.transpile(`const guards = (() => {\n${source.slice(start, end)}\n  return { expectedAgeExpired, expectedUntrusted, expectedLocked };\n})();`, { target: ts.ScriptTarget.ES2022 }).replace(/^const guards = /, "return ");
+  const js = ts.transpile(`const guards = (() => {\n${source.slice(start, end)}\n  return { expectedAgeExpired, expectedUntrusted };\n})();`, { target: ts.ScriptTarget.ES2022 }).replace(/^const guards = /, "return ");
   type ExpectedPage = { projection_age_ms: number; projection_stale: boolean };
   const makePage = (age: number, stale = false): ExpectedPage => ({ projection_age_ms: age, projection_stale: stale });
   let state = initialStablePoll<ExpectedPage>();
@@ -341,7 +340,7 @@ test("BT #166 실제 패널 경로: TTL 적응형 갱신 중 파동·단발 stal
   let expectedActionError = "";
   const guardsFor = () => new Function("expected", "expectedPoll", "clock", "performance", "stablePresentationPerfNow", "expectedSnapshotExpired", "expectedActionError", js)(
     state.data, state, 0, { now: () => now }, stablePresentationPerfNow, expectedSnapshotExpired, expectedActionError,
-  ) as { expectedAgeExpired: boolean; expectedUntrusted: boolean; expectedLocked: boolean };
+  ) as { expectedAgeExpired: boolean; expectedUntrusted: boolean };
   const evidence = { coverage_complete: true, coverage_state: "complete_ls", reason: null, validation: "verified" };
   const visibleText = () => {
     const guard = guardsFor();
@@ -364,7 +363,6 @@ test("BT #166 실제 패널 경로: TTL 적응형 갱신 중 파동·단발 stal
     texts.add(visibleText());
     assert.equal(guard.expectedUntrusted, false, `TTL 파동 중 만료 표시가 떠서는 안 된다 at ${now}ms`);
     if (state.failureSincePerfMs !== null && !state.failed) {
-      assert.equal(guard.expectedLocked, true, "유예 중 실패/stale은 버튼을 즉시 잠근다");
       staleGraceSamples += 1;
     }
   };
@@ -382,9 +380,9 @@ test("BT #166 실제 패널 경로: TTL 적응형 갱신 중 파동·단발 stal
   }
   assert.ok(staleGraceSamples >= 1, "단발 stale 유예 구간을 실제로 거쳐야 한다");
   assert.deepEqual([...texts], ["자료 있음|상태 미확인|"], "파동·단발 stale 중 기대 좌표 표시 문구 토글 0건");
-  assert.equal(guardsFor().expectedLocked, false, "정상 수신 뒤 잠금 해제");
+  assert.equal(guardsFor().expectedUntrusted, false, "정상 수신 뒤 미확인 표시 해제");
 
-  // 지속 전송 실패: 단발 실패는 유예 중 잠금만, 15초 도달 뒤에는 만료 배너·미확인·잠금을 유지한다.
+  // 지속 전송 실패: 단발 실패는 유예 중 미확인 표시 없음, 15초 도달 뒤에는 만료 배너·미확인을 유지한다.
   now = 0;
   state = stablePollSuccess(initialStablePoll<ExpectedPage>(), makePage(5_000), 0, 0);
   let nextRequestAt = now + schedule();
@@ -400,14 +398,12 @@ test("BT #166 실제 패널 경로: TTL 적응형 갱신 중 파동·단발 stal
     if (now === 5_000) {
       assert.equal(state.failureSincePerfMs, 5_000);
       assert.equal(guard.expectedUntrusted, false, "한 번의 실패는 즉시 만료로 표시하지 않는다");
-      assert.equal(guard.expectedLocked, true, "실패 유예 중에도 다시 수집 버튼은 즉시 잠근다");
     }
     if (guard.expectedUntrusted && bannerAt < 0) bannerAt = now;
   }
   assert.equal(bannerAt, 20_000, "유예 중 만료 시계를 되감지 않고 15초 유예 도달 시 만료·실패 표시");
   assert.equal(state.failed, true, "지속 실패는 15초 유예 뒤 실패 상태로 전환");
   assert.equal(guardsFor().expectedUntrusted, true);
-  assert.equal(guardsFor().expectedLocked, true);
   assert.equal(visibleText(), "미확인|목록을 새로고침해 주세요|만료 배너");
 });
 

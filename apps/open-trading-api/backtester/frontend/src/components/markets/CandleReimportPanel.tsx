@@ -9,6 +9,7 @@ import { candlePeriodLabel, candleMarketLabel } from "@/lib/api/ingestion-observ
 import { lastSuccessLabel, stablePresentationPerfNow, useStablePoll } from "@/lib/api/ingestion-stability";
 import { CollectorControlBar } from "./CollectorControlBar";
 import { collectorAction, getCollectors, getMaintenanceRun, getMaintenanceRuns, maintenanceAction, phaseValue, reimportFamily, resetPath, validateCoordinates, type Collectors, type MaintenanceRun, type ReimportCoordinate, type ReimportFamily } from "@/lib/api/candle-reimport";
+import "./markets-redesign.css";
 
 const panel = { padding: 16, display: "grid", gap: 12, minWidth: 0, overflowWrap: "anywhere" } as const;
 const rowStyle = { display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center", minWidth: 0 } as const;
@@ -36,7 +37,6 @@ export function CandleReimportPanel() {
   const [approvedHash, setApprovedHash] = useState("");
   const [unknown, setUnknown] = useState(false); const [tick, setTick] = useState(0);
   const [, setFreshnessTick] = useState(0);
-  useEffect(() => { void import("./markets-redesign.css"); }, []);
   const nameOf = useSymbolNames(plan.map(c => ({ market: c.venue === "us" ? "us" : "kr", code: c.code })));
   const loadedScope = useRef(""); const epoch = useRef(0); const gate = useRef(false);
   const family: ReimportFamily = reimportFamily(period);

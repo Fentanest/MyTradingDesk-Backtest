@@ -14,7 +14,7 @@ export function formatVenueDisplay(value: string, market?: string): string {
     us: "미국 · 정규장",
     regular: "미국 · 정규장",
     premarket: "미국 · 프리마켓",
-    after: "미국 · 애터마켓",
+    after: "미국 · 애프터마켓",
     daytime: "미국 · 주간거래",
     kr: "국내 주식",
   };

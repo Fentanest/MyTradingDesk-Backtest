@@ -24,7 +24,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
 
 import { ApiError } from "@/lib/api/client";
-import { candlePeriodLabel, candleMarketLabel, observationError, coordinateStateLabel, coordinateFailureText, getIngestionSummary, getIngestionPage, ownerDetailGate, type ObservationFreshness, type ObservationView, type ObservationPage, type ObservationOwner } from "@/lib/api/ingestion-observability";
+import { candlePeriodLabel, observationError, coordinateStateLabel, coordinateFailureText, getIngestionSummary, getIngestionPage, ownerDetailGate, type ObservationFreshness, type ObservationView, type ObservationPage, type ObservationOwner } from "@/lib/api/ingestion-observability";
 import { INGESTION_FAILURE_GRACE_MS, lastSuccessLabel, observationTransientFailure, stablePresentationPerfNow, useStablePoll } from "@/lib/api/ingestion-stability";
 import {
   coordinateRetryRef,
@@ -340,7 +340,6 @@ export function CandleIngestionPanel() {
   const expectedAgeExpired = expected !== null && !expectedPoll.failed && clock >= 0 && expectedPoll.displayPerfMs !== null
     ? expectedSnapshotExpired(expected, expectedPoll.displayPerfMs, expectedDisplayPerfNow) : false;
   const expectedUntrusted = expectedPoll.failed || expectedActionError !== "" || expectedAgeExpired;
-  const expectedLocked = expectedUntrusted || expected === null || expectedPoll.failureSincePerfMs !== null;
   // 15초 신선도 창이 지나 「다시 수집」이 침묵 비활성되지 않도록 남은 TTL에 맞춰 첫 페이지를 배경 갱신한다.
   useEffect(() => {
     if (expectedGate !== "ready" || retryBusy !== "" || expCur.current !== undefined) return;

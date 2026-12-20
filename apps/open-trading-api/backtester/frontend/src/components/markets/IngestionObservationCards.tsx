@@ -108,7 +108,7 @@ export function IngestionObservationCards({
     const value = entry.block.status === "ok" ? entry.block.value : null;
     const market = owner === "kr_incremental" ? "kr" : "us";
     const daily = coverageRows.find(row => row.market === market && row.timeframe.toUpperCase() === "D");
-    const dailyCoverage = daily && daily.targetCount > 0 ? `${daily.securedPct.toFixed(1)}%` : entry.view.coverage;
+    const dailyCoverage = entry.block.status === "ok" && daily && daily.targetCount > 0 ? `${daily.securedPct.toFixed(1)}%` : entry.view.coverage;
     const targetCount = daily?.targetCount ?? (market === "kr" ? progress?.markets.find(m => m.market === "kr")?.target_daily_symbols : progress?.markets.find(m => m.market === "us")?.target_daily_symbols) ?? null;
     return { owner, entry, value, market, dailyCoverage, targetCount };
   });

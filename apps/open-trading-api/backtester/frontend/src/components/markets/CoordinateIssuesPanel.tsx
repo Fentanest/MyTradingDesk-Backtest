@@ -177,7 +177,7 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
       </div> : <p className="ds-muted" style={{ margin: 0 }}>재수집은 운영자 토큰 입력 후 사용할 수 있습니다.</p>}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
         {OWNERS.map(([value, label]) => <button key={value} className={`ds-btn ds-btn--sm ${owner === value ? "ds-btn--primary" : "ds-btn--secondary"}`} aria-pressed={owner === value} onClick={() => select(value, "")}>{label}</button>)}
-        <select className="ds-select" aria-label="보류 항목 봉 주기" value={timeframe} onChange={event => setTimeframe(event.target.value)}>
+        <select className="ds-select" aria-label="보류 항목 봉 주기" value={timeframe} onChange={event => select(owner, kind, event.target.value)}>
           <option value="">모든 주기</option>{INGESTION_TIMEFRAMES.map(value => <option key={value} value={value}>{candlePeriodLabel(value)}</option>)}
         </select>
         <input className="ds-input" aria-label="보류 항목 종목 코드" maxLength={128} value={symbol} onChange={event => setSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />

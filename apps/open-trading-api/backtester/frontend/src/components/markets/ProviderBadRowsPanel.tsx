@@ -48,7 +48,7 @@ const SESSIONS: Record<string, string[]> = { kr: ["J", "NX", "UN"], us: ["premar
 const US_MINUTE_PERIODS = ["1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"];
 const isMinutePeriod = (period: string) => US_MINUTE_PERIODS.includes(period);
 const kindText = (k: string) => KIND_LABEL[k] ?? "기타 오류";
-const SESSION_LABEL: Record<string, string> = { J: "한국거래소", NX: "넥스트레이드", UN: "통합", regular: "정규장", premarket: "프리마켓", after: "애터마켓", daytime: "주간거래" };
+const SESSION_LABEL: Record<string, string> = { J: "한국거래소", NX: "넥스트레이드", UN: "통합", regular: "정규장", premarket: "프리마켓", after: "애프터마켓", daytime: "주간거래" };
 /** `11/03 19:44` (KST) from the shared full timestamp; invalid values keep the shared fallback. */
 const statusTimestamp = (value: unknown, fallback = "미확인") => { const t = fullTimestamp(value, ""); return t ? `${t.slice(5, 7)}/${t.slice(8, 10)} ${t.slice(11, 16)}` : fallback; };
 const venueLabel = (v: string) => v === "unified" ? "통합" : candleMarketLabel(v) === "시장 미확인" ? v : candleMarketLabel(v);
@@ -219,14 +219,16 @@ export function ProviderBadRowsPanel() {
     // Same request after an ambiguous failure reuses its idempotency key.
     const key = pending.current?.sig === sig ? pending.current.key : `badrow-${crypto.randomUUID()}`;
     pending.current = { key, sig };
+    let latestProgress: BadRowChunkProgress | null = null;
     try {
-      await changeBadRowsInChunks(action, token, picked.map(i => ({ id: i.id, revision: i.revision, raw_row_sha256: i.raw_row_sha256 })), reason, key, progress => setChunkProgress(progress));
+      await changeBadRowsInChunks(action, token, picked.map(i => ({ id: i.id, revision: i.revision, raw_row_sha256: i.raw_row_sha256 })), reason, key, progress => { latestProgress = progress; setChunkProgress(progress); });
       pending.current = null;
       setNotice(`${picked.length}건 ${action === "approve" ? "예외 처리" : action === "revoke" ? "예외 취소" : "다시 받아보기 등록"} 완료`);
       setConfirm(null); setReason(""); setRevision(v => v + 1);
     } catch (c) {
       if (c instanceof ApiError && c.statusCode < 500) pending.current = null;
-      const failed = chunkProgress && chunkProgress.failedChunk ? ` (청크 ${chunkProgress.failedChunk}/${chunkProgress.totalChunks}에서 실패)` : "";
+      const failedProgress = latestProgress as BadRowChunkProgress | null;
+      const failed = failedProgress?.failedChunk ? ` (청크 ${failedProgress.failedChunk}/${failedProgress.totalChunks}에서 실패)` : "";
       setError(`${errorText(c)}${failed}`); setConfirm(null);
     } finally { lock.current = false; setBusy(false); }
   }
@@ -258,7 +260,7 @@ export function ProviderBadRowsPanel() {
     </div>;
   const warn = summary && (stale || summary.old_unhandled_count > 0 || (r && (!r.connected || workerNotice(r, summary.checked_at) === "stopped" || r.failure_count > 0)));
   const progressChunk = chunkProgress && busy ? Math.min(chunkProgress.totalChunks, chunkProgress.completedChunks + 1) : chunkProgress?.completedChunks ?? 0;
-  const progressRangeStart = chunkProgress ? chunkProgress.processedItems + 1 : 0;
+  const progressRangeStart = chunkProgress ? Math.min(chunkProgress.totalItems, chunkProgress.processedItems + 1) : 0;
   const progressRangeEnd = chunkProgress ? Math.min(chunkProgress.totalItems, chunkProgress.processedItems + 20) : 0;
 
   return <div data-market={draft.market === "us" ? "us" : "kr"} className="mr-page mr-page--narrow">
