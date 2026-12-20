@@ -126,7 +126,7 @@ export function SignalPreviewPanel({
         startDate: start,
         endDate: end,
         venue: market === "kr" ? krVenue : "us",
-        session: market === "kr" ? undefined : usSession,
+        session: market === "kr" ? resolveSignalPreviewSessionContext("kr", krVenue).session : usSession,
       },
       latestInitialRef.current,
     );

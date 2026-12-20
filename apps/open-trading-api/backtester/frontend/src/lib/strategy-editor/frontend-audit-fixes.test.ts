@@ -92,6 +92,10 @@ test("P1-14: GraphEditor risk/flow 기본 노드는 금지 키 mode 없이 YAML 
   const reopenedFlow = reopened.algorithm.graph.nodes.find((node) => node.id === flowNode.id);
   assert.deepEqual(reopenedRisk?.data, { rule: "time_stop", max_bars: 10 });
   assert.deepEqual(reopenedFlow?.data, { flow: "if" });
+
+  // 노드 종류 변경 시에도 이전 종류의 금지 키(mode 등)가 남지 않도록 DEFAULT_NODE_DATA 로 초기화한다.
+  const graphEditorSource = read("../../components/strategy-editor/GraphEditor.tsx");
+  assert.match(graphEditorSource, /nextKind === node\.kind \? \{ kind: nextKind \} : \{ kind: nextKind, data: \{ \.\.\.DEFAULT_NODE_DATA\[nextKind\] \} \}/);
 });
 
 test("P1-24③: signal preview request always carries market session/venue for KR and US", () => {
