@@ -779,7 +779,7 @@ mod bt147_proof_cache_tests {
         let raw = r#"{"rsp_cd":"00000","fixture":"proof cache"}"#;
         let page = ProviderProof {
             provider: "ls".into(),
-            endpoint_tr: "t8451".into(),
+            endpoint_tr: "fixture_tr".into(),
             raw_response: raw.into(),
             response_hash: crate::candle_csv::sha(raw.as_bytes()),
             response_at: "2026-09-06T00:00:00Z".into(),

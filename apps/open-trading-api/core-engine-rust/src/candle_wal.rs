@@ -3398,7 +3398,7 @@ pub(crate) fn krx_price_differs(old: f64, new: f64) -> bool {
 struct ProofFinalityCache {
     proofs: HashMap<String, crate::candle_provenance::Proof>,
     response_at: HashMap<String, Option<chrono::DateTime<chrono::Utc>>>,
-    boundary_decisions: HashMap<(String, String, chrono::NaiveDate, i64), Option<bool>>,
+    boundary_decisions: HashMap<(String, String, String, chrono::NaiveDate, i64), Option<bool>>,
 }
 impl ProofFinalityCache {
     fn new() -> Self {
@@ -3449,7 +3449,13 @@ impl ProofFinalityCache {
         period: &str,
     ) -> Option<bool> {
         use crate::candle_due::{BoundaryPlan, Decision};
-        let key = (session.to_owned(), venue.to_owned(), date, at.timestamp());
+        let key = (
+            session.to_owned(),
+            venue.to_owned(),
+            period.to_owned(),
+            date,
+            at.timestamp(),
+        );
         if let Some(cached) = self.boundary_decisions.get(&key) {
             return *cached;
         }
@@ -3561,14 +3567,6 @@ pub(crate) fn us_row_settled(
     };
     Ok(us_daily_proof_response_at(root, row, cache)?
         .is_some_and(|at| at > crate::us_candle_store::daily_storage_settled_at(date, period)))
-}
-
-fn us_daily_row_settled(
-    root: &str,
-    row: &Row,
-    cache: &mut BTreeMap<String, Option<i64>>,
-) -> Result<bool> {
-    us_row_settled(root, row, "D", cache)
 }
 
 fn us_row_settled_cached(

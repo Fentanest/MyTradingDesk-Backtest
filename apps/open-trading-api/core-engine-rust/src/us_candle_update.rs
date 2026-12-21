@@ -1493,6 +1493,7 @@ async fn run_inner<E: Executor>(
     let resumable_period_on_disk = parallel_eligible
         && st.period_only
         && st.resume_pending
+        && !st.campaign_id.is_empty()
         && st.journal.campaign == st.campaign_id
         && st.legs_total == legs.len()
         && st.inflight.is_none();
