@@ -513,6 +513,8 @@ pub(super) fn persist(root: &str, st: &mut UsUpdateState, budget: &RunBudget) ->
     let body = serde_json::to_string(st)?;
     crate::backfill_util::write_atomic(&native_update_path(root, st.period_only), &body)?;
     update_metrics::checkpoint_write(body.len());
+    #[cfg(test)]
+    parallel_update::test_note_snapshot_write();
     Ok(())
     })
 }
@@ -1485,6 +1487,16 @@ async fn run_inner<E: Executor>(
         };
     drop(_ledger_permit);
     admit_regular_zero_scope(st, legs)?;
+    let parallel_eligible = executor.fork().is_some()
+        && st.regular_zero_rechecks.is_empty()
+        && native_update_path(root, st.period_only).exists();
+    let resumable_period_on_disk = parallel_eligible
+        && st.period_only
+        && st.resume_pending
+        && !st.campaign_id.is_empty()
+        && st.journal.campaign == st.campaign_id
+        && st.legs_total == legs.len()
+        && st.inflight.is_none();
     // Upgrade the legacy single intent before fair carry retries can take it.
     // Parallel checkpoints keep every active coordinate in the keyed map.
     if executor.fork().is_some() {
@@ -1497,7 +1509,11 @@ async fn run_inner<E: Executor>(
     st.stopped_because.clear();
     st.resume_pending = true;
     st.coverage_complete = false;
-    persist(root, st, budget)?;
+    let mut entry_persisted = false;
+    if !parallel_eligible {
+        persist(root, st, budget)?;
+        entry_persisted = true;
+    }
     let mut recheck_paused = false;
     while let Some(id) = st.regular_zero_rechecks.first().cloned() {
         let leg = st
@@ -1562,6 +1578,7 @@ async fn run_inner<E: Executor>(
         // One atomic snapshot contains both changes. Another interruption or
         // repeated resume sees either the old false marker or the credited true.
         persist(root, st, budget)?;
+        entry_persisted = true;
     }
     let mut retries = Vec::new();
     let mut supply_state_changed = false;
@@ -1620,6 +1637,7 @@ async fn run_inner<E: Executor>(
     }
     if supply_state_changed {
         persist(root, st, budget)?;
+        entry_persisted = true;
     }
     retries.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
     if !recheck_paused && executor.fork().is_some() {
@@ -1651,6 +1669,7 @@ async fn run_inner<E: Executor>(
         if changed {
             parallel_update::project(st, legs);
             persist(root, st, budget)?;
+            entry_persisted = true;
         }
     }
     let parallel = !recheck_paused && executor.fork().is_some() && st.stopped_because.is_empty();
@@ -1721,7 +1740,21 @@ async fn run_inner<E: Executor>(
             })
             .map(|(_, _, id, leg)| (id.clone(), leg.clone()))
             .collect();
-        parallel_update::run(root, st, legs, &carry, executor, budget, policy).await?;
+        parallel_update::run_incremental(
+            root,
+            st,
+            legs,
+            &carry,
+            executor,
+            budget,
+            policy,
+            entry_persisted,
+            resumable_period_on_disk,
+        )
+        .await?;
+    }
+    if !parallel && !entry_persisted {
+        persist(root, st, budget)?;
     }
     while !parallel
         && !recheck_paused

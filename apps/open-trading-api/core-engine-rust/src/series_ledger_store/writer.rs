@@ -235,6 +235,17 @@ pub struct HotCommit {
     pub projection_digest: String,
     pub metrics: HotWriteMetrics,
     published_root_sha256: Option<String>,
+    /// Exact receipt binding of the payload bytes atomically written by this
+    /// commit, used by the WAL path to seed its verified-receipt cache.
+    pub(crate) verified_receipt: Option<CommittedReceiptMeta>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CommittedReceiptMeta {
+    pub payload_ref: String,
+    pub payload_sha256: String,
+    pub eligibility_digest: String,
+    pub receipt: ProjectionReceiptV2,
 }
 
 struct Latest {
@@ -260,7 +271,16 @@ fn read_active(handle: &StoreHandle) -> Result<ActiveV2> {
 }
 
 fn latest(handle: &StoreHandle, coordinate: &str, metrics: &mut HotWriteMetrics) -> Result<Latest> {
-    let active = read_active(handle)?;
+    let active_raw = handle.namespace.read(
+        "ACTIVE.json",
+        handle.uid,
+        handle.caps.max_metadata_root_bytes,
+    )?;
+    let (active, _) = decode_active(&active_raw.bytes, &handle.caps)?;
+    if active.metadata_root_ref != paths::root_ref(&active.ledger_epoch, active.metadata_generation)
+    {
+        return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref"));
+    }
     let root_raw = handle.namespace.read(
         &active.metadata_root_ref,
         handle.uid,
@@ -270,7 +290,13 @@ fn latest(handle: &StoreHandle, coordinate: &str, metrics: &mut HotWriteMetrics)
     if root_raw.sha256 != active.metadata_root_sha256 {
         return Err(format::invalid("metadata root digest"));
     }
-    let (root, _) = decode_root(&root_raw.bytes, &handle.caps)?;
+    // Content-addressed reuse only after the exact on-disk SHA-256 matched;
+    // the decoded root must still validate against the active epoch.
+    let cached_root = reader::root_cache_hit(handle, &active_raw, &root_raw);
+    let root = match &cached_root {
+        Some(cached) => cached.root().clone(),
+        None => decode_root(&root_raw.bytes, &handle.caps)?.0,
+    };
     reader::validate_root(&active, &root)?;
     let digest = format::sha(coordinate.as_bytes());
     let page_index = usize::from_str_radix(&digest[..2], 16)
@@ -285,7 +311,12 @@ fn latest(handle: &StoreHandle, coordinate: &str, metrics: &mut HotWriteMetrics)
     if page_raw.sha256 != reference.sha256 {
         return Err(format::invalid("metadata page digest"));
     }
-    let (page, _) = decode_page(&page_raw.bytes, &handle.caps)?;
+    // Same content-addressed reuse as the reader page cache: only after the
+    // immutable page digest matched the active root.
+    let page = match reader::cached_page(handle, &page_raw.sha256) {
+        Some(cached) => cached.0.clone(),
+        None => decode_page(&page_raw.bytes, &handle.caps)?.0,
+    };
     if page.ledger_epoch != active.ledger_epoch || page.bucket != reference.bucket {
         return Err(format::invalid("root/page binding"));
     }
@@ -515,6 +546,15 @@ fn prepare_existing(
             "coordinate byte/date cap",
         ));
     }
+    let verified_receipt = CommittedReceiptMeta {
+        payload_ref: entry.payload_ref.clone(),
+        payload_sha256: format::sha(&bytes),
+        eligibility_digest: format::sha(&encode(&entry.eligibility)?),
+        receipt: projected
+            .projection_receipt
+            .clone()
+            .ok_or_else(|| format::invalid("committed receipt absent"))?,
+    };
     Ok(PreparedProjection {
         payload_ref: entry.payload_ref.clone(),
         payload_bytes: bytes,
@@ -526,6 +566,7 @@ fn prepare_existing(
             projection_digest: digest,
             metrics: metrics.clone(),
             published_root_sha256: None,
+            verified_receipt: Some(verified_receipt),
         },
     })
 }
@@ -789,6 +830,15 @@ fn prepare_new(
     }
     let replace_payload = handle.namespace.exists(&payload_ref)?;
     let prepared_payload_ref = payload_ref.clone();
+    let verified_receipt = CommittedReceiptMeta {
+        payload_ref: prepared_payload_ref.clone(),
+        payload_sha256: format::sha(&payload_bytes),
+        eligibility_digest: format::sha(&encode(&new_envelope.logical.eligibility)?),
+        receipt: new_envelope
+            .projection_receipt
+            .clone()
+            .ok_or_else(|| format::invalid("committed receipt absent"))?,
+    };
 
     latest.page.entries.push(MetadataEntryV2::from_logical(
         &new_envelope.logical,
@@ -864,6 +914,7 @@ fn prepare_new(
             projection_digest: digest,
             metrics: metrics.clone(),
             published_root_sha256: None,
+            verified_receipt: Some(verified_receipt),
         },
     })
 }

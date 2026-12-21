@@ -3913,3 +3913,172 @@ fn bt162_listing_retries_single_busy_page_without_rescanning_earlier_pages() {
         "sustained busy page exhausted its finite retry budget"
     );
 }
+
+#[test]
+fn bt147_latest_reuses_root_page_cache_and_fails_closed_on_tamper() {
+    let t = Temp::new();
+    let h = owner(&t);
+    let original = logical();
+    materialize(&t, 1, &original);
+    let coordinate = original.series[0].store_ref.clone();
+    let root = t.path().to_str().unwrap();
+    // Warm the content-addressed root and page caches through a reader.
+    let view = h.try_read_view().unwrap();
+    assert!(view.metadata_entry(&coordinate).unwrap().is_some());
+    drop(view);
+    reader::TEST_PAGE_CACHE_DECODES.store(0, Ordering::SeqCst);
+    for index in 0..2 {
+        let permit = h.try_new_write().unwrap();
+        let commit = writer::apply_wal_rows(
+            root,
+            &coordinate,
+            &[row(1_788_220_800 + index as i64)],
+            None,
+            &format!("bt147-latest-{index}"),
+            &new_sha(if index == 0 { 'a' } else { 'b' }),
+            &permit,
+        )
+        .unwrap();
+        assert_eq!(commit.metrics.metadata_root_reads, 1);
+        assert_eq!(commit.metrics.metadata_page_reads, 1);
+        assert_eq!(
+            reader::TEST_PAGE_CACHE_DECODES.load(Ordering::SeqCst),
+            0,
+            "latest must reuse the verified decoded page instead of reparsing"
+        );
+    }
+
+    let namespace = t.path().join(paths::NAMESPACE);
+    let active_raw = fs::read(namespace.join("ACTIVE.json")).unwrap();
+    let (active, _) = decode_active(&active_raw, &Caps::default()).unwrap();
+    let root_file = namespace.join(&active.metadata_root_ref);
+    let original_root = fs::read(&root_file).unwrap();
+    let mut tampered_root = original_root.clone();
+    tampered_root[0] ^= 0x01;
+    write(&root_file, &tampered_root);
+    {
+        let error = (|| {
+            let permit = h.try_new_write()?;
+            writer::apply_wal_rows(
+                root,
+                &coordinate,
+                &[row(1_788_307_200)],
+                None,
+                "bt147-tamper-root",
+                &new_sha('c'),
+                &permit,
+            )
+            .map(|_| ())
+        })()
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("metadata root digest"),
+            "tampered root must fail closed even with a warm cache: {error:#}"
+        );
+    }
+    write(&root_file, &original_root);
+
+    let (decoded_root, _) = decode_root(&original_root, &Caps::default()).unwrap();
+    let digest = sha(coordinate.as_bytes());
+    let page_index = usize::from_str_radix(&digest[..2], 16).unwrap();
+    let page_file = namespace.join(&decoded_root.pages[page_index].path);
+    let original_page = fs::read(&page_file).unwrap();
+    let mut tampered_page = original_page.clone();
+    tampered_page[0] ^= 0x01;
+    write(&page_file, &tampered_page);
+    {
+        let error = (|| {
+            let permit = h.try_new_write()?;
+            writer::apply_wal_rows(
+                root,
+                &coordinate,
+                &[row(1_788_307_200)],
+                None,
+                "bt147-tamper-page",
+                &new_sha('d'),
+                &permit,
+            )
+            .map(|_| ())
+        })()
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("metadata page digest"),
+            "tampered page must fail closed even with a warm cache: {error:#}"
+        );
+    }
+    write(&page_file, &original_page);
+}
+
+#[test]
+fn bt147_decode_caches_double_check_under_parser_contention_and_label_parse_ops() {
+    let t = Temp::new();
+    let h = owner(&t);
+    let original = logical();
+    materialize(&t, 1, &original);
+    let coordinate = original.series[0].store_ref.clone();
+    // Warm only the root cache so worker views open without the parser.
+    drop(h.try_read_view().unwrap());
+
+    reader::TEST_PAGE_CACHE_DECODES.store(0, Ordering::SeqCst);
+    let parser = h.parse.lock().unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(5));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let h = h.clone();
+        let coordinate = coordinate.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let view = h.try_read_view().unwrap();
+            assert!(view.metadata_entry(&coordinate).unwrap().is_some());
+        }));
+    }
+    barrier.wait();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    drop(parser);
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(
+        reader::TEST_PAGE_CACHE_DECODES.load(Ordering::SeqCst),
+        1,
+        "double-checked page cache must decode the same SHA-256 once under contention"
+    );
+
+    reader::TEST_COORDINATE_CACHE_DECODES.store(0, Ordering::SeqCst);
+    let parser = h.parse.lock().unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(5));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let h = h.clone();
+        let coordinate = coordinate.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let view = h.try_read_view().unwrap();
+            view.coordinate(&coordinate).unwrap();
+        }));
+    }
+    barrier.wait();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    drop(parser);
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(
+        reader::TEST_COORDINATE_CACHE_DECODES.load(Ordering::SeqCst),
+        1,
+        "double-checked coordinate cache must decode the same SHA-256 once under contention"
+    );
+
+    {
+        let guard = h.acquire_parse_op("bt147_test_op").unwrap();
+        drop(guard);
+        let guard = h.acquire_parse_with_timeout_op(
+            std::time::Duration::from_millis(10),
+            "bt147_timeout_op",
+        )
+        .unwrap();
+        drop(guard);
+    }
+}

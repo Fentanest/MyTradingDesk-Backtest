@@ -20,6 +20,13 @@ use std::{
 };
 
 #[cfg(test)]
+pub(crate) static TEST_PAGE_CACHE_DECODES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static TEST_COORDINATE_CACHE_DECODES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
 thread_local! {
     /// Deterministic reuse counters: `ReadView::open` calls and full
     /// `ReadView::coordinate` JSON decodes on this thread.
@@ -106,6 +113,11 @@ pub(crate) struct DecodedRoot {
     active_bytes: usize,
     root_bytes: usize,
 }
+impl DecodedRoot {
+    pub(crate) fn root(&self) -> &MetadataRootV2 {
+        &self.root
+    }
+}
 pub(crate) struct RootCacheEntry {
     active_sha256: String,
     root_sha256: String,
@@ -114,7 +126,7 @@ pub(crate) struct RootCacheEntry {
 /// Content-addressed: the key is the SHA-256 of the exact on-disk bytes (read
 /// before `h.parse`), so any changed or damaged byte misses and is fully
 /// re-decoded and re-validated. `caps` is fixed per handle.
-fn root_cache_hit(
+pub(crate) fn root_cache_hit(
     h: &StoreHandle,
     active_raw: &paths::ReadFile,
     root_raw: &paths::ReadFile,
@@ -133,7 +145,7 @@ fn decode_root_pair(
     if let Some(hit) = root_cache_hit(h, active_raw, root_raw) {
         return Ok(hit);
     }
-    let parse = h.acquire_parse()?;
+    let parse = h.acquire_parse_op("decode_root")?;
     let decoded = decode_root_pair_parse_held(h, active_raw, root_raw)?;
     drop(parse);
     Ok(decoded)
@@ -221,6 +233,14 @@ fn page_cache_byte_cap(h: &StoreHandle) -> usize {
 fn coordinate_cache_byte_cap(h: &StoreHandle) -> usize {
     (h.caps.max_hot_transient_bytes / 4).min(COORDINATE_CACHE_BYTES_MAX)
 }
+/// Content-addressed read of an already decoded page. Advances the LRU only;
+/// no decode or parser lock is taken on a hit.
+pub(crate) fn cached_page(
+    h: &StoreHandle,
+    sha256: &str,
+) -> Option<std::sync::Arc<(MetadataPageV2, usize)>> {
+    h.page_cache.lock().ok()?.get(sha256)
+}
 /// Decode (never validate) a page, reusing a prior decode of the exact same
 /// SHA-256-verified bytes. Identity validation always re-runs on the caller.
 fn decode_page_cached(
@@ -232,12 +252,21 @@ fn decode_page_cached(
             return Ok(hit);
         }
     }
-    let parse = h.acquire_parse()?;
+    let parse = h.acquire_parse_op("decode_page")?;
+    // Double-check under the parser so a concurrent miss for the same bytes
+    // reuses the first decode instead of deserializing the same page twice.
+    if let Ok(mut cache) = h.page_cache.lock() {
+        if let Some(hit) = cache.get(&raw.sha256) {
+            return Ok(hit);
+        }
+    }
+    #[cfg(test)]
+    TEST_PAGE_CACHE_DECODES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let decoded = std::sync::Arc::new(decode_page(&raw.bytes, &h.caps)?);
-    drop(parse);
     if let Ok(mut cache) = h.page_cache.lock() {
         cache.insert(&raw.sha256, decoded.clone(), decoded.1, PAGE_CACHE_ENTRIES, page_cache_byte_cap(h));
     }
+    drop(parse);
     Ok(decoded)
 }
 /// Full-scan decode: reuse a hot cached page (promoting on hit) but never
@@ -251,7 +280,7 @@ fn decode_page_for_scan(
             return Ok(hit);
         }
     }
-    let parse = h.acquire_parse()?;
+    let parse = h.acquire_parse_op("decode_page_scan")?;
     let decoded = std::sync::Arc::new(decode_page(&raw.bytes, &h.caps)?);
     drop(parse);
     Ok(decoded)
@@ -266,11 +295,19 @@ fn decode_coordinate_cached(
             return Ok(hit);
         }
     }
-    let parse = h.acquire_parse()?;
+    let parse = h.acquire_parse_op("decode_coordinate")?;
+    // Double-check under the parser so concurrent misses for one large
+    // coordinate never decode/parse the same JSON twice.
+    if let Ok(mut cache) = h.coordinate_cache.lock() {
+        if let Some(hit) = cache.get(&raw.sha256) {
+            return Ok(hit);
+        }
+    }
+    #[cfg(test)]
+    TEST_COORDINATE_CACHE_DECODES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut caps = h.caps.clone();
     caps.max_hot_transient_bytes = caps.max_hot_transient_bytes.min(h.transient.remaining());
     let decoded = std::sync::Arc::new(decode_coordinate(&raw.bytes, &caps)?);
-    drop(parse);
     if let Ok(mut cache) = h.coordinate_cache.lock() {
         cache.insert(
             &raw.sha256,
@@ -280,6 +317,7 @@ fn decode_coordinate_cached(
             coordinate_cache_byte_cap(h),
         );
     }
+    drop(parse);
     Ok(decoded)
 }
 pub(crate) fn select(h: &StoreHandle) -> Result<StoreSelection> {
@@ -290,11 +328,11 @@ pub(crate) fn select(h: &StoreHandle) -> Result<StoreSelection> {
         if root_cache_hit(h, &active_raw, &root_raw).is_some() {
             return Ok(StoreSelection::New);
         }
-        let _parse = h.acquire_parse()?;
+        let _parse = h.acquire_parse_op("decode_root")?;
         decode_root_pair_parse_held(h, &active_raw, &root_raw)?;
         return Ok(StoreSelection::New);
     }
-    let _parse = h.acquire_parse()?;
+    let _parse = h.acquire_parse_op("select_legacy")?;
     match h.root.regular(paths::LEGACY, h.uid, false) {
         Ok(_) => Ok(StoreSelection::Legacy),
         Err(e) if e.is_not_found() => {
@@ -884,7 +922,7 @@ impl ReadView {
                     }),
                 )
             } else {
-                let _parse = h.acquire_parse()?;
+                let _parse = h.acquire_parse_op("open_legacy")?;
                 let selection = match h.root.regular(paths::LEGACY, h.uid, false) {
                     Ok(_) => StoreSelection::Legacy,
                     Err(e) if e.is_not_found() => {
@@ -1056,9 +1094,9 @@ impl ReadView {
         self.with_page(index, |page| {
             Ok(page
                 .entries
-                .iter()
-                .find(|entry| entry.store_ref == store_ref)
-                .cloned())
+                .binary_search_by(|entry| entry.store_ref.as_str().cmp(store_ref))
+                .ok()
+                .map(|position| page.entries[position].clone()))
         })
     }
     /// Same lookup as `metadata_entry` but the page is charged only while the
@@ -1112,7 +1150,7 @@ impl ReadView {
         let h = &self.lease.handle;
         let mut memory = h.metadata.reserve(0)?;
         let mut entries = if self.selection == StoreSelection::Legacy {
-            let _parse = h.acquire_parse()?;
+            let _parse = h.acquire_parse_op("legacy_listing")?;
             // Preserve the existing streaming old reader. Buffering the 629MB
             // old document here would worsen the very cost M2 is replacing.
             let file = h.root.regular(paths::LEGACY, h.uid, false)?;
@@ -1242,10 +1280,9 @@ impl ReadView {
         let index = usize::from_str_radix(&hash[..2], 16).unwrap();
         let entry = self.with_page(index, |page| {
             page.entries
-                .iter()
-                .find(|e| e.store_ref == store_ref)
-                .cloned()
-                .ok_or_else(|| format::invalid("coordinate absent from metadata"))
+                .binary_search_by(|e| e.store_ref.as_str().cmp(store_ref))
+                .map(|position| page.entries[position].clone())
+                .map_err(|_| format::invalid("coordinate absent from metadata"))
         })?;
         // Disk read + SHA-256 happen before `h.parse`, like `load_page`; the
         // parser is taken only for a decode-cache miss (inside the cached decode).
@@ -1272,7 +1309,7 @@ impl ReadView {
             return Ok(BTreeMap::new());
         }
         let h = &self.lease.handle;
-        let _parse = h.acquire_parse()?;
+        let _parse = h.acquire_parse_op("legacy_subset")?;
         let file = h.root.regular(paths::LEGACY, h.uid, false)?;
         if file
             .metadata()

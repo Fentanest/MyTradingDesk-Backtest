@@ -31,6 +31,7 @@ struct Profile {
     completed: Arc<Mutex<Vec<String>>>,
     check_daily_barrier: bool,
     parser_busy_on_dispatch: bool,
+    pause_collectors_on_dispatch: bool,
     parser: Arc<Mutex<Option<ParserBlock>>>,
     parser_busy_started: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -55,6 +56,7 @@ impl Profile {
             completed: Default::default(),
             check_daily_barrier: false,
             parser_busy_on_dispatch: false,
+            pause_collectors_on_dispatch: false,
             parser: Default::default(),
             parser_busy_started: Default::default(),
         }
@@ -67,6 +69,14 @@ impl Executor for Profile {
     fn healthy_keys(&self, _: &str) -> Pin<Box<dyn Future<Output = usize> + Send + '_>> {
         if self.parser_busy_on_dispatch && !self.parser_busy_started.swap(true, Ordering::SeqCst) {
             *self.parser.lock().unwrap() = Some(hold_parser(&self.root));
+        }
+        if self.pause_collectors_on_dispatch
+            && !self.parser_busy_started.swap(true, Ordering::SeqCst)
+        {
+            let pause = std::path::Path::new(&self.root)
+                .join("candle-ingestion/collectors-paused.json");
+            std::fs::create_dir_all(pause.parent().unwrap()).unwrap();
+            std::fs::write(&pause, b"{}").unwrap();
         }
         Box::pin(async { self.keys.load(Ordering::SeqCst) })
     }
@@ -1978,4 +1988,249 @@ fn bt28_load_prunes_legacy_unvisited_minute_carry_in_memory() {
     got.sort();
     assert_eq!(got, kept);
     assert_eq!(loaded.unresolved_count, kept.len());
+}
+
+#[tokio::test]
+async fn bt147_resumed_parallel_period_slice_writes_at_most_one_snapshot_and_fewer_bytes() {
+    let f = Store::new();
+    let legs: Vec<_> = (0..5).map(super::tests::leg).collect();
+    let mut st = campaign(&f.root, &legs);
+    st.campaign_id = "bt147-resumed-period".into();
+    st.period_only = true;
+    st.journal.campaign = st.campaign_id.clone();
+    // Carried isolated entries and a journal entry that are already durable:
+    // an unchanged resumed slice must not rewrite this state at entry.
+    for i in 100..220 {
+        let leg = super::tests::leg(i);
+        let mut item = fresh(&st, &leg);
+        item.state.execution_state = crate::candle_store::UpdateExecutionState::LsInflight;
+        item.state.coverage_state =
+            crate::candle_store::UpdateCoverageState::MissingRetryable;
+        item.state.last_error_class = "provider_transient".into();
+        item.state.was_isolated = true;
+        item.state.ls_attempts = 1;
+        item.state.commit_intent = Some(format!("carry-{i}"));
+        item.state.next_retry_at = Some("2099-01-01T00:00:00Z".into());
+        st.isolated.insert(key(&leg), item);
+    }
+    st.journal
+        .settled
+        .insert(key(&super::tests::leg(100)), true);
+    st.resume_pending = true;
+    st.legs_total = legs.len();
+    st.next_leg = 0;
+    parallel_update::project(&mut st, &legs);
+    save_update_state(&f.root, &st);
+    let state_len = std::fs::metadata(native_update_path(&f.root, true))
+        .unwrap()
+        .len();
+    let stored = parallel_update::load(&f.root, true).unwrap();
+    assert_eq!(stored.next_leg, 0);
+    assert!(stored.resume_pending);
+    assert_eq!(stored.isolated.len(), 120);
+
+    let mut executor = Profile::new(&f.root, 2, true);
+    parallel_update::test_reset_write_counts();
+    let (result, metrics) = update_metrics::scope(run_inner(
+        &f.root,
+        &mut st,
+        &legs,
+        &mut executor,
+        &mut RunBudget::new(0),
+        &super::tests::policy(),
+    ))
+    .await;
+    result.unwrap();
+    let (snapshots, coordinates) = parallel_update::test_write_counts();
+    assert_eq!(snapshots, 1, "only the run-end snapshot may remain on disk");
+    assert!(snapshots <= 1, "resumed period slice wrote {snapshots} full snapshots (old: 4)");
+    assert!(coordinates >= legs.len(), "{coordinates} coordinate journal writes");
+    assert_eq!(
+        metrics.checkpoint_writes as usize,
+        snapshots + coordinates
+    );
+    assert!(
+        metrics.checkpoint_bytes < state_len * 2,
+        "checkpoint_bytes={} state_len={state_len}",
+        metrics.checkpoint_bytes
+    );
+}
+
+#[tokio::test]
+async fn bt147_resumed_period_slice_mid_slice_journals_restore_inflight_and_settled() {
+    use crate::candle_store::UpdateExecutionState as Execution;
+    let f = Store::new();
+    let legs: Vec<_> = (0..4).map(super::tests::leg).collect();
+    let mut st = campaign(&f.root, &legs);
+    st.campaign_id = "bt147-mid-slice".into();
+    st.period_only = true;
+    st.journal.campaign = st.campaign_id.clone();
+    let carry_leg = super::tests::leg(100);
+    let mut carry = fresh(&st, &carry_leg);
+    carry.state.execution_state = Execution::LsInflight;
+    carry.state.coverage_state = crate::candle_store::UpdateCoverageState::MissingRetryable;
+    carry.state.last_error_class = "provider_transient".into();
+    carry.state.was_isolated = true;
+    carry.state.commit_intent = Some("carried-inflight".into());
+    carry.state.next_retry_at = Some("2099-01-01T00:00:00Z".into());
+    st.isolated.insert(key(&carry_leg), carry);
+    st.resume_pending = true;
+    st.legs_total = legs.len();
+    st.next_leg = 0;
+    parallel_update::project(&mut st, &legs);
+    save_update_state(&f.root, &st);
+
+    let mut executor = Profile::new(&f.root, 3, true);
+    executor.pause_before_store = true;
+    let policy = super::tests::policy();
+    let recovered = {
+        let mut budget = RunBudget::new(0);
+        let run = run_inner(&f.root, &mut st, &legs, &mut executor, &mut budget, &policy);
+        tokio::pin!(run);
+        let c00 = key(&legs[0]);
+        let carry_id = key(&carry_leg);
+        tokio::time::timeout(StdDuration::from_secs(10), async {
+            loop {
+                let loaded = parallel_update::load(&f.root, true).unwrap();
+                let c00_inflight = loaded.isolated.get(&c00).is_some_and(|item| {
+                    item.state.execution_state == Execution::LsInflight
+                        && item.state.commit_intent.is_some()
+                });
+                let settled = loaded
+                    .journal
+                    .settled
+                    .values()
+                    .filter(|value| **value)
+                    .count();
+                let carry_ok = loaded
+                    .isolated
+                    .get(&carry_id)
+                    .is_some_and(|item| item.state.execution_state == Execution::LsInflight);
+                if c00_inflight && carry_ok && settled == legs.len() - 1 {
+                    return loaded;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut run => panic!("slice finished before mid-slice journal state was observed"),
+                    _ = tokio::time::sleep(StdDuration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .expect("mid-slice coordinate journal recovery")
+    };
+    let c00 = key(&legs[0]);
+    let c00_item = &recovered.isolated[&c00];
+    assert_eq!(
+        c00_item.state.execution_state,
+        Execution::LsInflight,
+        "paused worker's inflight intent must survive losslessly"
+    );
+    assert!(c00_item.state.commit_intent.is_some());
+    assert_eq!(recovered.journal.settled.values().filter(|v| **v).count(), legs.len() - 1);
+    for leg in &legs[1..] {
+        assert_eq!(recovered.journal.settled.get(&key(leg)), Some(&true));
+    }
+    assert_eq!(
+        recovered.isolated[&key(&carry_leg)].state.execution_state,
+        Execution::LsInflight
+    );
+}
+
+#[tokio::test]
+async fn bt147_zero_budget_worker_settle_writes_coordinate_journal_once() {
+    let f = Store::new();
+    let legs: Vec<_> = (0..2).map(super::tests::leg).collect();
+    let mut st = campaign(&f.root, &legs);
+    st.campaign_id = "bt147-zero-budget".into();
+    st.period_only = true;
+    st.journal.campaign = st.campaign_id.clone();
+    for leg in &legs {
+        st.isolated.insert(key(leg), fresh(&st, leg));
+    }
+    st.resume_pending = true;
+    st.legs_total = legs.len();
+    st.next_leg = 0;
+    parallel_update::project(&mut st, &legs);
+    save_update_state(&f.root, &st);
+
+    let mut executor = Profile::new(&f.root, 2, true);
+    executor.pause_collectors_on_dispatch = true;
+    parallel_update::test_reset_write_counts();
+    let (result, metrics) = update_metrics::scope(run_inner(
+        &f.root,
+        &mut st,
+        &legs,
+        &mut executor,
+        &mut RunBudget::new(0),
+        &super::tests::policy(),
+    ))
+    .await;
+    result.unwrap();
+    let (snapshots, coordinates) = parallel_update::test_write_counts();
+    assert_eq!(snapshots, 1);
+    assert_eq!(
+        coordinates, 2,
+        "a worker whose one() already persisted with 0 budget must not duplicate its journal write"
+    );
+    assert_eq!(
+        metrics.checkpoint_writes as usize,
+        snapshots + coordinates
+    );
+}
+
+#[tokio::test]
+async fn bt147_daily_parallel_run_writes_entry_and_exit_snapshots_only() {
+    let f = Store::new();
+    let legs: Vec<_> = (0..4).map(super::tests::leg).collect();
+    let mut st = campaign(&f.root, &legs);
+    st.campaign_id = "bt147-daily".into();
+    st.journal.campaign = st.campaign_id.clone();
+    st.resume_pending = true;
+    st.legs_total = legs.len();
+    st.period_only = false;
+    st.next_leg = 0;
+    parallel_update::project(&mut st, &legs);
+    save_update_state(&f.root, &st);
+
+    let mut executor = Profile::new(&f.root, 2, true);
+    executor.wait_for_peer_commits = 1;
+    parallel_update::test_reset_write_counts();
+    let mut budget = RunBudget::new(0);
+    let policy = super::tests::policy();
+    let mut saw_running_before_finish = false;
+    {
+        let run = run_inner(&f.root, &mut st, &legs, &mut executor, &mut budget, &policy);
+        tokio::pin!(run);
+        let mut completed = false;
+        for _ in 0..2000 {
+            tokio::select! {
+                biased;
+                result = &mut run => {
+                    result.unwrap();
+                    completed = true;
+                    break;
+                }
+                _ = tokio::time::sleep(StdDuration::from_millis(5)) => {
+                    if let Ok(bytes) = std::fs::read(update_state_path(&f.root)) {
+                        if let Ok(saved) = serde_json::from_slice::<UsUpdateState>(&bytes) {
+                            if saved.running {
+                                saw_running_before_finish = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !completed {
+            (&mut run).await.unwrap();
+        }
+    }
+    assert!(
+        saw_running_before_finish,
+        "entry snapshot must make running=true observable before workers finish"
+    );
+    let (snapshots, coordinates) = parallel_update::test_write_counts();
+    assert_eq!(snapshots, 2, "daily parallel run must write only entry and exit snapshots");
+    assert!(coordinates >= legs.len());
 }
