@@ -227,7 +227,7 @@ fn bt147_b_multipage_regular_leg_merges_once_and_emits_timing() {
         progress.coordinates.insert(id.clone(), UpdateCoordinateState::default());
         (mock, state, task, progress, id)
     });
-    crate::candle_wal::test_merge_runtime_reset();
+    test_offloaded_merge_runtime_reset(&root);
     let (result, captured) = capture_leg_timing(|| {
         runtime.block_on(kis_pages::collect(
             &state,
@@ -241,7 +241,7 @@ fn bt147_b_multipage_regular_leg_merges_once_and_emits_timing() {
     result.unwrap();
     let queries = mock.queries.lock().unwrap().len();
     assert!(queries > 1, "W full history must span multiple pages: {queries}");
-    assert_eq!(crate::candle_wal::test_merge_runtime_count(), 1, "one end-of-leg merge");
+    assert_eq!(test_offloaded_merge_runtime_count(&root), 1, "one end-of-leg merge");
     let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
     assert!(journal.staged.is_empty() && journal.pending.is_none());
     assert_eq!(journal.pages.len(), queries);
@@ -338,7 +338,7 @@ async fn bt147_b_interrupted_multipage_leg_resumes_without_repurchase_or_changed
     let resume_to = journal.cursor.date(journal.cursor.inner_end);
     let second = gateway(dates.clone(), None).await;
     let state2 = fixture_engine_with_gateway(&root, None, &second.url);
-    crate::candle_wal::test_merge_runtime_reset();
+    test_offloaded_merge_runtime_reset(&root);
     KIS_PAGE_CHECKPOINT.scope(checkpoint.clone(),
         kis_pages::collect(&state2, &task, "2026-09-04", fixture_now(), &mut resumed, true))
         .await
@@ -350,7 +350,7 @@ async fn bt147_b_interrupted_multipage_leg_resumes_without_repurchase_or_changed
         queries.iter().all(|q| q["to"].as_str() <= resume_to.as_str()),
         "staged pages must not be bought again: {queries:?}"
     );
-    assert_eq!(crate::candle_wal::test_merge_runtime_count(), 1, "resumed leg merges once");
+    assert_eq!(test_offloaded_merge_runtime_count(&root), 1, "resumed leg merges once");
     assert!(resumed.coordinates[&id].kis_pages.as_ref().unwrap().staged.is_empty());
     let resumed_rows = read_candles(&root, "krx", "W", "000002");
     assert_eq!(resumed_rows.len(), 6);
@@ -394,13 +394,13 @@ async fn bt147_b_batched_commit_keeps_basis_mismatch_rejection() {
     let mut progress = UpdateProgress { target_date: "2026-09-04".into(), ..Default::default() };
     let id = coordinate_id(&progress, &task);
     progress.coordinates.insert(id.clone(), UpdateCoordinateState::default());
-    crate::candle_wal::test_merge_runtime_reset();
+    test_offloaded_merge_runtime_reset(&root);
     let error = kis_pages::collect(&mock.state, &task, "2026-09-04", fixture_now(), &mut progress, true)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("basis_mismatch"), "{error:#}");
     assert_eq!(mock.requests.lock().unwrap().len(), 2, "two pages in one batched commit");
-    assert_eq!(crate::candle_wal::test_merge_runtime_count(), 1);
+    assert_eq!(test_offloaded_merge_runtime_count(&root), 1);
     let stored = read_candles(&root, "krx", "W", "000001");
     assert!(stored.iter().all(|row| (row.close - 100.0).abs() < 0.01), "rejected batch preserves stored rows");
     assert!(progress.coordinates[&id].kis_pages.as_ref().is_some_and(|j| !j.staged.is_empty()));
@@ -598,7 +598,7 @@ async fn bt147_b_batched_merge_latest_label_wins_inside_same_bucket() {
     progress
         .coordinates
         .insert(id.clone(), UpdateCoordinateState::default());
-    crate::candle_wal::test_merge_runtime_reset();
+    test_offloaded_merge_runtime_reset(&root);
     kis_pages::collect(
         &state,
         &task,
@@ -611,7 +611,7 @@ async fn bt147_b_batched_merge_latest_label_wins_inside_same_bucket() {
     .unwrap();
     let queries = mock.queries.lock().unwrap().len();
     assert!(queries > 1, "same-bucket rows share a multi-page leg: {queries}");
-    assert_eq!(crate::candle_wal::test_merge_runtime_count(), 1, "one batched merge");
+    assert_eq!(test_offloaded_merge_runtime_count(&root), 1, "one batched merge");
     let stored = read_candles(&root, "krx", "W", "000002");
     assert_eq!(stored.len(), 2, "one row per W bucket: {stored:?}");
     let latest = stored

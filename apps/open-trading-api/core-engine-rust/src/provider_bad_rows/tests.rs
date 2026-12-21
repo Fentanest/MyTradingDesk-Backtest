@@ -2304,6 +2304,7 @@ fn bt118_production_scale_500_row_page_against_3_2mb_state_avoids_per_row_repars
     let size = bt118_pad_state(&f.root, 3_300_000);
     assert!(size >= 3_200_000, "state.json is {size} bytes");
     clear_snapshot_cache_entry(&f.root);
+    let _cache_pin = pin_snapshot_cache_root(&f.root);
     let start = NaiveDate::from_ymd_opt(2003, 1, 1).unwrap();
     let rows = (0..500).map(|n| bt118_kr_day(&(start + Duration::days(n)).format("%Y%m%d").to_string(), "100")).collect::<Vec<_>>();
     for (run, validations) in [(0, 1), (1, 0)] {
@@ -3619,4 +3620,54 @@ fn bt_ui_r2_3b_non_transient_background_failure_evicts_root_caches() {
     let started = std::time::Instant::now();
     assert!(summary_for_http_cached(&env.root, &env.filter, env.now).is_err());
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn bt147_mem_async_snapshot_cache_keeps_one_entry_per_root_across_repeated_saves() {
+    let f = Fixture::new();
+    let canonical = canonical_root_string(&f.root);
+    let mut generated = Vec::new();
+    let mut current = None;
+    for index in 0..10 {
+        let mut doc = load(&f.root).unwrap();
+        doc.revision += 1;
+        if index % 2 == 0 {
+            save(&f.root, &doc).unwrap();
+        } else {
+            save_owned(&f.root, doc).unwrap();
+        }
+        let key = bt168_snapshot_key(&f.root);
+        assert!(
+            current.as_ref().is_none_or(|previous| previous != &key),
+            "save must change the body_sha each iteration: {key:?}"
+        );
+        if let Some(previous) = current.replace(key.clone()) {
+            generated.push(previous);
+        }
+    }
+    let current = current.unwrap();
+    let cache = SNAPSHOT_CACHE.lock().unwrap();
+    assert_eq!(
+        cache.by_root.get(&canonical),
+        Some(&current),
+        "the root must point at its latest snapshot key"
+    );
+    assert!(
+        cache.entries.contains_key(&current),
+        "the latest snapshot must remain cached"
+    );
+    let remaining: Vec<_> = generated
+        .iter()
+        .filter(|key| cache.entries.contains_key(*key))
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "previous 9 saves must be evicted immediately: {remaining:?}"
+    );
+    let tracked = cache
+        .entries
+        .keys()
+        .filter(|key| *key == &current || generated.contains(key))
+        .count();
+    assert_eq!(tracked, 1, "exactly one cache entry for this root's saves");
 }

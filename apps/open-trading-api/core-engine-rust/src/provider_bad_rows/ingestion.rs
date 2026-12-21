@@ -568,7 +568,7 @@ pub(crate) fn classify_with_key_persisted(
                         item.last_checked_at = Some(time(now));
                         item.next_check_at = Some(time(now + Duration::days(7)));
                         doc.revision += 1;
-                        let saved = save(root, &doc);
+                        let saved = save_owned(root, doc);
                         page_snap.invalidate();
                         saved?;
                     }

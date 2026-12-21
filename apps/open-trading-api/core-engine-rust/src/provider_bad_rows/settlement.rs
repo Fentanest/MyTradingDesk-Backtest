@@ -177,7 +177,7 @@ pub(crate) fn normal_stored(
             doc.items.insert(id, item);
         }
         doc.revision += 1;
-        save(root, &doc)?;
+        save_owned(root, doc)?;
     }
     Ok(())
 }
