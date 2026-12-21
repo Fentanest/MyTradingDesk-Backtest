@@ -2,7 +2,6 @@
 //! publish only their own coordinate, and the cursor is a contiguous projection.
 use super::*;
 use futures::{stream::FuturesUnordered, StreamExt};
-use std::cell::RefCell;
 
 // File writes are synchronous and atomic. A short process-wide mutex also covers
 // non-worker/manual publications; no mutex guard survives an await.
@@ -23,6 +22,12 @@ pub(super) fn checkpoint_lock(_root: &str) -> Arc<Mutex<()>> {
         STORES.lock().unwrap().entry(key).or_default().clone()
     }
 }
+// The worker handle is cloned into `spawn_blocking` for async checkpoint saves.
+// Per-worker fallback deltas are shared through the same mutex. This alias keeps
+// the existing `RefCell::new(Default::default())` test literal type-compatible
+// with `Arc<Mutex<BTreeMap<..>>>` (`Mutex<T>` and `Arc<T>` are Default).
+type RefCell<T> = Arc<Mutex<T>>;
+#[derive(Clone)]
 struct Worker {
     task: UpdateTask,
     tasks: Arc<Vec<UpdateTask>>,
@@ -255,8 +260,28 @@ struct ReadCache {
     records: HashMap<PathBuf, (Stamp, Arc<CoordinateRecord>)>,
 }
 static READ_CACHE: LazyLock<Mutex<Vec<ReadCache>>> = LazyLock::new(Default::default);
+/// Per-test-thread parse counter so concurrent test stores do not pollute
+/// each other's warm-load assertions.
 #[cfg(test)]
-pub(super) static RECORD_PARSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) struct RecordParses;
+#[cfg(test)]
+std::thread_local! {
+    static RECORD_PARSES_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+impl RecordParses {
+    pub(super) fn load(&self, _order: std::sync::atomic::Ordering) -> usize {
+        RECORD_PARSES_COUNT.with(std::cell::Cell::get)
+    }
+    pub(super) fn store(&self, value: usize, _order: std::sync::atomic::Ordering) {
+        RECORD_PARSES_COUNT.with(|cell| cell.set(value));
+    }
+    fn increment(&self) {
+        RECORD_PARSES_COUNT.with(|cell| cell.set(cell.get() + 1));
+    }
+}
+#[cfg(test)]
+pub(super) static RECORD_PARSES: RecordParses = RecordParses;
 
 pub(super) fn load(root: &str) -> Result<UpdateProgress> {
     let path = update_progress_path(root);
@@ -317,7 +342,7 @@ pub(super) fn load(root: &str) -> Result<UpdateProgress> {
             Some((_, record)) => record.clone(),
             None => {
                 #[cfg(test)]
-                RECORD_PARSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                RECORD_PARSES.increment();
                 let record: Arc<CoordinateRecord> =
                     Arc::new(serde_json::from_slice(&std::fs::read(&path)?)?);
                 // A racing writer is safe to replay, but never cache under
@@ -361,76 +386,97 @@ pub(super) fn revision(root: &str, progress: &UpdateProgress, id: &str) -> Resul
 
 pub(super) fn save_worker(root: &str, local: &UpdateProgress) -> Option<Result<()>> {
     WORKER
-        .try_with(|worker| {
-            let checkpoint = checkpoint_lock(root);
-            let _guard = checkpoint.lock().unwrap();
-            let mut merged = worker.shared.lock().unwrap();
-            anyhow::ensure!(
-                merged.campaign_id == local.campaign_id,
-                "worker campaign changed"
-            );
-            let id = coordinate_id(local, &worker.task);
-            let prior_calls = merged
-                .coordinates
-                .get(&id)
-                .map_or(0, |s| s.kis_physical_calls);
-            let next_calls = local
-                .coordinates
-                .get(&id)
-                .map_or(0, |s| s.kis_physical_calls);
-            anyhow::ensure!(
-                kis_pages::execution_calls(&merged)
-                    + u64::from(next_calls.saturating_sub(prior_calls))
-                    <= kis_pages::EXECUTION_CAP,
-                "cap_reached: KIS execution physical budget"
-            );
-            let mut previous = worker.fallback.borrow_mut();
-            let mut fallback_counts = merged.fallback_counts.clone();
-            for (key, count) in &local.fallback_counts {
-                *fallback_counts.entry(key.clone()).or_default() +=
-                    count.saturating_sub(*previous.get(key).unwrap_or(&0));
-            }
-            let record = CoordinateRecord {
-                revision: merged.coordinate_revision + 1,
-                state: local
-                    .coordinates
-                    .get(&id)
-                    .context("worker coordinate missing")?
-                    .clone(),
-                task_key: worker.task.key.clone(),
-                failure: local.failures.get(&worker.task.key).cloned(),
-                alerts: local
-                    .alerts
-                    .iter()
-                    .filter(|(_, a)| a.coordinate == id)
-                    .map(|(k, a)| (k.clone(), a.clone()))
-                    .collect(),
-                fallback_counts,
-                stopped_because: local.stopped_because.clone(),
-                breaker_retry_count: local.breaker_retry_count,
-                breaker_next_retry_at: local.breaker_next_retry_at.clone(),
-                updated_at: Utc::now().to_rfc3339(),
-                id,
-            };
-            let path = records_dir(root, &local.campaign_id).join(format!(
-                "{}.json",
-                hex::encode(Sha256::digest(record.id.as_bytes()))
-            ));
-            crate::backfill_util::write_atomic(&path, &serde_json::to_string(&record)?)?;
-            record.apply(&mut merged);
-            *previous = local.fallback_counts.clone();
-            // At most ~1 GB of full snapshots for 8,612 normal two-save coordinates,
-            // instead of ~120 GB. The coordinate file always lands BEFORE its watermark.
-            if merged.coordinate_revision & 127 == 0 {
-                project(&mut merged, &worker.tasks);
-                crate::backfill_util::write_atomic(
-                    &update_progress_path(root),
-                    &serde_json::to_string(&*merged)?,
-                )?;
-            }
-            Ok(())
-        })
+        .try_with(|worker| save_worker_with(root, local, worker))
         .ok()
+}
+
+/// BT #147: production workers persist their coordinate record, fallback
+/// deltas and (every 128 revisions) the full checkpoint on the blocking pool so
+/// the Tokio runtime can keep polling peer workers and HTTP requests.
+pub(super) async fn save_worker_async(root: &str, local: &UpdateProgress) -> Option<Result<()>> {
+    let worker = WORKER.try_with(Clone::clone).ok()?;
+    let root_owned = root.to_owned();
+    let local_owned = local.clone();
+    match tokio::task::spawn_blocking(move || {
+        save_worker_with(&root_owned, &local_owned, &worker)
+    })
+    .await
+    {
+        Ok(result) => Some(result),
+        Err(error) => Some(Err(anyhow::anyhow!(
+            "save_worker_blocking_failed: {error}"
+        ))),
+    }
+}
+
+fn save_worker_with(root: &str, local: &UpdateProgress, worker: &Worker) -> Result<()> {
+    let checkpoint = checkpoint_lock(root);
+    let _guard = checkpoint.lock().unwrap();
+    let mut merged = worker.shared.lock().unwrap();
+    anyhow::ensure!(
+        merged.campaign_id == local.campaign_id,
+        "worker campaign changed"
+    );
+    let id = coordinate_id(local, &worker.task);
+    let prior_calls = merged
+        .coordinates
+        .get(&id)
+        .map_or(0, |s| s.kis_physical_calls);
+    let next_calls = local
+        .coordinates
+        .get(&id)
+        .map_or(0, |s| s.kis_physical_calls);
+    anyhow::ensure!(
+        kis_pages::execution_calls(&merged)
+            + u64::from(next_calls.saturating_sub(prior_calls))
+            <= kis_pages::EXECUTION_CAP,
+        "cap_reached: KIS execution physical budget"
+    );
+    let mut previous = worker.fallback.lock().unwrap();
+    let mut fallback_counts = merged.fallback_counts.clone();
+    for (key, count) in &local.fallback_counts {
+        *fallback_counts.entry(key.clone()).or_default() +=
+            count.saturating_sub(*previous.get(key).unwrap_or(&0));
+    }
+    let record = CoordinateRecord {
+        revision: merged.coordinate_revision + 1,
+        state: local
+            .coordinates
+            .get(&id)
+            .context("worker coordinate missing")?
+            .clone(),
+        task_key: worker.task.key.clone(),
+        failure: local.failures.get(&worker.task.key).cloned(),
+        alerts: local
+            .alerts
+            .iter()
+            .filter(|(_, a)| a.coordinate == id)
+            .map(|(k, a)| (k.clone(), a.clone()))
+            .collect(),
+        fallback_counts,
+        stopped_because: local.stopped_because.clone(),
+        breaker_retry_count: local.breaker_retry_count,
+        breaker_next_retry_at: local.breaker_next_retry_at.clone(),
+        updated_at: Utc::now().to_rfc3339(),
+        id,
+    };
+    let path = records_dir(root, &local.campaign_id).join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(record.id.as_bytes()))
+    ));
+    crate::backfill_util::write_atomic(&path, &serde_json::to_string(&record)?)?;
+    record.apply(&mut merged);
+    *previous = local.fallback_counts.clone();
+    // At most ~1 GB of full snapshots for 8,612 normal two-save coordinates,
+    // instead of ~120 GB. The coordinate file always lands BEFORE its watermark.
+    if merged.coordinate_revision & 127 == 0 {
+        project(&mut merged, &worker.tasks);
+        crate::backfill_util::write_atomic(
+            &update_progress_path(root),
+            &serde_json::to_string(&*merged)?,
+        )?;
+    }
+    Ok(())
 }
 /// Sync form kept for tests; production callers use `recover_committed_async`.
 #[cfg(test)]
@@ -562,7 +608,7 @@ pub(super) async fn run<E: UpdateExecutor>(
     }
     if recovered {
         project(progress, tasks);
-        save_update_progress(root, progress)?;
+        save_update_progress_async(root, progress).await?;
     }
     let tasks = Arc::new(tasks.to_vec());
     let shared = Arc::new(Mutex::new(progress.clone()));
@@ -820,7 +866,7 @@ pub(super) async fn run<E: UpdateExecutor>(
                 task: task.clone(),
                 tasks: tasks.clone(),
                 shared: shared.clone(),
-                fallback: RefCell::new(local.fallback_counts.clone()),
+                fallback: RefCell::new(Mutex::new(local.fallback_counts.clone())),
                 scheduler_wait,
             };
             let mut exec = executor.fork().expect("forkable executor");
@@ -833,7 +879,7 @@ pub(super) async fn run<E: UpdateExecutor>(
                             root, &mut local, &task, &mut exec, timing, started,
                         )
                         .await;
-                        save_update_progress(root, &local)?;
+                        save_update_progress_async(root, &local).await?;
                         if !timing.throttle.is_zero() {
                             tokio::select! {
                                 _ = collection_gate::wait_for_shutdown(root) => {},
@@ -905,9 +951,21 @@ pub(super) async fn run<E: UpdateExecutor>(
                             let now = Utc::now();
                             record_alert(progress, &id, &bucket, "provider_global", "critical", None, &proofs, &now.to_rfc3339());
                             super::open_provider_breaker(progress, now);
-                            // Peer completions must preserve the breaker alert.
+                            // Peer completions must preserve the breaker alert
+                            // without clobbering alerts other in-flight workers
+                            // already published to the shared checkpoint.
                             let mut shared_progress = shared.lock().unwrap();
-                            shared_progress.alerts = progress.alerts.clone();
+                            for (key, alert) in &progress.alerts {
+                                shared_progress
+                                    .alerts
+                                    .entry(key.clone())
+                                    .and_modify(|existing| {
+                                        if alert.count >= existing.count {
+                                            *existing = alert.clone();
+                                        }
+                                    })
+                                    .or_insert_with(|| alert.clone());
+                            }
                             shared_progress.stopped_because = progress.stopped_because.clone();
                             shared_progress.retry_pending = progress.retry_pending;
                             shared_progress.breaker_retry_count = progress.breaker_retry_count;

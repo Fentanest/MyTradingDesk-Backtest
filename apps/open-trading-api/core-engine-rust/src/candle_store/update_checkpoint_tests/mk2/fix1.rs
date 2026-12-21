@@ -245,10 +245,18 @@ async fn mk2_fix1_transient_breaker_and_window_keep_existing_alert_contract() {
             let alerts: Vec<_> = p
                 .alerts
                 .values()
-                .filter(|a| a.error_class == "provider_transient")
+                .filter(|a| {
+                    a.error_class == "provider_transient"
+                        && p.coordinates
+                            .get(&a.coordinate)
+                            .is_some_and(|state| {
+                                state.execution_state == UpdateExecutionState::Settled
+                            })
+                })
                 .collect();
             // The breaker needs three consecutive exhausted coordinates; a
-            // concurrent peer may settle a fourth before the stop is observed.
+            // concurrent peer may settle a fourth before the stop is observed,
+            // and a drained retry-wait peer may keep its partial warning alert.
             assert!(alerts.len() >= 3, "transient alerts lost: {alerts:?}");
             for alert in &alerts {
                 assert_eq!(alert.severity, "error");

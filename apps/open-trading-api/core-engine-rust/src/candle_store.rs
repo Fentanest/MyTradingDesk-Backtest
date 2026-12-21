@@ -202,6 +202,27 @@ async fn runtime_write_after_contention(
     crate::series_ledger_store::runtime_write_after_contention(data_root).await
 }
 
+// Mirrors `candle_wal::COLLECTION_INTENT` (owned by a file outside this
+// worktree's scope) so a `spawn_blocking` closure can restore the collection
+// intent task-local before calling the WAL merge.
+tokio::task_local! { static COLLECTION_INTENT_MIRROR: String; }
+
+pub(super) async fn with_collection_scope<T>(
+    intent: String,
+    future: impl Future<Output = T>,
+) -> T {
+    COLLECTION_INTENT_MIRROR
+        .scope(
+            intent.clone(),
+            crate::candle_wal::collection_scope(intent, future),
+        )
+        .await
+}
+
+fn current_collection_intent() -> Option<String> {
+    COLLECTION_INTENT_MIRROR.try_with(Clone::clone).ok()
+}
+
 struct ManualUpdateGuard(&'static AtomicBool);
 impl Drop for ManualUpdateGuard {
     fn drop(&mut self) {
@@ -296,7 +317,7 @@ pub(crate) async fn manual_retry_one(
         coordinate.kis_pages = None;
         coordinate.manual_retry_total_remaining = Some(25);
     }
-    save_update_progress(&state.data_root, &progress)?; // fsync native binding before attempt intent
+    save_update_progress_async(&state.data_root, &progress).await?; // fsync native binding before attempt intent
     let mut executor = ProductionUpdateExecutor {
         state: &state,
         allow_rebase: false,
@@ -332,7 +353,7 @@ pub(crate) async fn manual_retry_one(
             coordinate.last_manual_retry_id = coordinate.manual_retry_id.take();
         }
     }
-    save_update_progress(&state.data_root, &progress)?;
+    save_update_progress_async(&state.data_root, &progress).await?;
     if matches!(disposition, TaskDisposition::WindowDeferred)
         && collection_gate::is_shutting_down(&state.data_root)
     {
@@ -1534,6 +1555,120 @@ pub(crate) async fn merge_write_kis(
     merge_write_from_source(root, venue, period, code, rows, "kis:primary", true).await
 }
 
+#[cfg(test)]
+static TEST_OFFLOADED_MERGE_CALLS: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(Default::default);
+#[cfg(test)]
+fn test_merge_root_key(root: &str) -> String {
+    std::fs::canonicalize(root)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| root.to_owned())
+}
+#[cfg(test)]
+pub(crate) fn test_offloaded_merge_runtime_reset(root: &str) {
+    TEST_OFFLOADED_MERGE_CALLS
+        .lock()
+        .unwrap()
+        .remove(&test_merge_root_key(root));
+}
+#[cfg(test)]
+pub(crate) fn test_offloaded_merge_runtime_count(root: &str) -> usize {
+    TEST_OFFLOADED_MERGE_CALLS
+        .lock()
+        .unwrap()
+        .get(&test_merge_root_key(root))
+        .copied()
+        .unwrap_or(0)
+}
+#[cfg(test)]
+fn record_offloaded_merge_call(root: &str) {
+    *TEST_OFFLOADED_MERGE_CALLS
+        .lock()
+        .unwrap()
+        .entry(test_merge_root_key(root))
+        .or_default() += 1;
+}
+#[cfg(not(test))]
+fn record_offloaded_merge_call(_root: &str) {}
+#[cfg(test)]
+#[derive(Default)]
+struct MergeBlockingHookState {
+    entered: bool,
+    active: bool,
+    finished: bool,
+    peers_done: usize,
+    peers_done_at_release: usize,
+}
+#[cfg(test)]
+struct MergeBlockingHook {
+    code: String,
+    state: Mutex<MergeBlockingHookState>,
+}
+#[cfg(test)]
+impl MergeBlockingHook {
+    /// Test injection: stay on the blocking thread for at least 200 ms and
+    /// until the peer workers report completion (bounded so a blocked runtime
+    /// thread fails the assertion instead of hanging).
+    fn block(&self) {
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        {
+            let mut state = self.state.lock().unwrap();
+            state.entered = true;
+            state.active = true;
+        }
+        loop {
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.peers_done >= 3 && started.elapsed() >= Duration::from_millis(200) {
+                    state.active = false;
+                    state.finished = true;
+                    state.peers_done_at_release = state.peers_done;
+                    break;
+                }
+                if started.elapsed() >= Duration::from_secs(5) {
+                    state.active = false;
+                    state.finished = true;
+                    state.peers_done_at_release = state.peers_done;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+#[cfg(test)]
+static TEST_MERGE_BLOCKING_HOOKS: LazyLock<Mutex<HashMap<String, Arc<MergeBlockingHook>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
+struct MergeBlockingHookGuard(String);
+#[cfg(test)]
+impl Drop for MergeBlockingHookGuard {
+    fn drop(&mut self) {
+        if let Ok(mut hooks) = TEST_MERGE_BLOCKING_HOOKS.lock() {
+            hooks.remove(&self.0);
+        }
+    }
+}
+#[cfg(test)]
+fn install_merge_blocking_hook(
+    root: &str,
+    code: &str,
+) -> (Arc<MergeBlockingHook>, MergeBlockingHookGuard) {
+    let key = std::fs::canonicalize(root)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| root.to_owned());
+    let hook = Arc::new(MergeBlockingHook {
+        code: code.to_owned(),
+        state: Mutex::new(MergeBlockingHookState::default()),
+    });
+    TEST_MERGE_BLOCKING_HOOKS
+        .lock()
+        .unwrap()
+        .insert(key.clone(), hook.clone());
+    (hook, MergeBlockingHookGuard(key))
+}
+
 /// Source-aware merge used by the approved KIS fallback. N7-D preserves the
 /// original row proof and rejects unproved bases before filling absent timestamps.
 async fn merge_write_from_source(
@@ -1560,18 +1695,6 @@ async fn merge_write_from_source(
         }
         result => result?,
     };
-    // 모든 프로덕션 candle 쓰기가 이 함수를 지나므로, 스케줄러 목록 필터뿐 아니라
-    // 온디맨드/재개 경로도 여기서 다시 잠근다. 격리 뒤 한 경로가 행을 되살리는 사고를
-    // 막는 최종 방어선이다.
-    if is_ingestion_excluded(code) {
-        return Ok(read_candles(data_root, venue, period, code).len());
-    }
-    crate::candle_integrity::validate_or_quarantine(
-        data_root,
-        &format!("equity/{venue}/{period}/{code}"),
-        source,
-        new,
-    )?;
     let path = csv_path(data_root, venue, period, code);
     let mode = if source == "kis:primary" {
         crate::candle_wal::MergeMode::KisAfterLegacy
@@ -1580,19 +1703,188 @@ async fn merge_write_from_source(
     } else {
         crate::candle_wal::MergeMode::Upsert
     };
-    common_engine::merge_runtime_with_precommit_retry(
-        data_root,
-        &path,
-        permit,
-        new,
-        period,
-        || (),
-        || async { Ok(()) },
-        |permit, rows| {
-            crate::candle_wal::merge_runtime(permit, data_root, &path, rows, period, mode)
+    // Task-local provenance/collection context and the M2 exclusion/integrity
+    // gates must be sampled/accepted before the blocking merge worker runs.
+    let prov_active = crate::candle_provenance::active();
+    let prov_proofs = crate::candle_provenance::captured();
+    let wal_intent = current_collection_intent();
+    let hook_root = data_root.to_owned();
+    let hook_code = code.to_owned();
+    let admission_root = data_root.to_owned();
+    let admission_code = code.to_owned();
+    let admission_venue = venue.to_owned();
+    let admission_period = period.to_owned();
+    let admission_source = source.to_owned();
+    let admission_new = new.to_vec();
+    let (permit, excluded) = tokio::task::spawn_blocking(
+        move || -> Result<(
+            crate::series_ledger_store::RuntimeWritePermit,
+            Option<usize>,
+        )> {
+            // 모든 프로덕션 candle 쓰기가 이 함수를 지나므로, 스케줄러 목록 필터뿐 아니라
+            // 온디맨드/재개 경로도 여기서 다시 잠근다. 격리 뒤 한 경로가 행을 되살리는 사고를
+            // 막는 최종 방어선이다.
+            if is_ingestion_excluded(&admission_code) {
+                return Ok((
+                    permit,
+                    Some(
+                        read_candles(
+                            &admission_root,
+                            &admission_venue,
+                            &admission_period,
+                            &admission_code,
+                        )
+                        .len(),
+                    ),
+                ));
+            }
+            crate::candle_integrity::validate_or_quarantine(
+                &admission_root,
+                &format!("equity/{admission_venue}/{admission_period}/{admission_code}"),
+                &admission_source,
+                &admission_new,
+            )?;
+            Ok((permit, None))
         },
     )
     .await
+    .map_err(|error| anyhow!("merge_write_admission_blocking_failed: {error}"))??;
+    if let Some(count) = excluded {
+        return Ok(count);
+    }
+    let lock = crate::backfill_util::file_lock(&path);
+    let mut attributed_rows: Option<Vec<crate::candle_csv::Row>> = None;
+    let mut permit = Some(permit);
+    let mut retry_idx = 0usize;
+    loop {
+        let guard = lock.lock().await;
+        let in_permit = permit.take().expect("merge permit");
+        let blocking_root = data_root.to_owned();
+        let blocking_path = path.clone();
+        let blocking_new = new.to_vec();
+        let blocking_period = period.to_owned();
+        let rows = attributed_rows.clone();
+        let proofs = if prov_active {
+            prov_proofs.clone()
+        } else {
+            Vec::new()
+        };
+        let intent = wal_intent.clone();
+        let hook_root = hook_root.clone();
+        let hook_code = hook_code.clone();
+        let (returned_permit, returned_rows, result) = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            {
+                if let Some(hook) = TEST_MERGE_BLOCKING_HOOKS
+                    .lock()
+                    .ok()
+                    .and_then(|hooks| hooks.get(&hook_root).cloned())
+                {
+                    if hook.code == hook_code {
+                        hook.block();
+                    }
+                }
+            }
+            #[cfg(not(test))]
+            {
+                let _ = (&hook_root, &hook_code);
+            }
+            run_scoped_blocking_merge(
+                in_permit,
+                blocking_root,
+                blocking_path,
+                rows,
+                blocking_new,
+                blocking_period,
+                mode,
+                prov_active,
+                proofs,
+                intent,
+            )
+        })
+        .await
+        .map_err(|error| anyhow!("merge_write_blocking_failed: {error}"))?;
+        permit = Some(returned_permit);
+        if returned_rows.is_some() {
+            attributed_rows = returned_rows;
+        }
+        match result {
+            Ok(count) => return Ok(count),
+            Err(error)
+                if crate::candle_wal::is_pre_commit_generation_busy(&error)
+                    && retry_idx < crate::candle_wal::PRE_COMMIT_BUSY_BACKOFF_MS.len() =>
+            {
+                let delay_ms = crate::candle_wal::PRE_COMMIT_BUSY_BACKOFF_MS[retry_idx];
+                retry_idx += 1;
+                drop(guard);
+                drop(permit.take());
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                permit = Some(runtime_write_after_contention(data_root).await?);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_scoped_blocking_merge(
+    permit: crate::series_ledger_store::RuntimeWritePermit,
+    data_root: String,
+    path: PathBuf,
+    rows: Option<Vec<crate::candle_csv::Row>>,
+    new: Vec<Candle>,
+    period: String,
+    mode: crate::candle_wal::MergeMode,
+    prov_active: bool,
+    prov_proofs: Vec<crate::candle_ingestion::ProviderProof>,
+    wal_intent: Option<String>,
+) -> (
+    crate::series_ledger_store::RuntimeWritePermit,
+    Option<Vec<crate::candle_csv::Row>>,
+    Result<usize>,
+) {
+    let inner = async move {
+        let rows = match rows {
+            Some(rows) => rows,
+            None => match common_engine::attribute_normalized_rows(&data_root, &path, &new, &period) {
+                Ok(rows) => rows,
+                Err(error) => return (permit, None, Err(error)),
+            },
+        };
+        record_offloaded_merge_call(&data_root);
+        let result = crate::candle_wal::merge_runtime(
+            &permit,
+            &data_root,
+            &path,
+            rows.clone(),
+            &period,
+            mode,
+        );
+        (permit, Some(rows), result)
+    };
+    let mut future: Pin<
+        Box<
+            dyn Future<
+                    Output = (
+                        crate::series_ledger_store::RuntimeWritePermit,
+                        Option<Vec<crate::candle_csv::Row>>,
+                        Result<usize>,
+                    ),
+                >,
+        >,
+    > = Box::pin(inner);
+    if let Some(intent) = wal_intent {
+        future = Box::pin(crate::candle_wal::collection_scope(intent, future));
+    }
+    if prov_active {
+        future = Box::pin(crate::candle_provenance::scope(async move {
+            for proof in prov_proofs {
+                crate::candle_provenance::capture(proof);
+            }
+            future.await
+        }));
+    }
+    futures::executor::block_on(future)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2311,15 +2603,7 @@ pub(crate) fn recover_manual_retry(
 
 tokio::task_local! { static KIS_PAGE_CHECKPOINT: PathBuf; }
 
-fn save_update_progress(data_root: &str, progress: &UpdateProgress) -> Result<()> {
-    if let Ok(result) = KIS_PAGE_CHECKPOINT.try_with(|path| {
-        crate::backfill_util::write_atomic(path, &serde_json::to_string(progress)?)
-    }) {
-        return result;
-    }
-    if let Some(result) = parallel_update::save_worker(data_root, progress) {
-        return result;
-    }
+fn save_update_progress_blocking(data_root: &str, progress: &UpdateProgress) -> Result<()> {
     let checkpoint = parallel_update::checkpoint_lock(data_root);
     let _guard = checkpoint.lock().unwrap();
     // Manual retry also transitions a previously settled coordinate through
@@ -2341,6 +2625,39 @@ fn save_update_progress(data_root: &str, progress: &UpdateProgress) -> Result<()
     crate::backfill_util::write_atomic(&update_progress_path(data_root), &encoded)?;
     parallel_update::cleanup_obsolete(data_root, &progress.campaign_id);
     Ok(())
+}
+
+fn save_update_progress(data_root: &str, progress: &UpdateProgress) -> Result<()> {
+    if let Ok(result) = KIS_PAGE_CHECKPOINT.try_with(|path| {
+        crate::backfill_util::write_atomic(path, &serde_json::to_string(progress)?)
+    }) {
+        return result;
+    }
+    if let Some(result) = parallel_update::save_worker(data_root, progress) {
+        return result;
+    }
+    save_update_progress_blocking(data_root, progress)
+}
+
+/// BT #147: task-local context is sampled before `spawn_blocking`; checkpoint
+/// projection, full-snapshot serialization and fsync run on the blocking pool.
+async fn save_update_progress_async(data_root: &str, progress: &UpdateProgress) -> Result<()> {
+    if let Ok(path) = KIS_PAGE_CHECKPOINT.try_with(Clone::clone) {
+        let progress = progress.clone();
+        return tokio::task::spawn_blocking(move || -> Result<()> {
+            crate::backfill_util::write_atomic(&path, &serde_json::to_string(&progress)?)
+        })
+        .await
+        .map_err(|error| anyhow!("save_update_progress_blocking_failed: {error}"))?;
+    }
+    if let Some(result) = parallel_update::save_worker_async(data_root, progress).await {
+        return result;
+    }
+    let data_root = data_root.to_owned();
+    let progress = progress.clone();
+    tokio::task::spawn_blocking(move || save_update_progress_blocking(&data_root, &progress))
+        .await
+        .map_err(|error| anyhow!("save_update_progress_blocking_failed: {error}"))?
 }
 
 fn update_session(venue: &str) -> &'static str {
@@ -5304,7 +5621,7 @@ async fn honor_persisted_retry_wait(
         progress.stopped_because = "window_exceeded".to_string();
         progress.retry_pending = true;
         progress.next_key = task.key.clone();
-        save_update_progress(data_root, progress)?;
+        save_update_progress_async(data_root, progress).await?;
         return Ok(PersistedRetry::Deferred);
     }
     if parallel_update::in_worker() {
@@ -5777,7 +6094,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
             .fallback_counts
             .entry("kis_queued".to_string())
             .or_default() += 1;
-        save_update_progress(data_root, progress)?;
+        save_update_progress_async(data_root, progress).await?;
     }
 
     match honor_persisted_retry_wait(data_root, progress, task, timing, started).await? {
@@ -5885,7 +6202,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
                 if total == 0 || kis == 0 {
                     progress.stopped_because = "manual_retry_budget_exhausted".into();
                     progress.retry_pending = true;
-                    save_update_progress(data_root, progress)?;
+                    save_update_progress_async(data_root, progress).await?;
                     return Ok(TaskDisposition::WindowDeferred);
                 }
                 state.manual_retry_total_remaining = Some(total - 1);
@@ -5896,13 +6213,13 @@ async fn run_one_update_task<E: UpdateExecutor>(
             state.execution_state = UpdateExecutionState::KisInflight;
             state.kis_attempts = attempts;
         }
-        save_update_progress(data_root, progress)?;
+        save_update_progress_async(data_root, progress).await?;
         let intent = progress
             .coordinates
             .get(&id)
             .and_then(|s| s.commit_intent.clone())
             .unwrap_or_default();
-        let outcome = crate::candle_wal::collection_scope(
+        let outcome = with_collection_scope(
             intent,
             halt::provider_scope(
                 !timing.manual && halt::applicable(progress, task),
@@ -5978,7 +6295,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
                     state.commit_intent = None;
                     state.kis_attempts = attempts.saturating_sub(1);
                     state.execution_state = UpdateExecutionState::KisQueued;
-                    save_update_progress(data_root, progress)?;
+                    save_update_progress_async(data_root, progress).await?;
                     return Ok(TaskDisposition::WindowDeferred);
                 }
                 if error.error_class == "minute_collection_not_admitted" {
@@ -5987,7 +6304,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
                     state.kis_attempts = attempts.saturating_sub(1);
                     state.execution_state = UpdateExecutionState::KisQueued;
                     retire_kr_minute(progress, &id);
-                    save_update_progress(data_root, progress)?;
+                    save_update_progress_async(data_root, progress).await?;
                     return Ok(TaskDisposition::Settled);
                 }
                 if error.error_class == "label_unverified" {
@@ -6071,10 +6388,10 @@ async fn run_one_update_task<E: UpdateExecutor>(
                     }
                     open_provider_breaker(progress, now_dt);
                     progress.next_key = task.key.clone();
-                    save_update_progress(data_root, progress)?;
+                    save_update_progress_async(data_root, progress).await?;
                     return Ok(TaskDisposition::Breaker);
                 }
-                save_update_progress(data_root, progress)?;
+                save_update_progress_async(data_root, progress).await?;
                 if let Some(delay) = delay {
                     if timing
                         .window
@@ -6093,7 +6410,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
                         progress.stopped_because = "window_exceeded".to_string();
                         progress.retry_pending = true;
                         progress.next_key = task.key.clone();
-                        save_update_progress(data_root, progress)?;
+                        save_update_progress_async(data_root, progress).await?;
                         return Ok(TaskDisposition::WindowDeferred);
                     }
                     if parallel_update::in_worker() {
@@ -6130,7 +6447,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
                         &now,
                     );
                     progress.retry_pending = true;
-                    save_update_progress(data_root, progress)?;
+                    save_update_progress_async(data_root, progress).await?;
                     return Ok(TaskDisposition::Settled);
                 }
                 record_alert(
@@ -8668,6 +8985,7 @@ mod update_checkpoint_tests {
     mod bt160_backfill;
     mod bt136_closed_day;
     mod bt147_b;
+    mod bt147_mem_async;
     mod genbusy;
     mod bt68_throughput;
     mod bt68_same_day_merge_yield;

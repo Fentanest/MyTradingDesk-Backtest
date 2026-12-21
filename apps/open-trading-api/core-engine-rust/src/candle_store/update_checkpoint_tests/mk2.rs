@@ -300,7 +300,13 @@ async fn mk2_window_closes_with_two_inflight_drains_and_stops_dispatch() {
     let mut run = Box::pin(parallel_update::run(
         &root, &mut p, &tasks, &exec, &timing, tokio::time::Instant::now().into_std(),
     ));
-    assert!(futures::poll!(&mut run).is_pending());
+    for _ in 0..100_000 {
+        if exec.calls.lock().unwrap().len() == 2 {
+            break;
+        }
+        assert!(futures::poll!(&mut run).is_pending());
+        tokio::task::yield_now().await;
+    }
     assert_eq!(exec.calls.lock().unwrap().len(), 2, "both legs entered before expiry");
     assert_eq!(exec.active.load(Ordering::SeqCst), 2);
     tokio::time::advance(StdDuration::from_millis(200)).await;
@@ -717,7 +723,13 @@ async fn mk2_drain_finishing_entire_campaign_is_completion_not_retry() {
     let mut run = Box::pin(parallel_update::run(
         &root, &mut p, &tasks, &exec, &timing, tokio::time::Instant::now().into_std(),
     ));
-    assert!(futures::poll!(&mut run).is_pending());
+    for _ in 0..100_000 {
+        if exec.calls.lock().unwrap().len() == 2 {
+            break;
+        }
+        assert!(futures::poll!(&mut run).is_pending());
+        tokio::task::yield_now().await;
+    }
     assert_eq!(exec.calls.lock().unwrap().len(), 2, "both legs entered before expiry");
     assert_eq!(exec.active.load(Ordering::SeqCst), 2);
     tokio::time::advance(StdDuration::from_millis(200)).await;

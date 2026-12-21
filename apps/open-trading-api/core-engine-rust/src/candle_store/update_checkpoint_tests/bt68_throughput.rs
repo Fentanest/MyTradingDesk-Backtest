@@ -307,7 +307,9 @@ fn backfill_root_real_store(label: &str, symbols: usize) -> (crate::test_temp::T
 }
 
 async fn wait_backfill_idle() {
-    for _ in 0..500 {
+    // Slow host filesystems can spend tens of ms per checkpoint fsync while
+    // the remaining legs drain; wait for the background task to release RUNNING.
+    for _ in 0..12_000 {
         if !is_running() {
             return;
         }

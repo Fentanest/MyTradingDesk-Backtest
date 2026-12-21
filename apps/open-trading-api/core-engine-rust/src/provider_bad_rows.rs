@@ -7,7 +7,7 @@ use crate::candle_store::minute_ncnt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
@@ -29,11 +29,175 @@ pub(crate) use http::routes;
 pub(crate) mod tests;
 
 static LOCK: Mutex<()> = Mutex::new(());
-const SNAPSHOT_CACHE_CAPACITY: usize = 32;
+const SNAPSHOT_CACHE_CAPACITY: usize = 8;
 type SnapshotKey = (String, Option<String>);
-type SnapshotCache = HashMap<SnapshotKey, Arc<Snapshot>>;
+struct SnapshotCache {
+    entries: HashMap<SnapshotKey, Arc<Snapshot>>,
+    by_root: HashMap<String, SnapshotKey>,
+    order: VecDeque<String>,
+}
+impl Default for SnapshotCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            by_root: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+impl SnapshotCache {
+    #[cfg(test)]
+    fn contains_key(&self, key: &SnapshotKey) -> bool {
+        self.entries.contains_key(key)
+    }
+    #[cfg(test)]
+    fn remove(&mut self, key: &SnapshotKey) -> Option<Arc<Snapshot>> {
+        let removed = self.entries.remove(key);
+        self.by_root.retain(|_, mapped| mapped != key);
+        let by_root = &self.by_root;
+        self.order.retain(|root| by_root.contains_key(root));
+        removed
+    }
+}
 static SNAPSHOT_CACHE: LazyLock<Mutex<SnapshotCache>> =
+    LazyLock::new(|| Mutex::new(SnapshotCache::default()));
+
+#[cfg(test)]
+static SNAPSHOT_CACHE_PINS: LazyLock<Mutex<HashMap<String, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
+struct SnapshotCachePin(String);
+#[cfg(test)]
+impl Drop for SnapshotCachePin {
+    fn drop(&mut self) {
+        if let Ok(mut pins) = SNAPSHOT_CACHE_PINS.lock() {
+            if let Some(count) = pins.get_mut(&self.0) {
+                if *count <= 1 {
+                    pins.remove(&self.0);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+/// Test isolation: parallel tests share the cache; keep a test fixture's root
+/// from being evicted by unrelated test roots while it asserts warm hits.
+#[cfg(test)]
+fn pin_snapshot_cache_root(root: &str) -> SnapshotCachePin {
+    let key = canonical_root_string(root);
+    if let Ok(mut pins) = SNAPSHOT_CACHE_PINS.lock() {
+        *pins.entry(key.clone()).or_default() += 1;
+    }
+    SnapshotCachePin(key)
+}
+#[cfg(test)]
+fn snapshot_cache_root_pinned(root: &str) -> bool {
+    SNAPSHOT_CACHE_PINS
+        .lock()
+        .map(|pins| pins.get(root).copied().unwrap_or(0) > 0)
+        .unwrap_or(false)
+}
+#[cfg(not(test))]
+fn snapshot_cache_root_pinned(_root: &str) -> bool {
+    false
+}
+
+/// One cached snapshot per canonical root. Replacing a root's key retires the
+/// old entry immediately unless another root still references the same key;
+/// only the oldest roots are retired when the root count exceeds capacity.
+/// Removed `Arc<Snapshot>` values are returned so callers drop them after
+/// releasing the cache lock (a production snapshot can be ~900 MiB of RAM).
+fn snapshot_cache_record_root(
+    cache: &mut SnapshotCache,
+    canonical_root: &str,
+    key: &SnapshotKey,
+    retired: &mut Vec<Arc<Snapshot>>,
+) {
+    if let Some(old_key) = cache.by_root.insert(canonical_root.to_owned(), key.clone()) {
+        if old_key != *key && !cache.by_root.values().any(|mapped| mapped == &old_key) {
+            if let Some(removed) = cache.entries.remove(&old_key) {
+                retired.push(removed);
+            }
+        }
+    }
+    if let Some(position) = cache.order.iter().position(|root| root == canonical_root) {
+        cache.order.remove(position);
+    }
+    cache.order.push_back(canonical_root.to_owned());
+    while cache.by_root.len() > SNAPSHOT_CACHE_CAPACITY {
+        let mut evicted = false;
+        let mut index = 0;
+        while index < cache.order.len() {
+            let old_root = cache.order[index].clone();
+            if !cache.by_root.contains_key(&old_root) {
+                cache.order.remove(index);
+                continue;
+            }
+            if snapshot_cache_root_pinned(&old_root) {
+                index += 1;
+                continue;
+            }
+            cache.order.remove(index);
+            let Some(old_key) = cache.by_root.remove(&old_root) else {
+                index += 1;
+                continue;
+            };
+            if !cache.by_root.values().any(|mapped| mapped == &old_key) {
+                if let Some(removed) = cache.entries.remove(&old_key) {
+                    retired.push(removed);
+                }
+            }
+            evicted = true;
+            break;
+        }
+        if !evicted {
+            break;
+        }
+    }
+    let by_root = &cache.by_root;
+    cache.order.retain(|root| by_root.contains_key(root));
+}
+
+fn snapshot_cache_publish(
+    canonical_root: &str,
+    key: SnapshotKey,
+    payload: Arc<Snapshot>,
+) -> Result<()> {
+    let mut retired = Vec::new();
+    {
+        let mut cache = SNAPSHOT_CACHE
+            .lock()
+            .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+        snapshot_cache_record_root(&mut cache, canonical_root, &key, &mut retired);
+        if let Some(previous) = cache.entries.insert(key, Arc::clone(&payload)) {
+            if !Arc::ptr_eq(&previous, &payload) {
+                retired.push(previous);
+            }
+        }
+    }
+    drop(retired);
+    Ok(())
+}
+
+fn snapshot_cache_lookup_and_touch(
+    canonical_root: &str,
+    key: &SnapshotKey,
+) -> Result<Option<Arc<Snapshot>>> {
+    let mut retired = Vec::new();
+    let hit = {
+        let mut cache = SNAPSHOT_CACHE
+            .lock()
+            .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+        let hit = cache.entries.get(key).cloned();
+        if hit.is_some() {
+            snapshot_cache_record_root(&mut cache, canonical_root, key, &mut retired);
+        }
+        hit
+    };
+    drop(retired);
+    Ok(hit)
+}
 struct DecodeFlight {
     outcome: Mutex<Option<std::result::Result<Arc<Snapshot>, String>>>,
     done: Condvar,
@@ -766,18 +930,14 @@ fn validate_snapshot(doc: &Snapshot, migration: Option<&[u8]>) -> Result<()> {
 pub(super) fn load_cached(root: &str) -> Result<Arc<Snapshot>> {
     #[cfg(test)]
     SNAPSHOT_LOAD_CACHED_CALLS.with(|count| count.set(count.get() + 1));
+    let canonical_root = canonical_root_string(root);
     let body = std::fs::read(path(root)).context("badrow_state_unavailable")?;
     let migration = read_optional(&marker(root))?;
     let key = (
         crate::candle_csv::sha(&body),
         migration.as_deref().map(crate::candle_csv::sha),
     );
-    let cached = SNAPSHOT_CACHE
-        .lock()
-        .map_err(|_| anyhow!("badrow_lock_unavailable"))?
-        .get(&key)
-        .cloned();
-    if let Some(doc) = cached {
+    if let Some(doc) = snapshot_cache_lookup_and_touch(&canonical_root, &key)? {
         return Ok(doc);
     }
 
@@ -790,12 +950,7 @@ pub(super) fn load_cached(root: &str) -> Result<Arc<Snapshot>> {
         } else {
             // A predecessor may have populated SNAPSHOT_CACHE just before
             // releasing its flight slot.
-            let cached = SNAPSHOT_CACHE
-                .lock()
-                .map_err(|_| anyhow!("badrow_lock_unavailable"))?
-                .get(&key)
-                .cloned();
-            if let Some(doc) = cached {
+            if let Some(doc) = snapshot_cache_lookup_and_touch(&canonical_root, &key)? {
                 return Ok(doc);
             }
             let flight = Arc::new(DecodeFlight::default());
@@ -848,14 +1003,7 @@ pub(super) fn load_cached(root: &str) -> Result<Arc<Snapshot>> {
             return Err(error);
         }
     };
-    let mut cache = SNAPSHOT_CACHE
-        .lock()
-        .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
-    let retired = (cache.len() == SNAPSHOT_CACHE_CAPACITY && !cache.contains_key(&key))
-        .then(|| std::mem::take(&mut *cache));
-    cache.insert(key, Arc::clone(&doc));
-    drop(cache);
-    drop(retired);
+    snapshot_cache_publish(&canonical_root, key, Arc::clone(&doc))?;
     guard.complete(Ok(Arc::clone(&doc)));
     Ok(doc)
 }
@@ -864,14 +1012,24 @@ fn save(root: &str, doc: &Snapshot) -> Result<()> {
     let encoded = serde_json::to_string(doc)?;
     crate::backfill_util::write_atomic(&path(root), &encoded)?;
     invalidate_http_summary_cache(root);
-    publish_saved_snapshot(root, doc, &encoded);
+    publish_saved_snapshot(root, Arc::new(doc.clone()), &encoded);
+    Ok(())
+}
+
+/// Ownership-taking save for production callers that no longer use `doc`.
+/// Avoids cloning the ~900 MiB snapshot just to publish the write-through cache.
+fn save_owned(root: &str, doc: Snapshot) -> Result<()> {
+    let encoded = serde_json::to_string(&doc)?;
+    crate::backfill_util::write_atomic(&path(root), &encoded)?;
+    invalidate_http_summary_cache(root);
+    publish_saved_snapshot(root, Arc::new(doc), &encoded);
     Ok(())
 }
 
 /// Write-through for a completed save. Any failure in this best-effort
 /// publication only evicts the witness; it never turns a durable save into an
 /// error and never bypasses the migration contract checked by `decode_snapshot`.
-fn publish_saved_snapshot(root: &str, doc: &Snapshot, encoded: &str) {
+fn publish_saved_snapshot(root: &str, payload: Arc<Snapshot>, encoded: &str) {
     let key = canonical_root_string(root);
     let migration = match read_optional(&marker(root)) {
         Ok(migration) => migration,
@@ -880,26 +1038,15 @@ fn publish_saved_snapshot(root: &str, doc: &Snapshot, encoded: &str) {
             return;
         }
     };
-    if validate_snapshot(doc, migration.as_deref()).is_err() {
+    if validate_snapshot(&payload, migration.as_deref()).is_err() {
         evict_snapshot_witness(&key);
         return;
     }
-    let payload = Arc::new(doc.clone());
     let body_sha = crate::candle_csv::sha(encoded.as_bytes());
     let cache_key = (body_sha, migration.as_deref().map(crate::candle_csv::sha));
-    match SNAPSHOT_CACHE.lock() {
-        Ok(mut cache) => {
-            let retired = (cache.len() == SNAPSHOT_CACHE_CAPACITY
-                && !cache.contains_key(&cache_key))
-            .then(|| std::mem::take(&mut *cache));
-            cache.insert(cache_key, Arc::clone(&payload));
-            drop(cache);
-            drop(retired);
-        }
-        Err(_) => {
-            evict_snapshot_witness(&key);
-            return;
-        }
+    if snapshot_cache_publish(&key, cache_key, Arc::clone(&payload)).is_err() {
+        evict_snapshot_witness(&key);
+        return;
     }
     let (Ok(state_stamp), Ok(migration_stamp)) =
         (FileStamp::read(&path(root)), FileStamp::read(&marker(root)))
@@ -923,8 +1070,8 @@ fn publish_saved_snapshot(root: &str, doc: &Snapshot, encoded: &str) {
     let verified_at = stamp_now_unix_secs(root);
     let now = Utc::now();
     let trusted = !state_stamp.racy(verified_at) && !migration_stamp.racy(verified_at);
-    if let Ok(mut map) = SNAPSHOT_WITNESS.lock() {
-        map.insert(
+    let retired_witness = match SNAPSHOT_WITNESS.lock() {
+        Ok(mut map) => map.insert(
             key,
             SnapshotWitness {
                 state: state_stamp,
@@ -934,8 +1081,10 @@ fn publish_saved_snapshot(root: &str, doc: &Snapshot, encoded: &str) {
                 full_verified_at_unix_secs: now.timestamp(),
                 full_verified_at: time(now),
             },
-        );
-    }
+        ),
+        Err(_) => None,
+    };
+    drop(retired_witness);
 }
 fn event(
     doc: &mut Snapshot,
@@ -1131,8 +1280,9 @@ fn migrate(root: &str, seed_sha: &str, seed: &Value, now: DateTime<Utc>) -> Resu
         );
         doc.items.insert(item.id.clone(), item);
     }
-    save(root, &doc)?;
-    crate::candle_provenance::immutable(&marker(root), &serde_json::to_string(&doc.seed_migration)?)?;
+    let seed_migration = serde_json::to_string(&doc.seed_migration)?;
+    save_owned(root, doc)?;
+    crate::candle_provenance::immutable(&marker(root), &seed_migration)?;
     invalidate_http_summary_cache(root);
     Ok(())
 }
@@ -1317,7 +1467,7 @@ fn record_inner(root: &str, o: Observation, now: DateTime<Utc>, concurrent: bool
     }
     doc.items.insert(id, item.clone());
     doc.revision += 1;
-    save(root, &doc)?;
+    save_owned(root, doc)?;
     Ok(item)
 }
 
@@ -2027,9 +2177,11 @@ fn evict_root_summary_caches(canonical_root: &str) {
     if let Ok(mut cache) = HTTP_SUMMARY_CACHE.lock() {
         cache.retain(|key, _| key.canonical_root != canonical_root);
     }
-    if let Ok(mut map) = SNAPSHOT_WITNESS.lock() {
-        map.remove(canonical_root);
-    }
+    let removed_witness = SNAPSHOT_WITNESS
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(canonical_root));
+    drop(removed_witness);
     if let Ok(mut map) = VERIFIED_SUMMARY_COORDS.lock() {
         map.retain(|key, _| key.0 != canonical_root);
     }
@@ -2867,9 +3019,11 @@ fn canonical_root_string(root: &str) -> String {
 }
 
 fn evict_snapshot_witness(key: &str) {
-    if let Ok(mut map) = SNAPSHOT_WITNESS.lock() {
-        map.remove(key);
-    }
+    let removed = SNAPSHOT_WITNESS
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(key));
+    drop(removed);
 }
 
 /// `state.json` / `migration.json` are re-read and re-hashed only when their
@@ -2937,7 +3091,7 @@ fn load_snapshot_witnessed(
     let full_verified_at = time(now);
     if stable {
         let trusted = !state.racy(verified_at) && !migration.racy(verified_at);
-        SNAPSHOT_WITNESS
+        let retired_witness = SNAPSHOT_WITNESS
             .lock()
             .map_err(|_| anyhow!("badrow_lock_unavailable"))?
             .insert(
@@ -2951,6 +3105,7 @@ fn load_snapshot_witnessed(
                     full_verified_at: full_verified_at.clone(),
                 },
             );
+        drop(retired_witness);
     }
     Ok((doc, now.timestamp(), full_verified_at))
 }

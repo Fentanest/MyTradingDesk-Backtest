@@ -211,7 +211,7 @@ pub(crate) fn register(
         doc.items.insert(item.id.clone(), item.clone());
     }
     doc.revision += 1;
-    save(&state.data_root, &doc)?;
+    save_owned(&state.data_root, doc)?;
     Ok(
         json!({"registered":true,"items":pending.iter().map(|(id,j)|json!({"id":j.item.id,"request_id":id})).collect::<Vec<_>>()}),
     )
@@ -277,7 +277,7 @@ pub(crate) fn before_fetch(state: &EngineState, request: &IngestionRequest) -> R
         );
         doc.items.insert(item.id.clone(), item);
         doc.revision += 1;
-        save(&state.data_root, &doc)?;
+        save_owned(&state.data_root, doc)?;
     }
     Ok(())
 }
@@ -313,7 +313,7 @@ pub(crate) fn observed_attempt(
     latest(&mut progress(&mut doc).last_attempt_at, time(at));
     doc.items.insert(item.id.clone(), item);
     doc.revision += 1;
-    save(&state.data_root, &doc)
+    save_owned(&state.data_root, doc)
 }
 
 pub(crate) fn finished(
@@ -516,7 +516,7 @@ pub(crate) fn finished(
         p.last_failure = reason;
     }
     doc.revision += 1;
-    save(&state.data_root, &doc)?;
+    save_owned(&state.data_root, doc)?;
     state
         .candle_ingestion
         .finish_badrow_job(&request.request_id)?;
@@ -662,7 +662,7 @@ fn tick_with_permit(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
         let mut doc = load(&state.data_root)?;
         progress(&mut doc).last_tick_at = Some(time(now));
         doc.revision += 1;
-        save(&state.data_root, &doc)?;
+        save_owned(&state.data_root, doc)?;
     }
     let requests = state.candle_ingestion.snapshot();
     for (id, job) in state
