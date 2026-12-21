@@ -35,12 +35,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
-    io::Write,
+    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         LazyLock, Mutex,
     },
+    time::Instant,
 };
 
 pub mod write_admission {
@@ -505,6 +506,523 @@ fn verified_coordinate_receipt(
     cache.insert(insert_key, verified.clone(), VERIFIED_RECEIPT_CACHE_CAPACITY);
     drop(cache);
     Ok(Some(verified))
+}
+
+/// Seed the verified receipt cache with the exact binding of the payload bytes
+/// atomically written and fsynced by a successful commit. The cache hit still
+/// re-hashes the on-disk payload before reuse, so any tamper misses and falls
+/// back to the full `view.coordinate` validation.
+pub(crate) fn seed_verified_coordinate_receipt(
+    root_handle: &StoreHandle,
+    coordinate: &str,
+    epoch: &str,
+    meta: &crate::series_ledger_store::writer::CommittedReceiptMeta,
+) {
+    let key = VerifiedReceiptKey {
+        canonical_root: root_handle.audit_root().to_owned(),
+        coordinate: coordinate.to_owned(),
+        ledger_epoch: epoch.to_owned(),
+        payload_ref: meta.payload_ref.clone(),
+        eligibility_digest: meta.eligibility_digest.clone(),
+        raw_payload_sha256: meta.payload_sha256.clone(),
+    };
+    let verified = VerifiedReceipt {
+        receipt: Some(meta.receipt.clone()),
+        receipt_binding: crate::series_ledger_store::reader::ReceiptBinding::Bound,
+    };
+    if let Ok(mut cache) = VERIFIED_COORDINATE_RECEIPTS.lock() {
+        cache.insert(key, verified, VERIFIED_RECEIPT_CACHE_CAPACITY);
+    }
+}
+
+const VERIFIED_WAL_CACHE_MAX_ENTRIES: usize = 1_024;
+const VERIFIED_WAL_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const VERIFIED_WAL_CACHE_MAX_ENTRY_BYTES: usize = 64 * 1024;
+const VERIFIED_WAL_CACHE_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const VERIFIED_WAL_CACHE_MAX_PROOFS: usize = 4_096;
+
+#[derive(Clone, Debug)]
+struct CachedWalState {
+    prepare: Option<Record>,
+    committed: bool,
+    applied: bool,
+    replacement_aborted: bool,
+    last_applied: bool,
+    last_applied_tx: Option<String>,
+    memory_bytes: Option<(usize, usize)>,
+}
+
+struct CachedWalEntry {
+    verified_len: u64,
+    prefix_sha256: String,
+    state: CachedWalState,
+    approx_bytes: usize,
+}
+
+struct VerifiedWalStateCache {
+    clock: u64,
+    entries: HashMap<PathBuf, (CachedWalEntry, u64)>,
+    lru: BTreeMap<u64, PathBuf>,
+    total_bytes: usize,
+}
+
+impl VerifiedWalStateCache {
+    fn new() -> Self {
+        Self {
+            clock: 0,
+            entries: HashMap::new(),
+            lru: BTreeMap::new(),
+            total_bytes: 0,
+        }
+    }
+    fn get(&mut self, path: &Path) -> Option<(u64, String, CachedWalState)> {
+        let old_tick = self.entries.get(path).map(|(_, tick)| *tick)?;
+        let (verified_len, prefix_sha256, state) = {
+            let (entry, _) = self.entries.get(path)?;
+            (entry.verified_len, entry.prefix_sha256.clone(), entry.state.clone())
+        };
+        self.clock += 1;
+        let tick = self.clock;
+        self.lru.remove(&old_tick);
+        if let Some((_, current)) = self.entries.get_mut(path) {
+            *current = tick;
+        }
+        self.lru.insert(tick, path.to_path_buf());
+        Some((verified_len, prefix_sha256, state))
+    }
+    fn remove(&mut self, path: &Path) {
+        if let Some((old, tick)) = self.entries.remove(path) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+            self.lru.remove(&tick);
+        }
+    }
+    fn remove_if_matches(&mut self, path: &Path, verified_len: u64, prefix_sha256: &str) {
+        if self.entries.get(path).is_some_and(|(entry, _)| {
+            entry.verified_len == verified_len && entry.prefix_sha256 == prefix_sha256
+        }) {
+            self.remove(path);
+        }
+    }
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        verified_len: u64,
+        prefix_sha256: String,
+        state: CachedWalState,
+        approx_bytes: usize,
+    ) {
+        if approx_bytes > VERIFIED_WAL_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        self.remove(&path);
+        while self.entries.len() >= VERIFIED_WAL_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(approx_bytes) > VERIFIED_WAL_CACHE_MAX_BYTES
+        {
+            let Some((&old_tick, old_path)) = self.lru.iter().next() else {
+                break;
+            };
+            let old_path = old_path.clone();
+            self.lru.remove(&old_tick);
+            if let Some((old, _)) = self.entries.remove(&old_path) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+            }
+        }
+        self.clock += 1;
+        let tick = self.clock;
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            path.clone(),
+            (
+                CachedWalEntry {
+                    verified_len,
+                    prefix_sha256,
+                    state,
+                    approx_bytes,
+                },
+                tick,
+            ),
+        );
+        self.lru.insert(tick, path);
+    }
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.total_bytes = 0;
+    }
+}
+
+static VERIFIED_WAL_STATES: LazyLock<Mutex<VerifiedWalStateCache>> =
+    LazyLock::new(|| Mutex::new(VerifiedWalStateCache::new()));
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static VERIFIED_WAL_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static VERIFIED_WAL_CACHE_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn clear_verified_wal_cache() {
+    if let Ok(mut cache) = VERIFIED_WAL_STATES.lock() {
+        cache.clear();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn verified_wal_cache_counts() -> (usize, usize) {
+    VERIFIED_WAL_CACHE_HITS.with(|hits| {
+        VERIFIED_WAL_CACHE_MISSES.with(|misses| (hits.get(), misses.get()))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn reset_verified_wal_cache_counts() {
+    VERIFIED_WAL_CACHE_HITS.with(|hits| hits.set(0));
+    VERIFIED_WAL_CACHE_MISSES.with(|misses| misses.set(0));
+}
+
+fn wal_state_from_transaction(state: &startup::Transaction) -> CachedWalState {
+    CachedWalState {
+        prepare: state.prepare.clone(),
+        committed: state.committed,
+        applied: state.applied,
+        replacement_aborted: state.replacement_aborted,
+        last_applied: state.last_applied,
+        last_applied_tx: state.last_applied_tx.clone(),
+        memory_bytes: state
+            .memory
+            .as_ref()
+            .map(|(frame, decode)| (frame.bytes(), decode.bytes())),
+    }
+}
+
+fn cached_wal_estimated_bytes(path: &Path, state: &CachedWalState) -> usize {
+    let mut bytes = std::mem::size_of::<CachedWalEntry>()
+        .saturating_add(std::mem::size_of::<PathBuf>())
+        .saturating_add(128)
+        .saturating_add(path.as_os_str().len());
+    if let Some(Record::Prepare {
+        tx_id,
+        coordinate,
+        old_sha,
+        new_sha,
+        proof_ids,
+        temp_name,
+        ..
+    }) = &state.prepare
+    {
+        if proof_ids.len() > VERIFIED_WAL_CACHE_MAX_PROOFS {
+            return usize::MAX;
+        }
+        bytes = bytes
+            .saturating_add(tx_id.len())
+            .saturating_add(coordinate.len())
+            .saturating_add(new_sha.len())
+            .saturating_add(temp_name.len())
+            .saturating_add(old_sha.as_ref().map_or(0, String::len));
+        for proof_id in proof_ids {
+            bytes = bytes.saturating_add(proof_id.len()).saturating_add(32);
+        }
+    }
+    if let Some(tx) = &state.last_applied_tx {
+        bytes = bytes.saturating_add(tx.len());
+    }
+    bytes
+}
+
+fn wal_decoded_from_state(
+    state: CachedWalState,
+    memory: Option<(
+        crate::series_ledger_store::owner::Ticket,
+        crate::series_ledger_store::owner::Ticket,
+    )>,
+) -> startup::Decoded {
+    startup::Decoded::Complete(Box::new(startup::Transaction {
+        prepare: state.prepare,
+        committed: state.committed,
+        applied: state.applied,
+        replacement_aborted: state.replacement_aborted,
+        last_applied: state.last_applied,
+        last_applied_tx: state.last_applied_tx,
+        memory,
+    }))
+}
+
+fn hash_wal_file_plain(path: &Path, expected_len: u64) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() != expected_len {
+        return None;
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total = total.checked_add(n as u64)?;
+        if total > expected_len {
+            return None;
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total != expected_len {
+        return None;
+    }
+    if reader.get_ref().metadata().ok()?.len() != expected_len {
+        return None;
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn full_wal_transaction_cached(path: &Path, view: &ReadView) -> Result<startup::Decoded> {
+    let file_len_before = std::fs::metadata(path).ok().map(|meta| meta.len());
+    let decoded = startup::transaction(path, view)?;
+    if let startup::Decoded::Complete(state) = &decoded {
+        if let Some(file_len) = file_len_before {
+            if file_len <= VERIFIED_WAL_CACHE_MAX_FILE_BYTES {
+                let cached_state = wal_state_from_transaction(state);
+                let approx = cached_wal_estimated_bytes(path, &cached_state);
+                if approx <= VERIFIED_WAL_CACHE_MAX_ENTRY_BYTES {
+                    if let Some(sha) = hash_wal_file_plain(path, file_len) {
+                        if let Ok(mut cache) = VERIFIED_WAL_STATES.lock() {
+                            cache.insert(
+                                path.to_path_buf(),
+                                file_len,
+                                sha,
+                                cached_state,
+                                approx,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(decoded)
+}
+
+fn try_cached_wal_transaction(
+    path: &Path,
+    view: &ReadView,
+    verified_len: u64,
+    prefix_sha256: &str,
+    cached_state: CachedWalState,
+) -> Option<startup::Decoded> {
+    use sha2::{Digest, Sha256};
+    let mut file = crate::candle_authority::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    if length < verified_len {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    {
+        let mut reader = BufReader::with_capacity(
+            64 * 1024,
+            crate::boot_recovery_metrics::CountRead {
+                inner: (&file).take(verified_len),
+                source: crate::boot_recovery_metrics::Source::Wal,
+            },
+        );
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            total = total.checked_add(n as u64)?;
+            hasher.update(&buf[..n]);
+        }
+        if total != verified_len {
+            return None;
+        }
+    }
+    if hex::encode(hasher.clone().finalize()) != prefix_sha256 {
+        return None;
+    }
+    let budget = view.authority_budget();
+    if length == verified_len {
+        let state = cached_state;
+        let memory = match state.memory_bytes {
+            Some((frame, decode)) => {
+                let first = budget.reserve(frame).ok()?;
+                let second = budget.reserve(decode).ok()?;
+                Some((first, second))
+            }
+            None => None,
+        };
+        return Some(wal_decoded_from_state(state, memory));
+    }
+    if length > VERIFIED_WAL_CACHE_MAX_FILE_BYTES
+        || length - verified_len > (MAX_FRAME as u64 + HEADER as u64)
+    {
+        return None;
+    }
+    let tail_len = length - verified_len;
+    let tail_usize = usize::try_from(tail_len).ok()?;
+    let tail_memory = budget.reserve(tail_usize.checked_mul(4)?).ok()?;
+    let mut tail = vec![0u8; tail_usize];
+    {
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(verified_len)).ok()?;
+        let mut read = 0usize;
+        let mut reader = BufReader::with_capacity(
+            64 * 1024,
+            crate::boot_recovery_metrics::CountRead {
+                inner: (&mut file).take(tail_len),
+                source: crate::boot_recovery_metrics::Source::Wal,
+            },
+        );
+        while read < tail_usize {
+            let n = reader.read(&mut tail[read..]).ok()?;
+            if n == 0 {
+                return None;
+            }
+            read += n;
+        }
+        if read != tail_usize {
+            return None;
+        }
+    }
+    hasher.update(&tail);
+    let new_sha = hex::encode(hasher.finalize());
+    // Pre-scan exact valid frame boundaries and reserve decode accounting in
+    // the same shape as `frames::Frames::at` before running `decode_records`.
+    let mut frames: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut at = 0usize;
+    let mut decode_charge = 0usize;
+    while at < tail.len() {
+        if tail.len() - at < HEADER {
+            return None;
+        }
+        let header = &tail[at..at + HEADER];
+        if &header[..4] != MAGIC {
+            return None;
+        }
+        let len = u32::from_be_bytes(header[4..8].try_into().ok()?) as usize;
+        if len > MAX_FRAME || at + HEADER + len > tail.len() {
+            return None;
+        }
+        let end = at + HEADER + len;
+        let frame_bytes = &tail[at..end];
+        let strings = frame_bytes.iter().filter(|b| **b == b'"').count();
+        let containers = frame_bytes
+            .iter()
+            .filter(|b| matches!(**b, b'[' | b'{'))
+            .count()
+            .saturating_add(1);
+        let charge = strings
+            .checked_mul(std::mem::size_of::<String>())?
+            .checked_mul(4)?
+            .checked_add(
+                containers
+                    .checked_mul(std::mem::size_of::<Record>())?
+                    .checked_mul(4)?,
+            )?;
+        decode_charge = decode_charge.checked_add(charge)?;
+        let frame_memory = (end - at).checked_mul(4)?;
+        frames.push((at, end, frame_memory, charge));
+        at = end;
+    }
+    if frames.is_empty() || at != tail.len() {
+        return None;
+    }
+    let _decode_memory = budget.reserve(decode_charge).ok()?;
+    let (records, valid) = decode_records(&tail).ok()?;
+    if valid != tail.len() || records.len() != frames.len() {
+        return None;
+    }
+    let mut state = cached_state;
+    let mut state_memory = match state.memory_bytes {
+        Some((frame, decode)) => {
+            let first = budget.reserve(frame).ok()?;
+            let second = budget.reserve(decode).ok()?;
+            Some((first, second))
+        }
+        None => None,
+    };
+    for (record, (start, end, frame_memory, charge)) in records.into_iter().zip(frames) {
+        debug_assert_eq!(end - start, tail[start..end].len());
+        state.last_applied = matches!(&record, Record::Applied { .. });
+        match record {
+            prepare @ Record::Prepare { .. } => {
+                if state.prepare.is_some() && !state.committed && !state.replacement_aborted {
+                    return None;
+                }
+                let first = budget.reserve(frame_memory).ok()?;
+                let second = budget.reserve(charge).ok()?;
+                state_memory = Some((first, second));
+                state.prepare = Some(prepare);
+                state.committed = false;
+                state.applied = false;
+                state.replacement_aborted = false;
+            }
+            terminal => {
+                let Some(Record::Prepare { tx_id: expected, .. }) = &state.prepare else {
+                    return None;
+                };
+                match terminal {
+                    Record::Commit { tx_id } if &tx_id == expected => state.committed = true,
+                    Record::Applied { tx_id } if &tx_id == expected && state.committed => {
+                        state.applied = true;
+                        state.last_applied_tx = Some(tx_id);
+                    }
+                    Record::Abort { tx_id } if &tx_id == expected && !state.committed => {
+                        state.replacement_aborted = matches!(
+                            state.prepare,
+                            Some(Record::Prepare {
+                                replace_image: true,
+                                ..
+                            })
+                        );
+                        if !state.replacement_aborted {
+                            state.prepare = None;
+                            state_memory = None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+    state.memory_bytes = state_memory.as_ref().map(|(a, b)| (a.bytes(), b.bytes()));
+    let approx = cached_wal_estimated_bytes(path, &state);
+    if approx <= VERIFIED_WAL_CACHE_MAX_ENTRY_BYTES {
+        if let Ok(mut cache) = VERIFIED_WAL_STATES.lock() {
+            cache.insert(path.to_path_buf(), length, new_sha, state.clone(), approx);
+        }
+    }
+    let _ = tail_memory;
+    Some(wal_decoded_from_state(state, state_memory))
+}
+
+fn cached_wal_transaction(path: &Path, view: &ReadView) -> Result<startup::Decoded> {
+    let snapshot = VERIFIED_WAL_STATES
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.get(path));
+    if let Some((verified_len, prefix_sha256, cached_state)) = snapshot {
+        if let Some(decoded) = try_cached_wal_transaction(
+            path,
+            view,
+            verified_len,
+            &prefix_sha256,
+            cached_state,
+        ) {
+            #[cfg(test)]
+            VERIFIED_WAL_CACHE_HITS.with(|count| count.set(count.get() + 1));
+            return Ok(decoded);
+        }
+        if let Ok(mut cache) = VERIFIED_WAL_STATES.lock() {
+            cache.remove_if_matches(path, verified_len, &prefix_sha256);
+        }
+    }
+    #[cfg(test)]
+    VERIFIED_WAL_CACHE_MISSES.with(|count| count.set(count.get() + 1));
+    full_wal_transaction_cached(path, view)
 }
 
 /// Reusable per-request `ReadView` cache entry for batch canonical verification
@@ -1124,7 +1642,7 @@ fn check_transaction_data_with_csv_sha_inner(
         }
         return Ok(());
     }
-    let state = match startup::transaction(&wal, view)? {
+    let state = match cached_wal_transaction(&wal, view)? {
         startup::Decoded::Complete(state) => state,
         startup::Decoded::Missing => {
             if stamp.torn(view.handle(), c) {
@@ -1616,6 +2134,7 @@ fn commit_new_after_recovery<'a>(
         None,
         None,
         previous_applied_tx,
+        None,
     )
 }
 
@@ -1635,6 +2154,13 @@ fn verify_staged_csv_rows(
     Ok(())
 }
 
+#[derive(Default, Clone, Copy)]
+struct CommitPhaseTimings {
+    prestage_ms: u64,
+    projection_ms: u64,
+    settle_ms: u64,
+}
+
 fn commit_new_after_recovery_prepared<'a>(
     permit: &NewWritePermit,
     root: &str,
@@ -1643,7 +2169,9 @@ fn commit_new_after_recovery_prepared<'a>(
     precomputed_old_sha: Option<Option<String>>,
     preverified: Option<&BTreeMap<i64, Row>>,
     previous_applied_tx: Option<String>,
+    mut timings: Option<&mut CommitPhaseTimings>,
 ) -> Result<usize> {
+    let phase_started = Instant::now();
     // Must precede even the immutable coordinate descriptor, not only CSV temp.
     let input = rows.into();
     let rows = input.admit()?;
@@ -1762,6 +2290,8 @@ fn commit_new_after_recovery_prepared<'a>(
     } else {
         None
     };
+    let prestage_ms = phase_started.elapsed().as_millis() as u64;
+    let projection_started = Instant::now();
     let active_commit = permit.handle().begin_active_commit(&c);
     let result = crate::series_ledger_store::writer::with_wal_image_projection(
         input.replace_image,
@@ -1863,6 +2393,8 @@ fn commit_new_after_recovery_prepared<'a>(
         };
         error.context(format!("projection failed for {c}, tx {tx}, committed={committed}"))
     })?;
+    let projection_ms = projection_started.elapsed().as_millis() as u64;
+    let settle_started = Instant::now();
     crate::candle_provenance::immutable(
         &directory(root).join(format!("{tx}.settled.json")),
         &serde_json::to_string(
@@ -1870,6 +2402,9 @@ fn commit_new_after_recovery_prepared<'a>(
         )?,
     )?;
     append(&wal, &Record::Applied { tx_id: tx.clone() })?;
+    if let Some(meta) = &commit.verified_receipt {
+        seed_verified_coordinate_receipt(permit.handle(), &c, &commit.epoch, meta);
+    }
     permit.handle().set_projection_pending(&c, None);
     drop(active_commit);
     if let Some(previous) = previous_applied_tx.as_deref() {
@@ -1895,6 +2430,12 @@ fn commit_new_after_recovery_prepared<'a>(
             Ok(true) => {}
             status => tracing::warn!(coordinate=%c, tx_id=%tx, ?status, "settled publication cleanup incomplete"),
         }
+    }
+    let settle_ms = settle_started.elapsed().as_millis() as u64;
+    if let Some(slot) = timings.as_mut() {
+        slot.prestage_ms = prestage_ms;
+        slot.projection_ms = projection_ms;
+        slot.settle_ms = settle_ms;
     }
     Ok(rows.len())
 }
@@ -2682,12 +3223,14 @@ pub fn merge_runtime<'a>(
     match permit {
         RuntimeWritePermit::Legacy(legacy) => merge(legacy, root, path, input, period, mode),
         RuntimeWritePermit::New(new_permit) => {
+            let total_started = Instant::now();
             let c = coordinate(root, path)?;
             tag_pre_commit_busy(
                 new_permit
                     .check_coordinate(Path::new(root), &c)
                     .map_err(Into::into),
             )?;
+            let wal_ready_started = Instant::now();
             let NewWalReady {
                 deferred,
                 previous_applied_tx,
@@ -2696,12 +3239,14 @@ pub fn merge_runtime<'a>(
                 root,
                 &c,
             ))?;
+            let wal_ready_ms = wal_ready_started.elapsed().as_millis() as u64;
             // `ensure_new_wal_ready` already checked WAL/ledger readability under
             // the caller's CSV lock; read the CSV once and verify its proofs here
             // instead of repeating the same read/hash/proof pass three times.
             let deferred_handle = deferred
                 .as_ref()
                 .map(|_| new_permit.handle().as_ref());
+            let merge_verify_started = Instant::now();
             let merged = merged_rows_inner(
                 root,
                 path,
@@ -2712,9 +3257,11 @@ pub fn merge_runtime<'a>(
                 deferred.as_ref(),
                 deferred_handle,
             )?;
+            let merge_verify_ms = merge_verify_started.elapsed().as_millis() as u64;
             let mut image = input.with_rows(merged.rows)?;
             image.replace_image &= matches!(mode, MergeMode::Replace);
-            commit_new_after_recovery_prepared(
+            let mut timings = CommitPhaseTimings::default();
+            let rows_written = commit_new_after_recovery_prepared(
                 new_permit,
                 root,
                 path,
@@ -2722,7 +3269,25 @@ pub fn merge_runtime<'a>(
                 merged.old_sha,
                 Some(&merged.verified_old),
                 previous_applied_tx,
-            )
+                Some(&mut timings),
+            )?;
+            let total_ms = total_started.elapsed().as_millis() as u64;
+            if total_ms >= 1_000 {
+                tracing::warn!(
+                    event = "slow_merge_wal",
+                    coordinate = %c,
+                    period,
+                    total_ms,
+                    wal_ready_ms,
+                    merge_verify_ms,
+                    prestage_ms = timings.prestage_ms,
+                    projection_ms = timings.projection_ms,
+                    settle_ms = timings.settle_ms,
+                    rows_written,
+                    "slow WAL merge breakdown"
+                );
+            }
+            Ok(rows_written)
         }
     }
 }
@@ -2827,6 +3392,131 @@ pub(crate) fn krx_price_differs(old: f64, new: f64) -> bool {
     price_differs(old, new, KRW_PRICE_HALF_UNIT)
 }
 
+/// Call-local cache for proof decode, response timestamps, and boundary-plan
+/// finality decisions shared by all overlapping KIS/US rows of one merge.
+#[derive(Default)]
+struct ProofFinalityCache {
+    proofs: HashMap<String, crate::candle_provenance::Proof>,
+    response_at: HashMap<String, Option<chrono::DateTime<chrono::Utc>>>,
+    boundary_decisions: HashMap<(String, String, chrono::NaiveDate, i64), Option<bool>>,
+}
+impl ProofFinalityCache {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn proof(&mut self, root: &str, proof_id: &str) -> Result<&crate::candle_provenance::Proof> {
+        if !self.proofs.contains_key(proof_id) {
+            let proof: crate::candle_provenance::Proof = serde_json::from_slice(&fs::read(
+                crate::candle_provenance::path(root, proof_id),
+            )?)?;
+            self.proofs.insert(proof_id.to_owned(), proof);
+        }
+        Ok(&self.proofs[proof_id])
+    }
+    fn response_at(
+        &mut self,
+        root: &str,
+        row: &Row,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        if let Some(at) = self.response_at.get(&row.proof_id) {
+            return Ok(*at);
+        }
+        let at = {
+            let proof = self.proof(root, &row.proof_id)?;
+            proof
+                .provider_proofs
+                .iter()
+                .filter_map(|p| {
+                    chrono::DateTime::parse_from_rfc3339(&p.response_at)
+                        .ok()
+                        .map(|d| d.with_timezone(&chrono::Utc))
+                })
+                .min()
+        };
+        self.response_at.insert(row.proof_id.clone(), at);
+        Ok(at)
+    }
+    fn us_daily_response_at(&mut self, root: &str, row: &Row) -> Result<Option<i64>> {
+        Ok(self.response_at(root, row)?.map(|at| at.timestamp()))
+    }
+    fn boundary_decision(
+        &mut self,
+        root: &str,
+        session: &str,
+        venue: &str,
+        date: chrono::NaiveDate,
+        at: chrono::DateTime<chrono::Utc>,
+        period: &str,
+    ) -> Option<bool> {
+        use crate::candle_due::{BoundaryPlan, Decision};
+        let key = (session.to_owned(), venue.to_owned(), date, at.timestamp());
+        if let Some(cached) = self.boundary_decisions.get(&key) {
+            return *cached;
+        }
+        let plan = BoundaryPlan::load(root, session, venue, date, at);
+        let verdict = match plan.decisions.get(period) {
+            Some(Decision::Due { .. }) => Some(true),
+            Some(Decision::Forming { .. }) => Some(false),
+            _ => None,
+        };
+        self.boundary_decisions.insert(key, verdict);
+        verdict
+    }
+    fn kis_row_finality(
+        &mut self,
+        root: &str,
+        venue: &str,
+        period: &str,
+        row: &Row,
+    ) -> Result<Option<bool>> {
+        let (archived, finality) = {
+            let proof = self.proof(root, &row.proof_id)?;
+            let archived = krx_finality::applies(&proof.coordinate, period)
+                && krx_finality::archived(period, row.candle.ts)?;
+            let finality = match &proof.krx_finality {
+                Some(map) => Some(map.get(&row.content_hash()).copied()),
+                None => None,
+            };
+            (archived, finality)
+        };
+        if archived {
+            return Ok(Some(true));
+        }
+        if let Some(verdict) = finality {
+            return Ok(verdict);
+        }
+        let response_ats: Vec<String> = self
+            .proof(root, &row.proof_id)?
+            .provider_proofs
+            .iter()
+            .map(|page| page.response_at.clone())
+            .collect();
+        let date = chrono::DateTime::from_timestamp(row.candle.ts, 0)
+            .context("invalid KIS overlap timestamp")?
+            .date_naive();
+        let session = match venue {
+            "nxt" => "NX",
+            "unified" => "UN",
+            _ => "J",
+        };
+        let mut confirmed = true;
+        let mut unknown = response_ats.is_empty();
+        for response_at in response_ats {
+            let Ok(at) = chrono::DateTime::parse_from_rfc3339(&response_at) else {
+                unknown = true;
+                continue;
+            };
+            let at = at.with_timezone(&chrono::Utc);
+            match self.boundary_decision(root, session, venue, date, at, period) {
+                Some(true) => {}
+                Some(false) => confirmed = false,
+                None => unknown = true,
+            }
+        }
+        Ok((!unknown).then_some(confirmed))
+    }
+}
+
 fn us_daily_proof_response_at(
     root: &str,
     row: &Row,
@@ -2881,6 +3571,33 @@ fn us_daily_row_settled(
     us_row_settled(root, row, "D", cache)
 }
 
+fn us_row_settled_cached(
+    root: &str,
+    row: &Row,
+    period: &str,
+    cache: &mut ProofFinalityCache,
+) -> Result<bool> {
+    let Some(date) = chrono::DateTime::from_timestamp(
+        crate::candle_store::normalize_daily_ts(row.candle.ts),
+        0,
+    )
+    .map(|at| at.date_naive())
+    else {
+        return Ok(false);
+    };
+    Ok(cache
+        .us_daily_response_at(root, row)?
+        .is_some_and(|at| at > crate::us_candle_store::daily_storage_settled_at(date, period)))
+}
+
+fn us_daily_row_settled_cached(
+    root: &str,
+    row: &Row,
+    cache: &mut ProofFinalityCache,
+) -> Result<bool> {
+    us_row_settled_cached(root, row, "D", cache)
+}
+
 fn latch_deferred_existing_failure(handle: &StoreHandle, c: &str, error: &anyhow::Error) {
     let reason = if is_storage_error(error) && !is_generation_busy(error) {
         "projection_unavailable"
@@ -2906,7 +3623,7 @@ fn merged_rows_inner(
 ) -> Result<MergedRows> {
     let c = coordinate(root, path)?;
     let overlap_rule = overlap_price_rule(&c, period);
-    let mut overlap_proof_response_at: BTreeMap<String, Option<i64>> = BTreeMap::new();
+    let mut proof_finality = ProofFinalityCache::new();
     // Only the deferred existing-CSV read/hash/parse/proof verification stage
     // preserves the old ensure_new_wal_ready projection_pending latch. Later
     // merge-stage errors (replace guard, gate, new rows) must never latch.
@@ -3039,7 +3756,11 @@ fn merged_rows_inner(
                     continue;
                 }
                 let proven_final = !prev.proof_id.is_empty()
-                    && kis_row_finality(root, venue, period, prev).ok().flatten() == Some(true);
+                    && proof_finality
+                        .kis_row_finality(root, venue, period, prev)
+                        .ok()
+                        .flatten()
+                        == Some(true);
                 let differing = new.iter().find(|row| {
                     bucket(row.candle.ts).is_ok_and(|b| b == *boundary)
                         // Reuse the P5-b LS overlap close tolerance.
@@ -3077,7 +3798,7 @@ fn merged_rows_inner(
             };
             if let Some(prior_ts) = prior_ts {
                 let prev = &map[&prior_ts];
-                let old_final = kis_row_finality(root, "krx", period, prev)?;
+                let old_final = proof_finality.kis_row_finality(root, "krx", period, prev)?;
                 if old_final != Some(false) && overlap_rule.preserved_ohlc_differs(prev, &row) {
                     return Err(crate::basis_change::mismatch(
                         "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요",
@@ -3088,9 +3809,11 @@ fn merged_rows_inner(
                 }
                 // Retries/late responses cannot roll back a newer observation or
                 // turn an already protected row back into a provisional row.
-                if krx_finality::response_at(root, &row)? < krx_finality::response_at(root, prev)?
+                if proof_finality.response_at(root, &row)?
+                    < proof_finality.response_at(root, prev)?
                     || old_final == Some(true)
-                        && kis_row_finality(root, "krx", period, &row)? != Some(true)
+                        && proof_finality.kis_row_finality(root, "krx", period, &row)?
+                            != Some(true)
                 {
                     continue;
                 }
@@ -3127,8 +3850,8 @@ fn merged_rows_inner(
                     let guarded_kis_overlap = prev.source == "kis"
                         && (is_krx_index || matches!(period, "D" | "W" | "M" | "Y"))
                         && match (
-                            kis_row_finality(root, venue, period, prev)?,
-                            kis_row_finality(root, venue, period, &row)?,
+                            proof_finality.kis_row_finality(root, venue, period, prev)?,
+                            proof_finality.kis_row_finality(root, venue, period, &row)?,
                         ) {
                             (Some(old_final), Some(new_final)) => {
                                 old_final && (is_krx_index || new_final)
@@ -3206,8 +3929,8 @@ fn merged_rows_inner(
                 && row.price_basis == "adjusted"
                 && !prev.proof_id.is_empty()
                 && !row.proof_id.is_empty()
-                && us_daily_row_settled(root, prev, &mut overlap_proof_response_at)?
-                && us_daily_row_settled(root, &row, &mut overlap_proof_response_at)?
+                && us_daily_row_settled_cached(root, prev, &mut proof_finality)?
+                && us_daily_row_settled_cached(root, &row, &mut proof_finality)?
                 && overlap_rule.us_daily_close_differs(prev.candle.close, row.candle.close)
             {
                 return Err(crate::basis_change::mismatch(
@@ -3265,39 +3988,8 @@ fn normalize(row: &mut Row, period: &str) -> Result<()> {
 /// Reuse the recorded response time and the existing calendar settlement rule;
 /// missing evidence is unknown, never evidence that a candle was forming.
 fn kis_row_finality(root: &str, venue: &str, period: &str, row: &Row) -> Result<Option<bool>> {
-    use crate::candle_due::{BoundaryPlan, Decision};
-    let proof: crate::candle_provenance::Proof = serde_json::from_slice(&fs::read(
-        crate::candle_provenance::path(root, &row.proof_id),
-    )?)?;
-    if krx_finality::applies(&proof.coordinate, period) && krx_finality::archived(period, row.candle.ts)? {
-        return Ok(Some(true));
-    }
-    if let Some(finality) = &proof.krx_finality {
-        return Ok(finality.get(&row.content_hash()).copied());
-    }
-    let date = chrono::DateTime::from_timestamp(row.candle.ts, 0)
-        .context("invalid KIS overlap timestamp")?
-        .date_naive();
-    let session = match venue {
-        "nxt" => "NX",
-        "unified" => "UN",
-        _ => "J",
-    };
-    let mut confirmed = true;
-    let mut unknown = proof.provider_proofs.is_empty();
-    for page in &proof.provider_proofs {
-        let Ok(at) = chrono::DateTime::parse_from_rfc3339(&page.response_at) else {
-            unknown = true;
-            continue;
-        };
-        let plan = BoundaryPlan::load(root, session, venue, date, at.with_timezone(&chrono::Utc));
-        match plan.decisions.get(period) {
-            Some(Decision::Due { .. }) => {}
-            Some(Decision::Forming { .. }) => confirmed = false,
-            _ => unknown = true,
-        }
-    }
-    Ok((!unknown).then_some(confirmed))
+    let mut cache = ProofFinalityCache::new();
+    cache.kis_row_finality(root, venue, period, row)
 }
 
 #[cfg(test)]
@@ -7740,7 +8432,7 @@ fn new_projection_from_wal_inner(
             observed.display()
         );
     }
-    let state = match startup::transaction(observed, view)? {
+    let state = match cached_wal_transaction(observed, view)? {
         startup::Decoded::Complete(state) => state,
         startup::Decoded::Missing => return Ok(ProjectionCheck::MissingOrStaleReceipt),
         startup::Decoded::Conflict => return Ok(ProjectionCheck::EvidenceConflict),
@@ -7868,22 +8560,31 @@ fn new_projection_from_wal_inner(
         }
         return Ok(ProjectionCheck::Satisfied);
     }
-    let coordinate = view.coordinate(c)?;
     let epoch = &view
         .root()
         .context("new projection requires new metadata")?
         .ledger_epoch;
-    let status = crate::series_ledger_store::reader::validate_wal_projection(
-        &coordinate.envelope,
-        epoch,
-        &crate::series_ledger_store::WalProjection {
-            tx_id: &tx_id,
-            new_sha: &new_sha,
-            canonical_and_evidence_valid: true,
-            storage_available: true,
-        },
-    )?;
     let Some(permit) = redo.filter(|_| !applied) else {
+        // All applied/read-only commits avoid `view.coordinate` (and its
+        // parser lock + multi-MB JSON decode) through the verified receipt
+        // cache seeded by the successful commit. `verified_coordinate_receipt`
+        // still re-hashes the on-disk payload, so tamper misses and falls back
+        // to the full coordinate validation.
+        let Some(verified) = verified_coordinate_receipt(view, c, false)? else {
+            return Ok(ProjectionCheck::MissingOrStaleReceipt);
+        };
+        let status = match &verified.receipt {
+            Some(r)
+                if verified.receipt_binding
+                    == crate::series_ledger_store::reader::ReceiptBinding::Bound
+                    && r.ledger_epoch == *epoch
+                    && r.tx_id == tx_id
+                    && r.new_sha == new_sha =>
+            {
+                ProjectionCheck::Satisfied
+            }
+            _ => ProjectionCheck::MissingOrStaleReceipt,
+        };
         let result = if !applied || (status == ProjectionCheck::Satisfied && !same_terminal_transaction(observed, view, &tx_id, &new_sha)?) {
             ProjectionCheck::MissingOrStaleReceipt
         } else {
@@ -7904,6 +8605,17 @@ fn new_projection_from_wal_inner(
         }
         return Ok(result);
     };
+    let coordinate = view.coordinate(c)?;
+    let _status = crate::series_ledger_store::reader::validate_wal_projection(
+        &coordinate.envelope,
+        epoch,
+        &crate::series_ledger_store::WalProjection {
+            tx_id: &tx_id,
+            new_sha: &new_sha,
+            canonical_and_evidence_valid: true,
+            storage_available: true,
+        },
+    )?;
     // A previous tx's intact receipt is expected after a failed projection.
     // A foreign epoch or damaged digest is not evidence of such a failure.
     if coordinate.envelope.projection_receipt.is_some()
@@ -7966,20 +8678,16 @@ fn same_terminal_transaction(
     if Some(&current.ledger_epoch) != view.active().map(|a| &a.ledger_epoch) {
         return Ok(false);
     }
-    let mut frames = frames::Frames::open(path, view)?;
-    let mut matching = false;
-    let mut terminal = false;
-    while let Some(frame) = frames.next()? {
-        match frame.record {
-            Record::Prepare { tx_id, new_sha, .. } => {
-                matching = tx_id == tx && new_sha == expected_sha;
-                terminal = false;
-            }
-            Record::Applied { tx_id } => terminal = matching && tx_id == tx,
-            _ => terminal = false,
-        }
-    }
-    Ok(frames.complete && terminal)
+    let startup::Decoded::Complete(state) = cached_wal_transaction(path, view)? else {
+        return Ok(false);
+    };
+    let Some(Record::Prepare { tx_id, new_sha, .. }) = &state.prepare else {
+        return Ok(false);
+    };
+    Ok(state.last_applied
+        && state.last_applied_tx.as_deref() == Some(tx)
+        && tx_id == tx
+        && new_sha == expected_sha)
 }
 
 #[cfg(test)]
@@ -8612,5 +9320,245 @@ mod bt162_stage2_cache_tests {
         }
         cache.clear();
         assert_eq!(cache.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod bt147_wal_cache_tests {
+    use super::*;
+
+    fn candle(ts: i64, close: f64) -> crate::candle::Candle {
+        crate::candle::Candle::new(ts, close, close + 1.0, close - 1.0, close, 100.0)
+    }
+
+    fn committed_fixture() -> (impl Drop, std::sync::Arc<StoreHandle>, String, PathBuf, String) {
+        let (fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = Path::new(&root).join("candle-store/krx/D/005940.csv");
+        bt122_fixture::merge_day(&owner, &root, &path, 0).unwrap();
+        let c = coordinate(&root, &path).unwrap();
+        (fixture, owner, root, path, c)
+    }
+
+    fn prepare_fields(state: &startup::Decoded) -> (String, String) {
+        let startup::Decoded::Complete(state) = state else {
+            panic!("expected complete WAL transaction");
+        };
+        match &state.prepare {
+            Some(Record::Prepare { tx_id, new_sha, .. }) => (tx_id.clone(), new_sha.clone()),
+            _ => panic!("expected PREPARE"),
+        }
+    }
+
+    #[test]
+    fn bt147_wal_prefix_cache_hits_tail_and_fails_closed_on_middle_tamper() {
+        let (_fixture, owner, root, _path, c) = committed_fixture();
+        let wal = wal_path(&root, &c);
+        clear_verified_wal_cache();
+        reset_verified_wal_cache_counts();
+        let view = owner.try_read_view().unwrap();
+
+        let first = cached_wal_transaction(&wal, &view).unwrap();
+        let (first_tx, first_sha) = prepare_fields(&first);
+        {
+            let startup::Decoded::Complete(state) = &first else { unreachable!() };
+            assert!(state.committed && state.applied && state.last_applied);
+        }
+        assert_eq!(verified_wal_cache_counts(), (0, 1));
+
+        assert!(same_terminal_transaction(&wal, &view, &first_tx, &first_sha).unwrap());
+        assert_eq!(verified_wal_cache_counts(), (1, 1));
+
+        let second = cached_wal_transaction(&wal, &view).unwrap();
+        let (second_tx, second_sha) = prepare_fields(&second);
+        assert_eq!((second_tx, second_sha), (first_tx, first_sha));
+        assert_eq!(verified_wal_cache_counts(), (2, 1));
+
+        // Append a complete second transaction and verify the cached prefix
+        // extends with only the new tail frames.
+        let tail_tx = "bt147-tail-tx".to_string();
+        append(
+            &wal,
+            &Record::Prepare {
+                tx_id: tail_tx.clone(),
+                coordinate: c.clone(),
+                old_sha: None,
+                new_sha: "a".repeat(64),
+                proof_ids: vec![],
+                temp_name: "tail.tmp".into(),
+                replace_image: false,
+            },
+        )
+        .unwrap();
+        append(&wal, &Record::Commit { tx_id: tail_tx.clone() }).unwrap();
+        append(&wal, &Record::Applied { tx_id: tail_tx.clone() }).unwrap();
+        let third = cached_wal_transaction(&wal, &view).unwrap();
+        let startup::Decoded::Complete(third_state) = third else {
+            panic!("expected complete extended WAL");
+        };
+        assert_eq!(third_state.last_applied_tx.as_deref(), Some(tail_tx.as_str()));
+        assert!(third_state.applied && third_state.last_applied);
+        assert_eq!(verified_wal_cache_counts(), (3, 1));
+
+        // One-byte tamper in the middle of the WAL: the cached prefix hash
+        // mismatches, the entry is evicted, and the full decoder fails closed.
+        let mut bytes = fs::read(&wal).unwrap();
+        bytes[HEADER + 4] ^= 0x01;
+        fs::write(&wal, &bytes).unwrap();
+        let tampered = cached_wal_transaction(&wal, &view).unwrap();
+        assert!(matches!(tampered, startup::Decoded::Conflict));
+        assert_eq!(verified_wal_cache_counts(), (3, 2));
+        let again = cached_wal_transaction(&wal, &view).unwrap();
+        assert!(matches!(again, startup::Decoded::Conflict));
+        assert_eq!(verified_wal_cache_counts(), (3, 3));
+    }
+
+    #[test]
+    fn bt147_applied_projection_uses_seeded_receipt_and_fails_closed_on_payload_tamper() {
+        let (_fixture, owner, root, _path, c) = committed_fixture();
+        clear_verified_wal_cache();
+        VERIFIED_RECEIPT_HITS.with(|count| count.set(0));
+        VERIFIED_RECEIPT_MISSES.with(|count| count.set(0));
+        crate::series_ledger_store::reader::TEST_COORDINATE_DECODES.with(|count| count.set(0));
+        let view = owner.try_read_view().unwrap();
+        let wal = wal_path(&root, &c);
+
+        let first =
+            new_projection_from_wal_inner(&root, &c, &view, &wal, None, None, None).unwrap();
+        assert_eq!(first, ProjectionCheck::Satisfied);
+        assert_eq!(
+            crate::series_ledger_store::reader::TEST_COORDINATE_DECODES.with(|c| c.get()),
+            0,
+            "seeded receipt must avoid view.coordinate on applied commits"
+        );
+        assert_eq!(
+            VERIFIED_RECEIPT_MISSES.with(|c| c.get()),
+            0,
+            "commit seeding must provide a verified receipt hit"
+        );
+        assert!(VERIFIED_RECEIPT_HITS.with(|c| c.get()) >= 1);
+
+        // With the parser mutex held, the applied hot path still succeeds:
+        // receipt cache + pinned metadata page + WAL prefix cache need no parse.
+        let parser = owner.parse.lock().unwrap();
+        let again =
+            new_projection_from_wal_inner(&root, &c, &view, &wal, None, None, None).unwrap();
+        drop(parser);
+        assert_eq!(again, ProjectionCheck::Satisfied);
+        assert_eq!(
+            crate::series_ledger_store::reader::TEST_COORDINATE_DECODES.with(|c| c.get()),
+            0
+        );
+
+        // One-byte payload tamper changes the on-disk hash, misses the cache,
+        // and fails closed in the full coordinate read/decode.
+        let entry = view.metadata_entry(&c).unwrap().unwrap();
+        let payload = Path::new(&root)
+            .join(crate::series_ledger_store::paths::NAMESPACE)
+            .join(&entry.payload_ref);
+        let mut bytes = fs::read(&payload).unwrap();
+        bytes[0] ^= 0x01;
+        fs::write(&payload, &bytes).unwrap();
+        let tampered =
+            new_projection_from_wal_inner(&root, &c, &view, &wal, None, None, None);
+        assert!(
+            !matches!(tampered, Ok(ProjectionCheck::Satisfied)),
+            "tampered coordinate payload must fail closed: {tampered:?}"
+        );
+        assert_eq!(VERIFIED_RECEIPT_MISSES.with(|c| c.get()), 1);
+        assert!(
+            crate::series_ledger_store::reader::TEST_COORDINATE_DECODES.with(|c| c.get()) >= 1
+        );
+    }
+
+    #[test]
+    fn bt147_merged_rows_inner_shares_proof_and_finality_decisions() {
+        const F2_DAY: i64 = 1792713600; // 2026-10-23 post-aftermarket fixture.
+        let root_dir = crate::test_temp::TestTempDir::new("bt147-finality-cache");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = Path::new(&root).join("candle-store/krx/D/005930.csv");
+        let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+        let c = coordinate(&root, &path).unwrap();
+        let bars = [
+            candle(F2_DAY, 100.),
+            candle(F2_DAY + 86_400, 101.),
+            candle(F2_DAY + 2 * 86_400, 102.),
+        ];
+        let rows = {
+            let raw = r#"{"rsp_cd":"00000","fixture":"bt147 finality"}"#;
+            crate::candle_provenance::attribute_with(
+                &root,
+                &c,
+                &bars,
+                "D",
+                vec![crate::candle_ingestion::ProviderProof {
+                    provider: "kis".into(),
+                    endpoint_tr: "FHKST03010100".into(),
+                    request_date_start: "20261020".into(),
+                    request_date_end: "20261023".into(),
+                    request_hash: sha(b"bt147 finality query"),
+                    raw_response: raw.into(),
+                    response_hash: sha(raw.as_bytes()),
+                    response_at: "2026-10-26T11:10:00Z".into(),
+                    end_proof: Some(crate::candle_ingestion::EndProof::TrContN),
+                    ..Default::default()
+                }],
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            rows.iter().map(|row| row.proof_id.clone()).collect::<BTreeSet<_>>().len(),
+            1
+        );
+        merge(
+            &permit,
+            &root,
+            &path,
+            rows.clone(),
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap();
+        let merged = merged_rows(&root, &path, rows.clone(), "D", MergeMode::Upsert).unwrap();
+        assert_eq!(merged.len(), 3);
+        assert!(merged.iter().all(|row| row.source == "kis"));
+
+        let mut cache = ProofFinalityCache::new();
+        for row in &rows {
+            let fresh = kis_row_finality(&root, "krx", "D", row).unwrap();
+            let cached = cache.kis_row_finality(&root, "krx", "D", row).unwrap();
+            assert_eq!(fresh, Some(true));
+            assert_eq!(cached, fresh);
+        }
+        assert_eq!(cache.proofs.len(), 1, "shared proof must decode once");
+        let decisions = cache.boundary_decisions.len();
+        for row in &rows {
+            assert_eq!(
+                cache.kis_row_finality(&root, "krx", "D", row).unwrap(),
+                Some(true)
+            );
+        }
+        assert_eq!(
+            cache.boundary_decisions.len(),
+            decisions,
+            "repeated rows reuse cached boundary decisions"
+        );
+
+        let mismatched: Vec<Row> = rows
+            .iter()
+            .map(|row| {
+                let mut changed = row.clone();
+                if changed.candle.ts == F2_DAY + 86_400 {
+                    changed.candle.close += 5.0;
+                    changed.seal();
+                }
+                changed
+            })
+            .collect();
+        let error = merged_rows(&root, &path, mismatched, "D", MergeMode::Upsert).unwrap_err();
+        assert!(
+            error.to_string().contains("basis_mismatch"),
+            "cached finality must preserve basis mismatch refusal: {error:#}"
+        );
     }
 }

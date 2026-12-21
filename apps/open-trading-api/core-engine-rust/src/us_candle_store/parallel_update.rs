@@ -6,7 +6,7 @@ use super::*;
 use futures::{stream::FuturesUnordered, StreamExt};
 use incremental::{Executor, Isolation, Policy};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     sync::{LazyLock, Mutex},
 };
@@ -26,8 +26,29 @@ struct Worker {
     counts: bool,
     shared: Arc<Mutex<UsUpdateState>>,
     previous: RefCell<(usize, i64, usize)>,
+    saved: Cell<bool>,
 }
 tokio::task_local! { static WORKER: Worker; }
+#[cfg(test)]
+thread_local! {
+    static TEST_SNAPSHOT_WRITES: Cell<usize> = const { Cell::new(0) };
+    static TEST_COORDINATE_WRITES: Cell<usize> = const { Cell::new(0) };
+}
+#[cfg(test)]
+pub(super) fn test_write_counts() -> (usize, usize) {
+    TEST_SNAPSHOT_WRITES.with(|snapshots| {
+        TEST_COORDINATE_WRITES.with(|coordinates| (snapshots.get(), coordinates.get()))
+    })
+}
+#[cfg(test)]
+pub(super) fn test_reset_write_counts() {
+    TEST_SNAPSHOT_WRITES.with(|count| count.set(0));
+    TEST_COORDINATE_WRITES.with(|count| count.set(0));
+}
+#[cfg(test)]
+pub(super) fn test_note_snapshot_write() {
+    TEST_SNAPSHOT_WRITES.with(|count| count.set(count.get() + 1));
+}
 pub(super) fn active() -> bool {
     WORKER.try_with(|_| ()).is_ok()
 }
@@ -359,9 +380,13 @@ pub(super) fn save(root: &str, local: &UsUpdateState, budget: &RunBudget) -> Opt
                 &body,
             )?;
             update_metrics::checkpoint_write(body.len());
+            #[cfg(test)]
+            TEST_COORDINATE_WRITES.with(|count| count.set(count.get() + 1));
+            worker.saved.set(true);
             record.apply(&mut st);
             *previous = (local.errors, budget.used, local.failed_legs.len());
-            if st.journal.revision % 128 == 0 {
+            let snapshot_every = if st.period_only { 512 } else { 128 };
+            if st.journal.revision % snapshot_every == 0 {
                 snapshot(root, &st)?;
             }
             Ok(())
@@ -386,6 +411,8 @@ pub(super) fn snapshot(root: &str, st: &UsUpdateState) -> Result<()> {
     let body = serde_json::to_string(st)?;
     crate::backfill_util::write_atomic(&native_update_path(root, st.period_only), &body)?;
     update_metrics::checkpoint_write(body.len());
+    #[cfg(test)]
+    TEST_SNAPSHOT_WRITES.with(|count| count.set(count.get() + 1));
     Ok(())
     })
 }
@@ -399,7 +426,7 @@ async fn reconcile_provider_empty_periods(
     root: &str,
     st: &mut UsUpdateState,
     legs: &[UpdateLeg],
-) -> Result<()> {
+) -> Result<usize> {
     let current_leg_ids: HashSet<String> = legs
         .iter()
         .map(|leg| incremental::key(&incremental::normalized_legacy_leg(st, leg)))
@@ -461,7 +488,7 @@ async fn reconcile_provider_empty_periods(
     if promoted > 0 {
         sync_isolated_summary(st);
     }
-    Ok(())
+    Ok(promoted)
 }
 
 pub(super) async fn run<E: Executor>(
@@ -473,19 +500,76 @@ pub(super) async fn run<E: Executor>(
     budget: &mut RunBudget,
     policy: &Policy,
 ) -> Result<()> {
-    if st.journal.campaign != st.campaign_id {
+    run_common(
+        root, st, legs, carry, executor, budget, policy, false, false, false,
+    )
+    .await
+}
+
+/// Called by `us_candle_update::run_inner`, which owns the entry/exit full
+/// snapshots. Entry snapshot is skipped only for an unchanged resumed period
+/// slice already durable on disk; successful exit snapshots are skipped because
+/// the caller immediately writes the authoritative end-of-run checkpoint.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_incremental<E: Executor>(
+    root: &str,
+    st: &mut UsUpdateState,
+    legs: &[UpdateLeg],
+    carry: &[(String, UpdateLeg)],
+    executor: &E,
+    budget: &mut RunBudget,
+    policy: &Policy,
+    entry_persisted: bool,
+    skip_unchanged_period_entry_snapshot: bool,
+) -> Result<()> {
+    run_common(
+        root,
+        st,
+        legs,
+        carry,
+        executor,
+        budget,
+        policy,
+        true,
+        entry_persisted,
+        skip_unchanged_period_entry_snapshot,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_common<E: Executor>(
+    root: &str,
+    st: &mut UsUpdateState,
+    legs: &[UpdateLeg],
+    carry: &[(String, UpdateLeg)],
+    executor: &E,
+    budget: &mut RunBudget,
+    policy: &Policy,
+    defer_success_exit_snapshot: bool,
+    entry_persisted: bool,
+    skip_unchanged_period_entry_snapshot: bool,
+) -> Result<()> {
+    let journal_reset = if st.journal.campaign != st.campaign_id {
         st.journal = Journal {
             campaign: st.campaign_id.clone(),
             ..Default::default()
         };
         prune_resolved_prior_campaign_isolated(st);
-    }
-    if let Some(item) = st.inflight.take() {
+        true
+    } else {
+        false
+    };
+    let inflight_moved = if let Some(item) = st.inflight.take() {
         st.isolated.insert(incremental::key(&item.leg), item);
-    }
+        true
+    } else {
+        false
+    };
     // Like MK-2, a committed intent is reconciled before health admission.
     // No transport is required to settle it, including when every key is down.
     let mut precheck_busy: HashMap<String, String> = HashMap::new();
+    let mut intents_reconciled = false;
     for leg in legs {
         let leg = incremental::normalized_legacy_leg(st, leg);
         let id = incremental::key(&leg);
@@ -536,20 +620,46 @@ pub(super) async fn run<E: Executor>(
                     st.journal.settled.insert(id, complete);
                     st.done += usize::from(complete);
                 }
+                intents_reconciled = true;
             }
         }
     }
-    reconcile_provider_empty_periods(root, st, legs).await?;
+    let promoted = reconcile_provider_empty_periods(root, st, legs).await?;
+    let before_projection = (st.next_leg, st.legs_attempted, st.cursor.clone());
     project(st, legs);
-    snapshot(root, st)?;
+    let projected_changed =
+        before_projection != (st.next_leg, st.legs_attempted, st.cursor.clone());
+    let journal_dir = dir(root, &st.campaign_id, st.period_only);
+    let has_obsolete_journal_dirs = journal_dir.parent().is_some_and(|parent| {
+        std::fs::read_dir(parent).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                entry.path() != journal_dir
+                    && name.len() == 64
+                    && name.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        })
+    });
+    let entry_mutated = journal_reset
+        || inflight_moved
+        || intents_reconciled
+        || promoted > 0
+        || projected_changed;
+    if entry_mutated
+        || has_obsolete_journal_dirs
+        || (!entry_persisted && !skip_unchanged_period_entry_snapshot)
+    {
+        snapshot(root, st)?;
+    }
     // The durable replacement contains every unfinished coordinate before old
     // journals are reclaimed. Status readers never remove files.
-    if let Some(parent) = dir(root, &st.campaign_id, st.period_only).parent() {
+    if let Some(parent) = journal_dir.parent() {
         if let Ok(entries) = std::fs::read_dir(parent) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if entry.path() != dir(root, &st.campaign_id, st.period_only)
+                if entry.path() != journal_dir
                     && name.len() == 64
                     && name.bytes().all(|b| b.is_ascii_hexdigit())
                 {
@@ -743,6 +853,7 @@ pub(super) async fn run<E: Executor>(
                 counts: !is_carry,
                 shared: shared.clone(),
                 previous: RefCell::new((0, 0, 0)),
+                saved: Cell::new(false),
             };
             let allowance = if limited {
                 // One healthy key retains the original entire run allowance.
@@ -791,7 +902,7 @@ pub(super) async fn run<E: Executor>(
                         )
                         .await
                     };
-                    if result.is_ok() && local_budget.used == 0 && !prechecked_busy {
+                    if result.is_ok() && !WORKER.with(|w| w.saved.get()) && !prechecked_busy {
                         incremental::persist(root, &mut local, &local_budget)?;
                     }
                     result
@@ -875,7 +986,9 @@ pub(super) async fn run<E: Executor>(
     if limited {
         budget.remaining = available;
     }
-    snapshot(root, st)?;
+    if failure.is_some() || !defer_success_exit_snapshot {
+        snapshot(root, st)?;
+    }
     match failure {
         Some(e) => Err(e),
         None => Ok(()),

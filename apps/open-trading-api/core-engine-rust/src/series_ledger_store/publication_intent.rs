@@ -613,6 +613,15 @@ pub(crate) fn redo_new_coordinate(
     if reserved != root_bytes {
         return Err(format::invalid("publication generation reservation"));
     }
+    let verified_receipt = CommittedReceiptMeta {
+        payload_ref: intent.payload.target.clone(),
+        payload_sha256: format::sha(&payload_bytes),
+        eligibility_digest: format::sha(&encode(&payload.logical.eligibility)?),
+        receipt: payload
+            .projection_receipt
+            .clone()
+            .ok_or_else(|| format::invalid("committed receipt absent"))?,
+    };
     let prepared = PreparedProjection {
         payload_ref: intent.payload.target,
         payload_bytes,
@@ -631,6 +640,7 @@ pub(crate) fn redo_new_coordinate(
             projection_digest: projection_digest(&payload.logical)?,
             metrics,
             published_root_sha256: None,
+            verified_receipt: Some(verified_receipt),
         },
     };
     #[cfg(test)]

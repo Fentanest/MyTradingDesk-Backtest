@@ -199,9 +199,19 @@ impl StoreHandle {
     /// a briefly held parser is waited for with immediate release notification,
     /// and a sustained foreign hold fails closed with `GenerationBusy`.
     pub(crate) fn acquire_parse(&self) -> Result<ParseGuard<'_>> {
-        self.acquire_parse_with_timeout(PARSE_WAIT_TIMEOUT)
+        self.acquire_parse_op("unspecified")
     }
     pub(crate) fn acquire_parse_with_timeout(&self, timeout: Duration) -> Result<ParseGuard<'_>> {
+        self.acquire_parse_with_timeout_op(timeout, "unspecified")
+    }
+    pub(crate) fn acquire_parse_op(&self, op: &'static str) -> Result<ParseGuard<'_>> {
+        self.acquire_parse_with_timeout_op(PARSE_WAIT_TIMEOUT, op)
+    }
+    pub(crate) fn acquire_parse_with_timeout_op(
+        &self,
+        timeout: Duration,
+        op: &'static str,
+    ) -> Result<ParseGuard<'_>> {
         let started = Instant::now();
         match self.parse.try_lock() {
             Ok(guard) => {
@@ -210,6 +220,7 @@ impl StoreHandle {
                     handle: self,
                     guard: Some(guard),
                     acquired_at: Instant::now(),
+                    op,
                 });
             }
             Err(std::sync::TryLockError::Poisoned(_)) => {
@@ -239,6 +250,7 @@ impl StoreHandle {
                         handle: self,
                         guard: Some(guard),
                         acquired_at: Instant::now(),
+                        op,
                     });
                 }
                 Err(std::sync::TryLockError::Poisoned(_)) => {
@@ -878,6 +890,7 @@ pub(crate) struct ParseGuard<'a> {
     handle: &'a StoreHandle,
     guard: Option<std::sync::MutexGuard<'a, ()>>,
     acquired_at: Instant,
+    op: &'static str,
 }
 impl Drop for ParseGuard<'_> {
     fn drop(&mut self) {
@@ -895,6 +908,7 @@ impl Drop for ParseGuard<'_> {
         self.handle.parse_notify.bump();
         if held_ns >= PARSE_SLOW_HOLD_WARN_NS {
             tracing::warn!(
+                op = self.op,
                 hold_ms = held_ns as f64 / 1_000_000.0,
                 "ledger parser held long"
             );

@@ -9,12 +9,12 @@ use anyhow::{ensure, Result};
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fmt,
     io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 // Reserve before serde receives bytes that may expand a scalar/page. The
@@ -33,14 +33,29 @@ impl<R: Read> Read for DecodeRead<R> {
         Ok(n)
     }
 }
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SortedHashes(Box<[[u8; 32]]>);
+impl SortedHashes {
+    fn from_unsorted(mut hashes: Vec<[u8; 32]>) -> Self {
+        hashes.sort_unstable();
+        hashes.dedup();
+        Self(hashes.into_boxed_slice())
+    }
+    pub(crate) fn contains(&self, hash: &[u8; 32]) -> bool {
+        self.0.binary_search(hash).is_ok()
+    }
+}
 pub(crate) struct ProofMeta {
     pub coordinate: String,
     pub source: String,
     pub price_basis: String,
-    pub row_content_hashes: HashSet<[u8; 32]>,
+    pub row_content_hashes: SortedHashes,
 }
 struct ProofMetaCollector {
-    meta: ProofMeta,
+    coordinate: String,
+    source: String,
+    price_basis: String,
+    row_content_hashes: Vec<[u8; 32]>,
     raw_stamps: Vec<(PathBuf, EvidenceStamp)>,
     cacheable: bool,
     collect_stamps: bool,
@@ -48,12 +63,10 @@ struct ProofMetaCollector {
 impl ProofMetaCollector {
     fn new(collect_stamps: bool) -> Self {
         Self {
-            meta: ProofMeta {
-                coordinate: String::new(),
-                source: String::new(),
-                price_basis: String::new(),
-                row_content_hashes: HashSet::new(),
-            },
+            coordinate: String::new(),
+            source: String::new(),
+            price_basis: String::new(),
+            row_content_hashes: Vec::new(),
             raw_stamps: Vec::new(),
             cacheable: true,
             collect_stamps,
@@ -61,10 +74,18 @@ impl ProofMetaCollector {
     }
     fn abort_cache_collection(&mut self) {
         self.cacheable = false;
-        self.meta.row_content_hashes.clear();
-        self.meta.row_content_hashes.shrink_to_fit();
+        self.row_content_hashes.clear();
+        self.row_content_hashes.shrink_to_fit();
         self.raw_stamps.clear();
         self.raw_stamps.shrink_to_fit();
+    }
+    fn into_meta(self) -> ProofMeta {
+        ProofMeta {
+            coordinate: self.coordinate,
+            source: self.source,
+            price_basis: self.price_basis,
+            row_content_hashes: SortedHashes::from_unsorted(self.row_content_hashes),
+        }
     }
 }
 type EvidenceStamp = authority::EvidenceStamp;
@@ -120,7 +141,7 @@ impl<'de> Visitor<'de> for ProofSeed<'_> {
                 "coordinate" => {
                     let value: String = map.next_value()?;
                     if let Some(meta) = self.meta {
-                        meta.borrow_mut().meta.coordinate = value.clone();
+                        meta.borrow_mut().coordinate = value.clone();
                     }
                     if self.bind && value != self.coordinate {
                         return Err(de::Error::custom("proof coordinate mismatch"));
@@ -129,7 +150,7 @@ impl<'de> Visitor<'de> for ProofSeed<'_> {
                 "source" => {
                     let value: String = map.next_value()?;
                     if let Some(meta) = self.meta {
-                        meta.borrow_mut().meta.source = value.clone();
+                        meta.borrow_mut().source = value.clone();
                     }
                     if self.bind && value != self.source {
                         return Err(de::Error::custom("proof source mismatch"));
@@ -138,7 +159,7 @@ impl<'de> Visitor<'de> for ProofSeed<'_> {
                 "price_basis" => {
                     let value: String = map.next_value()?;
                     if let Some(meta) = self.meta {
-                        meta.borrow_mut().meta.price_basis = value.clone();
+                        meta.borrow_mut().price_basis = value.clone();
                     }
                     if self.bind && value != self.basis {
                         return Err(de::Error::custom("proof basis mismatch"));
@@ -205,12 +226,11 @@ impl<'de> Visitor<'de> for Hashes<'_> {
                 let mut collected = meta.borrow_mut();
                 if collected.collect_stamps {
                     if collected.cacheable {
-                        collected.meta.row_content_hashes.insert(key);
+                        collected.row_content_hashes.push(key);
                         if collected
-                            .meta
                             .row_content_hashes
                             .len()
-                            .saturating_mul(80)
+                            .saturating_mul(32)
                             > VERIFIED_PROOF_CACHE_MAX_BYTES
                         {
                             collected.abort_cache_collection();
@@ -218,8 +238,8 @@ impl<'de> Visitor<'de> for Hashes<'_> {
                     }
                 } else {
                     // Call-local KRX witness verification still collects the
-                    // full hash set for membership checks.
-                    collected.meta.row_content_hashes.insert(key);
+                    // full hash list for membership checks.
+                    collected.row_content_hashes.push(key);
                 }
             }
             if previous.is_some_and(|p| key < p) {
@@ -356,11 +376,11 @@ struct CachedProof {
     coordinate: String,
     source: String,
     price_basis: String,
-    row_content_hashes: HashSet<[u8; 32]>,
+    row_content_hashes: Box<[[u8; 32]]>,
     approx_bytes: usize,
 }
 struct VerifiedProofCache {
-    entries: HashMap<ProofCacheKey, (CachedProof, u64)>,
+    entries: HashMap<ProofCacheKey, (Arc<CachedProof>, u64)>,
     lru: BTreeMap<u64, ProofCacheKey>,
     total_bytes: usize,
     clock: u64,
@@ -392,7 +412,7 @@ fn cached_proof_bytes(key: &ProofCacheKey, entry: &CachedProof) -> usize {
         .saturating_add(128)
         .saturating_add(strings)
         .saturating_add(raws)
-        .saturating_add(entry.row_content_hashes.len().saturating_mul(32 + 48))
+        .saturating_add(entry.row_content_hashes.len().saturating_mul(32))
 }
 
 fn next_cache_tick(cache: &mut VerifiedProofCache) -> u64 {
@@ -411,6 +431,22 @@ fn remove_cached_proof(cache: &mut VerifiedProofCache, key: &ProofCacheKey) {
     }
 }
 
+fn bump_cached_proof_lru(cache: &mut VerifiedProofCache, key: &ProofCacheKey, entry: &Arc<CachedProof>) {
+    let same = cache
+        .entries
+        .get(key)
+        .is_some_and(|(current, _)| Arc::ptr_eq(current, entry));
+    if !same {
+        return;
+    }
+    let new_tick = next_cache_tick(cache);
+    if let Some((current, tick)) = cache.entries.remove(key) {
+        cache.entries.insert(key.clone(), (current, new_tick));
+        cache.lru.remove(&tick);
+        cache.lru.insert(new_tick, key.clone());
+    }
+}
+
 fn proof_cache_get_valid(
     key: &ProofCacheKey,
     root: &str,
@@ -419,41 +455,53 @@ fn proof_cache_get_valid(
     basis: &str,
     slots: &mut [Slot],
 ) -> bool {
+    let entry = {
+        let Ok(mut cache) = VERIFIED_PROOF_CACHE.lock() else {
+            return false;
+        };
+        let Some((entry, _tick)) = cache.entries.get(key) else {
+            return false;
+        };
+        let binding_ok =
+            entry.coordinate == coordinate && entry.source == source && entry.price_basis == basis;
+        let slots_ok = slots
+            .iter()
+            .all(|slot| entry.row_content_hashes.binary_search(&slot.hash).is_ok());
+        if !(binding_ok && slots_ok) {
+            remove_cached_proof(&mut cache, key);
+            return false;
+        }
+        entry.clone()
+    };
+    // Filesystem stat syscalls happen without the cache mutex held.
+    let proof_path = Path::new(root)
+        .join("candle-ingestion/row-proofs")
+        .join(format!("{}.json", key.1));
+    let proof_ok = authority::path_evidence_stamp(&proof_path)
+        .is_ok_and(|stamp| stamp == Some(entry.proof_stamp));
+    let raw_ok = entry.raw_stamps.iter().all(|(path, expected)| {
+        authority::path_evidence_stamp(path).is_ok_and(|stamp| stamp == Some(*expected))
+    });
+    let valid = proof_ok && raw_ok;
     let Ok(mut cache) = VERIFIED_PROOF_CACHE.lock() else {
         return false;
     };
-    let valid = match cache.entries.get(key) {
-        Some((entry, _tick)) => {
-            let proof_path = Path::new(root)
-                .join("candle-ingestion/row-proofs")
-                .join(format!("{}.json", key.1));
-            let proof_ok = authority::path_evidence_stamp(&proof_path)
-                .is_ok_and(|stamp| stamp == Some(entry.proof_stamp));
-            let raw_ok = entry.raw_stamps.iter().all(|(path, expected)| {
-                authority::path_evidence_stamp(path).is_ok_and(|stamp| stamp == Some(*expected))
-            });
-            let binding_ok =
-                entry.coordinate == coordinate && entry.source == source && entry.price_basis == basis;
-            let slots_ok = slots
-                .iter()
-                .all(|slot| entry.row_content_hashes.contains(&slot.hash));
-            proof_ok && raw_ok && binding_ok && slots_ok
-        }
-        None => return false,
-    };
     if valid {
-        let new_tick = next_cache_tick(&mut cache);
-        if let Some((entry, tick)) = cache.entries.remove(key) {
-            cache.entries.insert(key.clone(), (entry, new_tick));
-            cache.lru.remove(&tick);
-            cache.lru.insert(new_tick, key.clone());
-        }
+        bump_cached_proof_lru(&mut cache, key, &entry);
+        drop(cache);
         for slot in slots.iter_mut() {
             slot.found = 1;
         }
         true
     } else {
-        remove_cached_proof(&mut cache, key);
+        // Never evict a concurrently refreshed entry for the same key.
+        let same = cache
+            .entries
+            .get(key)
+            .is_some_and(|(current, _)| Arc::ptr_eq(current, &entry));
+        if same {
+            remove_cached_proof(&mut cache, key);
+        }
         false
     }
 }
@@ -482,7 +530,7 @@ fn proof_cache_insert(key: ProofCacheKey, mut entry: CachedProof) {
     entry.approx_bytes = approx;
     let tick = next_cache_tick(&mut cache);
     cache.total_bytes = cache.total_bytes.saturating_add(approx);
-    cache.entries.insert(key.clone(), (entry, tick));
+    cache.entries.insert(key.clone(), (Arc::new(entry), tick));
     cache.lru.insert(tick, key);
 }
 
@@ -612,13 +660,20 @@ pub(crate) fn verify_proof(
             && after_path == cache_proof_stamp;
         if collected.cacheable && collected.collect_stamps && proof_ok {
             let proof_stamp = cache_proof_stamp.unwrap();
+            let raw_stamps = std::mem::take(&mut collected.raw_stamps);
+            let ProofMeta {
+                coordinate,
+                source,
+                price_basis,
+                row_content_hashes,
+            } = collected.into_meta();
             let entry = CachedProof {
                 proof_stamp,
-                raw_stamps: std::mem::take(&mut collected.raw_stamps),
-                coordinate: collected.meta.coordinate,
-                source: collected.meta.source,
-                price_basis: collected.meta.price_basis,
-                row_content_hashes: collected.meta.row_content_hashes,
+                raw_stamps,
+                coordinate,
+                source,
+                price_basis,
+                row_content_hashes: row_content_hashes.0,
                 approx_bytes: 0,
             };
             proof_cache_insert((root.to_owned(), id.to_owned()), entry);
@@ -679,7 +734,212 @@ pub(crate) fn verify_proof_meta(root: &str, coordinate: &str, id: &str) -> Resul
     if let Some(error) = storage.into_inner() {
         return Err(error);
     }
-    let meta = collector.into_inner().meta;
+    let meta = collector.into_inner().into_meta();
     ensure!(meta.coordinate == coordinate, "proof coordinate mismatch");
     Ok(meta)
+}
+
+#[cfg(test)]
+mod bt147_proof_cache_tests {
+    use super::*;
+    use crate::candle::Candle;
+    use crate::candle_authority::Slot;
+    use crate::candle_csv::Row;
+    use crate::candle_ingestion::{EndProof, ProviderProof};
+
+    fn slot_for(row: &Row) -> Slot {
+        let mut hash = [0u8; 32];
+        hex::decode_to_slice(row.content_hash(), &mut hash).unwrap();
+        Slot {
+            hash,
+            ordinal: 0,
+            group: 0,
+            found: 0,
+        }
+    }
+
+    fn slots_for(rows: &[Row]) -> Vec<Slot> {
+        rows.iter().map(slot_for).collect()
+    }
+
+    fn cache_entry(root: &str, id: &str) -> Option<Arc<CachedProof>> {
+        let cache = VERIFIED_PROOF_CACHE.lock().unwrap();
+        cache
+            .entries
+            .get(&(root.to_owned(), id.to_owned()))
+            .map(|(entry, _)| entry.clone())
+    }
+
+    #[test]
+    fn bt147_compact_proof_cache_accepts_valid_rejects_missing_and_tampered_stamps() {
+        let root_dir = crate::test_temp::TestTempDir::new("bt147-proof-cache");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let coordinate = "candle-store/krx/D/005930.csv";
+        let raw = r#"{"rsp_cd":"00000","fixture":"proof cache"}"#;
+        let page = ProviderProof {
+            provider: "ls".into(),
+            endpoint_tr: "t8451".into(),
+            raw_response: raw.into(),
+            response_hash: crate::candle_csv::sha(raw.as_bytes()),
+            response_at: "2026-09-06T00:00:00Z".into(),
+            end_proof: Some(EndProof::TrContN),
+            ..Default::default()
+        };
+        let candles = [
+            Candle::new(1_788_220_800, 100., 101., 99., 100., 10.),
+            Candle::new(1_788_307_200, 101., 102., 100., 101., 11.),
+        ];
+        let rows = crate::candle_provenance::attribute_with(
+            &root,
+            coordinate,
+            &candles,
+            "D",
+            vec![page],
+        )
+        .unwrap();
+        clear_verified_proof_cache_for_root(&root);
+        let id = rows[0].proof_id.clone();
+        let proof_path = crate::candle_provenance::path(&root, &id);
+        let original_proof = std::fs::read(&proof_path).unwrap();
+
+        // First verify populates the compact sorted cache.
+        let mut slots = slots_for(&rows);
+        verify_proof(
+            &root,
+            coordinate,
+            &id,
+            &rows[0].source,
+            &rows[0].price_basis,
+            &mut slots,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(slots.iter().all(|slot| slot.found == 1));
+        let entry = cache_entry(&root, &id).expect("cache entry inserted");
+        assert_eq!(entry.row_content_hashes.len(), 2);
+        assert!(entry
+            .row_content_hashes
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]));
+        for slot in &slots {
+            assert!(entry.row_content_hashes.binary_search(&slot.hash).is_ok());
+        }
+        assert_eq!(
+            entry.approx_bytes,
+            cached_proof_bytes(&(root.clone(), id.clone()), &entry)
+        );
+
+        // A cached hit accepts the valid rows.
+        let mut slots = slots_for(&rows);
+        verify_proof(
+            &root,
+            coordinate,
+            &id,
+            &rows[0].source,
+            &rows[0].price_basis,
+            &mut slots,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(slots.iter().all(|slot| slot.found == 1));
+
+        // Missing row is rejected and the stale cache entry is retired.
+        let mut missing = slots_for(&rows);
+        missing[0].hash[0] ^= 0xff;
+        let error = verify_proof(
+            &root,
+            coordinate,
+            &id,
+            &rows[0].source,
+            &rows[0].price_basis,
+            &mut missing,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("row content absent from proof"),
+            "{error:#}"
+        );
+        assert!(cache_entry(&root, &id).is_none());
+
+        // Repopulate, then tamper the proof file: stamp mismatch misses the
+        // cache and the full hash verification fails closed.
+        let mut slots = slots_for(&rows);
+        verify_proof(
+            &root,
+            coordinate,
+            &id,
+            &rows[0].source,
+            &rows[0].price_basis,
+            &mut slots,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(cache_entry(&root, &id).is_some());
+        let mut tampered_proof = original_proof.clone();
+        tampered_proof[0] ^= 0x01;
+        std::fs::write(&proof_path, &tampered_proof).unwrap();
+        let mut slots = slots_for(&rows);
+        let error = verify_proof(
+            &root,
+            coordinate,
+            &id,
+            &rows[0].source,
+            &rows[0].price_basis,
+            &mut slots,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("proof_id mismatch")
+                || error.to_string().contains("expected value"),
+            "tampered proof must fail full verification: {error:#}"
+        );
+        assert!(cache_entry(&root, &id).is_none());
+        std::fs::write(&proof_path, &original_proof).unwrap();
+
+        // Repopulate, then tamper the referenced provider raw file: the raw
+        // stamp check misses the cache and full verification rejects the hash.
+        let mut slots = slots_for(&rows);
+        verify_proof(
+            &root,
+            coordinate,
+            &id,
+            &rows[0].source,
+            &rows[0].price_basis,
+            &mut slots,
+            None,
+            true,
+        )
+        .unwrap();
+        let proof: crate::candle_provenance::Proof =
+            serde_json::from_slice(&original_proof).unwrap();
+        let raw_path = Path::new(&root).join(&proof.provider_proofs[0].raw_response_ref);
+        let mut raw_bytes = std::fs::read(&raw_path).unwrap();
+        raw_bytes[0] ^= 0x01;
+        std::fs::write(&raw_path, &raw_bytes).unwrap();
+        let mut slots = slots_for(&rows);
+        let error = verify_proof(
+            &root,
+            coordinate,
+            &id,
+            &rows[0].source,
+            &rows[0].price_basis,
+            &mut slots,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("provider raw hash mismatch"),
+            "tampered raw must fail full verification: {error:#}"
+        );
+        assert!(cache_entry(&root, &id).is_none());
+    }
 }
