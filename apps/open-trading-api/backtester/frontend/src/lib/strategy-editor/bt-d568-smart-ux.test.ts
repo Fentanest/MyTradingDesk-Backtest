@@ -253,6 +253,7 @@ test("S2: between·rising·falling에서는 단위 불일치 가드레일을 렌
   assert.equal(shouldShowSlopeUnitMismatchGuard(rising), false);
   assert.ok(!renderCondition(between).includes('data-testid="slope-unit-mismatch-guard"'));
   assert.ok(!renderCondition(rising).includes('data-testid="slope-unit-mismatch-guard"'));
+  assert.equal(slopeLivePreviewText(between, [sma20, sma5]), "20일선(5봉 기울기) 0 ~ 10");
   assert.ok(renderCondition(between).includes('data-testid="slope-live-preview"'));
 });
 
@@ -624,7 +625,7 @@ test("S9: backtest 페이지가 activeYaml을 넘기고 두 새 원인에 CTA �
 test("P3: SymbolOmnibox Escape 강제 포커스로 드롭다운이 다시 열리지 않도록 suppress 가드가 있다", () => {
   const source = read("../../components/markets/SymbolOmnibox.tsx");
   assert.match(source, /const suppressNextFocusOpenRef = useRef\(false\);/);
-  assert.match(source, /suppressNextFocusOpenRef\.current = true;[\s\S]*?inputRef\.current\?\.focus\(\);/);
+  assert.match(source, /suppressNextFocusOpenRef\.current = true;[\s\S]*?inputRef\.current\?\.focus\(\);[\s\S]*?setPanelOpen\(false\);/);
   assert.match(source, /onFocus=\{\(\) => \{ if \(trimmed\) setPanelOpen\(true\); \}\}/);
   assert.match(source, /onFocusCapture=\{\(event\) => \{[\s\S]*?suppressNextFocusOpenRef\.current[\s\S]*?event\.stopPropagation\(\);/);
   assert.match(source, /const \[panelOpen, setPanelOpen\] = useState\(false\);/);

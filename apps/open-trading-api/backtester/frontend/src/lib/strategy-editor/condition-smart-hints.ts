@@ -117,6 +117,11 @@ export function slopeLivePreviewText(
 ): string | null {
   if (!isValidSlopeBars(condition.slopeBars)) return null;
   const left = conditionOperandLabel(condition.left, indicators, runtimeParams);
+  if (condition.operator === "between") {
+    const low = conditionOperandLabel(condition.low, indicators, runtimeParams);
+    const high = conditionOperandLabel(condition.high, indicators, runtimeParams);
+    return `${left}(${condition.slopeBars}봉 기울기) ${low} ~ ${high}`;
+  }
   const right = conditionOperandLabel(condition.right, indicators, runtimeParams);
   const operator = OPERATOR_SYMBOLS[condition.operator] ?? condition.operator;
   return `${left}(${condition.slopeBars}봉 기울기) ${operator} ${right}`;

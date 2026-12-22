@@ -88,9 +88,9 @@ export function SymbolOmnibox({
       if (event.key !== "Escape") return;
       if (document.querySelector(".mr-modal-layer, .mr-drawer-layer")) return;
       event.preventDefault();
-      setPanelOpen(false);
       suppressNextFocusOpenRef.current = true;
       inputRef.current?.focus();
+      setPanelOpen(false);
       window.setTimeout(() => { suppressNextFocusOpenRef.current = false; }, 0);
     }
     document.addEventListener("keydown", handleEscape);
