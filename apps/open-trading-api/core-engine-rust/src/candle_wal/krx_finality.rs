@@ -2,9 +2,145 @@
 //! official trading day's 20:10 KST refresh. Persist the observation verdict;
 //! elapsed wall time cannot promote a stale or contradicted response.
 use super::*;
-use crate::candle_expectations::{DateRange, ExpectationEngine, PeriodOutcome, PeriodState};
+use crate::candle_expectations::{DateRange, ExpectationEngine, LedgerCalendar, PeriodOutcome, PeriodState};
 use crate::candle_ingestion::ProviderProof;
 use chrono::{DateTime, NaiveDate, Utc};
+use std::sync::Arc;
+
+fn extra_engine_input_signature(root: &Path) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let paths = [
+        root.join("shared/market-calendar/nxt-cutover.json"),
+        crate::calendar_contract::contract_dir().join("official-calendar-v1.schema.json"),
+    ];
+    let mut parts = Vec::with_capacity(paths.len());
+    for path in &paths {
+        match std::fs::metadata(path) {
+            Ok(m) => parts.push(format!(
+                "{}:{}:{}:{}:{}:{}:{}:{}",
+                path.display(),
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec()
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                parts.push(format!("{}:missing", path.display()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(parts.join("\n"))
+}
+
+struct CachedExpectationEngine {
+    root_key: String,
+    input_key: String,
+    engine: Arc<ExpectationEngine<LedgerCalendar>>,
+}
+
+const EXPECTATION_ENGINE_CACHE_ROOTS: usize = 8;
+static EXPECTATION_ENGINE_CACHE: LazyLock<Mutex<Vec<CachedExpectationEngine>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+#[cfg(test)]
+thread_local! {
+    static ENGINE_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENGINE_CACHE_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_expectation_engine_cache_stats() {
+    ENGINE_CACHE_HITS.with(|cell| cell.set(0));
+    ENGINE_CACHE_MISSES.with(|cell| cell.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn expectation_engine_cache_stats() -> (usize, usize) {
+    (
+        ENGINE_CACHE_HITS.with(std::cell::Cell::get),
+        ENGINE_CACHE_MISSES.with(std::cell::Cell::get),
+    )
+}
+
+/// Reuse the validated N1 live snapshot generation plus the two extra files
+/// `LedgerCalendar::from_ledger` reads. Any changed or unreadable input makes
+/// the key differ before and after load, so a stale engine is never served or
+/// cached. Bounded to a small number of canonical roots.
+pub(crate) fn cached_expectation_engine(
+    root: &str,
+) -> Result<Arc<ExpectationEngine<LedgerCalendar>>> {
+    let root_path = Path::new(root);
+    let root_key = std::fs::canonicalize(root_path)
+        .unwrap_or_else(|_| PathBuf::from(root))
+        .to_string_lossy()
+        .into_owned();
+    let snapshot = match crate::data_integrity_ledger::live_snapshot::load(root) {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            // Minimal fixtures without a full live snapshot keep the direct
+            // fail-closed ExpectationEngine load, uncached.
+            #[cfg(test)]
+            ENGINE_CACHE_MISSES.with(|cell| cell.set(cell.get() + 1));
+            return Ok(Arc::new(ExpectationEngine::load(root_path, 0)?));
+        }
+    };
+    let generation = snapshot.generation();
+    drop(snapshot);
+    let extra = match extra_engine_input_signature(root_path) {
+        Ok(extra) => extra,
+        Err(_) => {
+            #[cfg(test)]
+            ENGINE_CACHE_MISSES.with(|cell| cell.set(cell.get() + 1));
+            return Ok(Arc::new(ExpectationEngine::load(root_path, 0)?));
+        }
+    };
+    let input_key = format!("{generation}\n{extra}");
+    {
+        let cache = EXPECTATION_ENGINE_CACHE.lock().unwrap();
+        if let Some(entry) = cache
+            .iter()
+            .find(|entry| entry.root_key == root_key && entry.input_key == input_key)
+        {
+            let engine = Arc::clone(&entry.engine);
+            drop(cache);
+            #[cfg(test)]
+            ENGINE_CACHE_HITS.with(|cell| cell.set(cell.get() + 1));
+            return Ok(engine);
+        }
+    }
+    #[cfg(test)]
+    ENGINE_CACHE_MISSES.with(|cell| cell.set(cell.get() + 1));
+    let engine = Arc::new(ExpectationEngine::load(root_path, 0)?);
+    let still_current = (|| -> Result<bool> {
+        let after = crate::data_integrity_ledger::live_snapshot::load(root)?;
+        let after_generation = after.generation();
+        drop(after);
+        let extra_after = extra_engine_input_signature(root_path)?;
+        Ok(format!("{after_generation}\n{extra_after}") == input_key)
+    })()
+    .unwrap_or(false);
+    if still_current {
+        let mut cache = EXPECTATION_ENGINE_CACHE.lock().unwrap();
+        if let Some(existing) = cache.iter_mut().find(|entry| entry.root_key == root_key) {
+            existing.input_key = input_key;
+            existing.engine = Arc::clone(&engine);
+        } else {
+            if cache.len() >= EXPECTATION_ENGINE_CACHE_ROOTS {
+                cache.remove(0);
+            }
+            cache.push(CachedExpectationEngine {
+                root_key,
+                input_key,
+                engine: Arc::clone(&engine),
+            });
+        }
+    }
+    Ok(engine)
+}
 
 pub(crate) fn applies(coordinate: &str, period: &str) -> bool {
     coordinate.starts_with("candle-store/krx/") && matches!(period, "D" | "W" | "M" | "Y")
@@ -116,7 +252,20 @@ pub(crate) fn classify(
     if !applies(coordinate, period) || rows.first().is_none_or(|r| r.source != "kis") {
         return Ok(None);
     }
-    let engine = ExpectationEngine::load(Path::new(root), 0).ok();
+    let all_archived = rows
+        .iter()
+        .map(|row| archived(period, row.candle.ts))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .all(|value| value);
+    if all_archived {
+        let mut verdicts = BTreeMap::new();
+        for row in rows {
+            verdicts.insert(row.content_hash(), true);
+        }
+        return Ok(Some(verdicts));
+    }
+    let engine = cached_expectation_engine(root).ok();
     let at = pages.iter().map(|p| DateTime::parse_from_rfc3339(&p.response_at)
         .ok().map(|t| t.with_timezone(&Utc))).collect::<Option<Vec<_>>>()
         .and_then(|times| times.into_iter().min());
@@ -326,6 +475,138 @@ mod tests {
         assert_eq!(read_witness_range(&path, 60, 60).unwrap(), rows[..1]);
         assert!(read_witness_range(&path, 1001*60, 1002*60).unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn write_calendar_fixture(root: &str) {
+        use chrono::Datelike;
+        let mut entries = Vec::new();
+        let mut date = NaiveDate::parse_from_str("20260910", "%Y%m%d").unwrap();
+        let end = NaiveDate::parse_from_str("20260918", "%Y%m%d").unwrap();
+        while date <= end {
+            if date.weekday().number_from_monday() >= 6 {
+                entries.push(
+                    crate::data_integrity_ledger::weekend_rules::make(
+                        "kr",
+                        "krx",
+                        &date.format("%Y%m%d").to_string(),
+                        "20260901",
+                        "20261231",
+                    )
+                    .unwrap(),
+                );
+            } else {
+                entries.push(crate::candle_expectations::tests::ordinary(
+                    "kr", "krx", date,
+                ));
+            }
+            date = date.succ_opt().unwrap();
+        }
+        let ledger = crate::data_integrity_ledger::MarketCalendarLedger {
+            schema_version: 2,
+            writer_revision: crate::data_integrity_ledger::HOLIDAY_WRITER_REVISION.into(),
+            generated_at: "2026-09-18T00:00:00Z".into(),
+            entries,
+        };
+        crate::data_integrity_ledger::write_market_ledger(
+            Path::new(root),
+            &ledger,
+            crate::calendar_contract::MAX_MARKET_BYTES,
+            crate::calendar_contract::MAX_MARKET_ENTRIES,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn d571_ing_p1_1_krx_finality_reuses_cached_engine_and_invalidates_on_calendar_change() {
+        let root_dir = crate::test_temp::TestTempDir::new("d571-p1-1-cache");
+        let root_path = root_dir.to_path_buf();
+        let root = root_path.to_str().unwrap();
+        write_calendar_fixture(root);
+        let cutover = root_path.join("shared/market-calendar/nxt-cutover.json");
+        fs::create_dir_all(cutover.parent().unwrap()).unwrap();
+        fs::write(&cutover, r#"{"schema_version":3,"watermark":"20250304"}"#).unwrap();
+        let timestamp = NaiveDate::parse_from_str("20260915", "%Y%m%d")
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let mut row = Row::legacy(crate::candle::Candle::new(
+            timestamp, 100.0, 101.0, 99.0, 100.0, 10.0,
+        ));
+        row.source = "kis".into();
+        row.price_basis = "provider_official".into();
+        row.seal();
+        let rows = vec![row];
+        let pages = vec![ProviderProof {
+            provider: "kis".into(),
+            response_at: "2026-09-16T12:00:00Z".into(),
+            ..Default::default()
+        }];
+        let coordinate = "candle-store/krx/D/005930.csv";
+        reset_expectation_engine_cache_stats();
+        let first = classify(root, coordinate, "D", &rows, &pages)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first.values().all(|verdict| *verdict));
+        assert_eq!(expectation_engine_cache_stats(), (0, 1));
+        let second = classify(root, coordinate, "D", &rows, &pages)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, first);
+        assert_eq!(expectation_engine_cache_stats(), (1, 1));
+        // Any change to a calendar input must invalidate the cached engine
+        // immediately instead of serving the previous generation.
+        fs::write(
+            &cutover,
+            r#"{"schema_version":3,"watermark":"20250305","changed":"fixture"}"#,
+        )
+        .unwrap();
+        let third = classify(root, coordinate, "D", &rows, &pages)
+            .unwrap()
+            .unwrap();
+        assert_eq!(third, first);
+        assert_eq!(expectation_engine_cache_stats(), (1, 2));
+    }
+
+    #[test]
+    fn d571_ing_p1_1_archived_only_batch_skips_engine_load() {
+        let root_dir = crate::test_temp::TestTempDir::new("d571-p1-1-archived");
+        let root_path = root_dir.to_path_buf();
+        fs::create_dir_all(&root_path).unwrap();
+        let root = root_path.to_str().unwrap();
+        reset_expectation_engine_cache_stats();
+        let old_ts = |text: &str| {
+            NaiveDate::parse_from_str(text, "%Y%m%d")
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+        };
+        for (period, coordinate, old) in [
+            ("W", "candle-store/krx/W/005930.csv", "20260907"),
+            ("M", "candle-store/krx/M/005930.csv", "20260801"),
+            ("Y", "candle-store/krx/Y/005930.csv", "20150101"),
+        ] {
+            let mut row = Row::legacy(crate::candle::Candle::new(
+                old_ts(old),
+                100.0,
+                101.0,
+                99.0,
+                100.0,
+                1.0,
+            ));
+            row.source = "kis".into();
+            row.seal();
+            let verdicts = classify(root, coordinate, period, &[row], &[])
+                .unwrap()
+                .unwrap();
+            assert_eq!(verdicts.len(), 1);
+            assert!(verdicts.values().all(|verdict| *verdict));
+        }
+        assert_eq!(expectation_engine_cache_stats(), (0, 0));
     }
 
     #[test]

@@ -430,68 +430,81 @@ pub(super) async fn save_worker_async(root: &str, local: &UpdateProgress) -> Opt
 fn save_worker_with(root: &str, local: &UpdateProgress, worker: &Worker) -> Result<()> {
     let checkpoint = checkpoint_lock(root);
     let _guard = checkpoint.lock().unwrap();
-    let mut merged = worker.shared.lock().unwrap();
-    anyhow::ensure!(
-        merged.campaign_id == local.campaign_id,
-        "worker campaign changed"
-    );
     let id = coordinate_id(local, &worker.task);
-    let prior_calls = merged
-        .coordinates
-        .get(&id)
-        .map_or(0, |s| s.kis_physical_calls);
-    let next_calls = local
-        .coordinates
-        .get(&id)
-        .map_or(0, |s| s.kis_physical_calls);
-    anyhow::ensure!(
-        kis_pages::execution_calls(&merged)
-            + u64::from(next_calls.saturating_sub(prior_calls))
-            <= kis_pages::EXECUTION_CAP,
-        "cap_reached: KIS execution physical budget"
-    );
-    let mut previous = worker.fallback.lock().unwrap();
-    let mut fallback_counts = merged.fallback_counts.clone();
-    for (key, count) in &local.fallback_counts {
-        *fallback_counts.entry(key.clone()).or_default() +=
-            count.saturating_sub(*previous.get(key).unwrap_or(&0));
-    }
-    let record = CoordinateRecord {
-        revision: merged.coordinate_revision + 1,
-        state: local
+    // Only the in-memory read/update holds `worker.shared`. Serialization and
+    // fsync run after releasing it so parallel completions are not blocked by
+    // this worker's disk writes.
+    let record = {
+        let merged = worker.shared.lock().unwrap();
+        anyhow::ensure!(
+            merged.campaign_id == local.campaign_id,
+            "worker campaign changed"
+        );
+        let prior_calls = merged
             .coordinates
             .get(&id)
-            .context("worker coordinate missing")?
-            .clone(),
-        task_key: worker.task.key.clone(),
-        failure: local.failures.get(&worker.task.key).cloned(),
-        alerts: local
-            .alerts
-            .iter()
-            .filter(|(_, a)| a.coordinate == id)
-            .map(|(k, a)| (k.clone(), a.clone()))
-            .collect(),
-        fallback_counts,
-        stopped_because: local.stopped_because.clone(),
-        breaker_retry_count: local.breaker_retry_count,
-        breaker_next_retry_at: local.breaker_next_retry_at.clone(),
-        updated_at: Utc::now().to_rfc3339(),
-        id,
+            .map_or(0, |s| s.kis_physical_calls);
+        let next_calls = local
+            .coordinates
+            .get(&id)
+            .map_or(0, |s| s.kis_physical_calls);
+        anyhow::ensure!(
+            kis_pages::execution_calls(&merged)
+                + u64::from(next_calls.saturating_sub(prior_calls))
+                <= kis_pages::EXECUTION_CAP,
+            "cap_reached: KIS execution physical budget"
+        );
+        let previous = worker.fallback.lock().unwrap();
+        let mut fallback_counts = merged.fallback_counts.clone();
+        for (key, count) in &local.fallback_counts {
+            *fallback_counts.entry(key.clone()).or_default() +=
+                count.saturating_sub(*previous.get(key).unwrap_or(&0));
+        }
+        CoordinateRecord {
+            revision: merged.coordinate_revision + 1,
+            state: local
+                .coordinates
+                .get(&id)
+                .context("worker coordinate missing")?
+                .clone(),
+            task_key: worker.task.key.clone(),
+            failure: local.failures.get(&worker.task.key).cloned(),
+            alerts: local
+                .alerts
+                .iter()
+                .filter(|(_, a)| a.coordinate == id)
+                .map(|(k, a)| (k.clone(), a.clone()))
+                .collect(),
+            fallback_counts,
+            stopped_because: local.stopped_because.clone(),
+            breaker_retry_count: local.breaker_retry_count,
+            breaker_next_retry_at: local.breaker_next_retry_at.clone(),
+            updated_at: Utc::now().to_rfc3339(),
+            id,
+        }
     };
     let path = records_dir(root, &local.campaign_id).join(format!(
         "{}.json",
         hex::encode(Sha256::digest(record.id.as_bytes()))
     ));
-    crate::backfill_util::write_atomic(&path, &serde_json::to_string(&record)?)?;
-    record.apply(&mut merged);
-    *previous = local.fallback_counts.clone();
+    let encoded = serde_json::to_string(&record)?;
+    crate::backfill_util::write_atomic(&path, &encoded)?;
     // At most ~1 GB of full snapshots for 8,612 normal two-save coordinates,
     // instead of ~120 GB. The coordinate file always lands BEFORE its watermark.
-    if merged.coordinate_revision % SNAPSHOT_COMPACTION_REVISION_INTERVAL == 0 {
-        project(&mut merged, &worker.tasks);
-        let snapshot_json = serde_json::to_string(&*merged)?;
-        drop(merged);
-        drop(previous);
+    let snapshot = {
+        let mut merged = worker.shared.lock().unwrap();
+        let mut previous = worker.fallback.lock().unwrap();
+        record.apply(&mut merged);
+        *previous = local.fallback_counts.clone();
+        if merged.coordinate_revision % SNAPSHOT_COMPACTION_REVISION_INTERVAL == 0 {
+            project(&mut merged, &worker.tasks);
+            Some(merged.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(snapshot) = snapshot {
+        let snapshot_json = serde_json::to_string(&snapshot)?;
         crate::backfill_util::write_atomic(&update_progress_path(root), &snapshot_json)?;
     }
     Ok(())

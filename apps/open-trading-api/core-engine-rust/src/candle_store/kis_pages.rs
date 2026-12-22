@@ -391,6 +391,13 @@ pub(super) fn parse_rows(payload: &Value, cursor: &Cursor) -> Result<Vec<Candle>
     Ok(rows)
 }
 
+/// P8 NXT 1m timestamp label convention is not yet verified in fixtures;
+/// park `nxt:1m` before any KIS HTTP request or cursor reservation rather
+/// than guessing bar-start/bar-end labels or wasting KIS API calls.
+fn is_parked_minute_venue(venue: &str, period: &str) -> bool {
+    period == "1m" && normalize_venue(venue) == "nxt"
+}
+
 /// Storage only: cursor bounds/oldest/next always use parse_rows' raw labels.
 /// KH-0 proves KRX regular continuous labels and its closing print. Other
 /// windows need retained provider samples (P8); do not infer their labels.
@@ -801,6 +808,12 @@ async fn collect_inner(
         task.period != "1m" || matches!(normalize_venue(&task.venue), "krx" | "nxt"),
         "fallback_unsupported"
     );
+    if is_parked_minute_venue(&task.venue, &task.period) {
+        anyhow::bail!(
+            "label_unverified: nxt:1m parked/unsupported until P8 minute label contract is verified ({})",
+            task.key
+        );
+    }
     let permit_wait = std::time::Instant::now();
     let _permit = runtime_write_after_contention(&state.data_root).await?;
     super::leg_timing(|timing| timing.add_lock_slot_wait(permit_wait.elapsed()));
@@ -1678,6 +1691,15 @@ pub(crate) async fn fetch_queue(
     };
     if !matches!(request.key.timeframe.as_str(), "D" | "W" | "M" | "Y" | "1m") {
         return Err(anyhow!("KIS direct period unsupported").into());
+    }
+    if is_parked_minute_venue(venue, &request.key.timeframe) {
+        return Err(anyhow!(
+            "label_unverified: nxt:1m parked/unsupported until P8 minute label contract is verified ({}:{}:{})",
+            venue,
+            request.key.symbol,
+            request.key.timeframe
+        )
+        .into());
     }
     let task = UpdateTask {
         venue: venue.into(),

@@ -8797,6 +8797,7 @@ struct DailyTickSummary {
     journal_dir: PathBuf,
     period_only: bool,
     stopped_because: String,
+    target_date: String,
     retry_at: Vec<String>,
     running: bool,
     resume_pending: bool,
@@ -8888,6 +8889,7 @@ fn daily_tick_summary(root: &str, periods: bool) -> DailyTickSummary {
                 journal_dir,
                 period_only: state.period_only,
                 stopped_because: state.stopped_because.clone(),
+                target_date: state.target_date.clone(),
                 retry_at: state.daily_retries.iter().map(|retry| retry.retry_at.clone()).collect(),
                 running: state.running,
                 resume_pending: state.resume_pending,
@@ -8912,6 +8914,7 @@ fn daily_tick_summary(root: &str, periods: bool) -> DailyTickSummary {
             journal_dir: PathBuf::new(),
             period_only: periods,
             stopped_because: format!("journal_unavailable:{error:#}"),
+            target_date: String::new(),
             retry_at: Vec::new(),
             running: true,
             resume_pending: true,
@@ -8974,6 +8977,13 @@ fn daily_retry_tick(
         return !shutdown_gate::is_shutting_down(&state.data_root)
             && (update_enabled || DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
     }
+    // A running update or daily-retry slice already owns the shared US gate.
+    // Returning before reading the large state or calling spawn avoids a
+    // skipped-trigger spawn attempt and warning every tick.
+    if update_is_running() {
+        return !shutdown_gate::is_shutting_down(&state.data_root)
+            && (update_enabled || DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
+    }
     let current = daily_tick_summary(&state.data_root, false);
     let retry_due = || {
         current
@@ -8981,6 +8991,9 @@ fn daily_retry_tick(
             .iter()
             .any(|retry_at| retry_due_at(retry_at, now.timestamp()))
     };
+    let latest_settled = full_session_settled_date(now.timestamp());
+    let target_behind_latest = !current.target_date.is_empty()
+        && current.target_date.as_str() < latest_settled.as_str();
     // An unobserved pool keeps the legacy retry-first order; a confirmed closed
     // D pool must not starve the pending minute resume behind a send that cannot
     // be admitted.
@@ -8989,6 +9002,8 @@ fn daily_retry_tick(
         .as_ref()
         .and_then(|ls| ls.cached_collection_key_health(collection_tr("D")))
         .is_none_or(|keys| keys > 0);
+    let yielded_turn = update_enabled
+        && crate::backfill_util::take_yielded_turn("us", &state.data_root);
     if update_enabled
         && DAILY_UPDATE_PENDING.load(Ordering::SeqCst)
         && daily_pool_open
@@ -8997,6 +9012,8 @@ fn daily_retry_tick(
             "period_lane_pending" | "window_exceeded"
         )
         && retry_due()
+        && !target_behind_latest
+        && !yielded_turn
         && spawn_due_daily_retries(state.clone(), max_calls)
     {
         return true;
@@ -9005,15 +9022,33 @@ fn daily_retry_tick(
         return true;
     }
     if update_enabled {
+        if target_behind_latest
+            && current.resume_pending
+            && current
+                .daily_family_busy_next_retry_at
+                .as_deref()
+                .is_none_or(|next| retry_due_at(next, now.timestamp()))
+            && spawn_update_with_trigger_at(
+                state.clone(),
+                max_calls,
+                "daily_resume_pending",
+                now,
+            )
+        {
+            return true;
+        }
         let period_summary = daily_tick_summary(&state.data_root, true);
         let period_pending =
             period_resume_due_from_summary(&period_summary, now.timestamp());
-        let yielded_turn = crate::backfill_util::take_yielded_turn("us", &state.data_root);
         if yielded_turn && period_pending {
             spawn_update_with_trigger(state, max_calls, "period_resume_after_daily");
             return true;
         }
-        if daily_pool_open && retry_due() && spawn_due_daily_retries(state.clone(), max_calls) {
+        if daily_pool_open
+            && !yielded_turn
+            && retry_due()
+            && spawn_due_daily_retries(state.clone(), max_calls)
+        {
             return true;
         }
         if period_pending {

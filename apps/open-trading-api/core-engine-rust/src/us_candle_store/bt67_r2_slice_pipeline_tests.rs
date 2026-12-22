@@ -80,6 +80,19 @@ fn state_for(root: &str, url: &str) -> Arc<EngineState> {
     })
 }
 
+fn state_without_ls_auth(root: &str, url: &str) -> Arc<EngineState> {
+    Arc::new(EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: None,
+        candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root).unwrap()),
+        data_root: root.to_owned(),
+        gateway_internal_url: url.to_owned(),
+        backtest_jobs: crate::backtester::JobStore::new(),
+    })
+}
+
 fn retry_entry(symbol: &str, date: &str) -> UsDailyRetry {
     UsDailyRetry {
         symbol: symbol.into(), exchcd: "82".into(), exchange: "NAS".into(),
@@ -500,6 +513,173 @@ async fn bt159_replay_success_clears_pending_storage_and_next_retry_refetches() 
     run_due_daily_retries(state, 0).await;
     assert_eq!(ctl.requests_of("AAPL"), 2, "cleared response refetches from LS");
     server.abort();
+}
+
+/// A retry entry whose target date is behind the latest settled session must
+/// never preempt that session's pending daily update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d571_ing_p1_2_stale_target_daily_update_preempts_due_daily_retries() {
+    let _gate = crate::test_update_gate::us().await;
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let root_dir = crate::test_temp::TestTempDir::new("d571-p1-2-stale");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["S1"]);
+    let ctl = Ctl::new(settled_row_date());
+    let (url, server) = serve(ctl.clone(), 1).await;
+    let state = state_without_ls_auth(&root, &url);
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T06:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    assert_eq!(full_session_settled_date(now.timestamp()), "2026-12-21");
+    save_update_state(
+        &root,
+        &UsUpdateState {
+            target_date: "2026-12-18".into(),
+            stopped_because: "period_lane_pending".into(),
+            daily_retries: vec![retry_entry("S1", "2026-12-21")],
+            ..Default::default()
+        },
+    );
+    DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+    let starts = crate::backfill_util::test_watch_worker_starts(&root);
+    assert!(daily_retry_tick(state.clone(), 0, true, now));
+    wait_update_idle().await;
+    assert_eq!(
+        starts.snapshot().get("us_update"),
+        Some(&1),
+        "latest-settled daily update must start"
+    );
+    assert!(
+        !starts.snapshot().contains_key("us_daily_retry"),
+        "stale-target D retry must not preempt the daily update"
+    );
+    server.abort();
+}
+
+/// On the same target date a slice-budgeted retry run yields its turn and the
+/// next tick must run the pending daily update, not another retry slice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d571_ing_p1_2_yielded_daily_retry_alternates_with_pending_daily_update_on_same_day() {
+    let _gate = crate::test_update_gate::us().await;
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let root_dir = crate::test_temp::TestTempDir::new("d571-p1-2-alternate");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["S1", "S2", "S3", "S4"]);
+    let ctl = Ctl::new(settled_row_date());
+    let (url, server) = serve(ctl.clone(), 2).await;
+    let state = state_for(&root, &url);
+    let update_state = state_without_ls_auth(&root, &url);
+    let _slice = {
+        DAILY_RETRY_SLICE_OVERRIDES.lock().unwrap().insert(
+            canonical(&root),
+            crate::backfill_util::UpdateSliceBudget {
+                max_items: Some(2),
+                max_duration: None,
+            },
+        );
+        SliceOverride(canonical(&root))
+    };
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T06:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    assert_eq!(full_session_settled_date(now.timestamp()), "2026-12-21");
+    let latest = "2026-12-21".to_string();
+    save_update_state(
+        &root,
+        &UsUpdateState {
+            target_date: latest,
+            stopped_because: "period_lane_pending".into(),
+            daily_retries: ["S1", "S2", "S3", "S4"]
+                .iter()
+                .map(|s| retry_entry(s, "2099-01-02"))
+                .collect(),
+            ..Default::default()
+        },
+    );
+    DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+    let starts = crate::backfill_util::test_watch_worker_starts(&root);
+
+    assert!(daily_retry_tick(state.clone(), 0, true, now));
+    wait_update_idle().await;
+    assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&1));
+    assert_eq!(
+        ctl.requests.lock().unwrap().len(),
+        2,
+        "slice budget processes exactly two retries"
+    );
+    assert!(!starts.snapshot().contains_key("us_update"));
+
+    assert!(daily_retry_tick(update_state, 0, true, now));
+    wait_update_idle().await;
+    assert_eq!(
+        starts.snapshot().get("us_update"),
+        Some(&1),
+        "yielded turn must go to the pending daily update"
+    );
+    assert_eq!(
+        starts.snapshot().get("us_daily_retry"),
+        Some(&1),
+        "daily retry must not preempt the yielded turn"
+    );
+    assert_eq!(
+        ctl.requests.lock().unwrap().len(),
+        2,
+        "no more retry requests on the update turn"
+    );
+    server.abort();
+}
+
+/// While another update/retry holds the process-wide US gate, the tick returns
+/// its keep-waiting result without parsing state or attempting skipped spawns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d571_ing_p1_2_tick_while_running_does_not_spam_skip_spawns() {
+    struct ResetRunning;
+    impl Drop for ResetRunning {
+        fn drop(&mut self) {
+            UPDATE_RUNNING.store(false, Ordering::SeqCst);
+            DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _gate = crate::test_update_gate::us().await;
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let root_dir = crate::test_temp::TestTempDir::new("d571-p1-2-running");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = state_for(&root, "http://127.0.0.1:1");
+    let now = Utc::now();
+    save_update_state(
+        &root,
+        &UsUpdateState {
+            target_date: full_session_settled_date(now.timestamp()),
+            stopped_because: "period_lane_pending".into(),
+            daily_retries: vec![retry_entry("S1", "2099-01-02")],
+            ..Default::default()
+        },
+    );
+    DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+    UPDATE_RUNNING.store(true, Ordering::SeqCst);
+    let _reset = ResetRunning;
+    let starts = crate::backfill_util::test_watch_worker_starts(&root);
+    let parses = daily_tick_parse_count(&root);
+    assert!(daily_retry_tick(state.clone(), 17, true, now));
+    assert!(daily_retry_tick(state.clone(), 17, true, now));
+    assert!(
+        starts.snapshot().is_empty(),
+        "tick while running must not attempt any worker start: {:?}",
+        starts.snapshot()
+    );
+    assert_eq!(
+        daily_tick_parse_count(&root),
+        parses,
+        "tick while running must not parse the large state"
+    );
+    assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    assert!(!daily_retry_tick(state.clone(), 17, false, now));
+    UPDATE_RUNNING.store(false, Ordering::SeqCst);
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
 }
 
 /// A storage-stage proof failure keeps the retry entry and writes nothing.

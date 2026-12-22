@@ -161,6 +161,174 @@ fn p5f4_minute_normalization_conflicts_error_and_unproved_boundary_holds() {
     assert!(nx.is_empty());
 }
 
+#[tokio::test]
+async fn d571_ing_p1_3_nxt_1m_parks_before_any_kis_call_and_keeps_krx_1m_and_nxt_daily() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    assert!(!is_parked_minute_venue("krx", "1m"));
+    assert!(!is_parked_minute_venue("nxt", "D"));
+    assert!(!is_parked_minute_venue("nxt", "W"));
+    assert!(!is_parked_minute_venue("nxt", "M"));
+    assert!(!is_parked_minute_venue("nxt", "Y"));
+    assert!(is_parked_minute_venue("nxt", "1m"));
+    assert!(is_parked_minute_venue("NX", "1m"));
+
+    let root_dir = crate::test_temp::TestTempDir::new("d571-p1-3-park");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &["005930"], &[]);
+    crate::provider_bad_rows::tests::initialize(&root);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let app = axum::Router::new().route(
+        "/internal/candle-ingestion/domestic-equity/:code",
+        axum::routing::get(
+            move |axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let parse = |key: &str| {
+                        NaiveDate::parse_from_str(query.get(key).map(String::as_str).unwrap_or(""), "%Y%m%d").ok()
+                    };
+                    let mut rows = Vec::new();
+                    if let (Some(mut date), Some(end)) = (parse("from"), parse("to")) {
+                        while date <= end {
+                            rows.push(serde_json::json!({
+                                "stck_bsop_date": date.format("%Y%m%d").to_string(),
+                                "stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90",
+                                "stck_clpr":"105","acml_vol":"10"
+                            }));
+                            date += chrono::Duration::days(1);
+                        }
+                    }
+                    let raw = serde_json::json!({"rt_cd":"0","output2":rows}).to_string();
+                    axum::Json(serde_json::json!({
+                        "request": query,
+                        "response_sha256": crate::candle_csv::sha(raw.as_bytes()),
+                        "raw_response": raw
+                    }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = crate::state::EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: None,
+        candle_ingestion: Arc::new(
+            crate::candle_ingestion::CandleIngestionService::open(&root).unwrap(),
+        ),
+        data_root: root.clone(),
+        gateway_internal_url: url,
+        backtest_jobs: crate::backtester::JobStore::new(),
+    };
+    let now = DateTime::parse_from_rfc3339("2026-12-22T06:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let task_1m = UpdateTask {
+        venue: "nxt".into(),
+        code: "005930".into(),
+        period: "1m".into(),
+        key: "nxt:005930:1m".into(),
+        catch_up: None,
+    };
+    let mut progress = UpdateProgress {
+        campaign_id: "d571-p1-3".into(),
+        target_date: "2026-12-22".into(),
+        ..Default::default()
+    };
+    let error = collect(&state, &task_1m, "2026-12-22", now, &mut progress, true)
+        .await
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("label_unverified"), "{message}");
+    assert!(message.contains("parked/unsupported"), "{message}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "no KIS HTTP request before parking");
+    assert_eq!(execution_calls(&progress), 0);
+    assert!(progress
+        .coordinates
+        .values()
+        .all(|coordinate| coordinate.kis_physical_calls == 0));
+    assert!(!csv_path(&root, "nxt", "1m", "005930").exists());
+    let classified = crate::candle_store::classify_attempt_error(
+        crate::candle_store::UpdateProvider::Kis,
+        error,
+    );
+    assert_eq!(classified.error_class, "label_unverified");
+
+    let request = crate::candle_ingestion::IngestionRequest {
+        request_id: "d571-p1-3".into(),
+        key: crate::candle_ingestion::IngestionKey {
+            asset: "equity_kr".into(),
+            market: "nxt".into(),
+            symbol: "005930".into(),
+            timeframe: "1m".into(),
+            physical_id: None,
+            identity_map_revision: None,
+        },
+        source: "test".into(),
+        request_source: "consumer_store_miss".into(),
+        seed_depth_days: 0,
+        required_start_ts: None,
+        required_end_ts: None,
+        resolver: None,
+        state: crate::candle_ingestion::RequestState::Queued,
+        attempt: 0,
+        progress_percent: 0,
+        checkpoint: crate::candle_ingestion::Checkpoint::default(),
+        error: None,
+        restarted_from: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let fetch_error = fetch_queue(&state, &request).await.err().expect("nxt:1m parked");
+    assert!(
+        fetch_error.cause.contains("label_unverified"),
+        "{}",
+        fetch_error.cause
+    );
+    assert!(
+        fetch_error.cause.contains("parked/unsupported"),
+        "{}",
+        fetch_error.cause
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "fetch_queue parks before HTTP");
+
+    let task_d = UpdateTask {
+        venue: "nxt".into(),
+        code: "005930".into(),
+        period: "D".into(),
+        key: "nxt:005930:D".into(),
+        catch_up: None,
+    };
+    let mut daily_progress = UpdateProgress {
+        campaign_id: "d571-p1-3-d".into(),
+        target_date: "2026-12-21".into(),
+        ..Default::default()
+    };
+    let id = coordinate_id(&daily_progress, &task_d);
+    daily_progress
+        .coordinates
+        .insert(id, UpdateCoordinateState::default());
+    let result = collect(
+        &state,
+        &task_d,
+        "2026-12-21",
+        now,
+        &mut daily_progress,
+        true,
+    )
+    .await;
+    assert!(result.is_ok(), "nxt daily must still collect: {result:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "nxt:005930:D performed one KIS request");
+    server.abort();
+    let _ = server.await;
+}
+
 #[test]
 fn p5f4_minute_stored_aggregation_keeps_right_boundary() {
     let cursor = Cursor::new("1m", "20260930", "20260930").unwrap();
