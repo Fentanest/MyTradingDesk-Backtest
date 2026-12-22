@@ -3916,6 +3916,22 @@ fn bt162_listing_retries_single_busy_page_without_rescanning_earlier_pages() {
 
 #[test]
 fn bt147_latest_reuses_root_page_cache_and_fails_closed_on_tamper() {
+    const TEST: &str =
+        "series_ledger_store::tests::bt147_latest_reuses_root_page_cache_and_fails_closed_on_tamper";
+    if std::env::var("BT147_LATEST_CACHE_ISOLATED").ok().as_deref() != Some(TEST) {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("BT147_LATEST_CACHE_ISOLATED", TEST)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed;"),
+            "isolated latest cache test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
     let t = Temp::new();
     let h = owner(&t);
     let original = logical();
@@ -4011,6 +4027,21 @@ fn bt147_latest_reuses_root_page_cache_and_fails_closed_on_tamper() {
 
 #[test]
 fn bt147_decode_caches_double_check_under_parser_contention_and_label_parse_ops() {
+    const TEST: &str = "series_ledger_store::tests::bt147_decode_caches_double_check_under_parser_contention_and_label_parse_ops";
+    if std::env::var("BT147_DECODE_CACHES_ISOLATED").ok().as_deref() != Some(TEST) {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("BT147_DECODE_CACHES_ISOLATED", TEST)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed;"),
+            "isolated decode-cache test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
     let t = Temp::new();
     let h = owner(&t);
     let original = logical();
@@ -4081,4 +4112,223 @@ fn bt147_decode_caches_double_check_under_parser_contention_and_label_parse_ops(
         .unwrap();
         drop(guard);
     }
+}
+
+#[test]
+fn bt147_256_bucket_page_cache_residency_eviction_and_tamper_fail_closed() {
+    const TEST: &str =
+        "series_ledger_store::tests::bt147_256_bucket_page_cache_residency_eviction_and_tamper_fail_closed";
+    if std::env::var("BT147_256_PAGE_CACHE_ISOLATED").ok().as_deref() != Some(TEST) {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("BT147_256_PAGE_CACHE_ISOLATED", TEST)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed;"),
+            "isolated page-cache test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    fn write_wide_store(t: &Temp, per_bucket: usize) -> usize {
+        let ns = t.path().join(paths::NAMESPACE);
+        let epoch = epoch();
+        let capacity = per_bucket.next_power_of_two();
+        let mut buckets: Vec<Vec<MetadataEntryV2>> = (0..256)
+            .map(|_| Vec::with_capacity(capacity))
+            .collect();
+        let mut filled = vec![0usize; 256];
+        let mut remaining = per_bucket * 256;
+        let mut candidate = 0u32;
+        while remaining > 0 {
+            let symbol = format!("{candidate:06}");
+            candidate += 1;
+            assert!(candidate < 2_000_000, "symbol space exhausted");
+            let store_ref = format!("candle-store/krx/D/{symbol}.csv");
+            let hash = sha(store_ref.as_bytes());
+            let bucket = usize::from_str_radix(&hash[..2], 16).unwrap();
+            if filled[bucket] >= per_bucket {
+                continue;
+            }
+            let eligibility = crate::data_integrity_ledger::EligibilityEvidence {
+                listing_start_date: Some("20200102".into()),
+                listing_start_proof: sha(format!("listing:{symbol}").as_bytes()),
+                listing_end_date: None,
+                listing_end_proof: String::new(),
+                eligibility_start_date: "20200103".into(),
+                eligibility_start_proof: format!("eligibility-{}", "e".repeat(48)),
+                eligibility_end_date: Some("20261231".into()),
+                eligibility_end_proof: sha(format!("end:{symbol}").as_bytes()),
+            };
+            buckets[bucket].push(MetadataEntryV2 {
+                asset: "equity_kr".into(),
+                market: "kr".into(),
+                venue: "krx".into(),
+                symbol,
+                timeframe: "D".into(),
+                eligibility,
+                store_ref,
+                payload_ref: paths::payload_ref_from_hash(&epoch, &hash),
+            });
+            filled[bucket] += 1;
+            remaining -= 1;
+        }
+        let mut pages = Vec::with_capacity(256);
+        let mut retained = 0usize;
+        for index in 0..256 {
+            let bucket = format!("{index:02x}");
+            let mut entries = std::mem::take(&mut buckets[index]);
+            entries.sort_by(|a, b| a.store_ref.cmp(&b.store_ref));
+            let page = MetadataPageV2 {
+                physical_format_version: 2,
+                ledger_epoch: epoch.clone(),
+                bucket: bucket.clone(),
+                entries,
+            };
+            retained += reader::retained_page_bytes(&page);
+            let bytes = encode(&page).unwrap();
+            assert!(bytes.len() <= Caps::default().max_metadata_page_bytes);
+            let hash = sha(&bytes);
+            let path = paths::page_ref(&epoch, &bucket, &hash);
+            write(ns.join(&path), &bytes);
+            pages.push(PageRefV2 {
+                bucket,
+                path,
+                sha256: hash,
+            });
+        }
+        let root = MetadataRootV2 {
+            physical_format_version: 2,
+            ledger_epoch: epoch.clone(),
+            metadata_generation: 1,
+            logical_schema_version: 1,
+            reconciled_at: "2026-10-25T00:00:00Z".into(),
+            window_start: String::new(),
+            window_end: String::new(),
+            scan_complete: true,
+            stats: crate::data_integrity_ledger::SeriesScanStats {
+                files_discovered: 0,
+                series_scanned: 0,
+                bytes_read: 0,
+                entries_written: 0,
+                limits: crate::data_integrity_ledger::ReconcileLimits {
+                    max_series: 100_000,
+                    max_bytes: 1 << 30,
+                    max_entries: 4_000_000,
+                    max_wall_seconds: 600,
+                },
+            },
+            pages,
+        };
+        let root_bytes = encode(&root).unwrap();
+        let root_path = paths::root_ref(&epoch, 1);
+        write(ns.join(&root_path), &root_bytes);
+        let active = ActiveV2 {
+            physical_format_version: 2,
+            ledger_epoch: epoch,
+            metadata_generation: 1,
+            metadata_root_ref: root_path,
+            metadata_root_sha256: sha(&root_bytes),
+            migration_id: "bt147-wide-page-cache".into(),
+        };
+        write(ns.join("ACTIVE.json"), &encode(&active).unwrap());
+        retained
+    }
+
+    let t = Temp::new();
+    drop(owner(&t));
+    let per_bucket = 180;
+    let retained = write_wide_store(&t, per_bucket);
+    let caps = Caps::default();
+    let old_cap = caps.max_metadata_lock_pin_cache_bytes / 2;
+    let new_cap = caps.max_metadata_lock_pin_cache_bytes * 3 / 4;
+    assert!(
+        retained > old_cap && retained <= new_cap,
+        "fixture must separate the old 32 MiB cap and new 48 MiB cap: retained={retained} old={old_cap} new={new_cap}"
+    );
+
+    let h = owner(&t);
+    reader::TEST_PAGE_CACHE_DECODES.store(0, Ordering::SeqCst);
+    for index in 0..256 {
+        let view = h.try_read_view().unwrap();
+        view.with_page(index, |_| Ok(())).unwrap();
+    }
+    assert_eq!(
+        reader::TEST_PAGE_CACHE_DECODES.load(Ordering::SeqCst),
+        256,
+        "each of the 256 buckets decodes exactly once"
+    );
+    reader::TEST_PAGE_CACHE_DECODES.store(0, Ordering::SeqCst);
+    for index in 0..256 {
+        let view = h.try_read_view().unwrap();
+        view.with_page(index, |_| Ok(())).unwrap();
+    }
+    assert_eq!(
+        reader::TEST_PAGE_CACHE_DECODES.load(Ordering::SeqCst),
+        0,
+        "all 256 warm buckets must hit the page cache without thrashing"
+    );
+    reader::TEST_PAGE_CACHE_DECODES.store(0, Ordering::SeqCst);
+    let view = h.try_read_view().unwrap();
+    let listing = view.listing("us").unwrap();
+    assert!(listing.entries().is_empty());
+    assert_eq!(
+        reader::TEST_PAGE_CACHE_DECODES.load(Ordering::SeqCst),
+        0,
+        "a warm full scan must hit every cached page and evict none"
+    );
+    drop(view);
+
+    // One-byte on-disk page tamper must still fail closed on SHA-256 even
+    // though the decoded page is warm in the cache.
+    let root_refs = h.try_read_view().unwrap().root().unwrap().pages.clone();
+    let page_path = t.path().join(paths::NAMESPACE).join(&root_refs[123].path);
+    let original = fs::read(&page_path).unwrap();
+    let mut tampered = original.clone();
+    let middle = tampered.len() / 2;
+    tampered[middle] ^= 1;
+    write(&page_path, &tampered);
+    let error = h
+        .try_read_view()
+        .unwrap()
+        .with_page(123, |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidFormat, "{error:?}");
+    assert!(
+        error.detail.contains("metadata page digest"),
+        "{error:?}"
+    );
+    write(&page_path, &original);
+
+    // A smaller cap still enforces LRU eviction and re-decodes evicted pages.
+    drop(h);
+    let bounded_caps = Caps {
+        max_metadata_lock_pin_cache_bytes: 4 * 1024 * 1024,
+        ..Caps::default()
+    };
+    let bounded = StoreHandle::open_owner(t.path(), &bounded_caps, resolver()).unwrap();
+    reader::TEST_PAGE_CACHE_DECODES.store(0, Ordering::SeqCst);
+    for index in 0..40 {
+        let view = bounded.try_read_view().unwrap();
+        view.with_page(index, |_| Ok(())).unwrap();
+    }
+    assert_eq!(reader::TEST_PAGE_CACHE_DECODES.load(Ordering::SeqCst), 40);
+    assert!(
+        !reader::test_page_cache_contains(&bounded, &root_refs[0].sha256),
+        "oldest page must be evicted under the small retained-byte cap"
+    );
+    assert!(
+        reader::test_page_cache_contains(&bounded, &root_refs[39].sha256),
+        "most recent page must remain cached"
+    );
+    reader::TEST_PAGE_CACHE_DECODES.store(0, Ordering::SeqCst);
+    let view = bounded.try_read_view().unwrap();
+    view.with_page(0, |_| Ok(())).unwrap();
+    assert_eq!(
+        reader::TEST_PAGE_CACHE_DECODES.load(Ordering::SeqCst),
+        1,
+        "evicted page must be decoded again on access"
+    );
 }

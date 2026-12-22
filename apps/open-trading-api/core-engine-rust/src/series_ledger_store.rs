@@ -348,7 +348,7 @@ impl Default for Caps {
     fn default() -> Self {
         Self {
             os_writer_processes: 1,
-            hot_projection_concurrency: 2,
+            hot_projection_concurrency: 4,
             comparison_concurrency: 1,
             // 2026-09-23 re-judged from the operational M2 run (862 MB ledger):
             // 2x headroom for source-bound import. The reverse export to the

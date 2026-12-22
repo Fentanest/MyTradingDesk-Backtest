@@ -6,7 +6,7 @@
 use super::{
     format::{
         self, decode_active, decode_coordinate, decode_page, decode_root, encode, logical_identity,
-        projection_digest, ActiveV2, CoordinateEnvelopeV2, Identity, MetadataEntryV2,
+        ActiveV2, CoordinateEnvelopeV2, Identity, MetadataEntryV2,
         MetadataPageV2, MetadataRootV2, PageRefV2, ProjectionReceiptV2,
     },
     owner::{ExclusivePurpose, NewWritePermit, StoreHandle},
@@ -251,7 +251,7 @@ pub(crate) struct CommittedReceiptMeta {
 struct Latest {
     active: ActiveV2,
     root: MetadataRootV2,
-    page: MetadataPageV2,
+    page: Arc<MetadataPageV2>,
     page_stamp: paths::FileStamp,
     page_index: usize,
 }
@@ -311,12 +311,10 @@ fn latest(handle: &StoreHandle, coordinate: &str, metrics: &mut HotWriteMetrics)
     if page_raw.sha256 != reference.sha256 {
         return Err(format::invalid("metadata page digest"));
     }
-    // Same content-addressed reuse as the reader page cache: only after the
-    // immutable page digest matched the active root.
-    let page = match reader::cached_page(handle, &page_raw.sha256) {
-        Some(cached) => cached.0.clone(),
-        None => decode_page(&page_raw.bytes, &handle.caps)?.0,
-    };
+    // Same content-addressed reuse/insert as the reader page cache: only after
+    // the immutable page digest matched the active root. A miss populates the
+    // cache and hits reuse the shared Arc without cloning the page.
+    let (page, _) = reader::decode_page_cached(handle, &page_raw)?;
     if page.ledger_epoch != active.ledger_epoch || page.bucket != reference.bucket {
         return Err(format::invalid("root/page binding"));
     }
@@ -356,7 +354,8 @@ fn envelope(
     if tx_id.is_empty() || !format::is_hex(new_sha, 64) {
         return Err(format::invalid("receipt tx/new sha"));
     }
-    let digest = projection_digest(&logical)?;
+    let logical_bytes = encode(&logical)?;
+    let digest = format::sha(&logical_bytes);
     let value = CoordinateEnvelopeV2 {
         physical_format_version: 2,
         ledger_epoch: epoch.to_owned(),
@@ -368,7 +367,22 @@ fn envelope(
             ledger_epoch: epoch.to_owned(),
         }),
     };
-    let bytes = encode(&value)?;
+    // Splice the already serialized logical bytes into the exact serde field
+    // order instead of serializing the multi-megabyte logical image twice.
+    let mut bytes = Vec::with_capacity(logical_bytes.len() + 256);
+    bytes.extend_from_slice(b"{\"physical_format_version\":2,\"ledger_epoch\":");
+    bytes.extend_from_slice(&encode(&epoch)?);
+    bytes.extend_from_slice(b",\"logical\":");
+    bytes.extend_from_slice(&logical_bytes);
+    bytes.extend_from_slice(b",\"projection_receipt\":{\"tx_id\":");
+    bytes.extend_from_slice(&encode(&tx_id)?);
+    bytes.extend_from_slice(b",\"new_sha\":");
+    bytes.extend_from_slice(&encode(&new_sha)?);
+    bytes.extend_from_slice(b",\"projection_digest\":");
+    bytes.extend_from_slice(&encode(&digest)?);
+    bytes.extend_from_slice(b",\"ledger_epoch\":");
+    bytes.extend_from_slice(&encode(&epoch)?);
+    bytes.extend_from_slice(b"}}");
     Ok((value, bytes, digest))
 }
 
@@ -840,15 +854,15 @@ fn prepare_new(
             .ok_or_else(|| format::invalid("committed receipt absent"))?,
     };
 
-    latest.page.entries.push(MetadataEntryV2::from_logical(
+    let mut page = (*latest.page).clone();
+    page.entries.push(MetadataEntryV2::from_logical(
         &new_envelope.logical,
         payload_ref,
     ));
-    latest
-        .page
+    page
         .entries
         .sort_by(|left, right| left.store_ref.cmp(&right.store_ref));
-    let page_bytes = encode(&latest.page)?;
+    let page_bytes = encode(&page)?;
     if page_bytes.len() > handle.caps.max_metadata_page_bytes {
         return Err(StoreError::new(
             ErrorKind::CapacityExceeded,
@@ -856,7 +870,7 @@ fn prepare_new(
         ));
     }
     let page_sha = format::sha(&page_bytes);
-    let page_path = paths::page_ref(&latest.active.ledger_epoch, &latest.page.bucket, &page_sha);
+    let page_path = paths::page_ref(&latest.active.ledger_epoch, &page.bucket, &page_sha);
     latest.root.pages[latest.page_index].path = page_path.clone();
     latest.root.pages[latest.page_index].sha256 = page_sha;
     // Preserve unpublished roots and reserved candidates. Gaps are allowed;
@@ -1062,6 +1076,9 @@ fn retry_projection<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
 thread_local! {
     pub(crate) static TEST_METADATA_ATTEMPT: std::cell::RefCell<Option<Box<dyn Fn(bool)>>> =
         std::cell::RefCell::new(None);
+    pub(crate) static TEST_HOT_SLOT_HOOK:
+        std::cell::RefCell<Option<Box<dyn FnOnce(&StoreHandle) -> Result<()>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn lock_metadata_publication(
@@ -1245,6 +1262,13 @@ fn with_projection_input(
     // multiply it by retry_projection inside the same merge admission.
     let identity = permit.check_coordinate(Path::new(data_root), coordinate)?;
     let handle = permit.handle().clone();
+    #[cfg(test)]
+    TEST_HOT_SLOT_HOOK.with(|hook| -> Result<()> {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook(&handle)?;
+        }
+        Ok(())
+    })?;
     let lock = handle.coordinate_lock(coordinate)?;
     let _coordinate = lock.try_lock().map_err(|_| {
         StoreError::new(
@@ -1264,12 +1288,12 @@ fn with_projection_input(
         );
     }
     let mut publication = None;
-    let prepared = if let Some(entry) = current
+    let existing = current
         .page
         .entries
-        .iter()
-        .find(|entry| entry.store_ref == coordinate)
-    {
+        .binary_search_by(|entry| entry.store_ref.as_str().cmp(coordinate));
+    let prepared = if let Ok(position) = existing {
+        let entry = &current.page.entries[position];
         prepare_existing(
             ExistingWrite {
                 data_root,
@@ -1439,4 +1463,75 @@ pub(crate) fn reset_period_coordinate(
     handle.namespace.atomic_write(&entry.payload_ref, &encode(&payload)?, handle.uid, AtomicMode::Replace, false)?;
     handle.namespace.sync_file_chain(&entry.payload_ref, handle.uid)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod bt147_envelope_tests {
+    use super::*;
+    use crate::data_integrity_ledger::{
+        EligibilityEvidence, SeriesDateEntry, SeriesDateState, SeriesLedgerSeries,
+    };
+    use crate::series_ledger_store::format::projection_digest;
+
+    fn date(index: usize) -> SeriesDateEntry {
+        let day = chrono::NaiveDate::from_ymd_opt(2020, 1, 1).unwrap()
+            + chrono::Duration::days(index as i64);
+        SeriesDateEntry {
+            provider_bad_rows: Vec::new(),
+            trading_date: day.format("%Y%m%d").to_string(),
+            state: SeriesDateState::Complete,
+            expected: index % 3 == 0,
+            attempt_count: 1,
+            next_retry_at: None,
+            last_error_class: None,
+            proof_id: format!("proof-{index:05}-{}", "p".repeat(24)),
+            request_hash: "b".repeat(64),
+            calendar_proof_id: format!("cal:kr:regular:{}", day.format("%Y%m%d")),
+            observed_rows: 1,
+            observed_rows_hash: "c".repeat(64),
+            proof_kind: "canonical_rows".into(),
+        }
+    }
+
+    #[test]
+    fn bt147_envelope_3500_rows_single_serialization_matches_serde_bytes() {
+        let epoch = "a".repeat(64);
+        let logical = SeriesLedgerSeries {
+            asset: "equity_kr".into(),
+            market: "kr".into(),
+            venue: "krx".into(),
+            symbol: "005305".into(),
+            timeframe: "D".into(),
+            eligibility: EligibilityEvidence {
+                listing_start_date: Some("20200102".into()),
+                listing_start_proof: "listing".into(),
+                listing_end_date: None,
+                listing_end_proof: String::new(),
+                eligibility_start_date: "20200103".into(),
+                eligibility_start_proof: "eligibility".into(),
+                eligibility_end_date: None,
+                eligibility_end_proof: String::new(),
+            },
+            store_ref: "candle-store/krx/D/005305.csv".into(),
+            dates: (0..3500).map(date).collect(),
+        };
+        let expected_digest = projection_digest(&logical).unwrap();
+        let started = Instant::now();
+        let (value, bytes, digest) = envelope(
+            &epoch,
+            logical,
+            "tx\"quote\\path",
+            &"d".repeat(64),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("BT147 envelope 3500 rows elapsed={elapsed:?} bytes={}", bytes.len());
+        assert_eq!(bytes, encode(&value).unwrap());
+        assert_eq!(digest, expected_digest);
+        assert_eq!(
+            value.projection_receipt.as_ref().unwrap().projection_digest,
+            digest
+        );
+        assert!(elapsed < std::time::Duration::from_secs(2));
+    }
 }

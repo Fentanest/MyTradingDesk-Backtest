@@ -1,5 +1,6 @@
 //! WF-1 durable first-publication candidates. WAL remains the commit authority.
 use super::*;
+use crate::series_ledger_store::format::projection_digest;
 use crate::series_ledger_store::{owner::Ticket, reader::ReadView};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -564,9 +565,9 @@ pub(crate) fn redo_new_coordinate(
     // latest reads only the target page. The durable root digest certifies the
     // original global identity/count validation; reconstruct only the delta.
     let mut current = latest(handle, coordinate, &mut metrics)?;
+    let mut current_page = (*current.page).clone();
     if current.active != *active
-        || current
-            .page
+        || current_page
             .entries
             .iter()
             .any(|e| e.store_ref == coordinate)
@@ -581,25 +582,24 @@ pub(crate) fn redo_new_coordinate(
         || intent.page.target
             != paths::page_ref(
                 &active.ledger_epoch,
-                &current.page.bucket,
+                &current_page.bucket,
                 &intent.page.sha256,
             )
         || intent.active.target != "ACTIVE.json"
     {
         return Err(format::invalid("publication target/base binding"));
     }
-    current.page.entries.push(MetadataEntryV2::from_logical(
+    current_page.entries.push(MetadataEntryV2::from_logical(
         &payload.logical,
         intent.payload.target.clone(),
     ));
-    current
-        .page
+    current_page
         .entries
         .sort_by(|a, b| a.store_ref.cmp(&b.store_ref));
     current.root.metadata_generation = candidate_active.metadata_generation;
     current.root.pages[current.page_index].path = intent.page.target.clone();
     current.root.pages[current.page_index].sha256 = intent.page.sha256.clone();
-    if candidate_page != current.page || candidate_root != current.root {
+    if candidate_page != current_page || candidate_root != current.root {
         return Err(format::invalid(
             "publication candidate is not the validated single-coordinate delta",
         ));

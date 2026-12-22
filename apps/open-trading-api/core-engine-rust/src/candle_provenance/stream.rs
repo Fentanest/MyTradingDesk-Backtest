@@ -11,6 +11,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
     fmt,
+    fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     rc::Rc,
@@ -367,8 +368,9 @@ impl<'de> Visitor<'de> for Finality {
         Ok(())
     }
 }
-const VERIFIED_PROOF_CACHE_MAX_ENTRIES: usize = 4_096;
+const VERIFIED_PROOF_CACHE_MAX_ENTRIES: usize = 65_536;
 const VERIFIED_PROOF_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const SINGLE_PASS_PROOF_MAX_BYTES: usize = 512 * 1024;
 type ProofCacheKey = (String, String);
 struct CachedProof {
     proof_stamp: EvidenceStamp,
@@ -506,17 +508,20 @@ fn proof_cache_get_valid(
     }
 }
 
-fn proof_cache_insert(key: ProofCacheKey, mut entry: CachedProof) {
+fn insert_cached_proof(
+    cache: &mut VerifiedProofCache,
+    key: ProofCacheKey,
+    mut entry: CachedProof,
+    max_entries: usize,
+    max_bytes: usize,
+) {
     let approx = cached_proof_bytes(&key, &entry);
-    if approx > VERIFIED_PROOF_CACHE_MAX_BYTES {
+    if approx > max_bytes {
         return;
     }
-    let Ok(mut cache) = VERIFIED_PROOF_CACHE.lock() else {
-        return;
-    };
-    remove_cached_proof(&mut cache, &key);
-    while cache.entries.len() >= VERIFIED_PROOF_CACHE_MAX_ENTRIES
-        || cache.total_bytes.saturating_add(approx) > VERIFIED_PROOF_CACHE_MAX_BYTES
+    remove_cached_proof(cache, &key);
+    while cache.entries.len() >= max_entries
+        || cache.total_bytes.saturating_add(approx) > max_bytes
     {
         let Some((&old_tick, old_key)) = cache.lru.iter().next() else {
             break;
@@ -528,10 +533,23 @@ fn proof_cache_insert(key: ProofCacheKey, mut entry: CachedProof) {
         }
     }
     entry.approx_bytes = approx;
-    let tick = next_cache_tick(&mut cache);
+    let tick = next_cache_tick(cache);
     cache.total_bytes = cache.total_bytes.saturating_add(approx);
     cache.entries.insert(key.clone(), (Arc::new(entry), tick));
     cache.lru.insert(tick, key);
+}
+
+fn proof_cache_insert(key: ProofCacheKey, entry: CachedProof) {
+    let Ok(mut cache) = VERIFIED_PROOF_CACHE.lock() else {
+        return;
+    };
+    insert_cached_proof(
+        &mut cache,
+        key,
+        entry,
+        VERIFIED_PROOF_CACHE_MAX_ENTRIES,
+        VERIFIED_PROOF_CACHE_MAX_BYTES,
+    );
 }
 
 #[cfg(test)]
@@ -588,50 +606,109 @@ pub(crate) fn verify_proof(
     } else {
         None
     };
-    // Authenticate the immutable proof before following raw references. Reuse
-    // this inode and rehash the parsing pass too; never lend a prior read's hash
-    // to bytes observed after an in-place modification.
-    {
-        let mut check = authority::HashRead::new(&mut file, Source::Proof);
-        let mut chunk = [0; 64 * 1024];
-        while check.read(&mut chunk)? != 0 {}
-        ensure!(check.digest() == id, "proof_id mismatch");
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let hash = authority::HashRead::new(file, Source::Proof);
     let allowance = Rc::new(authority::ScalarMemory::new(authority::budget(root)?));
-    let mut input = DecodeRead {
-        inner: BufReader::with_capacity(64 * 1024, hash),
-        memory: allowance.clone(),
-    };
     let storage = RefCell::new(None);
     let collector = cacheable.then(|| RefCell::new(ProofMetaCollector::new(true)));
-    let result = {
-        let mut decoder = serde_json::Deserializer::from_reader(&mut input);
-        ProofSeed {
-            root,
-            coordinate,
-            source,
-            basis,
-            slots,
-            storage: &storage,
-            allowance: allowance.clone(),
-            evidence,
-            allow_missing,
-            meta: collector.as_ref(),
-            bind: true,
+    // General proofs up to 512 KiB are authenticated once into a bounded buffer
+    // and parsed from that exact verified slice (no second read/seek/hash).
+    // Larger or unknown-size files keep the 2-pass streaming verification.
+    let fast_len = file
+        .metadata()
+        .ok()
+        .filter(|meta| meta.file_type().is_file())
+        .and_then(|meta| usize::try_from(meta.len()).ok())
+        .filter(|len| *len <= SINGLE_PASS_PROOF_MAX_BYTES);
+    let parsed = (|| -> Result<(File, String, u64)> {
+        if let Some(fast_len) = fast_len {
+            let mut buf = Vec::with_capacity(fast_len);
+            {
+                let mut reader = authority::HashRead::new(
+                    (&mut file).take((SINGLE_PASS_PROOF_MAX_BYTES + 1) as u64),
+                    Source::Proof,
+                );
+                reader.read_to_end(&mut buf)?;
+                ensure!(reader.digest() == id, "proof_id mismatch");
+            }
+            ensure!(
+                buf.len() <= SINGLE_PASS_PROOF_MAX_BYTES,
+                "proof grew beyond single-pass cap"
+            );
+            allowance.consume(&buf, true)?;
+            let result = {
+                let mut decoder = serde_json::Deserializer::from_slice(&buf);
+                ProofSeed {
+                    root,
+                    coordinate,
+                    source,
+                    basis,
+                    slots,
+                    storage: &storage,
+                    allowance: allowance.clone(),
+                    evidence,
+                    allow_missing,
+                    meta: collector.as_ref(),
+                    bind: true,
+                }
+                .deserialize(&mut decoder)
+                .and_then(|()| {
+                    allowance.reset();
+                    decoder.end()
+                })
+            };
+            if let Some(error) = allowance.error.borrow_mut().take() {
+                return Err(error);
+            }
+            result?;
+            let bytes = buf.len() as u64;
+            return Ok((file, id.to_owned(), bytes));
         }
-        .deserialize(&mut decoder)
-        .and_then(|()| {
-            allowance.reset();
-            decoder.end()
-        })
-    };
-    if let Some(error) = allowance.error.borrow_mut().take() {
-        return Err(error);
-    }
-    result?;
-    ensure!(input.inner.get_ref().digest() == id, "proof_id mismatch");
+        // Authenticate the immutable proof before following raw references. Reuse
+        // this inode and rehash the parsing pass too; never lend a prior read's hash
+        // to bytes observed after an in-place modification.
+        {
+            let mut check = authority::HashRead::new(&mut file, Source::Proof);
+            let mut chunk = [0; 64 * 1024];
+            while check.read(&mut chunk)? != 0 {}
+            ensure!(check.digest() == id, "proof_id mismatch");
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let hash = authority::HashRead::new(file, Source::Proof);
+        let mut input = DecodeRead {
+            inner: BufReader::with_capacity(64 * 1024, hash),
+            memory: allowance.clone(),
+        };
+        let result = {
+            let mut decoder = serde_json::Deserializer::from_reader(&mut input);
+            ProofSeed {
+                root,
+                coordinate,
+                source,
+                basis,
+                slots,
+                storage: &storage,
+                allowance: allowance.clone(),
+                evidence,
+                allow_missing,
+                meta: collector.as_ref(),
+                bind: true,
+            }
+            .deserialize(&mut decoder)
+            .and_then(|()| {
+                allowance.reset();
+                decoder.end()
+            })
+        };
+        if let Some(error) = allowance.error.borrow_mut().take() {
+            return Err(error);
+        }
+        result?;
+        ensure!(input.inner.get_ref().digest() == id, "proof_id mismatch");
+        let hash = input.inner.into_inner();
+        let digest = hash.digest();
+        let bytes = hash.bytes;
+        Ok((hash.inner, digest, bytes))
+    })();
+    let (file, digest, bytes) = parsed?;
     if let Some(error) = storage.into_inner() {
         return Err(error);
     }
@@ -639,20 +716,19 @@ pub(crate) fn verify_proof(
         slots.iter().all(|s| s.found == 1),
         "row content absent from proof"
     );
-    let hash = input.inner.into_inner();
     if let Some(evidence) = evidence {
         evidence.borrow_mut().record(
             authority::MeasuredFile {
                 kind: "proof".into(),
                 path,
-                sha256: hash.digest(),
-                bytes: hash.bytes,
+                sha256: digest,
+                bytes,
             },
-            hash.inner,
+            file,
             before.expect("release proof stamp"),
         )?;
     } else if let Some(collector) = collector {
-        let after_fd = authority::evidence_stamp(&hash.inner).ok();
+        let after_fd = authority::evidence_stamp(&file).ok();
         let after_path = authority::path_evidence_stamp(&full_path).ok().flatten();
         let mut collected = collector.into_inner();
         let proof_ok = cache_proof_stamp.is_some()
@@ -941,5 +1017,61 @@ mod bt147_proof_cache_tests {
             "tampered raw must fail full verification: {error:#}"
         );
         assert!(cache_entry(&root, &id).is_none());
+    }
+
+    #[test]
+    fn bt147_proof_cache_keeps_over_4096_entries_and_respects_32mib_byte_cap() {
+        assert_eq!(VERIFIED_PROOF_CACHE_MAX_ENTRIES, 65_536);
+        assert_eq!(VERIFIED_PROOF_CACHE_MAX_BYTES, 32 * 1024 * 1024);
+        let mut cache = VerifiedProofCache {
+            entries: HashMap::new(),
+            lru: BTreeMap::new(),
+            total_bytes: 0,
+            clock: 0,
+        };
+        let entry = |seed: u8, hashes: usize| CachedProof {
+            proof_stamp: (seed as u64, 0, 0, 0, 0, 0, 0),
+            raw_stamps: Vec::new(),
+            coordinate: "candle-store/krx/D/005930.csv".into(),
+            source: "ls".into(),
+            price_basis: "adjusted".into(),
+            row_content_hashes: vec![[seed; 32]; hashes].into_boxed_slice(),
+            approx_bytes: 0,
+        };
+        for index in 0..5_000u64 {
+            insert_cached_proof(
+                &mut cache,
+                ("bt147-cap-root".into(), format!("small-{index:05}")),
+                entry((index % 251) as u8, 0),
+                VERIFIED_PROOF_CACHE_MAX_ENTRIES,
+                VERIFIED_PROOF_CACHE_MAX_BYTES,
+            );
+        }
+        assert_eq!(
+            cache.entries.len(),
+            5_000,
+            "the raised entry cap must retain more than the old 4096 proof entries"
+        );
+        assert!(cache.total_bytes <= VERIFIED_PROOF_CACHE_MAX_BYTES);
+        assert_eq!(cache.lru.len(), cache.entries.len());
+
+        for index in 0..300u64 {
+            insert_cached_proof(
+                &mut cache,
+                ("bt147-cap-root".into(), format!("large-{index:05}")),
+                entry((index % 251) as u8, 4_096),
+                VERIFIED_PROOF_CACHE_MAX_ENTRIES,
+                VERIFIED_PROOF_CACHE_MAX_BYTES,
+            );
+        }
+        assert!(cache.total_bytes <= VERIFIED_PROOF_CACHE_MAX_BYTES);
+        assert!(cache.entries.len() < 300);
+        assert!(!cache
+            .entries
+            .contains_key(&("bt147-cap-root".into(), "small-00000".into())));
+        assert!(cache
+            .entries
+            .contains_key(&("bt147-cap-root".into(), "large-00299".into())));
+        assert_eq!(cache.lru.len(), cache.entries.len());
     }
 }

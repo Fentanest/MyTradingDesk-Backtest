@@ -32,6 +32,7 @@ use crate::series_ledger_store::{
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
@@ -2138,6 +2139,42 @@ fn commit_new_after_recovery<'a>(
     )
 }
 
+fn encode_rows(rows: &[Row]) -> String {
+    let mut body = String::with_capacity(rows.len() * 192);
+    for row in rows {
+        let c = row.candle;
+        write!(
+            body,
+            "{},{},{},{},{},{},{},{},{},{}\n",
+            c.ts,
+            c.open,
+            c.high,
+            c.low,
+            c.close,
+            c.volume,
+            row.source,
+            row.price_basis,
+            row.proof_id,
+            row.row_hash
+        )
+        .expect("String formatting cannot fail");
+    }
+    body
+}
+
+fn same_staged_row(input: &Row, row: &Row) -> bool {
+    input.candle.ts == row.candle.ts
+        && input.candle.open.to_bits() == row.candle.open.to_bits()
+        && input.candle.high.to_bits() == row.candle.high.to_bits()
+        && input.candle.low.to_bits() == row.candle.low.to_bits()
+        && input.candle.close.to_bits() == row.candle.close.to_bits()
+        && input.candle.volume.to_bits() == row.candle.volume.to_bits()
+        && input.source == row.source
+        && input.price_basis == row.price_basis
+        && input.proof_id == row.proof_id
+        && input.row_hash == row.row_hash
+}
+
 fn verify_staged_csv_rows(
     checked: &mut crate::candle_authority::Rows<'_>,
     rows: &[Row],
@@ -2145,7 +2182,7 @@ fn verify_staged_csv_rows(
     let checked_rows = checked.visit(|row, i| {
         anyhow::ensure!(
             rows.get(i)
-                .is_some_and(|input| input.encode() == row.encode()),
+                .is_some_and(|input| same_staged_row(input, row)),
             "staged row differs from input"
         );
         Ok(())
@@ -2211,7 +2248,7 @@ fn commit_new_after_recovery_prepared<'a>(
     let tx = collection_tx_id();
     let temp_name = format!("{}.{}.tmp", path.file_name().unwrap().to_string_lossy(), tx);
     let tmp = path.with_file_name(&temp_name);
-    let body = rows.iter().map(Row::encode).collect::<String>();
+    let body = encode_rows(rows);
     let new_sha = { let _measurement=crate::boot_recovery_metrics::Validation::start(); sha(body.as_bytes()) };
     let wal = wal_path(root, &c);
     let mut committed = false;
@@ -2593,7 +2630,7 @@ fn commit_steps<'a>(
     let tx = collection_tx_id();
     let temp_name = format!("{}.{}.tmp", path.file_name().unwrap().to_string_lossy(), tx);
     let tmp = path.with_file_name(&temp_name);
-    let body = rows.iter().map(Row::encode).collect::<String>();
+    let body = encode_rows(rows);
     create_parent(&tmp)?;
     let mut staged = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     staged.write_all(body.as_bytes())?;
@@ -3669,13 +3706,13 @@ fn merged_rows_inner(
     let mut map: BTreeMap<i64, Row> = BTreeMap::new();
     let mut verified_old: BTreeMap<i64, Row> = BTreeMap::new();
     for mut row in old {
-        let original = readability_already_checked.then(|| row.clone());
+        let orig_ts = row.candle.ts;
         normalize(&mut row, period)?;
-        if let Some(original) = original {
-            if row == original {
+        if readability_already_checked {
+            if row.candle.ts == orig_ts {
                 verified_old.insert(row.candle.ts, row.clone());
             } else {
-                verified_old.remove(&original.candle.ts);
+                verified_old.remove(&orig_ts);
                 verified_old.remove(&row.candle.ts);
             }
         }
@@ -3732,13 +3769,19 @@ fn merged_rows_inner(
             })
             .to_string())
     };
-    let boundary = map
-        .values()
-        .filter(|r| r.source != "kis")
-        .map(|r| bucket(r.candle.ts))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .max();
+    // The timestamp-sorted map makes the latest non-KIS row the lexicographic
+    // maximum bucket. Validating the first boundary too preserves the original
+    // invalid-timestamp error for any non-KIS row without allocating per row.
+    let boundary = match (
+        map.values().find(|r| r.source != "kis"),
+        map.values().rev().find(|r| r.source != "kis"),
+    ) {
+        (Some(first), Some(last)) => {
+            bucket(first.candle.ts)?;
+            Some(bucket(last.candle.ts)?)
+        }
+        _ => None,
+    };
     // P5-i F1 / P5-b: date labels can differ within the same period. Never
     // silently freeze a provisional LS tail or append beyond an unproved tail.
     // Check before mutating the map so a held coordinate commits no mixed rows.
@@ -3784,7 +3827,14 @@ fn merged_rows_inner(
             kis_buckets.entry(bucket(prev.candle.ts)?).or_insert(prev.candle.ts);
         }
     }
-    let mut has_legacy_rows = map.values().any(|r| r.source != "kis");
+    let mut non_kis_legacy = 0usize;
+    let mut non_kis_bases: HashMap<String, usize> = HashMap::new();
+    for prev in map.values().filter(|r| r.source != "kis") {
+        if prev.source == "legacy_unattributed" {
+            non_kis_legacy += 1;
+        }
+        *non_kis_bases.entry(prev.price_basis.clone()).or_insert(0) += 1;
+    }
     for mut row in new {
         normalize(&mut row, period)?;
         let mut replaced_ts = None;
@@ -3874,17 +3924,19 @@ fn merged_rows_inner(
             }
         }
         if row.source == "kis" && !transition {
-            if has_legacy_rows {
-                for prev in map.values().filter(|r| r.source != "kis") {
-                    if prev.source == "legacy_unattributed" || prev.price_basis != row.price_basis {
-                        return Err(crate::basis_change::mismatch(
-                            "basis_mismatch: existing basis unproved/incompatible",
-                            None,
-                            None,
-                            None,
-                        ));
-                    }
-                }
+            let basis_mismatch = non_kis_legacy > 0
+                || non_kis_bases.len() > 1
+                || non_kis_bases
+                    .keys()
+                    .next()
+                    .is_some_and(|basis| basis != &row.price_basis);
+            if basis_mismatch {
+                return Err(crate::basis_change::mismatch(
+                    "basis_mismatch: existing basis unproved/incompatible",
+                    None,
+                    None,
+                    None,
+                ));
             }
             if let Some(prev) = map.get(&row.candle.ts) {
                 if prev.source == "ls" && overlap_rule.preserved_close_differs(prev.candle.close, row.candle.close) {
@@ -3947,7 +3999,25 @@ fn merged_rows_inner(
         if row.source == "kis" && krx_finality::applies(&c, period) && period != "D" {
             kis_buckets.insert(bucket(row.candle.ts)?, row.candle.ts);
         }
-        has_legacy_rows |= row.source != "kis";
+        if let Some(prev) = map.get(&row.candle.ts) {
+            if prev.source != "kis" {
+                if prev.source == "legacy_unattributed" {
+                    non_kis_legacy = non_kis_legacy.saturating_sub(1);
+                }
+                if let Some(count) = non_kis_bases.get_mut(&prev.price_basis) {
+                    *count -= 1;
+                    if *count == 0 {
+                        non_kis_bases.remove(&prev.price_basis);
+                    }
+                }
+            }
+        }
+        if row.source != "kis" {
+            if row.source == "legacy_unattributed" {
+                non_kis_legacy += 1;
+            }
+            *non_kis_bases.entry(row.price_basis.clone()).or_insert(0) += 1;
+        }
         map.insert(row.candle.ts, row);
     }
     let mut buckets: BTreeMap<i64, Row> = BTreeMap::new();
@@ -7147,13 +7217,13 @@ mod tests {
         let raw_read = counts.bytes[crate::boot_recovery_metrics::Source::Raw as usize];
         eprintln!(
             "BT168_PROOF_VERIFY_READS proof={proof_read} expected={} raw={raw_read} expected={}",
-            2 * (l1 + l2),
+            l1 + l2,
             r1 + r2
         );
-        // Each verify_proof reads the proof twice (hash pass + parse pass) and
-        // its raw page once. P1 was verified only in the existing CSV scan and
-        // P2 only in the incremental new-row verification.
-        assert_eq!(proof_read, 2 * (l1 + l2));
+        // Each small proof is authenticated and parsed from one bounded read
+        // and its raw page is read once. P1 was verified only in the existing
+        // CSV scan and P2 only in the incremental new-row verification.
+        assert_eq!(proof_read, l1 + l2);
         assert_eq!(raw_read, r1 + r2);
         let _ = &proof2;
 
@@ -7310,12 +7380,14 @@ mod tests {
         )
         .unwrap();
 
-        // Occupy both global hot projection slots. The third writer's staged
+        // Occupy every global hot projection slot. The next writer's staged
         // temp write/verify/fsync must still complete before waiting for a slot.
-        let holder1 = owner.try_new_write().unwrap();
-        let slot1 = holder1.begin_hot_projection().unwrap();
-        let holder2 = owner.try_new_write().unwrap();
-        let slot2 = holder2.begin_hot_projection().unwrap();
+        let slots: Vec<_> = (0..owner.caps.hot_projection_concurrency)
+            .map(|_| {
+                let holder = owner.try_new_write().unwrap();
+                holder.begin_hot_projection().unwrap()
+            })
+            .collect();
         let probe = owner.try_new_write().unwrap();
         let owner_for_hook = owner.clone();
         let c_for_hook = c.clone();
@@ -7334,13 +7406,12 @@ mod tests {
                     "staged temp file and parent fsync must finish in pre-stage"
                 );
                 let error = match probe.begin_hot_projection() {
-                    Ok(_slot) => panic!("both hot projection slots must remain occupied"),
+                    Ok(_slot) => panic!("all hot projection slots must remain occupied"),
                     Err(error) => error,
                 };
                 assert_eq!(error.kind, ErrorKind::GenerationBusy, "{error:?}");
                 observed_hook.store(true, std::sync::atomic::Ordering::SeqCst);
-                drop(slot1);
-                drop(slot2);
+                drop(slots);
             }));
         });
         reset_wal_fsync_count();
@@ -7363,10 +7434,12 @@ mod tests {
 
         // A pre-commit failure before before_publish (slot cap reached) must
         // drop the pre-staged temp through StagedTempGuard.
-        let holder3 = owner.try_new_write().unwrap();
-        let slot3 = holder3.begin_hot_projection().unwrap();
-        let holder4 = owner.try_new_write().unwrap();
-        let slot4 = holder4.begin_hot_projection().unwrap();
+        let slots: Vec<_> = (0..owner.caps.hot_projection_concurrency)
+            .map(|_| {
+                let holder = owner.try_new_write().unwrap();
+                holder.begin_hot_projection().unwrap()
+            })
+            .collect();
         let error = {
             let permit = owner.try_new_write().unwrap();
             let lock = crate::backfill_util::file_lock(&path);
@@ -7393,8 +7466,7 @@ mod tests {
             "pre-staged temp must be removed on pre-commit failure: {leftovers:?}"
         );
         assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 2);
-        drop(slot3);
-        drop(slot4);
+        drop(slots);
         {
             let permit = owner.try_new_write().unwrap();
             let lock = crate::backfill_util::file_lock(&path);
@@ -7499,7 +7571,7 @@ mod tests {
         let cold_proof_read =
             cold_counts.bytes[source(crate::boot_recovery_metrics::Source::Proof)];
         let cold_raw_read = cold_counts.bytes[source(crate::boot_recovery_metrics::Source::Raw)];
-        assert_eq!(cold_proof_read, 2 * (old_proof_total + cold_proof_len));
+        assert_eq!(cold_proof_read, old_proof_total + cold_proof_len);
         assert_eq!(cold_raw_read, old_raw_total + cold_raw_total);
 
         // Warm cache: only the new proof and its raw file are read.
@@ -7534,7 +7606,7 @@ mod tests {
              new_proof_len={warm_proof_len} new_raw_bytes={warm_raw_total}"
         );
         assert_eq!(
-            warm_proof_read, 2 * warm_proof_len,
+            warm_proof_read, warm_proof_len,
             "warm cache must not reread historical proofs"
         );
         assert_eq!(
@@ -7626,7 +7698,7 @@ mod tests {
         let verify_raw_read =
             verify_counts.bytes[source(crate::boot_recovery_metrics::Source::Raw)];
         assert!(verify_proof_read > 0);
-        assert_eq!(verify_proof_read, 2 * all_proof_bytes);
+        assert_eq!(verify_proof_read, all_proof_bytes);
         assert_eq!(verify_raw_read, all_raw_bytes);
 
         let evidence =
@@ -7648,7 +7720,7 @@ mod tests {
         let observed_raw_read =
             observed_counts.bytes[source(crate::boot_recovery_metrics::Source::Raw)];
         assert!(observed_proof_read > 0);
-        assert_eq!(observed_proof_read, 2 * all_proof_bytes);
+        assert_eq!(observed_proof_read, all_proof_bytes);
         assert_eq!(observed_raw_read, all_raw_bytes);
         evidence.borrow().stable().unwrap();
     }
@@ -9557,6 +9629,91 @@ mod bt147_wal_cache_tests {
         assert!(
             error.to_string().contains("basis_mismatch"),
             "cached finality must preserve basis mismatch refusal: {error:#}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bt147_staged_encode_tests {
+    use super::*;
+
+    fn rows_3500() -> Vec<Row> {
+        (0..3500)
+            .map(|index| {
+                let ts = 1_577_836_800 + index as i64 * 86_400;
+                let mut row = Row::legacy(crate::candle::Candle::new(
+                    ts,
+                    100.0 + index as f64 * 0.125,
+                    101.5,
+                    98.25,
+                    100.75,
+                    123.0 + index as f64,
+                ));
+                if index == 0 {
+                    row.source = "ls".into();
+                    row.price_basis = "adjusted".into();
+                    row.proof_id = "a".repeat(64);
+                    row.seal();
+                }
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bt147_direct_row_encode_matches_and_verify_staged_detects_differences() {
+        let rows = rows_3500();
+        let expected: String = rows.iter().map(Row::encode).collect();
+        assert_eq!(encode_rows(&rows), expected);
+
+        let root_dir = crate::test_temp::TestTempDir::new("bt147-staged-3500");
+        let root = root_dir.as_str().to_owned();
+        let path = root_dir.join("staged.tmp");
+        fs::write(&path, expected.as_bytes()).unwrap();
+        let expected_sha = sha(expected.as_bytes());
+        let mut checked =
+            crate::candle_authority::Rows::open(&root, &path, &expected_sha).unwrap();
+        verify_staged_csv_rows(&mut checked, &rows).unwrap();
+
+        let mutations: [(&str, Box<dyn Fn(&mut Vec<Row>)>); 7] = [
+            ("timestamp", Box::new(|r| r[0].candle.ts += 1)),
+            (
+                "open-bits",
+                Box::new(|r| {
+                    r[0].candle.open =
+                        f64::from_bits(r[0].candle.open.to_bits() ^ 1);
+                }),
+            ),
+            ("source", Box::new(|r| r[0].source = "kis".into())),
+            (
+                "price_basis",
+                Box::new(|r| r[0].price_basis = "other".into()),
+            ),
+            ("proof_id", Box::new(|r| r[0].proof_id = "b".repeat(64))),
+            ("row_hash", Box::new(|r| r[0].row_hash = "c".repeat(64))),
+            ("volume", Box::new(|r| r[100].candle.volume += 0.5)),
+        ];
+        for (label, mutate) in mutations {
+            let mut changed = rows.clone();
+            mutate(&mut changed);
+            let mut checked =
+                crate::candle_authority::Rows::open(&root, &path, &expected_sha).unwrap();
+            let error = verify_staged_csv_rows(&mut checked, &changed).unwrap_err();
+            assert!(
+                error.to_string().contains("staged row differs from input"),
+                "{label}: {error:#}"
+            );
+        }
+        let mut extra = rows.clone();
+        extra.push(Row::legacy(crate::candle::Candle::new(
+            1_900_000_000, 1.0, 2.0, 0.5, 1.5, 1.0,
+        )));
+        let mut checked =
+            crate::candle_authority::Rows::open(&root, &path, &expected_sha).unwrap();
+        let error = verify_staged_csv_rows(&mut checked, &extra).unwrap_err();
+        assert!(
+            error.to_string().contains("staged row count mismatch"),
+            "{error:#}"
         );
     }
 }
