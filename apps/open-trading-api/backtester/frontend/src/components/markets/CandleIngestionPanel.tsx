@@ -19,6 +19,7 @@ import "./markets-redesign.css";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { safeRandomUUID } from "@/lib/safe-crypto";
 
 import { ApiError } from "@/lib/api/client";
 import { candlePeriodLabel, observationError, coordinateStateLabel, coordinateFailureText, getIngestionSummary, getIngestionPage, ownerDetailGate, type ObservationFreshness, type ObservationView, type ObservationPage, type ObservationOwner } from "@/lib/api/ingestion-observability";
@@ -52,6 +53,19 @@ import { ManualIngestionPanel } from "./ManualIngestionPanel";
 import { SymbolQuickCheckCard } from "./SymbolQuickCheckCard";
 
 type DrillTab = "issues" | "expected" | "history";
+
+const TRANSIENT_RETRY_DELAY_MS = 450;
+
+/** Retry a transient HTTP 503 once after a short pause; all other errors propagate unchanged. */
+export async function retryOnceOn503<T>(request: () => Promise<T>, delayMs = TRANSIENT_RETRY_DELAY_MS): Promise<T> {
+  try {
+    return await request();
+  } catch (cause) {
+    if (!(cause instanceof ApiError) || cause.statusCode !== 503) throw cause;
+    await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+    return request();
+  }
+}
 
 export function CandleIngestionPanel() {
   const search = useSearchParams();
@@ -124,7 +138,16 @@ export function CandleIngestionPanel() {
   ]);
   const refresh = useCallback(async (signal?: AbortSignal) => {
     try {
-      const next = await getIngestionSummary(signal);
+      let next: ObservationView;
+      try {
+        next = await getIngestionSummary(signal);
+      } catch (cause) {
+        // The contract test evaluates this callback standalone, so keep the
+        // single 503 retry inline with only standard globals.
+        if (signal?.aborted || !cause || typeof cause !== "object" || (cause as { statusCode?: unknown }).statusCode !== 503) throw cause;
+        await new Promise<void>((resolve) => setTimeout(resolve, 450));
+        next = await getIngestionSummary(signal);
+      }
       if (signal?.aborted) return;
       if (observationTransientFailure(next)) {
         recordSummaryFailure("수집 현황을 최신으로 갱신하지 못했습니다. 잠시 후 새로고침해 주세요.", performance.now(), next);
@@ -154,8 +177,8 @@ export function CandleIngestionPanel() {
     const loadBadRows = async () => {
       try {
         const [kr, us] = await Promise.all([
-          getBadRowSummary({ market: "kr" }, controller.signal),
-          getBadRowSummary({ market: "us" }, controller.signal),
+          retryOnceOn503(() => getBadRowSummary({ market: "kr" }, controller.signal)),
+          retryOnceOn503(() => getBadRowSummary({ market: "us" }, controller.signal)),
         ]);
         if (!active || controller.signal.aborted) return;
         setBadRows({
@@ -214,11 +237,11 @@ export function CandleIngestionPanel() {
       if (filterState) filters[detailOwner === "ectl" ? "state" : "coverage_state"] = filterState;
       let next: ObservationPage;
       let expired = false;
-      try { next = await getIngestionPage(detailOwner, filters, cursor, signal); }
+      try { next = await retryOnceOn503(() => getIngestionPage(detailOwner, filters, cursor, signal)); }
       catch (cause) {
         if (!cursor || !(cause instanceof ApiError) || cause.statusCode !== 410) throw cause;
         expired = true; setTrail([]); cur.current = undefined;
-        next = await getIngestionPage(detailOwner, filters, undefined, signal);
+        next = await retryOnceOn503(() => getIngestionPage(detailOwner, filters, undefined, signal));
       }
       if (!signal?.aborted && sequence === pageSequence.current) { recordDetailSuccess(next); setDetailNotice(expired ? "목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다." : ""); }
     } catch (cause) { if (!signal?.aborted && sequence === pageSequence.current) recordDetailFailure(observationError(cause)); }
@@ -248,11 +271,11 @@ export function CandleIngestionPanel() {
       if (expectedTimeframe) filters.timeframe = expectedTimeframe;
       let next: ExpectedCoordinatePage;
       let expired = false;
-      try { next = await getExpectedCoordinates(expectedOwner, filters, cursor, signal); }
+      try { next = await retryOnceOn503(() => getExpectedCoordinates(expectedOwner, filters, cursor, signal)); }
       catch (cause) {
         if (!cursor || !(cause instanceof ApiError) || cause.statusCode !== 410) throw cause;
         expired = true; setExpTrail([]); expCur.current = undefined;
-        next = await getExpectedCoordinates(expectedOwner, filters, undefined, signal);
+        next = await retryOnceOn503(() => getExpectedCoordinates(expectedOwner, filters, undefined, signal));
       }
       if (expectedRequestIsCurrent(sequence, expectedSequence.current, signal?.aborted)) {
         if (next.projection_stale) {
@@ -297,7 +320,7 @@ export function CandleIngestionPanel() {
   // 자동 운영 세션으로 수집기 상태를 읽는다. 배경 갱신은 기존 상태를 지우지 않는다.
   useEffect(() => {
     const controller = new AbortController();
-    const load = () => getCollectors("", controller.signal)
+    const load = () => retryOnceOn503(() => getCollectors("", controller.signal))
       .then(next => { if (!controller.signal.aborted) recordCollectorsSuccess(next); })
       .catch(cause => { if (!controller.signal.aborted) recordCollectorsFailure(formatOperatorError(cause)); });
     void load();
@@ -370,10 +393,10 @@ export function CandleIngestionPanel() {
     if (expectedSymbol.trim()) filters.symbol = expectedSymbol.trim();
     if (expectedTimeframe) filters.timeframe = expectedTimeframe;
     const fetchPage = async (query: Record<string, string>, cursor?: string) => {
-      try { return await getExpectedCoordinates(expectedOwner, query, cursor); }
+      try { return await retryOnceOn503(() => getExpectedCoordinates(expectedOwner, query, cursor)); }
       catch (cause) {
         if (!cursor || !(cause instanceof ApiError) || cause.statusCode !== 410) throw cause;
-        return await getExpectedCoordinates(expectedOwner, query, undefined);
+        return await retryOnceOn503(() => getExpectedCoordinates(expectedOwner, query, undefined));
       }
     };
     expectedSequence.current += 1;
@@ -413,7 +436,7 @@ export function CandleIngestionPanel() {
       }
       const revision = target.retry.coordinate_revision;
       if (!snapshot || !revision) throw new Error("이 항목은 지금 다시 수집할 수 없습니다. 목록을 새로고침해 주세요.");
-      const idempotencyKey = `coordinate-retry-${crypto.randomUUID()}`;
+      const idempotencyKey = `coordinate-retry-${safeRandomUUID()}`;
       const challenge = await issueOperatorChallenge("", {
         operation_class: "ingestion_coordinate_retry",
         scope: { coordinate_ref: await coordinateRetryRef(target) },
@@ -455,7 +478,7 @@ export function CandleIngestionPanel() {
     setMasterBusy(market);
     setMasterResults(previous => ({ ...previous, [market]: "갱신 중" }));
     try {
-      const idempotencyKey = `symbols-${market}-${crypto.randomUUID()}`;
+      const idempotencyKey = `symbols-${market}-${safeRandomUUID()}`;
       const scope = { asset: `equity_${market}` };
       const challenge = await issueOperatorChallenge("", {
         operation_class: `symbols_collect_${market}`,

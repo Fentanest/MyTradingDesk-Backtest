@@ -1,5 +1,6 @@
 /** BT70-B5: 보류 항목 단건·일괄 재시도. 기존 N7-§9-R 단건 내구 계약(expected-coordinates 조회 →
  * 일회용 challenge → coordinate-retries POST)만 경유하며, 일괄은 좌표마다 독립 키로 순차 실행한다. */
+import { safeRandomUUID } from "@/lib/safe-crypto";
 import {
   coordinateRetryRef, getExpectedCoordinates, requestCoordinateRetry,
   type CoordinateRetry, type ExpectedCoordinatePage, type ExpectedCoordinateRow,
@@ -24,7 +25,7 @@ export type RetryDeps = {
 };
 const defaultDeps: RetryDeps = {
   getExpected: getExpectedCoordinates, challenge: issueOperatorChallenge, retry: requestCoordinateRetry,
-  newKey: () => `coordinate-retry-${crypto.randomUUID()}`,
+  newKey: () => `coordinate-retry-${safeRandomUUID()}`,
 };
 
 export function findMatchingExpectedRow(page: ExpectedCoordinatePage, target: HeldRetryTarget): ExpectedCoordinateRow | undefined {

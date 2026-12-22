@@ -1,7 +1,9 @@
+import { sha256Hex } from "@/lib/safe-crypto";
+
 export const HANDOFF_KEY = "backtest:strategy-handoff:v1";
 const TTL = 30 * 60 * 1000;
 export async function sourceHash(source: string): Promise<string> {
-  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source))), b => b.toString(16).padStart(2, "0")).join("");
+  return sha256Hex(source);
 }
 export async function writeHandoff(storage: Pick<Storage, "getItem" | "setItem" | "removeItem">, yaml: string, name: string, unsaved: boolean) {
   storage.setItem(HANDOFF_KEY, JSON.stringify({ version: 1, yaml, name, unsaved, hash: await sourceHash(yaml), createdAt: Date.now() }));

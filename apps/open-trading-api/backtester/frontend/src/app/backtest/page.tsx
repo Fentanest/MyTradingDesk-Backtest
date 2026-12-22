@@ -18,6 +18,7 @@
 
 import { consumeHandoff, sourceHash } from "@/lib/strategy-editor/handoff";
 import { parseYamlToBuilderState } from "@/lib/strategy-editor/document";
+import { normalizeStrategyTimeframe } from "@/generated/frontend-shared/strategy/strategy-timeframes";
 import { StrategyCheckDetails, strategyCheckErrorSummary } from "@/components/backtest/StrategyCheckDetails";
 import { RuntimeParamInputs, runtimeParamLabel } from "@/components/strategy-editor/RuntimeParamInputs";
 import { getStrategyYaml } from "@/lib/api/strategies";
@@ -465,11 +466,15 @@ export default function BacktestPage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [importedYaml, setImportedYaml] = useState<string | null>(null);
   const [selectedStocks, setSelectedStocks] = useState<string[]>([]);
-  const [startDate, setStartDate] = useState(() => {
-    const d = new Date();
-    d.setMonth(d.getMonth() - 6);
-    return dateInput(d);
-  });
+  const [startDate, setStartDate] = useState("");
+  useEffect(() => {
+    setStartDate((previous) => {
+      if (previous) return previous;
+      const d = new Date();
+      d.setMonth(d.getMonth() - 6);
+      return dateInput(d);
+    });
+  }, []);
   const [endDate, setEndDate] = useState("");
   const endDateEdited = useRef(false);
   const restoredEndDatePending = useRef(false);
@@ -493,6 +498,18 @@ export default function BacktestPage() {
       setSelectedInterval(intervalSupport.options.find(option => option.value === "15m")?.value ?? intervalSupport.options[0]?.value ?? "");
     }
   }, [intervalSupport, interval]);
+  const applyStrategyTimeframe = useCallback((yaml: string) => {
+    try {
+      const timeframe = parseYamlToBuilderState(yaml).state.signalTimeframe;
+      if (!timeframe) return;
+      const normalized = normalizeStrategyTimeframe(timeframe);
+      if (intervalSupport.options.some((option) => option.value === normalized)) {
+        setSelectedInterval(normalized);
+      }
+    } catch {
+      // Unparseable YAML keeps the current interval selection unchanged.
+    }
+  }, [intervalSupport.options]);
   const [initialCapital, setInitialCapital] = useState(100_000_000);
 
   // 거래 비용. 증권사는 필수 — 빈 수수료 칸은 그 증권사의 공식 기본 요율, 매도세는
@@ -567,9 +584,9 @@ export default function BacktestPage() {
   }, [activeYaml]);
   useEffect(() => {
     let active = true; setSavedYaml(null);
-    if (selectedId) void getStrategyYaml(selectedId).then(r => { if (active) setSavedYaml(r.data.yaml); }).catch(() => { if (active) setError("전략 내용을 불러오지 못했습니다. 다시 선택해 주세요."); });
+    if (selectedId) void getStrategyYaml(selectedId).then(r => { if (active) { setSavedYaml(r.data.yaml); applyStrategyTimeframe(r.data.yaml); } }).catch(() => { if (active) setError("전략 내용을 불러오지 못했습니다. 다시 선택해 주세요."); });
     return () => { active = false; };
-  }, [selectedId]);
+  }, [selectedId, applyStrategyTimeframe]);
   useEffect(() => {
     const url = new URL(window.location.href);
     const queryMarket = url.searchParams.get("market");
@@ -592,8 +609,8 @@ export default function BacktestPage() {
     clearActiveBacktestJob();
     setResultCollapsed(true);
     url.searchParams.delete("strategy_handoff"); url.searchParams.delete("run"); window.history.replaceState(null, "", url);
-    void consumeHandoff(sessionStorage).then(value => { setImportedYaml(value.yaml); setSelectedId(null); setHandoffName(`${value.name}${value.unsaved ? " · 저장하지 않은 전략" : ""}`); setParamOverrides({}); }).catch(e => setError(e.message));
-  }, []);
+    void consumeHandoff(sessionStorage).then(value => { setImportedYaml(value.yaml); setSelectedId(null); setHandoffName(`${value.name}${value.unsaved ? " · 저장하지 않은 전략" : ""}`); setParamOverrides({}); applyStrategyTimeframe(value.yaml); }).catch(e => setError(e.message));
+  }, [applyStrategyTimeframe]);
   const checkRequest: BacktestRequest = buildBacktestCheckRequest({
     importedYaml,
     selectedId,
@@ -1038,7 +1055,8 @@ export default function BacktestPage() {
     setImportedYaml(content);
     setSelectedId(null);
     setHandoffName(""); setParamOverrides({});
-  }, []);
+    applyStrategyTimeframe(content);
+  }, [applyStrategyTimeframe]);
   const handleImportReset = useCallback(() => {
     setImportedYaml(null);
     setSelectedId(null);
@@ -1413,6 +1431,15 @@ export default function BacktestPage() {
     result?.data_warnings?.length ||
       result?.membership_evidence?.some(evidence => evidence.status === "ledger_unavailable"),
   );
+  const nextRequiredStepCopy = !selectedId && !importedYaml
+    ? "1단계: 위 [전략] 버튼을 눌러 시험할 전략을 선택하세요."
+    : !selectedStocks.length
+      ? "2단계: [종목] 버튼을 눌러 시험할 종목을 선택하세요."
+      : !broker
+        ? "3단계: [⚙ 매개변수·비용]에서 거래 비용 기준(증권사)을 선택하세요."
+        : !startDate || !endDate
+          ? "4단계: [기간]에서 시작일과 종료일을 확인하세요."
+          : "설정 완료 · 오른쪽 [실행]을 눌러 백테스트를 시작하세요.";
   const runStatusCopy = isRunning
     ? `${jobStatusMessage} · ${jobProgress}%`
     : result
@@ -1421,7 +1448,7 @@ export default function BacktestPage() {
         }`
       : error
         ? `마지막 실행 오류: ${error}`
-        : !broker ? "거래 비용 기준(증권사)을 선택하세요." : !endDate ? "종료일을 선택하세요." : "설정 후 바로 백테스트를 실행할 수 있습니다.";
+        : nextRequiredStepCopy;
 
   const scrollToSection = useCallback((target: HTMLDivElement | null) => {
     target?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1716,7 +1743,7 @@ export default function BacktestPage() {
             dialogLabel="기간과 봉 주기"
             open={runPopover === "period"}
             onOpenChange={(next) => setRunPopover(next ? "period" : null)}
-            label={<><span className="se-bt-runbar-key">기간</span><span className="se-bt-runbar-value">{INTERVAL_OPTIONS.find((option) => option.value === interval)?.label ?? interval} · {startDate} ~ {endDate || "자동"}</span></>}
+            label={<><span className="se-bt-runbar-key">기간</span><span className="se-bt-runbar-value">{INTERVAL_OPTIONS.find((option) => option.value === interval)?.label ?? interval} · {startDate ? `${startDate} ~ ${endDate || "자동"}` : "최근 6개월"}</span></>}
           >
             <div className="ds-field">
               <span className="ds-label">기간 프리셋</span>
@@ -2581,16 +2608,43 @@ export default function BacktestPage() {
               <BarChart3 className="ds-icon ds-icon--lg" />
               <p className="ds-prose-title">실행 결과가 없습니다.</p>
               <p className="ds-caption">위 실행 바에서 전략과 종목을 고르면 이곳에 성과 곡선과 지표가 표시됩니다.</p>
-              <button
-                type="button"
-                className="ds-btn ds-btn--secondary"
-                onClick={() => {
-                  settingsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-                  settingsSectionRef.current?.focus({ preventScroll: true });
-                }}
-              >
-                백테스트 설정으로 이동
-              </button>
+              {!selectedId && !importedYaml ? (
+                <div className="ds-row ds-backtest-wrap">
+                  <button
+                    type="button"
+                    className="ds-btn ds-btn--secondary"
+                    onClick={() => setRunPopover("strategy")}
+                  >
+                    전략 선택 열기
+                  </button>
+                  <Link className="ds-btn ds-btn--ghost" href="/strategies">새 전략 만들기 →</Link>
+                </div>
+              ) : !selectedStocks.length ? (
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--secondary"
+                  onClick={() => setRunPopover("stock")}
+                >
+                  종목 선택 열기
+                </button>
+              ) : !broker ? (
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--secondary"
+                  onClick={() => setRunPopover("settings")}
+                >
+                  증권사 비용 선택 열기
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--primary"
+                  disabled={!canRun}
+                  onClick={() => { void handleRun(); }}
+                >
+                  백테스트 실행
+                </button>
+              )}
             </div>
           )}
 

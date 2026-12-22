@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { useSymbolNames } from "@/lib/use-symbol-names";
+import { safeRandomUUID } from "@/lib/safe-crypto";
 import { apiPost } from "@/lib/api/client";
 import { ensureOpsSession, opsAuthHeaders, withOpsSession } from "@/lib/api/ops-session";
 import { formatOperatorError } from "@/lib/api/system-status";
@@ -150,7 +151,7 @@ export function CandleReimportPanel() {
         if (action !== "stop" && !ready) throw new Error("준비 확인이 필요합니다.");
         if (!active) validateCoordinates(plan);
         if (action === "apply" && (running || !approvedHash || approvedHash !== run?.artifact_sha256)) throw new Error("검사 결과가 바뀌었습니다. 다시 확인해 주세요.");
-        const id = active?.id ?? (family === "period-reset" ? `ui-${crypto.randomUUID()}` : "");
+        const id = active?.id ?? (family === "period-reset" ? `ui-${safeRandomUUID()}` : "");
         const response = await maintenanceAction(chosenFamily, action === "resume-inspect" ? "inspect" : action, "", id, action === "apply" ? approvedHash : action === "stop" && chosenFamily === "period-reset" ? run?.artifact_sha256 ?? "" : "", active ? [] : plan);
         if (revision !== epoch.current) return;
         if (!active && response.run_id) {

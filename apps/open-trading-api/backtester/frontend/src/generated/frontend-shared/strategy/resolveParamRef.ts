@@ -4,7 +4,7 @@ import type { ParamValue } from "./file-types";
 export type ParamLocation = string;
 export type ParamResolution = {
   status: "resolved" | "unresolved" | "rejected";
-  kind: "undefined" | "number" | "boolean" | "string" | "array" | "object" | "null" | "indicator_id" | "indicator" | "price" | "fundamental" | "session" | "event";
+  kind: "undefined" | "number" | "boolean" | "string" | "array" | "object" | "null" | "indicator_id" | "indicator" | "price" | "fundamental" | "session" | "event" | "calendar";
   value: ParamValue | undefined;
   ref?: string;
   reason?: string;
@@ -37,11 +37,11 @@ export function resolveParamRef(
     label: status === "unresolved" ? `참조: ${ref}(해석 불가)` : `${ref ? `참조: ${ref} = ` : ""}${value === undefined ? "값 없음" : typeof value === "object" ? JSON.stringify(value) : String(value)}(실행 시 거부)` });
   const key = location.split(".").at(-1) ?? "";
   const indicatorParam = location.includes(".params.");
-  const stageOperand = /^strategy\.(entry|trading|exit)\.conditions\[\]\.(indicator|compare_to|value)$/.test(location);
+  const stageOperand = /^strategy\.(entry|trading|exit)\.conditions\[\]\.(indicator|compare_to|compare_low|compare_high|value)$/.test(location);
   const allowed = location === "strategy.indicators[].id" || location.startsWith("strategy.indicators[].params.")
     || location.startsWith("strategy.state.variables[].initial_value")
-    || /^strategy\.(entry|trading|exit)\.conditions\[\]\.(indicator|compare_to|value|series_target|series_timeframe|candle_reference|candle_offset_bars)$/.test(location)
-    || /^strategy\.graph\.nodes\[\]\.data\.(indicator_id|params(?:\..*)?|left_value|right_value|series_target|series_timeframe|candle_reference|candle_offset_bars|size_value|write_expression)$/.test(location);
+    || /^strategy\.(entry|trading|exit)\.conditions\[\]\.(indicator|compare_to|compare_low|compare_high|value|series_target|series_timeframe|candle_reference|candle_offset_bars)$/.test(location)
+    || /^strategy\.graph\.nodes\[\]\.data\.(indicator_id|params(?:\..*)?|left_value|right_value|low_value|high_value|series_target|series_timeframe|candle_reference|candle_offset_bars|size_value|write_expression)$/.test(location);
   const finite = (v: ParamValue | undefined): boolean => v !== null && v !== undefined && (typeof v === "number" ? Number.isFinite(v) : typeof v === "object" ? Object.values(v).every(finite) : true);
   // Non-reference write expressions keep their existing expression language.
   if (key === "write_expression" && typeof raw === "string" && !name) return { status: "resolved", kind: "string", value: raw };
@@ -55,7 +55,7 @@ export function resolveParamRef(
   if (ref || (allowed && key === "period")) {
     const numeric = (indicatorParam && NUMERIC_PARAMS.has(key)) || ["candle_offset_bars", "size_value"].includes(key);
     const string = (indicatorParam && ["direction", "source", "anchor_side", "other_side_mode"].includes(key)) || ["id", "indicator_id", "indicator", "series_target", "series_timeframe", "candle_reference"].includes(key);
-    const rhs = ["value", "compare_to", "left_value", "right_value"].includes(key);
+    const rhs = ["value", "compare_to", "compare_low", "compare_high", "left_value", "right_value", "low_value", "high_value"].includes(key);
     if (!finite(value) || (numeric && kind !== "number") || (string && kind !== "string") || (rhs && !["number", "string"].includes(kind))
       || (rhs && typeof value === "string" && RUST_NUMBER.test(value))) return fail("rejected", "PARAM_TYPE_MISMATCH: location");
   }
@@ -99,6 +99,7 @@ export function resolveParamRef(
         if (field && (operandKind !== "event" || ["side", "fill_qty", "fill_price", "order_id"].includes(field))) return { ...result, kind: operandKind, value: field };
       }
       if (context.indicatorAliases?.some((i) => i.alias === token)) return { ...result, kind: "indicator", value: token };
+      if (token === "weekday") return { ...result, kind: "calendar", value: "weekday" };
       if (RUST_NUMBER.test(token)) return { ...result, kind: "number", value: Number(token) };
       return fail("rejected", "unsupported operand reference");
     }
@@ -120,7 +121,9 @@ export function operandForDisplay(operand: ConditionOperand, indicators: readonl
   location = "strategy.entry.conditions[].compare_to", textEventField?: "side" | "order_id") {
   const raw = operand.type === "value" ? operand.value : operand.type === "indicator" ? operand.indicatorAlias
     : operand.type === "price" ? operand.priceField : operand.type === "fundamental" ? `fund.${operand.fundamentalField}`
-    : operand.type === "session" ? `session.${operand.sessionField}` : `event.${operand.eventField}`;
+    : operand.type === "session" ? `session.${operand.sessionField}`
+    : operand.type === "calendar" ? (operand.calendarField ?? "weekday")
+    : `event.${operand.eventField}`;
   const result = resolveParamRef(location, raw, params, { indicatorAliases: indicators, textEventField });
   let shown: ConditionOperand = operand;
   if (result.status === "resolved") {
@@ -130,6 +133,7 @@ export function operandForDisplay(operand: ConditionOperand, indicators: readonl
       case "price": shown = { type: "price", priceField: value as ConditionOperand["priceField"] }; break;
       case "fundamental": shown = { type: "fundamental", fundamentalField: value as ConditionOperand["fundamentalField"] }; break;
       case "session": shown = { type: "session", sessionField: value as ConditionOperand["sessionField"] }; break;
+      case "calendar": shown = { type: "calendar", calendarField: (value as ConditionOperand["calendarField"]) || "weekday" }; break;
       case "event": shown = { type: "event", eventField: value as ConditionOperand["eventField"] }; break;
       default: shown = { type: "value", value: result.value as ConditionOperand["value"] };
     }

@@ -1,4 +1,5 @@
 /** Existing U10/U30 operator contracts. Tokens never leave call arguments. */
+import { safeRandomUUID, sha256Hex } from "@/lib/safe-crypto";
 import { apiGet, apiPost } from "./client";
 import { opsAuthHeaders, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge, type OperatorBinding } from "./system-status";
@@ -64,11 +65,11 @@ export async function maintenanceBinding(family: ReimportFamily, action: string,
   const intent = family === "reimport"
     ? { run_id: runID, artifact_sha256: hash, coordinates: coordinates.map(c => ({ venue: c.venue, period: c.period, code: c.code, start: c.start, target: c.target })) }
     : { run_id: runID, artifact_sha256: hash, coordinates: coordinates.map(resetPath) };
-  const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(goJSON(intent)))), b => b.toString(16).padStart(2, "0")).join("");
+  const digest = await sha256Hex(goJSON(intent));
   const binding: OperatorBinding = { operation_class: `ingestion_${family.replaceAll("-", "_")}_${action}`, scope: { request_id: `${family === "reimport" ? "reimport1" : "reset1"}:${digest}` }, idempotency_key: key };
   return { intent, binding };
 }
-export async function maintenanceAction(family: ReimportFamily, action: "inspect" | "apply" | "stop", token: string = "", runID = "", hash = "", coordinates: ReimportCoordinate[] = [], key = crypto.randomUUID()) {
+export async function maintenanceAction(family: ReimportFamily, action: "inspect" | "apply" | "stop", token: string = "", runID = "", hash = "", coordinates: ReimportCoordinate[] = [], key = safeRandomUUID()) {
   return withOpsSession(async () => {
     const { intent, binding } = await maintenanceBinding(family, action, runID, hash, coordinates, key);
     const challenge = await issueOperatorChallenge(token, binding);
@@ -77,7 +78,7 @@ export async function maintenanceAction(family: ReimportFamily, action: "inspect
 }
 export async function collectorAction(action: "drain" | "resume", token: string = "") {
   return withOpsSession(async () => {
-    const key = crypto.randomUUID();
+    const key = safeRandomUUID();
     const binding: OperatorBinding = { operation_class: `ingestion_collectors_${action}`, scope: { request_id: "collectors" }, idempotency_key: key };
     const challenge = await issueOperatorChallenge(token, binding);
     return apiPost<Collectors>(`${root}/collectors/${action}`, { scope: binding.scope, challenge_id: challenge.challenge_id, idempotency_key: key }, auth(token));

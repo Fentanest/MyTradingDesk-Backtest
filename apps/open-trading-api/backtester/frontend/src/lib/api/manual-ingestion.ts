@@ -1,6 +1,7 @@
 /** BT #70 B2 — 수동 백필·증분 갱신·미장 딥닝 운영자 클라이언트(토큰은 인자로만 받는다). */
 
 import { statusTimestamp } from "../display";
+import { safeRandomUUID } from "../safe-crypto";
 import { apiGet, apiPost, type ApiRequestOptions } from "./client";
 import { basisReimportHref, nativeFailureReason } from "./ingestion-display";
 import { issueKindLabel } from "./ingestion-observability";
@@ -40,8 +41,7 @@ export function getManualRunsStatus(market: ManualMarket, token: string = "", si
 }
 
 function newIdempotencyKey(): string {
-  const random = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  return `manual-${random}`;
+  return `manual-${safeRandomUUID()}`;
 }
 
 export async function triggerManualIngestion(
