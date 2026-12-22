@@ -116,6 +116,10 @@ export function StrategyEditor() {
     metadata: { ...INITIAL_STATE.metadata, id: generateStrategySlug(INITIAL_STATE.metadata.name) },
   }), []);
   const builder = useStrategyBuilder(initialState), state = builder.state;
+  const allConditionGroups = useMemo(
+    () => [state.entry, state.exit, ...(state.trading ? [state.trading] : [])],
+    [state.entry, state.exit, state.trading],
+  );
   const router = useRouter();
   const initialSource = useMemo(() => buildYamlString(initialState), [initialState]);
   const [tab, setTab] = useState<Tab>("entry");
@@ -823,6 +827,8 @@ export function StrategyEditor() {
                   onSetLogic={builder.setEntryLogic}
                   onChangeGroup={builder.setEntryGroup}
                   onOpenIndicatorCatalog={() => { setTab("entry"); setAdvancedOpen(true); window.setTimeout(() => document.getElementById("strategy-indicators")?.scrollIntoView({ behavior: "smooth", block: "start" }), 40); }}
+                  onRemoveIndicator={builder.removeIndicator}
+                  allConditionGroups={allConditionGroups}
                   eventFieldsEnabled
                 />
               </section>
@@ -843,6 +849,8 @@ export function StrategyEditor() {
                   onSetLogic={builder.setExitLogic}
                   onChangeGroup={builder.setExitGroup}
                   onOpenIndicatorCatalog={() => { setTab("entry"); setAdvancedOpen(true); window.setTimeout(() => document.getElementById("strategy-indicators")?.scrollIntoView({ behavior: "smooth", block: "start" }), 40); }}
+                  onRemoveIndicator={builder.removeIndicator}
+                  allConditionGroups={allConditionGroups}
                   eventFieldsEnabled
                 />
               </section>
@@ -944,6 +952,8 @@ export function StrategyEditor() {
                         onSetLogic={builder.setTradingLogic}
                         onChangeGroup={builder.setTradingGroup}
                         onOpenIndicatorCatalog={() => { setTab("entry"); setAdvancedOpen(true); window.setTimeout(() => document.getElementById("strategy-indicators")?.scrollIntoView({ behavior: "smooth", block: "start" }), 40); }}
+                        onRemoveIndicator={builder.removeIndicator}
+                        allConditionGroups={allConditionGroups}
                         eventFieldsEnabled
                       />
                     )}

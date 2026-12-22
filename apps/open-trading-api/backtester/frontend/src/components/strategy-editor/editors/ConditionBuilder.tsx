@@ -58,6 +58,13 @@ import {
 } from "@/lib/strategy-editor/conditionGroupHelpers";
 import { numericInputDisplay, operandForDisplay, refDisplay, refOptionLabel, resolveParamRef } from "../builder-workspace-model";
 import {
+  buildConditionForIndicator,
+  countIndicatorUsageAcrossGroups,
+  findConditionIdsUsingIndicator,
+  findMatchingPresetIndicator,
+  isPlaceholderCloseGtZeroCondition,
+} from "@/lib/strategy-editor/inline-indicator-helpers";
+import {
   SLOPE_UNIT_MISMATCH_FIX_LABEL,
   SLOPE_UNIT_MISMATCH_TEXT,
   closedOffsetAxisLabel,
@@ -102,6 +109,10 @@ interface ConditionBuilderProps {
   runtimeParams?: BuilderRuntimeParam[];
   /** 인라인 지표 바에서 전체 지표 검색·편집 영역으로 이동한다. */
   onOpenIndicatorCatalog?: () => void;
+  /** 인라인 지표 칩의 `×` 제거 동작. */
+  onRemoveIndicator?: (indicatorId: string) => void;
+  /** 다른 단계(진입·청산·보유 중)까지 포함한 조건 묶음. 지표 사용 횟수 표시용. */
+  allConditionGroups?: BuilderConditionGroup[];
 }
 
 export { CALENDAR_OPERATORS };
@@ -354,11 +365,14 @@ export function ConditionBuilder({
   eventFieldsEnabled = false,
   runtimeParams = [],
   onOpenIndicatorCatalog,
+  onRemoveIndicator,
+  allConditionGroups,
 }: ConditionBuilderProps) {
   const [templateTab, setTemplateTab] = useState<"indicator" | "index" | "candlestick" | null>(null);
   const [indexQuery, setIndexQuery] = useState("");
   const [indexCategory, setIndexCategory] = useState<"all" | IndexSeriesCategory>("all");
   const [drag, setDrag] = useState<{ key: string; from: number; over: number | null } | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
 
   const templatesByCategory = useMemo(() => {
     const grouped: Record<string, ConditionTemplate[]> = {};
@@ -480,14 +494,64 @@ export function ConditionBuilder({
     });
   }, [indexQuery, indexCategory]);
 
+  const focusConditionElement = useCallback((conditionId: string) => {
+    if (typeof document === "undefined") return;
+    const element = document.getElementById(`condition-${conditionId}`);
+    if (!element) return;
+    element.scrollIntoView({ behavior: "smooth", block: "center" });
+    element.classList.add("se-focus-flash");
+    window.setTimeout(() => {
+      element.classList.remove("se-focus-flash");
+    }, 1200);
+  }, []);
+
+  const handleUseIndicatorInCondition = useCallback((indicator: BuilderIndicator, nextIndicators?: BuilderIndicator[]) => {
+    const nextCond = buildConditionForIndicator(indicator, stage, nextIndicators ?? indicators);
+    if (
+      (conditionGroup.groups?.length ?? 0) === 0 &&
+      conditionGroup.conditions.length === 1 &&
+      isPlaceholderCloseGtZeroCondition(conditionGroup.conditions[0])
+    ) {
+      onUpdateCondition(conditionGroup.conditions[0].id, {
+        left: nextCond.left,
+        operator: nextCond.operator,
+        right: nextCond.right,
+        low: undefined,
+        high: undefined,
+        isCandlestick: undefined,
+        candlestickAlias: undefined,
+        candlestickSignal: undefined,
+      });
+    } else {
+      onAddCondition(nextCond);
+    }
+  }, [conditionGroup, indicators, onAddCondition, onUpdateCondition, stage]);
+
   const handleQuickAddIndicator = useCallback((preset: typeof INLINE_INDICATOR_PRESETS[number]) => {
+    const existing = findMatchingPresetIndicator(indicators, preset);
+    if (existing) {
+      const stageCondIds = findConditionIdsUsingIndicator(conditionGroup, existing.alias);
+      if (stageCondIds.length > 0) {
+        focusConditionElement(stageCondIds[0]);
+      } else {
+        handleUseIndicatorInCondition(existing);
+      }
+      return;
+    }
     const created = createIndicator(preset.indicatorId);
     if (!created) return;
     if (preset.params) {
       created.params = { ...created.params, ...preset.params };
     }
     onAddIndicator(created);
-  }, [createIndicator, onAddIndicator]);
+    if (
+      (conditionGroup.groups?.length ?? 0) === 0 &&
+      (conditionGroup.conditions.length === 0 ||
+        (conditionGroup.conditions.length === 1 && isPlaceholderCloseGtZeroCondition(conditionGroup.conditions[0])))
+    ) {
+      handleUseIndicatorInCondition(created, [...indicators, created]);
+    }
+  }, [conditionGroup, createIndicator, focusConditionElement, handleUseIndicatorInCondition, indicators, onAddIndicator]);
 
   const handleApplyIndexPreset = useCallback((preset: IndexSeriesPreset) => {
     let alias: string | undefined;
@@ -732,6 +796,10 @@ export function ConditionBuilder({
     );
   };
 
+  const hasUnusedInStage = indicators.some(
+    (indicator) => findConditionIdsUsingIndicator(conditionGroup, indicator.alias).length === 0,
+  );
+
   return (
     <div className="ds-builder-editor space-y-4">
       {/* Header */}
@@ -778,25 +846,102 @@ export function ConditionBuilder({
       <div data-testid="inline-indicator-quick-add" className="se-inline-ind-bar" aria-label="지표 바로 추가">
         <span className="ds-label">지표 바로 추가</span>
         {indicators.length > 0 ? (
-          indicators.map((indicator, index) => (
-            <span key={indicator.id || index} className="se-inline-ind-chip ds-badge ds-badge--muted">
-              {getIndicatorDisplayName(indicator)}
-            </span>
-          ))
+          indicators.map((indicator, index) => {
+            const stageCondIds = findConditionIdsUsingIndicator(conditionGroup, indicator.alias);
+            const totalUsage = countIndicatorUsageAcrossGroups(
+              allConditionGroups ?? [conditionGroup],
+              indicator.alias,
+            );
+            const used = stageCondIds.length > 0;
+            const displayName = getIndicatorDisplayName(indicator);
+            return (
+              <span key={indicator.id || index} className="se-inline-ind-item">
+                <span
+                  className="se-inline-ind-pill"
+                  data-testid="inline-indicator-chip"
+                  data-indicator-alias={indicator.alias}
+                >
+                  <button
+                    type="button"
+                    className="se-inline-ind-chip-main"
+                    title={used ? "클릭하면 사용 중인 조건으로 이동합니다" : "클릭하면 이 지표로 아래 조건에 바로 적용합니다"}
+                    onClick={() => (used ? focusConditionElement(stageCondIds[0]) : handleUseIndicatorInCondition(indicator))}
+                  >
+                    {displayName}
+                    {used ? (
+                      <span className="se-inline-ind-state se-inline-ind-state--used">사용 {stageCondIds.length}</span>
+                    ) : (
+                      <span className="se-inline-ind-state se-inline-ind-state--unused">+조건</span>
+                    )}
+                  </button>
+                  {onRemoveIndicator ? (
+                    <button
+                      type="button"
+                      className="se-inline-ind-remove"
+                      aria-label={`${displayName} 지표 제거`}
+                      title="지표 제거"
+                      onClick={() => {
+                        if (totalUsage === 0) {
+                          onRemoveIndicator(indicator.id);
+                          setConfirmRemoveId(null);
+                        } else {
+                          setConfirmRemoveId(indicator.id);
+                        }
+                      }}
+                    >
+                      ×
+                    </button>
+                  ) : null}
+                </span>
+                {onRemoveIndicator && confirmRemoveId === indicator.id ? (
+                  <span className="se-inline-ind-confirm" role="alert">
+                    <span>조건 {totalUsage}개 함께 삭제?</span>
+                    <button
+                      type="button"
+                      className="ds-btn ds-btn--danger ds-btn--sm"
+                      onClick={() => {
+                        onRemoveIndicator(indicator.id);
+                        setConfirmRemoveId(null);
+                      }}
+                    >
+                      삭제
+                    </button>
+                    <button
+                      type="button"
+                      className="ds-btn ds-btn--ghost ds-btn--sm"
+                      onClick={() => setConfirmRemoveId(null)}
+                    >
+                      취소
+                    </button>
+                  </span>
+                ) : null}
+              </span>
+            );
+          })
         ) : (
           <span className="ds-caption">아직 추가한 지표가 없습니다.</span>
         )}
+        {hasUnusedInStage ? (
+          <span data-testid="inline-ind-usage-hint" className="se-inline-ind-hint">
+            칩 클릭 → 조건에 적용
+          </span>
+        ) : null}
         <div className="se-inline-ind-actions">
-          {INLINE_INDICATOR_PRESETS.map((preset) => (
-            <button
-              key={preset.label}
-              type="button"
-              className="ds-btn ds-btn--secondary ds-btn--sm"
-              onClick={() => handleQuickAddIndicator(preset)}
-            >
-              + {preset.label}
-            </button>
-          ))}
+          {INLINE_INDICATOR_PRESETS.map((preset) => {
+            const existing = findMatchingPresetIndicator(indicators, preset);
+            return (
+              <button
+                key={preset.label}
+                type="button"
+                className={existing ? "ds-btn ds-btn--secondary ds-btn--sm is-active" : "ds-btn ds-btn--secondary ds-btn--sm"}
+                aria-pressed={Boolean(existing)}
+                data-preset-added={existing ? "true" : "false"}
+                onClick={() => handleQuickAddIndicator(preset)}
+              >
+                {existing ? `✓ ${preset.label}` : `+ ${preset.label}`}
+              </button>
+            );
+          })}
           {onOpenIndicatorCatalog && (
             <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={onOpenIndicatorCatalog}>
               전체 지표 검색·편집 (80종)…
