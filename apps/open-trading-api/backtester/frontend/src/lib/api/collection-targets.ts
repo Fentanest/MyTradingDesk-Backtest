@@ -1,5 +1,5 @@
 /** BT-C5: core owns membership and trash; the UI only projects its facts. */
-import { safeRandomUUID, sha256Hex } from "@/lib/safe-crypto";
+import { sha256Hex } from "@/lib/safe-crypto";
 import { searchSymbols } from "./symbols";
 import { apiGet, apiMutate } from "./client";
 import { opsAuthHeaders, withOpsSession } from "./ops-session";

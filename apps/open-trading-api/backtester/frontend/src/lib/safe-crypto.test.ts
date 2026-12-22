@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { safeRandomUUID, sha256Bytes, sha256Hex, sha256PureBytes } from "./safe-crypto";
+import { apiMutate } from "./api/client";
 
 const read = (rel: string) => fs.readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
 
@@ -117,4 +118,26 @@ test("CandleIngestionPanel replaces direct crypto calls and retries a transient 
   assert.match(panel, /symbols-\$\{market\}-\$\{safeRandomUUID\(\)\}/);
   assert.match(panel, /async function retryOnceOn503/);
   assert.ok((panel.match(/retryOnceOn503\(/g) ?? []).length >= 2);
+});
+
+test("apiMutate aborts stalled write requests after timeoutMs with recovery error", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        const signal = init?.signal;
+        if (signal?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => apiMutate("/api/test-timeout", "POST", { ok: true }, { timeoutMs: 25 }),
+      /서버 응답이 지연되고 있습니다\. 잠시 후 다시 확인해 주세요\./,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

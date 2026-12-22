@@ -498,18 +498,20 @@ export default function BacktestPage() {
       setSelectedInterval(intervalSupport.options.find(option => option.value === "15m")?.value ?? intervalSupport.options[0]?.value ?? "");
     }
   }, [intervalSupport, interval]);
+  const intervalSupportOptionsRef = useRef(intervalSupport.options);
+  intervalSupportOptionsRef.current = intervalSupport.options;
   const applyStrategyTimeframe = useCallback((yaml: string) => {
     try {
       const timeframe = parseYamlToBuilderState(yaml).state.signalTimeframe;
       if (!timeframe) return;
       const normalized = normalizeStrategyTimeframe(timeframe);
-      if (intervalSupport.options.some((option) => option.value === normalized)) {
+      if (intervalSupportOptionsRef.current.some((option) => option.value === normalized)) {
         setSelectedInterval(normalized);
       }
     } catch {
       // Unparseable YAML keeps the current interval selection unchanged.
     }
-  }, [intervalSupport.options]);
+  }, []);
   const [initialCapital, setInitialCapital] = useState(100_000_000);
 
   // 거래 비용. 증권사는 필수 — 빈 수수료 칸은 그 증권사의 공식 기본 요율, 매도세는
