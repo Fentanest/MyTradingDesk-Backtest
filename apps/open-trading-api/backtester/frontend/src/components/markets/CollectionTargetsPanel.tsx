@@ -86,17 +86,24 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
   const [filter, setFilter] = useState<RosterFilter>("all");
   const [targetOffset, setTargetOffset] = useState(0);
   const [draftMode, setDraftMode] = useState(false);
+  const [draftView, setDraftView] = useState<"all" | "picked">("all");
   const [draftCodes, setDraftCodes] = useState<string[]>([]);
   const [modeDialog, setModeDialog] = useState<"all" | "list" | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const selectedNames = useSymbolNames(state.selected.map(code => ({ market, code })));
+  const draftNames = useSymbolNames(draftCodes.map(code => ({ market, code })));
+  const draftItems = draftCodes.map(code => ({ code, name: draftNames(market, code) }));
 
   const showExcluded = mode === "all" || excludedSymbols.length > 0;
-  const filteredRows: RosterRow[] = filter === "excluded"
-    ? excludedSymbols.map(item => ({ code: item.code, excluded: true }))
-    : (filter === "all"
-      ? rosterItems.map(item => ({ code: item.code }))
-      : rosterItems.filter(item => minuteRaw(item.code) === (filter === "minute")).map(item => ({ code: item.code })));
+  const filteredRows: RosterRow[] = draftMode
+    ? (draftView === "picked"
+      ? draftCodes.map(code => ({ code }))
+      : rosterItems.map(item => ({ code: item.code })))
+    : filter === "excluded"
+      ? excludedSymbols.map(item => ({ code: item.code, excluded: true }))
+      : (filter === "all"
+        ? rosterItems.map(item => ({ code: item.code }))
+        : rosterItems.filter(item => minuteRaw(item.code) === (filter === "minute")).map(item => ({ code: item.code })));
   const visibleRows = filteredRows.slice(targetOffset, targetOffset + 50);
   const counts = {
     all: rosterItems.length,
@@ -111,7 +118,15 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
 
   useEffect(() => {
     setTargetOffset(0);
+  }, [filter, mode, market, draftMode, draftView]);
+
+  useEffect(() => {
+    setDraftView("all");
   }, [filter, mode, market]);
+
+  useEffect(() => {
+    if (!draftMode) setDraftView("all");
+  }, [draftMode]);
 
   useEffect(() => {
     if (!showExcluded && filter === "excluded") setFilter("all");
@@ -128,6 +143,7 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
   useEffect(() => {
     if (tab !== "targets") {
       setDraftMode(false);
+      setDraftView("all");
       setDrawerOpen(false);
     }
   }, [tab]);
@@ -144,6 +160,7 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
       if (result.ok) {
         setDraftMode(false);
         setDraftCodes([]);
+        setDraftView("all");
       }
     });
   }
@@ -204,12 +221,15 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
             loading={state.loading}
             draftMode={draftMode}
             draftCount={draftCodes.length}
+            draftItems={draftItems}
             refreshTitle={refreshTitle}
             onRefresh={state.refresh}
             onRequestMode={handleRequestMode}
             onOpenDrawer={() => setDrawerOpen(true)}
             onConfirmDraft={handleDraftConfirm}
-            onCancelDraft={() => { setDraftMode(false); setDraftCodes([]); }}
+            onCancelDraft={() => { setDraftMode(false); setDraftCodes([]); setDraftView("all"); }}
+            onRemoveDraftCode={code => setDraftCodes(previous => previous.filter(item => item !== code))}
+            onClearDraft={() => setDraftCodes([])}
           />
 
           <SymbolOmnibox
@@ -238,6 +258,16 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
             onBulkMinute={enabled => { if (state.selected.length) void state.setMinutePolicy({ action: "bulk_selected", codes: state.selected, enabled }); }}
             onBulkExclude={handleBulkExclude}
             onClearSelection={() => state.selected.forEach(code => state.selectCode(code, false))}
+            mode={mode}
+            draftMode={draftMode}
+            draftView={draftView}
+            draftCount={draftCodes.length}
+            onDraftViewChange={view => setDraftView(view)}
+            onPickSelectedForDraft={() => {
+              setDraftMode(true);
+              setDraftCodes([...state.selected]);
+              setDraftView("all");
+            }}
           />
 
           <RosterTable
@@ -246,12 +276,14 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
             rows={visibleRows}
             loading={state.loading}
             targetsLoaded={targets !== null}
-            selected={state.selected}
+            selected={draftMode ? draftCodes : state.selected}
             busy={state.busy}
-            filter={filter}
+            filter={draftMode ? "all" : filter}
             progress={state.progress}
             minuteRaw={minuteRaw}
-            onSelect={state.selectCode}
+            onSelect={draftMode
+              ? (code, checked) => setDraftCodes(previous => checked ? [...new Set([...previous, code])] : previous.filter(item => item !== code))
+              : state.selectCode}
             onToggleMinute={(code, enabled) => { void state.setMinutePolicy({ action: "bulk_selected", codes: [code], enabled }); }}
             onRemove={(code, label) => { void state.removeCodes([code], label); }}
             onExclude={(code, label) => { void state.excludeCodes([code], label); }}
@@ -303,6 +335,7 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
         toMode={modeDialog ?? mode}
         allCount={effectiveList?.length ?? null}
         listCount={listSymbols.length}
+        selectedCount={state.selected.length}
         busy={state.busy}
         onCancel={() => setModeDialog(null)}
         onConfirm={() => {
@@ -317,12 +350,14 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
         onPickSymbols={() => {
           setModeDialog(null);
           setDraftMode(true);
-          setDraftCodes([]);
+          setDraftCodes(state.selected.length > 0 ? [...state.selected] : []);
+          setDraftView("all");
         }}
         onEditList={() => {
           setModeDialog(null);
           setDraftMode(true);
           setDraftCodes(listSymbols.map(item => item.code));
+          setDraftView("all");
         }}
       />
 

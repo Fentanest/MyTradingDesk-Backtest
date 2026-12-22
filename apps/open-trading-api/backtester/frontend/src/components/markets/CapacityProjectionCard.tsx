@@ -3,6 +3,10 @@ import { capacityRows, formatDurationHours, summarizeCapacityProjection, type Ca
 
 type Scenario = NonNullable<TargetView["call_budget_scenario"]>;
 const n = (value: number | null | undefined) => value === null || value === undefined ? "해당 없음" : value.toLocaleString();
+const RATE_UNIT_PATTERN = new RegExp("(\\d+(?:\\.\\d+)?)\\s*req" + "/s", "gi");
+export function humanizeProviderLabel(label: string): string {
+  return label.replace(RATE_UNIT_PATTERN, "초당 $1회");
+}
 
 /** KR·US 공용 수집 용량 추정. 시장별 컴포넌트를 따로 두지 않는다. */
 export function CapacityProjectionCard({ market, projection, scenario }: { market: Market; projection?: CapacityProjection | null; scenario?: Scenario | null }) {
@@ -17,12 +21,12 @@ export function CapacityProjectionCard({ market, projection, scenario }: { marke
       <strong>수집 용량 추정</strong>
       <span className={`ds-badge ${badge[0]}`}>{badge[1]}</span>
       <span className="mr-caption">대략적인 예상 · 실제와 다를 수 있음</span>
-      {projection.provider_label && <span className="ds-muted">{projection.provider_label}</span>}
+      {projection.provider_label && <span className="ds-muted">{humanizeProviderLabel(projection.provider_label)}</span>}
     </div>
     <p>일봉 {n(projection.effective_daily_symbols)}종목 · 분봉 {n(projection.effective_minute_symbols)}종목 · 활성 분봉 주기 {projection.active_minute_periods.length ? projection.active_minute_periods.map(candlePeriodLabel).join(", ") : "없음"}</p>
     <p>예상 호출: 일봉 {n(daily?.estimated_calls)}회 · 분봉 {range(minute?.min_calls, minute?.max_calls)}회</p>
     {summary.overBudget && <p role="status" className="ds-negative">{summary.advice}</p>}
-    <div className="ds-table-scroll"><table className="ds-table mr-table-fixed">
+    <div className="mr-table-scroll mr-projection-scroll"><table className="ds-table">
       <thead><tr><th>증권사 API 키 개수</th><th>일봉 소요(창 비율)</th><th>일봉 상한 종목</th><th>분봉 소요(최소~최대)</th><th>분봉 창 비율</th><th>분봉 상한 종목(보수적/낙관적)</th></tr></thead>
       <tbody>{keys.map(row => <tr key={row.keys}>
         <td>{row.keys}개</td>

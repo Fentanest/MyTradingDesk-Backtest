@@ -155,6 +155,7 @@ export function IngestionObservationCards({
       }
     }
     const backfill = marketProgress?.backfill ?? null;
+    const isTrulyComplete = entry.view.complete && (pct === null || pct >= 99.95);
     const remainingText = statusUnavailable
       ? ""
       : backfill?.running
@@ -163,7 +164,11 @@ export function IngestionObservationCards({
           ? `남은 ${summary.daily.remainingCount.toLocaleString("ko-KR")}종목`
           : backfill && backfill.total > backfill.done
             ? `남은 ${(backfill.total - backfill.done).toLocaleString("ko-KR")}건`
-            : "모두 최신";
+            : isTrulyComplete
+              ? "모두 최신"
+              : progress === null
+                ? "세부 현황 확인 중"
+                : entry.view.label || "나머지 확인 중";
     return {
       market,
       label: market === "kr" ? "국내" : "미국",

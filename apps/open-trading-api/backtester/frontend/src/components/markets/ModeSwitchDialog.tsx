@@ -14,6 +14,7 @@ export function ModeSwitchDialog({
   onPickSymbols,
   onEditList,
   onCancel,
+  selectedCount,
 }: {
   open: boolean;
   fromMode: "all" | "list";
@@ -25,10 +26,12 @@ export function ModeSwitchDialog({
   onPickSymbols: () => void;
   onEditList?: () => void;
   onCancel: () => void;
+  selectedCount?: number;
 }) {
   const titleId = useId();
   const switchingToList = fromMode === "all" && toMode === "list";
   const switchingToAll = fromMode === "list" && toMode === "all";
+  const preselected = selectedCount ?? 0;
   return (
     <ModalDialog open={open && switchingToList || open && switchingToAll} onClose={onCancel} labelledBy={titleId}>
       {switchingToList && listCount === 0 ? (
@@ -37,6 +40,11 @@ export function ModeSwitchDialog({
           <p className="mr-modal-note">
             지금은 고른 종목이 없어요. 검색 결과에서 받을 종목을 [담기]로 모은 뒤 고른 종목만 받기로 바꿀 수 있어요.
           </p>
+          {preselected > 0 ? (
+            <p className="mr-modal-note">
+              표에서 선택해 둔 {preselected.toLocaleString("ko-KR")}종목이 있어요. [종목 고르기]를 누르면 그 종목으로 바로 시작합니다.
+            </p>
+          ) : null}
           <div className="mr-modal-actions">
             <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" disabled={busy} onClick={onPickSymbols}>
               종목 고르기

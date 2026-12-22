@@ -22,6 +22,9 @@ export function ScopeBar({
   onOpenDrawer,
   onConfirmDraft,
   onCancelDraft,
+  draftItems,
+  onRemoveDraftCode,
+  onClearDraft,
 }: {
   mode: "all" | "list";
   minuteCount: number | null;
@@ -36,24 +39,55 @@ export function ScopeBar({
   onOpenDrawer: (focusAdvice?: boolean) => void;
   onConfirmDraft: () => void;
   onCancelDraft: () => void;
+  draftItems?: ReadonlyArray<{ code: string; name?: string }>;
+  onRemoveDraftCode?: (code: string) => void;
+  onClearDraft?: () => void;
 }) {
   if (draftMode) {
+    const items = draftItems ?? [];
     return (
       <div className="mr-scopebar">
-        <div className="mr-scope-summary">
-          <strong>담은 종목 {draftCount}</strong>
-          <span aria-hidden="true">·</span>
-          {draftCount === 0 ? <span className="mr-caption">검색 결과에서 [담기]를 눌러 종목을 고르세요.</span> : null}
-        </div>
-        <div className="mr-inline-controls">
-          {draftCount > 0 ? (
-            <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" disabled={busy} onClick={onConfirmDraft}>
-              {draftCount}종목만 받기로 전환
-            </button>
+        <div className="mr-draft-panel" data-testid="draft-picked-panel">
+          <div className="mr-draft-panel-head">
+            <div className="mr-draft-panel-title">
+              <strong>내가 담은 종목 {draftCount}개</strong>
+              <span className="mr-caption">
+                {draftCount === 0
+                  ? "아래 검색창에서 [담기]를 누르거나 목록에서 체크해 종목을 골라 주세요."
+                  : "목록을 확인한 뒤 오른쪽 적용 버튼을 누르면 이 종목들만 수집합니다."}
+              </span>
+            </div>
+            <div className="mr-inline-controls">
+              {draftCount > 0 ? (
+                <>
+                  <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" disabled={busy} onClick={onClearDraft}>
+                    모두 비우기
+                  </button>
+                  <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" disabled={busy} onClick={onConfirmDraft}>
+                    {draftCount}종목만 받기 적용
+                  </button>
+                </>
+              ) : null}
+              <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy} onClick={onCancelDraft}>
+                취소
+              </button>
+            </div>
+          </div>
+          {items.length > 0 ? (
+            <div className="mr-chip-row" role="list" aria-label="담은 종목 목록">
+              {items.map(item => (
+                <button
+                  key={item.code}
+                  type="button"
+                  className="mr-chip mr-chip--active"
+                  aria-label={`${item.name || item.code} 담기 해제`}
+                  onClick={() => onRemoveDraftCode?.(item.code)}
+                >
+                  {item.name ? `${item.name} (${item.code})` : item.code} <span aria-hidden="true">×</span>
+                </button>
+              ))}
+            </div>
           ) : null}
-          <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" disabled={busy} onClick={onCancelDraft}>
-            취소
-          </button>
         </div>
       </div>
     );
@@ -99,7 +133,9 @@ export function ScopeBar({
               {severity === "over" ? <span>· 수집 시간 안에 못 끝나요</span> : null}
             </>
           ) : (
-            <span className="mr-caption">용량 정보를 확인하고 있어요</span>
+            <span className="mr-caption">
+              {loading ? "종목 목록과 수집 용량을 확인하고 있어요…" : "용량 정보를 확인하고 있어요"}
+            </span>
           )}
         </div>
         {severity === "over" ? (
