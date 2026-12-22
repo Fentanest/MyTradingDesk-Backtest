@@ -189,7 +189,7 @@ export function CoordinateIssuesPanel({ observations, freshness, embedded = fals
       {notice && <p role="status" className="mr-status-line">{notice}</p>}
       {pagePoll.failed && pagePoll.pendingError ? <p role="alert" className="ds-negative">{pagePoll.pendingError} · {lastSuccessLabel(pagePoll.lastSuccessAtMs)}</p> : null}
       <div role="status" className="ds-muted">조건에 맞는 보류 항목 <strong>{page?.total?.toLocaleString("ko-KR") ?? "—"}</strong>건 · 이번 페이지 {page?.returned_count ?? "—"}건</div>
-      <div className="ds-table-scroll"><table className="ds-table ing-table mr-table-fixed">
+      <div className="mr-table-scroll"><table className="ds-table ing-table">
         <thead><tr><th aria-label="선택" /><th>종목</th><th>주기·구간</th><th>사유</th><th>시도</th><th>마지막 확인</th><th>상태</th><th>재수집</th></tr></thead>
         <tbody>{page?.rows.map(row => {
           const id = String(row.row_id); const result = results[id];

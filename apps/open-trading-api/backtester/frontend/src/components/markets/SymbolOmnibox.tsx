@@ -44,7 +44,10 @@ export function SymbolOmnibox({
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<{ message: string; detail: string } | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [panelOpen, setPanelOpen] = useState(false);
   const searchSequence = useRef(0);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   const trimmed = query.trim();
   const bulkMode = /[,\n]/.test(trimmed);
@@ -53,9 +56,43 @@ export function SymbolOmnibox({
   useEffect(() => {
     setQuery("");
     setMatches([]);
+    setPanelOpen(false);
     setSearchError(null);
     searchSequence.current += 1;
   }, [market]);
+
+  useEffect(() => {
+    searchSequence.current += 1;
+    setQuery("");
+    setMatches([]);
+    setPanelOpen(false);
+    setSearchError(null);
+    if (draftMode) inputRef.current?.focus();
+  }, [draftMode]);
+
+  useEffect(() => {
+    function handleOutsideMouseDown(event: MouseEvent) {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setPanelOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handleOutsideMouseDown);
+    return () => document.removeEventListener("mousedown", handleOutsideMouseDown);
+  }, []);
+
+  useEffect(() => {
+    const showPanel = panelOpen && Boolean(trimmed);
+    if (!showPanel) return;
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      if (document.querySelector(".mr-modal-layer, .mr-drawer-layer")) return;
+      event.preventDefault();
+      setPanelOpen(false);
+      inputRef.current?.focus();
+    }
+    document.addEventListener("keydown", handleEscape);
+    return () => document.removeEventListener("keydown", handleEscape);
+  }, [panelOpen, trimmed]);
 
   useEffect(() => {
     if (!trimmed || bulkMode) {
@@ -116,7 +153,7 @@ export function SymbolOmnibox({
   const receivingGroup = top.filter(item => rowState(item).receiving);
   const restGroup = top.filter(item => !rowState(item).receiving);
   const shown = [...receivingGroup, ...restGroup];
-  const showPanel = Boolean(trimmed);
+  const showPanel = panelOpen && Boolean(trimmed);
 
   async function runResultAction(run: () => Promise<MutationOutcome> | void, clearOnDone = true) {
     const result = await Promise.resolve(run());
@@ -124,6 +161,7 @@ export function SymbolOmnibox({
       setQuery("");
       setMatches([]);
       setActiveIndex(0);
+      setPanelOpen(false);
     }
   }
 
@@ -181,9 +219,10 @@ export function SymbolOmnibox({
   }
 
   return (
-    <div className="mr-omnibox">
+    <div className="mr-omnibox" ref={containerRef}>
       <input
         id="symbol-omnibox"
+        ref={inputRef}
         className="ds-input mr-search"
         role="combobox"
         aria-label="수집 종목 검색"
@@ -194,7 +233,13 @@ export function SymbolOmnibox({
         placeholder="종목명·코드를 입력해 추가하거나 제외하세요 (여러 개는 쉼표·줄바꿈)"
         autoComplete="off"
         value={query}
-        onChange={event => { setQuery(event.target.value); setActiveIndex(0); }}
+        onFocus={() => { if (trimmed) setPanelOpen(true); }}
+        onChange={event => {
+          const val = event.target.value;
+          setQuery(val);
+          setActiveIndex(0);
+          setPanelOpen(Boolean(val.trim()));
+        }}
         onKeyDown={event => {
           if (event.key === "ArrowDown") {
             if (!showPanel || shown.length === 0) return;
@@ -220,6 +265,7 @@ export function SymbolOmnibox({
             setQuery("");
             setMatches([]);
             setSearching(false);
+            setPanelOpen(false);
           }
         }}
       />

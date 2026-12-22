@@ -89,13 +89,16 @@ export function StoredDataView({
 
   if (loading && !data) {
     return (
-      <div className="mr-skeleton-block" aria-busy="true" aria-label="저장 공간을 준비하고 있어요">
-        {Array.from({ length: 4 }, (_, index) => (
-          <div key={index} className="mr-stack">
-            <span className="mr-skeleton-line mr-skeleton-line--wide" />
-            <span className="mr-skeleton-line mr-skeleton-line--short" />
-          </div>
-        ))}
+      <div className="mr-stack">
+        <p role="status" className="mr-status-line">저장된 시세 파일과 디스크 사용량을 확인하고 있어요…</p>
+        <div className="mr-skeleton-block" aria-busy="true" aria-label="저장 공간을 준비하고 있어요">
+          {Array.from({ length: 4 }, (_, index) => (
+            <div key={index} className="mr-stack">
+              <span className="mr-skeleton-line mr-skeleton-line--wide" />
+              <span className="mr-skeleton-line mr-skeleton-line--short" />
+            </div>
+          ))}
+        </div>
       </div>
     );
   }
