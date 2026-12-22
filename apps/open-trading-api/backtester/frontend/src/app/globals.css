@@ -1206,7 +1206,30 @@ body {
 /* 신호 미리보기 빠른 칩·기간 프리셋·자동 갱신 */
 .se-signal-head { justify-content: space-between; align-items: center; flex-wrap: wrap; }
 .se-signal-head h2 { margin: 0; font-size: var(--ds-prose-title-size); }
-.se-signal-auto-toggle { display: flex; flex-direction: row; align-items: center; gap: 6px; }
+.se-page .se-signal-auto-toggle,
+.se-signal-auto-toggle {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.se-page .se-signal-auto-toggle input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  min-height: 16px;
+  margin: 0;
+}
+.ds-signal-preview-empty {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-surface-sunken);
+  color: var(--ds-ink-secondary);
+  line-height: 1.5;
+}
 .se-signal-quick-row, .se-signal-period-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .se-signal-quick-row .ds-btn, .se-signal-period-row .ds-btn { white-space: normal; }
 
@@ -1373,11 +1396,11 @@ body {
 .se-intent-stop { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .se-intent-stop-label { color: var(--ds-ink-secondary); font-size: var(--ds-data-sm-size); font-weight: 600; white-space: nowrap; }
 .se-page .se-intent-stop .ds-btn { min-height: 28px; padding: 2px 8px; font-size: var(--ds-data-sm-size); }
-.se-intent-wts-badge { flex: none; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.se-intent-wts-badge { flex: none; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; font-family: inherit; }
 .se-intent-checking { flex: none; }
 .se-page .se-intent-count { cursor: pointer; border: 0; font: inherit; flex: none; min-height: 24px; height: 24px; padding: 2px 8px; line-height: 1; }
 .se-intent-clear { color: var(--ds-success); flex: none; font-weight: 700; }
-.se-intent-expanded { padding-top: 8px; border-top: 1px solid var(--ds-hairline); max-height: min(60vh, 520px); overflow: auto; }
+.se-intent-expanded { padding: 8px 2px 12px; border-top: 1px solid var(--ds-hairline); max-height: min(78vh, calc(100vh - 136px)); overflow-y: auto; overscroll-behavior: contain; }
 .se-page .se-intent-expanded .se-intent-clause { padding: 6px 8px; }
 .se-page .se-intent-expanded .se-intent-clause p { margin: 0; }
 .se-page .se-intent-expanded .se-intent-label { min-height: 26px; padding: 0 4px; }
@@ -1592,8 +1615,10 @@ body {
   .se-page .se-intent-stop .ds-btn,
   .se-page .se-starter-head .ds-btn,
   .se-page .se-intent-count,
+  .se-page .se-intent-wts-badge,
   .se-page .se-segment-tab,
   .se-page .se-tab { min-height: 44px; }
+  .se-page .se-intent-wts-badge { display: inline-flex; align-items: center; }
   .se-page .se-topbar .ds-btn { min-width: 44px; }
   .se-name-input { min-height: 44px; }
   .se-starter-grid { grid-template-columns: minmax(0, 1fr); }
@@ -1616,8 +1641,7 @@ body {
 }
 
 /* 전략 스튜디오의 Primary CTA 는 화면 상태에 따라 저장/백테스트 딱 하나만 보인다.
- * 공용 신호 미리보기 빠른 선택 칩은 선택 상태를 별도로 표시하므로 primary 채움을 숨긴다. */
-.se-signal-card .se-signal-quick-row .ds-btn--primary { display: none; }
+ * 공용 신호 미리보기 빠른 선택 칩은 secondary + is-active 로 선택 상태를 표시한다. */
 .se-signal-card .se-signal-quick-row .ds-btn--secondary { min-width: 0; }
 
 /* 공용 ds-card 기본 패딩보다 화면 전용 밀도를 우선한다. */
@@ -1655,6 +1679,108 @@ body {
 .se-stage-card .condition-card > .mb-3 { margin-bottom: 4px; }
 .se-stage-card .condition-card select,
 .se-stage-card .condition-card input:not([type=checkbox]) { padding: 5px 8px; }
+
+/* 전략 실행 봉 주기 바·인라인 지표 바·지수 병행 레시피 */
+.se-exec-bar { padding: 8px 12px; margin-bottom: 8px; min-width: 0; }
+.se-exec-bar-head { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; min-width: 0; }
+.se-exec-tf-chips { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
+.se-exec-tf-select { min-width: 110px; margin-left: auto; }
+.se-exec-desc { margin: 2px 0 0; }
+.se-inline-ind-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-surface-sunken);
+  min-width: 0;
+}
+.se-inline-ind-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
+.se-inline-ind-chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.se-index-search { width: 100%; min-width: 0; }
+.se-index-preset-badge { color: var(--ds-ink-secondary); font-weight: 600; }
+.se-cond-scope-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--ds-radius-full);
+  border: 1px solid color-mix(in srgb, var(--ds-sticker-sky) 45%, var(--ds-hairline));
+  background: color-mix(in srgb, var(--ds-sticker-sky) 18%, var(--ds-surface));
+  color: var(--ds-ink-secondary);
+  font-size: var(--ds-data-sm-size);
+  font-weight: 600;
+  line-height: 1.4;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.se-cond-scope-notice {
+  margin: 8px 0 0;
+  padding: 6px 8px;
+  border-radius: var(--ds-radius-sm);
+  border: 1px solid color-mix(in srgb, var(--ds-sticker-sky) 45%, var(--ds-hairline));
+  background: color-mix(in srgb, var(--ds-sticker-sky) 14%, var(--ds-surface));
+  color: var(--ds-ink-secondary);
+  font-size: var(--ds-data-sm-size);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* UX-P1-2: 조건 카드 폭 기반 유연 그리드(뷰포트 sm:) 대체 */
+.se-page .condition-card {
+  container-type: inline-size;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.se-cond-operands-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  min-width: 0;
+}
+.se-cond-operands-grid > * {
+  min-width: 0;
+  max-width: 100%;
+}
+.se-cond-operator-cell {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.se-cond-operator-cell select {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.se-cond-operator-help {
+  margin: 0;
+  flex: 1 1 180px;
+  font-size: var(--ds-data-sm-size);
+  line-height: 1.4;
+  color: var(--ds-ink-muted);
+  text-align: left;
+}
+@container (min-width: 620px) {
+  .se-cond-operands-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(140px, 180px) minmax(0, 1fr);
+  }
+  .se-cond-operator-cell {
+    flex-direction: column;
+    align-items: stretch;
+    padding-top: 22px;
+  }
+  .se-cond-operator-help {
+    flex: none;
+    text-align: center;
+  }
+}
 @media (max-width: 900px) {
   .se-page input[type=checkbox] { width: 44px; height: 44px; min-width: 44px; }
   .se-page .se-file-input { width: 44px; height: 44px; }

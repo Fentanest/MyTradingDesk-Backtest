@@ -7,6 +7,7 @@
  */
 import type {
   BuilderAlgorithmNode,
+  BuilderCandleScope,
   BuilderCondition,
   BuilderConditionGroup,
   BuilderIndicator,
@@ -17,7 +18,14 @@ import type {
   RiskManagement,
 } from "@/generated/frontend-shared/strategy/builder-types";
 import { CANDLESTICK_SIGNAL_LABELS, OPERATOR_LABELS } from "@/generated/frontend-shared/strategy/builder-types";
-import { CANDLESTICK_PATTERNS, getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
+import {
+  CANDLESTICK_PATTERNS,
+  SERIES_TARGET_OPTIONS,
+  getIndicatorById,
+  seriesTargetLabel,
+  seriesTimeframeLabel,
+} from "@/generated/frontend-shared/strategy/constants";
+import { WEEKDAY_FULL_LABELS } from "./conditionGroupHelpers";
 import {
   GRAPH_TRIGGER_DEFINITIONS,
   graphHasLiveOnlyTrigger,
@@ -206,10 +214,45 @@ function indicatorDisplay(indicator: BuilderIndicator, runtimeParams: readonly B
   };
 }
 
+/** 조건의 지수·타주기 병행 범위 접두어. 기본값(self·context)은 빈 문자열이다. */
+export function formatConditionScopePrefix(
+  scope?: BuilderCandleScope,
+  runtimeParams: readonly BuilderRuntimeParam[] = [],
+): string {
+  if (!scope) return "";
+  const targetValue = resolveIntentValue(scope.seriesTarget, runtimeParams);
+  const target = typeof targetValue === "string" ? targetValue.trim() : "";
+  const timeframeValue = scope.timeframe !== undefined && scope.timeframe !== "context"
+    ? resolveIntentValue(scope.timeframe, runtimeParams)
+    : "";
+  if (target && target !== "self") {
+    const targetText = SERIES_TARGET_OPTIONS.some((option) => option.value === target)
+      ? seriesTargetLabel(target)
+      : target.toUpperCase();
+    const tfText = timeframeValue !== "" && timeframeValue !== "context"
+      ? ` ${seriesTimeframeLabel(String(timeframeValue))}`
+      : "";
+    return `[${targetText}${tfText}] `;
+  }
+  if (timeframeValue !== "" && timeframeValue !== "context") {
+    return `[${seriesTimeframeLabel(String(timeframeValue))}] `;
+  }
+  return "";
+}
+
+function weekdayValueLabel(value: unknown, runtimeParams: readonly BuilderRuntimeParam[]): string | null {
+  const resolved = resolveIntentValue(value, runtimeParams);
+  const number = typeof resolved === "number"
+    ? resolved
+    : typeof resolved === "string" && /^\d+$/.test(resolved) ? Number(resolved) : NaN;
+  return Number.isInteger(number) && number >= 1 && number <= 7 ? WEEKDAY_FULL_LABELS[number] ?? null : null;
+}
+
 function operandLabel(
   operand: ConditionOperand,
   indicators: readonly BuilderIndicator[],
   runtimeParams: readonly BuilderRuntimeParam[],
+  calendarPeer = false,
 ): string {
   if (operand.type === "indicator") {
     const alias = operand.indicatorAlias || "지표";
@@ -234,6 +277,10 @@ function operandLabel(
     return `${scope}${base}`;
   }
   if (operand.type === "value") {
+    if (calendarPeer) {
+      const weekday = weekdayValueLabel(operand.value, runtimeParams);
+      if (weekday) return weekday;
+    }
     return resolveDisplayValue(operand.value, runtimeParams);
   }
   if (operand.type === "fundamental") {
@@ -261,23 +308,28 @@ export function formatIntentCondition(
   indicators: readonly BuilderIndicator[],
   runtimeParams: readonly BuilderRuntimeParam[],
 ): string {
+  const scopePrefix = formatConditionScopePrefix(condition.candleScope, runtimeParams);
   if (condition.isCandlestick && condition.candlestickAlias) {
     const signal = CANDLESTICK_SIGNAL_LABELS[condition.candlestickSignal ?? "detected"] ?? "감지";
-    return `${candlestickPatternLabel(condition.candlestickAlias)} ${signal}`;
+    const text = `${scopePrefix}${candlestickPatternLabel(condition.candlestickAlias)} ${signal}`;
+    return `${condition.negate ? "NOT " : ""}${text}`;
   }
-  const left = operandLabel(condition.left, indicators, runtimeParams);
+  const calendarLeft = condition.left.type === "calendar";
+  const calendarRight = condition.right.type === "calendar";
+  const left = operandLabel(condition.left, indicators, runtimeParams, calendarRight);
   let core: string;
   if (condition.operator === "between") {
-    const low = condition.low ? operandLabel(condition.low, indicators, runtimeParams) : "?";
-    const high = condition.high ? operandLabel(condition.high, indicators, runtimeParams) : "?";
-    core = `${left}가 ${low} ~ ${high} 사이`;
+    const calendarPeer = calendarLeft || calendarRight;
+    const low = condition.low ? operandLabel(condition.low, indicators, runtimeParams, calendarPeer) : "?";
+    const high = condition.high ? operandLabel(condition.high, indicators, runtimeParams, calendarPeer) : "?";
+    core = `${left}${calendarLeft ? "이" : "가"} ${low} ~ ${high} 사이`;
   } else if (condition.operator === "rising" || condition.operator === "falling") {
     const bars = condition.lookbackBars !== undefined
       ? `${resolveDisplayValue(condition.lookbackBars, runtimeParams)}봉 `
       : "";
     core = `${left}가 ${bars}${OPERATOR_WORDS[condition.operator]}`;
   } else {
-    const right = operandLabel(condition.right, indicators, runtimeParams);
+    const right = operandLabel(condition.right, indicators, runtimeParams, calendarLeft);
     let operator = OPERATOR_WORDS[condition.operator] ?? OPERATOR_LABELS[condition.operator] ?? condition.operator;
     if (
       (condition.compareScalar !== undefined && condition.compareScalar !== 1) ||
@@ -300,7 +352,8 @@ export function formatIntentCondition(
       ? ` (최근 ${bars}봉 이내 1회 이상)`
       : ` (최근 ${bars}봉 연속 만족)`;
   }
-  return `${condition.negate ? "NOT " : ""}${core}`;
+  const full = `${scopePrefix}${core}`;
+  return `${condition.negate ? "NOT " : ""}${full}`;
 }
 
 interface FlattenedCondition {

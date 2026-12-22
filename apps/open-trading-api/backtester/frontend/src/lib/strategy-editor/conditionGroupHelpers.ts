@@ -14,6 +14,24 @@ import type {
 export const MAX_GROUP_DEPTH = 4;
 export const DEFAULT_TREND_LOOKBACK = 3;
 export const WEEKDAY_LABELS: Record<number, string> = { 1: "월", 2: "화", 3: "수", 4: "목", 5: "금", 6: "토", 7: "일" };
+export const WEEKDAY_FULL_LABELS: Record<number, string> = {
+  1: "월요일",
+  2: "화요일",
+  3: "수요일",
+  4: "목요일",
+  5: "금요일",
+  6: "토요일",
+  7: "일요일",
+};
+
+/** 달력(요일 1=월 … 7=일) 비교에 의미가 있는 연산자만 노출한다. */
+export const CALENDAR_OPERATORS: readonly ConditionOperator[] = [
+  "equals",
+  "not_equal",
+  "between",
+  "greater_equal",
+  "less_equal",
+];
 
 export type GroupPath = number[];
 
@@ -115,7 +133,9 @@ export function defaultBetweenBounds(): { low: ConditionOperand; high: Condition
 export function applyOperatorChange(condition: BuilderCondition, operator: ConditionOperator): BuilderCondition {
   const next: BuilderCondition = { ...condition, operator };
   if (operator === "between") {
-    const bounds = defaultBetweenBounds();
+    const bounds = condition.left.type === "calendar" || condition.right.type === "calendar"
+      ? { low: { type: "value", value: 1 } as ConditionOperand, high: { type: "value", value: 5 } as ConditionOperand }
+      : defaultBetweenBounds();
     const cleaned = omit(next, ["compareScalar", "compareOperation", "lookbackBars"]);
     return { ...cleaned, low: next.low ?? bounds.low, high: next.high ?? bounds.high };
   }

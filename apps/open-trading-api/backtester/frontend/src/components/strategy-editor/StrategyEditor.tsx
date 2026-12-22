@@ -32,6 +32,11 @@ import {
 import { STARTER_CARDS, buildStarterState, type StarterKind } from "@/lib/strategy-editor/strategy-starters";
 import { formatKstYmd } from "@/lib/markets/shared/desk-format";
 import { getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
+import {
+  normalizeStrategyTimeframe,
+  STRATEGY_TIMEFRAME_OPTIONS,
+  type CanonicalStrategyTimeframe,
+} from "@/generated/frontend-shared/strategy/strategy-timeframes";
 import type { BuilderRuntimeParam } from "@/generated/frontend-shared/strategy/builder-types";
 import {
   TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE,
@@ -71,6 +76,7 @@ function ymd(date: Date): string {
   const raw = formatKstYmd(date);
   return `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}`;
 }
+const QUICK_TIMEFRAMES: readonly CanonicalStrategyTimeframe[] = ["1d", "1m", "3m", "5m", "15m", "30m", "60m", "1w"];
 function defaultPreviewInitial() {
   const end = new Date();
   const start = new Date(end);
@@ -153,7 +159,15 @@ export function StrategyEditor() {
     () => [...new Set([...items.map(item => item.id), ...presets.map(preset => preset.id)])],
     [items, presets],
   );
-  const previewInitial = useMemo(defaultPreviewInitial, []);
+  const previewBaseInitial = useMemo(defaultPreviewInitial, []);
+  const effectiveTimeframe = normalizeStrategyTimeframe(state.watchBot?.signal_timeframe ?? state.signalTimeframe ?? "1d");
+  const previewInitial = useMemo(
+    () => ({ ...previewBaseInitial, timeframe: effectiveTimeframe }),
+    [previewBaseInitial, effectiveTimeframe],
+  );
+  const handleTimeframeChange = (nextTf: CanonicalStrategyTimeframe) => {
+    builder.setWatchBot({ ...state.watchBot, signal_timeframe: nextTf });
+  };
   const filteredPresets = useMemo(() => {
     const query = templateQuery.trim().toLowerCase();
     return presets.filter(preset => {
@@ -699,6 +713,43 @@ export function StrategyEditor() {
       onValidate={() => void validate()}
       validating={checking}
     />
+    <section
+      className="ds-card se-exec-bar"
+      data-testid="strategy-execution-timeframe-bar"
+      aria-label="전략 실행 봉 주기"
+    >
+      <div className="se-exec-bar-head">
+        <div>
+          <span className="ds-label">전략 실행 봉 주기</span>
+          <p className="ds-caption se-exec-desc">모든 기본 조건·지표와 차트 미리보기·백테스트의 기준 봉입니다.</p>
+        </div>
+        <div className="se-exec-tf-chips" role="group" aria-label="빠른 실행 봉 주기 선택">
+          {QUICK_TIMEFRAMES.map((tf) => (
+            <button
+              key={tf}
+              type="button"
+              className={`ds-btn ds-btn--secondary ds-btn--sm${effectiveTimeframe === tf ? " is-active" : ""}`}
+              aria-pressed={effectiveTimeframe === tf}
+              onClick={() => handleTimeframeChange(tf)}
+            >
+              {STRATEGY_TIMEFRAME_OPTIONS.find((option) => option.value === tf)?.label ?? tf}
+            </button>
+          ))}
+        </div>
+        <select
+          className="ds-select se-exec-tf-select"
+          aria-label="전략 실행 봉 주기"
+          value={effectiveTimeframe}
+          onChange={(event) => handleTimeframeChange(event.target.value as CanonicalStrategyTimeframe)}
+        >
+          {STRATEGY_TIMEFRAME_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </div>
+    </section>
     {message && <p className="se-toast" role="status">{message}</p>}
 
     <div className="se-mobile-switch" role="tablist" aria-label="편집 화면 전환">
@@ -752,6 +803,7 @@ export function StrategyEditor() {
                   onReorderConditions={builder.reorderEntryConditions}
                   onSetLogic={builder.setEntryLogic}
                   onChangeGroup={builder.setEntryGroup}
+                  onOpenIndicatorCatalog={() => { setTab("entry"); setAdvancedOpen(true); window.setTimeout(() => document.getElementById("strategy-indicators")?.scrollIntoView({ behavior: "smooth", block: "start" }), 40); }}
                   eventFieldsEnabled
                 />
               </section>
@@ -771,6 +823,7 @@ export function StrategyEditor() {
                   onReorderConditions={builder.reorderExitConditions}
                   onSetLogic={builder.setExitLogic}
                   onChangeGroup={builder.setExitGroup}
+                  onOpenIndicatorCatalog={() => { setTab("entry"); setAdvancedOpen(true); window.setTimeout(() => document.getElementById("strategy-indicators")?.scrollIntoView({ behavior: "smooth", block: "start" }), 40); }}
                   eventFieldsEnabled
                 />
               </section>
@@ -871,6 +924,7 @@ export function StrategyEditor() {
                         onReorderConditions={builder.reorderTradingConditions}
                         onSetLogic={builder.setTradingLogic}
                         onChangeGroup={builder.setTradingGroup}
+                        onOpenIndicatorCatalog={() => { setTab("entry"); setAdvancedOpen(true); window.setTimeout(() => document.getElementById("strategy-indicators")?.scrollIntoView({ behavior: "smooth", block: "start" }), 40); }}
                         eventFieldsEnabled
                       />
                     )}

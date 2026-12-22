@@ -8,7 +8,16 @@ import type {
   RiskManagement,
 } from "@/generated/frontend-shared/strategy/builder-types";
 import { getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
-import { resolveIntentValue, type IntentTarget, type StrategyIntentSummary } from "./intent-summary";
+import { strategyTimeframeLabel } from "@/generated/frontend-shared/strategy/strategy-timeframes";
+import {
+  formatConditionScopePrefix,
+  resolveIntentValue,
+  type IntentTarget,
+  type StrategyIntentSummary,
+} from "./intent-summary";
+import { WEEKDAY_FULL_LABELS } from "./conditionGroupHelpers";
+
+export { formatConditionScopePrefix } from "./intent-summary";
 
 export interface StrategyIntentStripSegment {
   id: "timing" | "entry" | "exit" | "trading" | "risk";
@@ -50,10 +59,19 @@ function indicatorText(
   return periodText ? `${name} ${periodText}` : name;
 }
 
+function weekdayText(value: unknown, runtimeParams: readonly BuilderRuntimeParam[]): string | null {
+  const resolved = resolveIntentValue(value, runtimeParams);
+  const number = typeof resolved === "number"
+    ? resolved
+    : typeof resolved === "string" && /^\d+$/.test(resolved) ? Number(resolved) : NaN;
+  return Number.isInteger(number) && number >= 1 && number <= 7 ? WEEKDAY_FULL_LABELS[number] ?? null : null;
+}
+
 function operandText(
   operand: ConditionOperand,
   indicators: readonly BuilderIndicator[],
   runtimeParams: readonly BuilderRuntimeParam[],
+  calendarPeer = false,
 ): string {
   if (operand.type === "indicator") {
     const alias = operand.indicatorAlias ?? "";
@@ -63,6 +81,10 @@ function operandText(
   }
   if (operand.type === "price") return PRICE_TEXT[operand.priceField ?? "close"] ?? "가격";
   if (operand.type === "value") {
+    if (calendarPeer) {
+      const weekday = weekdayText(operand.value, runtimeParams);
+      if (weekday) return weekday;
+    }
     const value = resolveIntentValue(operand.value, runtimeParams);
     if (typeof value === "boolean") return value ? "참" : "거짓";
     return String(value ?? "");
@@ -79,13 +101,17 @@ function conditionText(
   indicators: readonly BuilderIndicator[],
   runtimeParams: readonly BuilderRuntimeParam[],
 ): string {
+  const scopePrefix = formatConditionScopePrefix(condition.candleScope, runtimeParams);
   if (condition.isCandlestick) {
     const alias = condition.candlestickAlias ?? "캔들 패턴";
     const signal = condition.candlestickSignal === "bullish" ? "강세" : condition.candlestickSignal === "bearish" ? "약세" : "감지";
-    return `${alias} ${signal}`;
+    const candlestick = `${scopePrefix}${alias} ${signal}`;
+    return condition.negate ? `NOT (${candlestick})` : candlestick;
   }
-  const left = operandText(condition.left, indicators, runtimeParams);
-  const right = operandText(condition.right, indicators, runtimeParams);
+  const calendarLeft = condition.left.type === "calendar";
+  const calendarRight = condition.right.type === "calendar";
+  const left = operandText(condition.left, indicators, runtimeParams, calendarRight);
+  const right = operandText(condition.right, indicators, runtimeParams, calendarLeft);
   let core: string;
   switch (condition.operator) {
     case "cross_above":
@@ -115,9 +141,13 @@ function conditionText(
     case "breaks":
       core = `${left}이 ${right}을 돌파`;
       break;
-    case "between":
-      core = `${left}이 ${right} 사이`;
+    case "between": {
+      const calendarPeer = calendarLeft || calendarRight;
+      const lowText = condition.low ? operandText(condition.low, indicators, runtimeParams, calendarPeer) : "?";
+      const highText = condition.high ? operandText(condition.high, indicators, runtimeParams, calendarPeer) : "?";
+      core = `${left}이 ${lowText} ~ ${highText} 사이`;
       break;
+    }
     case "rising":
       core = `${left} 상승`;
       break;
@@ -127,7 +157,8 @@ function conditionText(
     default:
       core = `${left} ${right}`;
   }
-  return condition.negate ? `NOT (${core})` : core;
+  const full = `${scopePrefix}${core}`;
+  return condition.negate ? `NOT (${full})` : full;
 }
 
 function groupHasContent(group: BuilderConditionGroup | undefined): boolean {
@@ -234,9 +265,13 @@ export function buildStrategyIntentStrip(
 
   const triggerClause = summary.clauses.find((clause) => clause.id === "timing");
   const triggerLabels = triggerClause?.chips.map((chip) => chip.label).filter(Boolean) ?? [];
-  const timingText = triggerLabels.length > 0
+  const explicitTimeframe = state.watchBot?.signal_timeframe ?? state.signalTimeframe;
+  const timingBase = triggerLabels.length > 0
     ? `${[...new Set(triggerLabels)].join(" · ")}마다`
     : "평가 시점마다";
+  const timingText = explicitTimeframe
+    ? `${timingBase} (${strategyTimeframeLabel(explicitTimeframe)})`
+    : timingBase;
   segments.push({ id: "timing", text: timingText, target: { stage: "timing" } });
 
   const graphMode = state.algorithm?.builderMode === "algorithm_graph";

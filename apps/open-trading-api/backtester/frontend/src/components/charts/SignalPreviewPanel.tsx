@@ -7,6 +7,7 @@ import {
   SIGNAL_PREVIEW_US_SESSIONS,
   applySignalPreviewInitial,
   buildSignalPreviewRequest,
+  getYamlExternalSeriesPreviewNotice,
   resolveSignalPreviewInitial,
   resolveSignalPreviewSessionContext,
   shouldAutoRunSignalPreview,
@@ -156,9 +157,14 @@ export function SignalPreviewPanel({
   }, [initialKey, market, symbol, timeframe, start, end, krVenue, usSession]);
 
   const ready = Boolean(symbol.trim() && start && end && yaml);
+  const externalNotice = useMemo(
+    () => (previewable && yaml ? getYamlExternalSeriesPreviewNotice(yaml, timeframe) : null),
+    [previewable, yaml, timeframe],
+  );
+  const effectivePreviewable = previewable && !externalNotice;
 
   const run = useCallback(async () => {
-    if (!previewable || !symbol.trim() || !start || !end || !yaml) return;
+    if (!previewable || !symbol.trim() || !start || !end || !yaml || Boolean(externalNotice)) return;
     const mine = ++seq.current;
     setBusy(true); setError("");
     try {
@@ -178,16 +184,16 @@ export function SignalPreviewPanel({
       setData(null);
       setError(e instanceof ApiError || e instanceof Error ? e.message : "미리보기를 만들지 못했습니다.");
     } finally { if (mine === seq.current) setBusy(false); }
-  }, [previewable, yaml, market, symbol, timeframe, start, end, krVenue, usSession]);
+  }, [previewable, externalNotice, yaml, market, symbol, timeframe, start, end, krVenue, usSession]);
 
   useEffect(() => {
-    if (previewable) return;
-    // 미리보기 불가로 전환되면 이전 결과·오류를 지우고 진행 중 응답도 무시한다.
+    if (previewable && !externalNotice) return;
+    // 미리보기 불가·외부 시리즈 차단으로 전환되면 이전 결과·오류를 지우고 진행 중 응답도 무시한다.
     seq.current += 1;
     setData(null);
     setError("");
     setBusy(false);
-  }, [previewable]);
+  }, [previewable, externalNotice]);
 
   useEffect(() => {
     const focusSymbol = focusRange?.symbol?.trim();
@@ -199,9 +205,10 @@ export function SignalPreviewPanel({
   // 800ms debounce auto refresh while valid YAML changes (toggleable by onAutoRunChange).
   useEffect(() => {
     if (!shouldAutoRunSignalPreview({ autoRun, disabled, ready, previewable })) return;
+    if (!effectivePreviewable) return;
     const timer = window.setTimeout(() => { void run(); }, autoDebounceMs);
     return () => window.clearTimeout(timer);
-  }, [autoRun, disabled, ready, previewable, run, autoDebounceMs]);
+  }, [autoRun, disabled, ready, previewable, effectivePreviewable, run, autoDebounceMs]);
 
   const signalCounts = useMemo(() => {
     const signals = data?.signals ?? [];
@@ -249,17 +256,21 @@ export function SignalPreviewPanel({
     {showQuickPicks && (
       <div className="se-signal-quick-row" role="group" aria-label="대표 종목 빠른 선택">
         <span className="ds-label">빠른 종목</span>
-        {SIGNAL_PREVIEW_QUICK_SYMBOLS.map(item => (
-          <button
-            key={item.code}
-            type="button"
-            className={`ds-btn ds-btn--sm ${symbol === item.code && market === item.market ? "ds-btn--primary" : "ds-btn--secondary"}`}
-            data-testid={`signal-preview-quick-${item.code}`}
-            onClick={() => applyQuickSymbol(item)}
-          >
-            {item.name === item.code ? item.code : `${item.name} ${item.code}`}
-          </button>
-        ))}
+        {SIGNAL_PREVIEW_QUICK_SYMBOLS.map(item => {
+          const isSelected = symbol.trim() === item.code && market === item.market;
+          return (
+            <button
+              key={item.code}
+              type="button"
+              aria-pressed={isSelected}
+              className={`ds-btn ds-btn--secondary ds-btn--sm${isSelected ? " is-active" : ""}`}
+              data-testid={`signal-preview-quick-${item.code}`}
+              onClick={() => applyQuickSymbol(item)}
+            >
+              {item.name === item.code ? item.code : `${item.name} ${item.code}`}
+            </button>
+          );
+        })}
       </div>
     )}
     {showPeriodPresets && (
@@ -290,10 +301,12 @@ export function SignalPreviewPanel({
       <label className="ds-field"><span className="ds-label">주기</span><select className="ds-select" value={timeframe} onChange={e => setTimeframe(e.target.value)}>{BACKTEST_INTERVAL_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
       <label className="ds-field"><span className="ds-label">시작일</span><input className="ds-input" type="date" value={start} onChange={e => setStart(e.target.value)} /></label>
       <label className="ds-field"><span className="ds-label">종료일</span><input className="ds-input" type="date" value={end} onChange={e => setEnd(e.target.value)} /></label>
-      <button type="button" className="ds-btn ds-btn--secondary" disabled={disabled || busy || !ready || !previewable} onClick={() => void run()}>{busy ? "계산 중…" : "미리보기 실행"}</button>
+      <button type="button" className="ds-btn ds-btn--secondary" disabled={disabled || busy || !ready || !previewable} aria-disabled={Boolean(externalNotice) || undefined} onClick={() => { if (!externalNotice) void run(); }}>{busy ? "계산 중…" : "미리보기 실행"}</button>
     </div>
     {!previewable && <p role="status" className="ds-caption ds-signal-preview-empty" data-testid="signal-preview-empty">{emptyMessage}</p>}
-    {previewable && error && <p role="alert" className="se-error">{error}</p>}
-    {previewable && data && <PriceSignalChart data={data} focusRange={focusRange} />}
+    {previewable && externalNotice && <p role="status" className="ds-caption ds-signal-preview-empty" data-testid="signal-preview-empty">{externalNotice}</p>}
+    {effectivePreviewable && busy && !data && <p role="status" className="ds-caption ds-signal-preview-empty" data-testid="signal-preview-loading">{symbol} ({timeframe}) 봉 데이터를 불러와 매수·매도 타점을 계산하고 있어요…</p>}
+    {effectivePreviewable && error && <p role="alert" className="se-error">{error}</p>}
+    {effectivePreviewable && data && <PriceSignalChart data={data} focusRange={focusRange} />}
   </section>;
 }

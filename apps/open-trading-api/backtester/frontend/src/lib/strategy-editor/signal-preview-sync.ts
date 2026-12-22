@@ -1,5 +1,14 @@
 import type { SignalPreviewRequest } from "../api/signal-preview";
-import type { BuilderAlgorithmState, BuilderConditionGroup } from "@/generated/frontend-shared/strategy/builder-types";
+import type {
+  BuilderAlgorithmState,
+  BuilderConditionGroup,
+  BuilderRuntimeParam,
+  BuilderState,
+  ConditionOperand,
+} from "@/generated/frontend-shared/strategy/builder-types";
+import { normalizeStrategyTimeframe } from "@/generated/frontend-shared/strategy/strategy-timeframes";
+import { seriesTimeframeLabel } from "@/generated/frontend-shared/strategy/constants";
+import { parseYamlToBuilderState } from "@/generated/frontend-shared/strategy/yamlImporter";
 import type { StrategyCheckResult } from "@/types/file";
 
 export type SignalPreviewMarket = "kr" | "us";
@@ -148,6 +157,124 @@ export function resolveSignalPreviewSessionContext(
         ? "unified"
         : "krx";
   return { venue: krVenue, session: krVenue === "nxt" ? "NX" : krVenue === "unified" ? "UN" : "J" };
+}
+
+function resolveSyncValue(value: unknown, runtimeParams: readonly BuilderRuntimeParam[]): unknown {
+  if (typeof value !== "string" || !value.startsWith("$")) return value;
+  const name = value.startsWith("$params.") ? value.slice("$params.".length) : value.slice(1);
+  const param = runtimeParams.find((candidate) => candidate.name === name);
+  return param?.defaultValue !== undefined ? param.defaultValue : value;
+}
+
+function isExternalSeriesTarget(value: unknown, runtimeParams: readonly BuilderRuntimeParam[]): boolean {
+  const resolved = resolveSyncValue(value, runtimeParams);
+  return typeof resolved === "string" && resolved.trim() !== "" && resolved.trim() !== "self";
+}
+
+function operandHasExternalTarget(operand: ConditionOperand | undefined, runtimeParams: readonly BuilderRuntimeParam[]): boolean {
+  return Boolean(operand && isExternalSeriesTarget(operand.seriesTarget, runtimeParams));
+}
+
+function collectOperandTimeframes(operand: ConditionOperand | undefined, runtimeParams: readonly BuilderRuntimeParam[], out: string[]): void {
+  if (!operand) return;
+  const resolved = resolveSyncValue(operand.seriesTimeframe, runtimeParams);
+  if (typeof resolved === "string" && resolved !== "" && resolved !== "context") out.push(resolved);
+}
+
+function groupHasExternalTarget(
+  group: BuilderConditionGroup | undefined,
+  runtimeParams: readonly BuilderRuntimeParam[],
+): boolean {
+  if (!group) return false;
+  for (const condition of group.conditions) {
+    if (isExternalSeriesTarget(condition.candleScope?.seriesTarget, runtimeParams)) return true;
+    if (operandHasExternalTarget(condition.left, runtimeParams)) return true;
+    if (operandHasExternalTarget(condition.right, runtimeParams)) return true;
+    if (operandHasExternalTarget(condition.low, runtimeParams)) return true;
+    if (operandHasExternalTarget(condition.high, runtimeParams)) return true;
+  }
+  return (group.groups ?? []).some((child) => groupHasExternalTarget(child, runtimeParams));
+}
+
+function groupHasExternalTimeframe(
+  group: BuilderConditionGroup | undefined,
+  runtimeParams: readonly BuilderRuntimeParam[],
+  previewTf: string,
+  out: string[],
+): void {
+  if (!group) return;
+  for (const condition of group.conditions) {
+    const scopeTf = resolveSyncValue(condition.candleScope?.timeframe, runtimeParams);
+    if (typeof scopeTf === "string" && scopeTf !== "" && scopeTf !== "context" && normalizeStrategyTimeframe(scopeTf) !== previewTf) {
+      out.push(scopeTf);
+    }
+    for (const operand of [condition.left, condition.right, condition.low, condition.high]) {
+      const values: string[] = [];
+      collectOperandTimeframes(operand, runtimeParams, values);
+      for (const value of values) {
+        if (normalizeStrategyTimeframe(value) !== previewTf) out.push(value);
+      }
+    }
+  }
+  for (const child of group.groups ?? []) groupHasExternalTimeframe(child, runtimeParams, previewTf, out);
+}
+
+/**
+ * Rust `graph_plan_requires_external_series`와 같은 조건으로, 단일 차트 신호 미리보기가
+ * 422(EXTERNAL_SERIES_UNSUPPORTED)로 거절될 전략을 요청 전에 안내한다.
+ */
+export function getExternalSeriesPreviewNotice(
+  state: BuilderState,
+  previewTimeframe?: string,
+): string | null {
+  const runtimeParams = state.algorithm?.runtimeParams ?? [];
+  const groups = [state.entry, state.exit, state.trading];
+  const nodes = (state.algorithm?.graph?.nodes ?? []) as Array<{ data?: Record<string, unknown> }>;
+  const hasExternalTarget = groups.some((group) => groupHasExternalTarget(group, runtimeParams))
+    || nodes.some((node) =>
+      ["series_target", "left_series_target", "right_series_target"]
+        .some((key) => isExternalSeriesTarget(node.data?.[key], runtimeParams)));
+  if (hasExternalTarget) {
+    return "지수(KOSPI·S&P 500 등)나 다른 종목을 함께 참조하는 병행 전략은 단일 차트 미리보기 대신 우측 상단 [백테스트 →]에서 전체 시뮬레이션으로 검증할 수 있습니다.";
+  }
+  const indicators = state.indicators ?? [];
+  const usesBenchmark = indicators.some((indicator) => {
+    const id = String(resolveSyncValue(indicator.indicatorId, runtimeParams));
+    return id === "beta" || id === "alpha" || Boolean(indicator.benchmarkTarget);
+  });
+  if (usesBenchmark) {
+    return "시장 벤치마크(베타·알파) 참조 전략은 우측 상단 [백테스트 →]에서 지수 데이터를 함께 불러와 검증할 수 있습니다.";
+  }
+  if (previewTimeframe) {
+    const normalizedPreview = normalizeStrategyTimeframe(previewTimeframe);
+    const timeframes: string[] = [];
+    for (const group of groups) groupHasExternalTimeframe(group, runtimeParams, normalizedPreview, timeframes);
+    for (const node of nodes) {
+      for (const key of ["series_timeframe", "left_series_timeframe", "right_series_timeframe"]) {
+        const resolved = resolveSyncValue(node.data?.[key], runtimeParams);
+        if (typeof resolved === "string" && resolved !== "" && resolved !== "context"
+          && normalizeStrategyTimeframe(resolved) !== normalizedPreview) {
+          timeframes.push(resolved);
+        }
+      }
+    }
+    if (timeframes.length > 0) {
+      const tf = normalizeStrategyTimeframe(timeframes[0]);
+      return `전략에 다른 봉 주기(${seriesTimeframeLabel(tf)}) 병행 조건이 포함되어 있습니다. 우측 상단 [백테스트 →]에서 다중 봉 주기를 함께 검증해 보세요.`;
+    }
+  }
+  return null;
+}
+
+/** 미리보기 패널이 현재 YAML과 주기 선택으로 외부 시리즈 차단 안내를 계산한다. */
+export function getYamlExternalSeriesPreviewNotice(yaml: string, previewTimeframe: string): string | null {
+  if (!yaml.trim()) return null;
+  try {
+    const parsed = parseYamlToBuilderState(yaml).state;
+    return getExternalSeriesPreviewNotice(parsed, previewTimeframe);
+  } catch {
+    return null;
+  }
 }
 
 export interface SignalPreviewRequestInput {

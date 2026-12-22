@@ -39,8 +39,9 @@ import {
 } from "@/generated/frontend-shared/strategy/builder-types";
 import { CANDLESTICK_PATTERNS } from "@/generated/frontend-shared/strategy/constants";
 import {
+  CALENDAR_OPERATORS,
   MAX_GROUP_DEPTH,
-  WEEKDAY_LABELS,
+  WEEKDAY_FULL_LABELS,
   addChildGroup,
   addConditionAt,
   barsProblem,
@@ -86,7 +87,65 @@ interface ConditionBuilderProps {
   eventFieldsEnabled?: boolean;
   /** `$buy_level` 같은 값 참조를 그 전략 매개변수 기본값으로 보이기 위한 목록(표시 전용). */
   runtimeParams?: BuilderRuntimeParam[];
+  /** 인라인 지표 바에서 전체 지표 검색·편집 영역으로 이동한다. */
+  onOpenIndicatorCatalog?: () => void;
 }
+
+export { CALENDAR_OPERATORS };
+
+const CALENDAR_OPERATOR_LABELS: Partial<Record<ConditionOperator, string>> = {
+  equals: "같음 (= 선택한 요일)",
+  not_equal: "다름 (≠ 선택한 요일 제외)",
+  between: "요일 구간 (예: 월~금)",
+  greater_equal: "이후 요일 (≥)",
+  less_equal: "이전 요일 (≤)",
+};
+
+const INLINE_INDICATOR_PRESETS: readonly {
+  label: string;
+  indicatorId: string;
+  params?: Record<string, number>;
+}[] = [
+  { label: "이평선 5", indicatorId: "sma", params: { period: 5 } },
+  { label: "이평선 20", indicatorId: "sma", params: { period: 20 } },
+  { label: "이평선 60", indicatorId: "sma", params: { period: 60 } },
+  { label: "RSI 14", indicatorId: "rsi", params: { period: 14 } },
+  { label: "MACD", indicatorId: "macd" },
+  { label: "볼린저밴드", indicatorId: "bollinger" },
+];
+
+type IndexSeriesCategory = "kr" | "us" | "multi";
+
+const INDEX_SERIES_CATEGORY_LABELS: Record<"all" | IndexSeriesCategory, string> = {
+  all: "전체",
+  kr: "국내 지수",
+  us: "미국 지수",
+  multi: "상위 봉(다중주기)",
+};
+
+interface IndexSeriesPreset {
+  id: string;
+  category: IndexSeriesCategory;
+  badge: string;
+  title: string;
+  description: string;
+  seriesTarget: string;
+  timeframe: BuilderCandleTimeframe;
+  maPeriod?: number;
+}
+
+const INDEX_SERIES_PRESETS: readonly IndexSeriesPreset[] = [
+  { id: "kospi_20", category: "kr", badge: "[국내 지수]", title: "KOSPI 일봉 > 20일 이평선", description: "코스피 지수가 20일선 위 강세장일 때만 매수 허용", seriesTarget: "kospi", timeframe: "1d", maPeriod: 20 },
+  { id: "kospi_60", category: "kr", badge: "[국내 지수]", title: "KOSPI 일봉 > 60일 이평선", description: "코스피 중기 상승 추세 필터", seriesTarget: "kospi", timeframe: "1d", maPeriod: 60 },
+  { id: "kosdaq_20", category: "kr", badge: "[국내 지수]", title: "KOSDAQ 일봉 > 20일 이평선", description: "코스닥 지수 20일선 위 강세 필터", seriesTarget: "kosdaq", timeframe: "1d", maPeriod: 20 },
+  { id: "kospi200_20", category: "kr", badge: "[국내 지수]", title: "KOSPI200 일봉 > 20일 이평선", description: "코스피200 대형주 20일선 위 강세 필터", seriesTarget: "kospi200", timeframe: "1d", maPeriod: 20 },
+  { id: "spx_50", category: "us", badge: "[미국 지수]", title: "S&P 500 일봉 > 50일 이평선", description: "미국 대형주 시장 중기 상승장 필터", seriesTarget: "spx", timeframe: "1d", maPeriod: 50 },
+  { id: "comp_20", category: "us", badge: "[미국 지수]", title: "NASDAQ Composite 일봉 > 20일 이평선", description: "나스닥 종합지수 20일선 위 강세 필터", seriesTarget: "comp", timeframe: "1d", maPeriod: 20 },
+  { id: "ndx_20", category: "us", badge: "[미국 지수]", title: "NASDAQ 100 일봉 > 20일 이평선", description: "나스닥 100 20일선 위 강세 필터", seriesTarget: "ndx", timeframe: "1d", maPeriod: 20 },
+  { id: "dji_20", category: "us", badge: "[미국 지수]", title: "Dow Jones 일봉 > 20일 이평선", description: "다우존스 20일선 위 강세 필터", seriesTarget: "dji", timeframe: "1d", maPeriod: 20 },
+  { id: "self_20", category: "multi", badge: "[다중 주기]", title: "현재 종목 일봉 > 20일 이평선", description: "분봉 전략에서 일봉 추세가 살아있는 종목만 매매", seriesTarget: "self", timeframe: "1d", maPeriod: 20 },
+  { id: "manual", category: "multi", badge: "[직접 설정]", title: "지수·봉 직접 골라 빈 조건 추가", description: "조건 카드의 비교 대상·봉 기준에서 지수·봉을 직접 고릅니다.", seriesTarget: "kospi", timeframe: "1d" },
+];
 
 const TEMPLATE_CATEGORY_LABELS: Record<string, string> = {
   oscillator: "오실레이터",
@@ -280,9 +339,11 @@ export function ConditionBuilder({
   onChangeGroup,
   eventFieldsEnabled = false,
   runtimeParams = [],
+  onOpenIndicatorCatalog,
 }: ConditionBuilderProps) {
-  const [showTemplates, setShowTemplates] = useState(false);
-  const [showCandlestickTemplates, setShowCandlestickTemplates] = useState(false);
+  const [templateTab, setTemplateTab] = useState<"indicator" | "index" | "candlestick" | null>(null);
+  const [indexQuery, setIndexQuery] = useState("");
+  const [indexCategory, setIndexCategory] = useState<"all" | IndexSeriesCategory>("all");
   const [drag, setDrag] = useState<{ key: string; from: number; over: number | null } | null>(null);
 
   const templatesByCategory = useMemo(() => {
@@ -358,7 +419,7 @@ export function ConditionBuilder({
     };
 
     onAddCondition(newCondition);
-    setShowTemplates(false);
+    setTemplateTab(null);
   }, [indicators, createIndicator, onAddIndicator, onAddCondition]);
 
   const handleApplyCandlestickTemplate = useCallback((template: CandlestickTemplate) => {
@@ -383,7 +444,7 @@ export function ConditionBuilder({
     };
 
     onAddCondition(newCondition);
-    setShowCandlestickTemplates(false);
+    setTemplateTab(null);
   }, [indicators, createIndicator, onAddIndicator, onAddCondition]);
 
   const makeEmptyCondition = useCallback((): BuilderCondition => {
@@ -395,6 +456,59 @@ export function ConditionBuilder({
       right: firstIndicator ? createDefaultOperand("indicator", indicators) : createDefaultOperand("value", indicators),
     };
   }, [indicators]);
+
+  const filteredIndexPresets = useMemo(() => {
+    const query = indexQuery.trim().toLowerCase();
+    return INDEX_SERIES_PRESETS.filter((preset) => {
+      if (indexCategory !== "all" && preset.category !== indexCategory) return false;
+      if (!query) return true;
+      return `${preset.title} ${preset.badge} ${preset.description}`.toLowerCase().includes(query);
+    });
+  }, [indexQuery, indexCategory]);
+
+  const handleQuickAddIndicator = useCallback((preset: typeof INLINE_INDICATOR_PRESETS[number]) => {
+    const created = createIndicator(preset.indicatorId);
+    if (!created) return;
+    if (preset.params) {
+      created.params = { ...created.params, ...preset.params };
+    }
+    onAddIndicator(created);
+  }, [createIndicator, onAddIndicator]);
+
+  const handleApplyIndexPreset = useCallback((preset: IndexSeriesPreset) => {
+    let alias: string | undefined;
+    if (preset.maPeriod !== undefined) {
+      const existing = indicators.find(
+        (indicator) => String(indicator.indicatorId) === "sma" && Number(indicator.params?.period) === preset.maPeriod,
+      );
+      if (existing) {
+        alias = existing.alias;
+      } else {
+        const created = createIndicator("sma");
+        if (!created) return;
+        created.params = { ...created.params, period: preset.maPeriod };
+        onAddIndicator(created);
+        alias = created.alias;
+      }
+    }
+    const candleScope: BuilderCandleScope = {
+      seriesTarget: preset.seriesTarget,
+      timeframe: preset.timeframe,
+      reference: "last_closed",
+      offsetBars: 1,
+    };
+    const nextCondition: BuilderCondition = preset.maPeriod !== undefined && alias
+      ? {
+          id: `cond_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          left: { type: "price", priceField: "close" },
+          operator: "greater_than",
+          right: { type: "indicator", indicatorAlias: alias, indicatorOutput: "value" },
+          candleScope,
+        }
+      : { ...makeEmptyCondition(), candleScope };
+    onAddCondition(nextCondition);
+    setTemplateTab(null);
+  }, [indicators, createIndicator, onAddIndicator, onAddCondition, makeEmptyCondition]);
 
   // 루트는 기존 액션(하위 호환), 중첩 그룹은 그룹 전체 갱신(onChangeGroup)으로 편집한다.
   const canNest = Boolean(onChangeGroup);
@@ -430,7 +544,6 @@ export function ConditionBuilder({
     ops.reorder(path, next);
   };
 
-  const hasNoIndicators = indicators.length === 0;
   const tradingActionTypes = useMemo(() => {
     return new Set(
       conditionGroup.conditions
@@ -636,13 +749,36 @@ export function ConditionBuilder({
         </div>
       </div>
 
-      {/* No Indicators Warning */}
-      {hasNoIndicators && (
-        <div className="flex items-center gap-2 px-3 py-2 text-xs text-slate-500 bg-slate-50 rounded-lg" role="alert">
-          <AlertCircle className="w-4 h-4 text-slate-400" />
-          <span>가격과 숫자 조건은 지표 없이 바로 만들 수 있습니다. 이평선·RSI 같은 지표 비교가 필요하면 지표 단계에서 먼저 지표를 추가하세요.</span>
+      {/* 인라인 지표 바로 추가 */}
+      <div data-testid="inline-indicator-quick-add" className="se-inline-ind-bar" aria-label="지표 바로 추가">
+        <span className="ds-label">지표 바로 추가</span>
+        {indicators.length > 0 ? (
+          indicators.map((indicator, index) => (
+            <span key={indicator.id || index} className="se-inline-ind-chip ds-badge ds-badge--muted">
+              {getIndicatorDisplayName(indicator)}
+            </span>
+          ))
+        ) : (
+          <span className="ds-caption">아직 추가한 지표가 없습니다.</span>
+        )}
+        <div className="se-inline-ind-actions">
+          {INLINE_INDICATOR_PRESETS.map((preset) => (
+            <button
+              key={preset.label}
+              type="button"
+              className="ds-btn ds-btn--secondary ds-btn--sm"
+              onClick={() => handleQuickAddIndicator(preset)}
+            >
+              + {preset.label}
+            </button>
+          ))}
+          {onOpenIndicatorCatalog && (
+            <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={onOpenIndicatorCatalog}>
+              전체 지표 검색·편집 (80종)…
+            </button>
+          )}
         </div>
-      )}
+      </div>
 
       {stage === "trading" && (
         <div
@@ -676,22 +812,38 @@ export function ConditionBuilder({
       {/* Add Condition Section */}
       <div className="space-y-2">
         {/* Add Buttons Row */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <button
-            onClick={() => { setShowTemplates(!showTemplates || showCandlestickTemplates); setShowCandlestickTemplates(false); }}
+            type="button"
+            onClick={() => setTemplateTab(templateTab === "indicator" ? null : "indicator")}
             className={cn(
               "flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium border rounded-lg transition-all focus-ring",
-              showTemplates && !showCandlestickTemplates
+              templateTab === "indicator"
                 ? "border-primary bg-primary-bg text-[color-mix(in_srgb,var(--ds-primary)_70%,var(--ds-ink))]"
                 : "border-slate-200 text-slate-500 hover:border-primary hover:text-primary"
             )}
-            aria-expanded={showTemplates && !showCandlestickTemplates}
+            aria-expanded={templateTab === "indicator"}
             aria-label="빠른 추가 패널 토글"
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>빠른 추가</span>
           </button>
           <button
+            type="button"
+            onClick={() => setTemplateTab(templateTab === "index" ? null : "index")}
+            className={cn(
+              "flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium border rounded-lg transition-all focus-ring",
+              templateTab === "index"
+                ? "border-primary bg-primary-bg text-[color-mix(in_srgb,var(--ds-primary)_70%,var(--ds-ink))]"
+                : "border-slate-200 text-slate-500 hover:border-primary hover:text-primary"
+            )}
+            aria-expanded={templateTab === "index"}
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>+ 지수·다른 봉 조건</span>
+          </button>
+          <button
+            type="button"
             onClick={() => ops.add([], makeEmptyCondition())}
             className={cn(
               "flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium border rounded-lg transition-all focus-ring",
@@ -705,18 +857,19 @@ export function ConditionBuilder({
         </div>
 
         {/* Unified Templates Panel with tabs */}
-        {(showTemplates || showCandlestickTemplates) && (
+        {templateTab !== null && (
           <div
             className="overflow-hidden rounded-lg border border-[var(--ds-hairline)] bg-[var(--ds-surface)]"
             data-testid="builder-condition-surface"
           >
-            {/* Tab bar: 지표 조건 | 캔들스틱 패턴 */}
+            {/* Tab bar: 지표 조건 | 지수·타주기 병행 | 캔들스틱 패턴 */}
             <div className="flex border-b border-[var(--ds-hairline)] bg-[var(--ds-surface-sunken)]">
               <button
-                onClick={() => { setShowTemplates(true); setShowCandlestickTemplates(false); }}
+                type="button"
+                onClick={() => setTemplateTab("indicator")}
                 className={cn(
                   "flex-1 px-3 py-2 text-xs font-medium transition-colors",
-                  !showCandlestickTemplates
+                  templateTab === "indicator"
                     ? "border-b-2 border-primary bg-[var(--ds-surface)] text-primary"
                     : "text-slate-500 hover:text-slate-700"
                 )}
@@ -724,10 +877,23 @@ export function ConditionBuilder({
                 지표 조건
               </button>
               <button
-                onClick={() => { setShowCandlestickTemplates(true); setShowTemplates(true); }}
+                type="button"
+                onClick={() => setTemplateTab("index")}
                 className={cn(
                   "flex-1 px-3 py-2 text-xs font-medium transition-colors",
-                  showCandlestickTemplates
+                  templateTab === "index"
+                    ? "border-b-2 border-primary bg-[var(--ds-surface)] text-primary"
+                    : "text-slate-500 hover:text-slate-700"
+                )}
+              >
+                지수·타주기 병행
+              </button>
+              <button
+                type="button"
+                onClick={() => setTemplateTab("candlestick")}
+                className={cn(
+                  "flex-1 px-3 py-2 text-xs font-medium transition-colors",
+                  templateTab === "candlestick"
                     ? "border-b-2 border-rose-500 bg-[var(--ds-surface)] text-[var(--ds-ink)]"
                     : "text-slate-500 hover:text-slate-700"
                 )}
@@ -737,14 +903,9 @@ export function ConditionBuilder({
             </div>
 
             {/* Indicator Templates Content */}
-            {!showCandlestickTemplates && (
+            {templateTab === "indicator" && (
               <div className="p-2 space-y-1.5 max-h-[280px] overflow-y-auto scrollbar-thin">
-                {hasNoIndicators && (
-                  <div className="text-center py-3 text-xs text-slate-400">
-                    지표 탭에서 먼저 지표를 추가하세요
-                  </div>
-                )}
-                {!hasNoIndicators && Object.entries(templatesByCategory).map(([cat, templates]) => (
+                {Object.entries(templatesByCategory).map(([cat, templates]) => (
                   <div key={cat}>
                     <div className="px-2 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
                       {TEMPLATE_CATEGORY_LABELS[cat] || cat}
@@ -752,6 +913,7 @@ export function ConditionBuilder({
                     {templates.map((template) => (
                       <button
                         key={template.id}
+                        type="button"
                         onClick={() => handleApplyTemplate(template)}
                         className="w-full flex items-center gap-2 px-3 py-2 text-left rounded-md hover:bg-primary-bg transition-colors focus-ring"
                         aria-label={`${template.label} 템플릿 적용`}
@@ -768,8 +930,56 @@ export function ConditionBuilder({
               </div>
             )}
 
+            {/* Index · Multi-timeframe Presets Content */}
+            {templateTab === "index" && (
+              <div className="p-2 space-y-2 max-h-[320px] overflow-y-auto scrollbar-thin">
+                <input
+                  type="search"
+                  className="ds-input se-index-search"
+                  aria-label="병행 지수 또는 봉 검색"
+                  placeholder="지수·시장 검색 (예: KOSPI, KOSDAQ, S&P 500, NASDAQ, 일봉…)"
+                  value={indexQuery}
+                  onChange={(event) => setIndexQuery(event.target.value)}
+                />
+                <div className="flex flex-wrap gap-1.5" role="group" aria-label="병행 지수 분류">
+                  {(["all", "kr", "us", "multi"] as const).map((category) => (
+                    <button
+                      key={category}
+                      type="button"
+                      className={`ds-btn ds-btn--secondary ds-btn--sm${indexCategory === category ? " is-active" : ""}`}
+                      aria-pressed={indexCategory === category}
+                      onClick={() => setIndexCategory(category)}
+                    >
+                      {INDEX_SERIES_CATEGORY_LABELS[category]}
+                    </button>
+                  ))}
+                </div>
+                <div className="space-y-1.5">
+                  {filteredIndexPresets.length === 0 ? (
+                    <p className="ds-caption">검색과 맞는 지수·봉 레시피가 없습니다. 아래 [직접 설정]에서 고를 수 있습니다.</p>
+                  ) : filteredIndexPresets.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => handleApplyIndexPreset(preset)}
+                      className="w-full flex items-center gap-2 px-3 py-2 text-left rounded-md hover:bg-primary-bg transition-colors focus-ring"
+                      aria-label={`${preset.title} 병행 조건 추가`}
+                    >
+                      <Plus className="w-3.5 h-3.5 text-primary flex-shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <div className="font-medium text-xs text-slate-900">
+                          <span className="se-index-preset-badge">{preset.badge}</span> {preset.title}
+                        </div>
+                        <div className="text-[10px] text-slate-500 truncate">{preset.description}</div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Candlestick Templates Content */}
-            {showCandlestickTemplates && (
+            {templateTab === "candlestick" && (
               <div className="p-2 space-y-1.5 max-h-[280px] overflow-y-auto scrollbar-thin">
                 {Object.entries(candleTemplatesByCategory).map(([cat, templates]) => (
                   <div key={cat}>
@@ -779,6 +989,7 @@ export function ConditionBuilder({
                     {templates.map((template) => (
                       <button
                         key={template.id}
+                        type="button"
                         onClick={() => handleApplyCandlestickTemplate(template)}
                         className="w-full flex items-center gap-2 px-3 py-2 text-left rounded-md hover:bg-[color-mix(in_srgb,var(--ds-danger)_10%,var(--ds-surface))] transition-colors focus-ring"
                         aria-label={`${template.label} 캔들스틱 패턴 적용`}
@@ -941,7 +1152,13 @@ function ConditionCard({
       : undefined;
   const isBetween = condition.operator === "between";
   const isTrend = condition.operator === "rising" || condition.operator === "falling";
-  const weekdayMode = condition.left.type === "calendar";
+  const calendarLeft = condition.left.type === "calendar";
+  const calendarRight = condition.right.type === "calendar";
+  const calendarMode = calendarLeft || calendarRight;
+  const scoped = normalizeCandleScope(condition.candleScope);
+  const scopedTarget = refDisplay(scoped.seriesTarget, runtimeParams, "strategy.entry.conditions[].series_target");
+  const scopedTimeframe = refDisplay(scoped.timeframe, runtimeParams, "strategy.entry.conditions[].series_timeframe");
+  const isDefaultScope = scoped.seriesTarget === "self" && scoped.timeframe === "context" && scoped.reference === "last_closed";
   const updateLeft = (operand: ConditionOperand) => {
     if (operand.type === "event" && operand.eventField === "side") {
       onUpdate({ left: operand, operator: "equals", right: { type: "value", value: "SELL" } });
@@ -954,10 +1171,29 @@ function ConditionCard({
       typeof condition.right.value === "string"
     ) {
       onUpdate({ left: operand, right: { type: "value", value: 0 } });
-    } else if (operand.type === "calendar" && !(condition.right.type === "value" && typeof condition.right.value === "number")) {
-      onUpdate({ left: operand, right: { type: "value", value: 1 } });
+    } else if (operand.type === "calendar") {
+      const nextOperator = CALENDAR_OPERATORS.includes(condition.operator) ? condition.operator : "equals";
+      if (nextOperator === "between") {
+        onUpdate({ left: operand, operator: nextOperator, low: { type: "value", value: 1 }, high: { type: "value", value: 5 } });
+      } else {
+        const keepRight = condition.right.type === "value" && isWeekdayNumber(condition.right.value);
+        onUpdate({ left: operand, operator: nextOperator, ...(keepRight ? {} : { right: { type: "value", value: 1 } as ConditionOperand }) });
+      }
     } else {
       onUpdate({ left: operand });
+    }
+  };
+  const updateRight = (operand: ConditionOperand) => {
+    if (operand.type === "calendar") {
+      const nextOperator = CALENDAR_OPERATORS.includes(condition.operator) ? condition.operator : "equals";
+      if (nextOperator === "between") {
+        onUpdate({ right: operand, operator: nextOperator, low: { type: "value", value: 1 }, high: { type: "value", value: 5 } });
+      } else {
+        const keepLeft = condition.left.type === "value" && isWeekdayNumber(condition.left.value);
+        onUpdate({ right: operand, operator: nextOperator, ...(keepLeft ? {} : { left: { type: "value", value: 1 } as ConditionOperand }) });
+      }
+    } else {
+      onUpdate({ right: operand });
     }
   };
   return (
@@ -984,6 +1220,11 @@ function ConditionCard({
             <GripVertical className="w-4 h-4" />
           </div>
           <span className="text-xs font-medium text-slate-400">조건 {index + 1}</span>
+          {!isDefaultScope && (
+            <span className="se-cond-scope-badge">
+              [{scopedTarget.label ?? seriesTargetLabel(scopedTarget.value)} · {scopedTimeframe.label ?? seriesTimeframeLabel(scopedTimeframe.value)}]
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-1">
           <NegateToggle negate={condition.negate} label={`조건 ${index + 1} 부정(NOT)`} onChange={(negate) => onUpdate({ negate: negate ? true : undefined })} />
@@ -1019,7 +1260,7 @@ function ConditionCard({
         )}
 
       {/* 3-column layout: Left | Operator | Right */}
-      <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] gap-2 items-start">
+      <div className="se-cond-operands-grid">
         {/* Left Operand */}
         <OperandEditor
           operand={condition.left}
@@ -1030,30 +1271,44 @@ function ConditionCard({
           onChange={updateLeft}
           label="왼쪽"
           runtimeParams={runtimeParams}
+          weekdayMode={calendarRight}
         />
 
         {/* Operator */}
-        <div className="flex flex-col items-center gap-1 pt-5">
+        <div className="se-cond-operator-cell">
           <select
             value={condition.operator}
             onChange={(e) => onUpdate({ operator: e.target.value as ConditionOperator })}
             className="px-3 py-2 text-sm font-semibold bg-blue-50 dark:bg-blue-900/20 text-blue-700 dark:text-blue-400 border border-blue-200 dark:border-blue-800 rounded-lg cursor-pointer focus-ring"
             aria-label="비교 연산자"
           >
-            {OPERATOR_OPTIONS.map((op) => (
+            {calendarMode ? (
+              <>
+                {!CALENDAR_OPERATORS.includes(condition.operator) && (
+                  <option value={condition.operator}>
+                    {OPERATOR_SENTENCE_LABELS[condition.operator]}
+                  </option>
+                )}
+                {CALENDAR_OPERATORS.map((op) => (
+                  <option key={op} value={op}>
+                    {CALENDAR_OPERATOR_LABELS[op] ?? OPERATOR_SENTENCE_LABELS[op]}
+                  </option>
+                ))}
+              </>
+            ) : OPERATOR_OPTIONS.map((op) => (
               <option key={op.value} value={op.value}>
                 {OPERATOR_SENTENCE_LABELS[op.value]}
               </option>
             ))}
           </select>
-          <p className="max-w-[200px] text-center text-xs leading-5 text-slate-500">
+          <p className="se-cond-operator-help">
             {OPERATOR_HELP_TEXT[condition.operator]}
           </p>
         </div>
 
         {/* Right side: 구간(between) / 연속 봉 수(rising·falling) / 일반 우변 */}
         {isBetween ? (
-          <div className="space-y-2">
+          <div className="space-y-2 min-w-0">
             <OperandEditor
               operand={condition.low ?? { type: "value", value: 0 }}
               indicators={indicators}
@@ -1062,7 +1317,7 @@ function ConditionCard({
               onChange={(low) => onUpdate({ low })}
               label="하한"
               runtimeParams={runtimeParams}
-              weekdayMode={weekdayMode}
+              weekdayMode={calendarLeft}
             />
             <OperandEditor
               operand={condition.high ?? { type: "value", value: 100 }}
@@ -1072,7 +1327,7 @@ function ConditionCard({
               onChange={(high) => onUpdate({ high })}
               label="상한"
               runtimeParams={runtimeParams}
-              weekdayMode={weekdayMode}
+              weekdayMode={calendarLeft}
             />
           </div>
         ) : isTrend ? (
@@ -1093,11 +1348,11 @@ function ConditionCard({
             allowedTypes={RIGHT_OPERAND_TYPES}
             location={`strategy.entry.conditions[].${condition.rhsKey ?? "compare_to"}`}
             avoidAlias={condition.left.type === "indicator" ? condition.left.indicatorAlias : undefined}
-            onChange={(right) => onUpdate({ right })}
+            onChange={updateRight}
             label="오른쪽"
             runtimeParams={runtimeParams}
             textEventField={textEventField}
-            weekdayMode={weekdayMode}
+            weekdayMode={calendarLeft}
           />
         )}
       </div>
@@ -1268,9 +1523,12 @@ function ConditionScopeEditor({ scope, onChange, runtimeParams = [] }: Condition
     >
       <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 [&::-webkit-details-marker]:hidden">
         <div>
-          <div className="text-xs font-semibold text-slate-700">캔들 기준</div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs font-semibold text-slate-700">비교 대상·봉 기준</span>
+            <span className="se-cond-scope-badge">지수·타주기 병행</span>
+          </div>
           <p className="mt-0.5 text-[11px] leading-5 text-slate-500">
-            조건을 어느 시장/봉/시점으로 판단할지 명확히 고릅니다.
+            기본값(현재 종목 · 전략 실행 봉). KOSPI 등 지수나 다른 봉 주기를 함께 볼 때만 펼쳐서 바꾸세요.
           </p>
         </div>
         <span
@@ -1284,21 +1542,43 @@ function ConditionScopeEditor({ scope, onChange, runtimeParams = [] }: Condition
         </span>
       </summary>
 
+      {!isDefaultScope && (
+        <p className="se-cond-scope-notice">
+          ✓ 이 조건의 왼쪽·오른쪽 값(가격과 선택한 이평선·RSI 등 지표 모두)은 [{target.label ?? seriesTargetLabel(target.value)} · {timeframe.label ?? seriesTimeframeLabel(timeframe.value)}] 시세로 계산됩니다.
+        </p>
+      )}
+
       <div className="mt-2 grid gap-2 sm:grid-cols-3">
         <label className="text-[11px] font-medium text-slate-500">
           대상
           <select
             value={target.value}
             onChange={(e) => update({ seriesTarget: e.target.value })}
-            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-xs text-slate-700 focus-ring"
+            className="mt-1 w-full min-w-0 max-w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-xs text-slate-700 focus-ring"
             aria-label="조건 대상 시장 또는 종목"
           >
             {refOption(current.seriesTarget, SERIES_TARGET_OPTIONS, target.value, "series_target")}
-            {SERIES_TARGET_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
+            <optgroup label="기본 (실행 종목)">
+              {SERIES_TARGET_OPTIONS.filter((option) => option.value === "self").map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="국내 지수 (병행 필터)">
+              {SERIES_TARGET_OPTIONS.filter((option) => ["kospi", "kosdaq", "kospi200"].includes(option.value)).map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="미국 지수 (병행 필터)">
+              {SERIES_TARGET_OPTIONS.filter((option) => ["spx", "dji", "comp", "ndx"].includes(option.value)).map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </optgroup>
           </select>
         </label>
 
@@ -1307,7 +1587,7 @@ function ConditionScopeEditor({ scope, onChange, runtimeParams = [] }: Condition
           <select
             value={timeframe.value}
             onChange={(e) => update({ timeframe: e.target.value as BuilderCandleTimeframe })}
-            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-xs text-slate-700 focus-ring"
+            className="mt-1 w-full min-w-0 max-w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-xs text-slate-700 focus-ring"
             aria-label="조건 봉 종류"
           >
             {refOption(current.timeframe, SERIES_TIMEFRAME_OPTIONS, timeframe.value, "series_timeframe")}
@@ -1324,7 +1604,7 @@ function ConditionScopeEditor({ scope, onChange, runtimeParams = [] }: Condition
           <select
             value={referenceValue}
             onChange={(e) => update({ reference: e.target.value as BuilderCandleReference })}
-            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-xs text-slate-700 focus-ring"
+            className="mt-1 w-full min-w-0 max-w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-xs text-slate-700 focus-ring"
             aria-label="조건에서 사용할 캔들 시점"
           >
             {refOption(current.reference, CANDLE_REFERENCE_OPTIONS, referenceValue, "candle_reference")}
@@ -1471,7 +1751,14 @@ function OperandEditor({
   weekdayMode = false,
 }: OperandEditorProps) {
   const canSelectIndicator = indicators.length > 0;
-  const shown = operandForDisplay(operand, indicators, runtimeParams, location, textEventField);
+  const rawShown = operandForDisplay(operand, indicators, runtimeParams, location, textEventField);
+  const calendarFallback: ConditionOperand | null = operand.type === "calendar" &&
+    (rawShown.operand.type !== "calendar" || rawShown.result.status !== "resolved")
+    ? { type: "calendar", calendarField: operand.calendarField ?? "weekday" }
+    : null;
+  const shown = calendarFallback
+    ? { ...rawShown, operand: calendarFallback, result: { ...rawShown.result, status: "resolved" as const, label: undefined } }
+    : rawShown;
   const displayOperand = shown.operand;
   const effectiveType = displayOperand.type;
   const types = allowedTypes.includes(effectiveType) ? allowedTypes : [...allowedTypes, effectiveType];
@@ -1480,24 +1767,22 @@ function OperandEditor({
   // until an explicit edit, including when no indicator exists.
   const metadata = resolveParamRef(location.replace(/[^.]+$/, location.endsWith(".indicator") ? "output" : "compare_output"), operand.indicatorOutput, runtimeParams);
   const operandNote = shown.result.label ?? (displayOperand.type !== "indicator" ? metadata.label : undefined);
-  if (operandNote) return <input type="text" value="" placeholder={operandNote}
-    aria-label={`${label} 값`} className="w-full rounded-lg border px-3 py-2 text-sm"
-    onChange={event => onChange({ type: "value", value: event.target.value })} />;
+  const selectedWeekday = isWeekdayNumber(displayOperand.value) ? displayOperand.value : 1;
 
   const handleTypeChange = (type: ConditionOperandType) => {
     onChange(createDefaultOperand(type, indicators, avoidAlias));
   };
 
   return (
-    <div className="space-y-1">
-      <div className="flex items-center gap-2">
+    <div className="space-y-1 min-w-0">
+      <div className="flex items-center gap-2 min-w-0">
         <span className="min-w-[36px] text-[11px] font-semibold text-slate-500">
           {label}
         </span>
         <select
           value={effectiveType}
           onChange={(event) => handleTypeChange(event.target.value as ConditionOperandType)}
-          className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs text-slate-600 focus-ring"
+          className="min-w-0 flex-1 max-w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs text-slate-600 focus-ring"
           aria-label={`${label} 값 종류`}
         >
           {types.map((type) => (
@@ -1508,23 +1793,35 @@ function OperandEditor({
         </select>
       </div>
 
-      {displayOperand.type === "value" ? (
-        weekdayMode && isWeekdayNumber(displayOperand.value) ? (
+      {operandNote ? (
+        <div className="space-y-1 min-w-0">
+          <input
+            type="text"
+            value={typeof operand.value === "string" ? operand.value : ""}
+            placeholder={operandNote}
+            aria-label={`${label} 값`}
+            className="w-full min-w-0 max-w-full rounded-lg border border-[color-mix(in_srgb,var(--ds-danger)_45%,var(--ds-hairline))] px-3 py-2 text-sm"
+            onChange={event => onChange({ type: "value", value: event.target.value })}
+          />
+          <p className="text-[11px] text-[var(--ds-ink-secondary)]">{operandNote}</p>
+        </div>
+      ) : displayOperand.type === "value" ? (
+        weekdayMode && !shown.result.ref ? (
           <select
-            value={displayOperand.value}
+            value={selectedWeekday}
             onChange={(event) => onChange({ type: "value", value: Number(event.target.value) })}
-            className="w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring"
+            className="w-full min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring"
             aria-label={`${label} 요일`}
           >
-            {Object.entries(WEEKDAY_LABELS).map(([n, name]) => (
-              <option key={n} value={n}>{n} · {name}요일</option>
+            {Object.entries(WEEKDAY_FULL_LABELS).map(([n, name]) => (
+              <option key={n} value={n}>{name} ({n})</option>
             ))}
           </select>
         ) : textEventField === "side" ? (
           <select
             value={String(displayOperand.value)}
             onChange={(event) => onChange({ type: "value", value: event.target.value })}
-            className="w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
+            className="w-full min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
             aria-label={`${label} 체결 방향`}
           >
             {(() => {
@@ -1541,7 +1838,7 @@ function OperandEditor({
             type="text"
             value={String(displayOperand.value)}
             onChange={(event) => onChange({ type: "value", value: event.target.value })}
-            className="w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
+            className="w-full min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
             aria-label={`${label} 값`}
           />
         ) : (
@@ -1559,7 +1856,7 @@ function OperandEditor({
                     : parseFloat(event.target.value) || 0,
               })
             }
-            className="w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
+            className="w-full min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
             aria-label={`${label} ${textEventField === "order_id" ? "주문번호" : "숫자 값"}`}
           />
         )
@@ -1608,7 +1905,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
           type: "price",
           priceField: e.target.value as "close" | "open" | "high" | "low",
         })}
-        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus-ring"
+        className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus-ring"
         aria-label={`${label} 가격 필드`}
       >
         {[...PRICE_FIELDS, { id: "price", name: "현재가" }, { id: "volume", name: "거래량" }].map((p) => (
@@ -1629,7 +1926,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
             fundamentalField: e.target.value as ConditionOperand["fundamentalField"],
           })
         }
-        className="w-full px-3 py-2 text-sm border border-violet-200 dark:border-violet-800 rounded-lg bg-violet-50 dark:bg-violet-900/20 text-violet-700 dark:text-violet-300 focus-ring"
+        className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-violet-200 dark:border-violet-800 rounded-lg bg-violet-50 dark:bg-violet-900/20 text-violet-700 dark:text-violet-300 focus-ring"
         aria-label={`${label} 펀더멘털 지표`}
       >
         {!FUNDAMENTAL_FIELD_OPTIONS.some(f => f.value === operand.fundamentalField) ? <option value={operand.fundamentalField}>{operand.fundamentalField}(목록에 없음)</option> : null}
@@ -1655,7 +1952,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
             sessionField: e.target.value as ConditionOperand["sessionField"],
           })
         }
-        className="w-full px-3 py-2 text-sm border border-amber-200 dark:border-amber-800 rounded-lg bg-amber-50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-300 focus-ring"
+        className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-amber-200 dark:border-amber-800 rounded-lg bg-amber-50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-300 focus-ring"
         aria-label={`${label} 당일 세션 항목`}
       >
         {!SESSION_FIELD_OPTIONS.some(f => f.value === operand.sessionField) ? <option value={operand.sessionField}>{operand.sessionField}(목록에 없음)</option> : null}
@@ -1671,7 +1968,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
       <select
         value={operand.calendarField || "weekday"}
         onChange={() => onChange({ type: "calendar", calendarField: "weekday" })}
-        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus-ring"
+        className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus-ring"
         aria-label={`${label} 달력 항목`}
       >
         <option value="weekday">거래일 요일 (1=월 … 7=일)</option>
@@ -1688,7 +1985,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
           onChange={(e) =>
             onChange({ type: "event", eventField: e.target.value as RuntimeEventField })
           }
-          className="w-full rounded-lg border border-cyan-200 bg-cyan-50 px-3 py-2 text-sm text-cyan-800 focus-ring dark:border-cyan-800 dark:bg-cyan-900/20 dark:text-cyan-300"
+          className="w-full min-w-0 max-w-full rounded-lg border border-cyan-200 bg-cyan-50 px-3 py-2 text-sm text-cyan-800 focus-ring dark:border-cyan-800 dark:bg-cyan-900/20 dark:text-cyan-300"
           aria-label={`${label} 체결 사건 항목`}
         >
           {EVENT_FIELD_OPTIONS.map((field) => (
@@ -1718,7 +2015,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
             indicatorOutput: output || "value",
           });
         }}
-        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus-ring"
+        className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus-ring"
         aria-label={`${label} 지표 및 출력값`}
       >
         {aliasNote || outputNote ? <option value={currentKey}>{aliasNote ?? outputNote}</option> : null}
@@ -1753,7 +2050,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
           indicatorOutput: ind?.output || "value",
         });
       }}
-      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus-ring"
+      className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus-ring"
       aria-label={`${label} 지표`}
     >
       {aliasNote ? <option value={shownAlias}>{aliasNote}</option> : null}
@@ -1862,12 +2159,12 @@ function CandlestickConditionCard({
       </div>
 
       {/* Pattern + Signal selection */}
-      <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] gap-2 items-center">
+      <div className="se-cond-operands-grid items-center">
         {/* Pattern select */}
         <select
           value={condition.candlestickAlias || ""}
           onChange={(e) => onUpdate({ candlestickAlias: e.target.value })}
-          className="w-full px-3 py-2 text-sm border border-rose-200 dark:border-rose-800 rounded-lg bg-white focus-ring"
+          className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-rose-200 dark:border-rose-800 rounded-lg bg-white focus-ring"
           aria-label="캔들스틱 패턴"
         >
           {candlestickIndicators.length === 0 ? (

@@ -94,7 +94,7 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
   await page.getByLabel('저장 이름 (영문·숫자·밑줄)').fill('ui_strategy');
   await page.getByRole('button', { name: '진입 조건', exact: true }).click();
   await page.getByRole('button', { name: '빈 조건 직접 추가', exact: true }).click();
-  await page.getByText('캔들 기준', { exact: true }).click();
+  await page.getByText(/비교 대상·봉 기준|캔들 기준/).first().click();
   await page.getByLabel('조건 봉 종류', { exact: true }).selectOption('15m');
   await page.getByRole('button', { name: '청산 조건', exact: true }).click();
   await page.getByRole('button', { name: '빈 조건 직접 추가', exact: true }).click();
