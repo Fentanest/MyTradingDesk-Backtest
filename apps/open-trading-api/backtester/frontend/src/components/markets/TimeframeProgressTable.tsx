@@ -4,12 +4,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { SUMMARY_POLL_INTERVAL_MS } from "@/lib/api/ingestion-controls";
 import { lastSuccessLabel, useStablePoll } from "@/lib/api/ingestion-stability";
 import {
-  TIMEFRAME_PROGRESS_POLL_MS, formatEta, formatProgressPct, formatRate, getTimeframeProgress,
+  TIMEFRAME_PROGRESS_POLL_MS, formatProgressPct, formatRate, getTimeframeProgress, resolveBackfillDisplay,
   type MarketProgress, type TimeframeProgress,
 } from "@/lib/api/timeframe-progress";
 import type { ObservationView } from "@/lib/api/ingestion-observability";
 import {
-  aggregateCoverageMatrix, formatTimeframeDisplay, formatVenueDisplay, isAssembledMinuteTimeframe,
+  aggregateCoverageMatrix, formatTimeframeDisplay, formatVenueDisplay, isAssembledMinuteTimeframe, isMarketIncrementalUpdateActive,
   type CoverageMatrixRow,
 } from "@/lib/api/ingestion-display";
 
@@ -108,13 +108,21 @@ function MatrixRow({ row, onOpenIssues }: { row: CoverageMatrixRow; onOpenIssues
   );
 }
 
-function MarketBlock({ market, observations, onOpenIssues }: { market: MarketProgress; observations?: ObservationView | null; onOpenIssues?: (owner: CoverageMatrixRow["owner"], timeframe: string) => void }) {
+function MarketBlock({ market, observations, observedAt, onOpenIssues }: { market: MarketProgress; observations?: ObservationView | null; observedAt?: string | null; onOpenIssues?: (owner: CoverageMatrixRow["owner"], timeframe: string) => void }) {
   const b = market.backfill;
   const rows = aggregateCoverageMatrix([market], observations);
+  const backfillDisplay = resolveBackfillDisplay(b, { observedAt, updateRunning: market.update?.running === true, incrementalUpdateActive: isMarketIncrementalUpdateActive(observations, market.market) });
+  const done = b.done.toLocaleString("ko-KR");
+  const total = b.total.toLocaleString("ko-KR");
+  const pct = formatProgressPct(b.progress_percent);
   return <div data-market-block={market.market} className="mr-stack">
     <div className="mr-row">
       <strong>{MARKET_LABEL[market.market]}</strong>
-      <span className="ds-muted" data-testid={`backfill-${market.market}`}>과거 데이터 채우기 {b.running ? "실행 중" : "멈춤"} · {b.done.toLocaleString("ko-KR")} / {b.total.toLocaleString("ko-KR")} ({formatProgressPct(b.progress_percent)}) · 처리 속도 {formatRate(b.rate_per_hour)} · 남은 시간 {formatEta(b.eta_seconds, b.eta_status)}</span>
+      <span className="ds-muted" data-testid={`backfill-${market.market}`}>{backfillDisplay.kind === "yielded"
+        ? `과거 데이터 채우기 대기 중 · ${done} / ${total} (${pct}) · ${backfillDisplay.etaText}`
+        : backfillDisplay.kind === "stale"
+          ? `과거 데이터 채우기 실행 중 · ${done} / ${total} (${pct}) · 남은 시간 ${backfillDisplay.etaText}`
+          : `과거 데이터 채우기 ${b.running ? "실행 중" : "멈춤"} · ${done} / ${total} (${pct}) · 처리 속도 ${formatRate(b.rate_per_hour)} · 남은 시간 ${backfillDisplay.etaText}`}</span>
     </div>
     <div className="mr-table-scroll">
       <table className="ds-table ing-table mr-matrix-table">
@@ -147,7 +155,7 @@ export function TimeframeProgressView({
       <span><i className="mr-legend-dot mr-legend-dot--held" />보류·오류</span>
       <span>· 3분봉 이상 분봉 주기는 1분봉에서 자동 계산됩니다.</span>
     </div>
-    {data ? data.markets.filter(m => filter === "all" || m.market === filter).map(m => <MarketBlock key={m.market} market={m} observations={observations} onOpenIssues={onOpenIssues} />)
+    {data ? data.markets.filter(m => filter === "all" || m.market === filter).map(m => <MarketBlock key={m.market} market={m} observations={observations} observedAt={data.observed_at} onOpenIssues={onOpenIssues} />)
       : error ? null : (
         <div className="mr-skeleton-block" aria-busy="true" aria-label="수집 진행률을 준비하고 있어요">
           <span className="mr-skeleton-line mr-skeleton-line--wide" />

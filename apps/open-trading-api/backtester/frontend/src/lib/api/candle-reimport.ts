@@ -3,6 +3,7 @@ import { safeRandomUUID, sha256Hex } from "@/lib/safe-crypto";
 import { apiGet, apiPost } from "./client";
 import { opsAuthHeaders, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge, type OperatorBinding } from "./system-status";
+import { stablePresentationPerfNow } from "./ingestion-stability";
 export type ReimportFamily = "reimport" | "period-reset";
 export type ReimportCoordinate = { venue: string; period: string; code: string; start: string; target: string };
 export type MaintenanceRun = {
@@ -103,6 +104,49 @@ export function validateCoordinates(coordinates: ReimportCoordinate[]) {
     if (keys.has(key)) throw new Error("같은 대상이 중복되었습니다.");
     keys.add(key);
   }
+}
+export const REIMPORT_FRESHNESS_TTL_MS = 15_000;
+export type ReimportPollClock = {
+  data: unknown;
+  failed: boolean;
+  failureSincePerfMs: number | null;
+  lastSuccessPerfMs: number | null;
+};
+export function evaluateReimportFreshness(input: {
+  collectorsPoll: ReimportPollClock & { data: Collectors | null };
+  runsPoll: ReimportPollClock;
+  manual: readonly boolean[];
+  livePerfNow: number;
+}): {
+  collectorsFresh: boolean;
+  collectorsReadyFresh: boolean;
+  runsFresh: boolean;
+  runsReadyFresh: boolean;
+  readyFresh: boolean;
+  ready: boolean;
+  initialLoadFailed: boolean;
+} {
+  const clock = (poll: ReimportPollClock) => {
+    const pendingPerf = poll.failureSincePerfMs !== null && !poll.failed ? poll.failureSincePerfMs : null;
+    const displayPerfNow = stablePresentationPerfNow(poll.lastSuccessPerfMs, pendingPerf, input.livePerfNow);
+    const fresh = poll.data !== null && !poll.failed && poll.lastSuccessPerfMs !== null
+      && displayPerfNow - poll.lastSuccessPerfMs < REIMPORT_FRESHNESS_TTL_MS;
+    const readyFresh = poll.data !== null && !poll.failed && poll.failureSincePerfMs === null && poll.lastSuccessPerfMs !== null
+      && input.livePerfNow - poll.lastSuccessPerfMs < REIMPORT_FRESHNESS_TTL_MS;
+    return { fresh, readyFresh };
+  };
+  const collectors = clock(input.collectorsPoll);
+  const runs = clock(input.runsPoll);
+  const readyFresh = collectors.readyFresh && runs.readyFresh;
+  return {
+    collectorsFresh: collectors.fresh,
+    collectorsReadyFresh: collectors.readyFresh,
+    runsFresh: runs.fresh,
+    runsReadyFresh: runs.readyFresh,
+    readyFresh,
+    ready: readyFresh && input.collectorsPoll.data?.drained === true && input.manual.every(Boolean),
+    initialLoadFailed: input.collectorsPoll.failed && input.collectorsPoll.data === null && input.runsPoll.failed && input.runsPoll.data === null,
+  };
 }
 export const phaseValue = (run: MaintenanceRun, phase: "inspection" | "application"): string => {
   const v = run[`${phase}_result`]; return typeof v === "string" ? v : v && (phase === "inspection" && "inspection" in v ? v.inspection : "application" in v ? v.application : "") || "";

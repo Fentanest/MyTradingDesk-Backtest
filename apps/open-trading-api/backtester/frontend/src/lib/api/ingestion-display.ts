@@ -147,6 +147,23 @@ export function expectedRetryNeedsFreshSnapshot(input: {
   return !input.hasSnapshot || input.expired || input.untrusted || input.projectionStale === true;
 }
 
+/** 시장별 정기 갱신(증분 업데이트)이 현재 실행 중인지 관측 블록으로 판정한다. */
+export function isMarketIncrementalUpdateActive(observations: ObservationView | null | undefined, market: "kr" | "us"): boolean {
+  if (!observations) return false;
+  const owners = market === "kr" ? ["kr_incremental"] as const : ["us_incremental", "us_period_incremental"] as const;
+  return owners.some(owner => {
+    const block = observations[owner];
+    if (!block || block.status !== "ok") return false;
+    const value = block.value;
+    return value.availability === "available"
+      && value.execution_settled === false
+      && value.finished_at === null
+      && !value.stopped_reason
+      && typeof value.started_at === "string"
+      && value.started_at.length > 0;
+  });
+}
+
 /** 최신 기대 좌표 목록에서 같은 항목(행 ID 우선, 없으면 좌표 ID)을 찾는다. */
 export function findFreshExpectedRow<T extends { row_id?: unknown; coordinate_id?: unknown }>(
   rows: readonly T[],
