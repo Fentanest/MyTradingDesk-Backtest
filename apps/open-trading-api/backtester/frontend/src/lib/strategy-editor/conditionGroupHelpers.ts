@@ -133,7 +133,7 @@ export function defaultBetweenBounds(): { low: ConditionOperand; high: Condition
 export function applyOperatorChange(condition: BuilderCondition, operator: ConditionOperator): BuilderCondition {
   const next: BuilderCondition = { ...condition, operator };
   if (operator === "between") {
-    const bounds = condition.left.type === "calendar"
+    const bounds = condition.left.type === "calendar" || condition.right.type === "calendar"
       ? { low: { type: "value", value: 1 } as ConditionOperand, high: { type: "value", value: 5 } as ConditionOperand }
       : defaultBetweenBounds();
     const cleaned = omit(next, ["compareScalar", "compareOperation", "lookbackBars"]);

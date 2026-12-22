@@ -87,6 +87,15 @@ test("UX-P0-2: 달력 조건은 종류 select를 유지하고 전용 연산자·
   assert.deepEqual(between.low, { type: "value", value: 1 });
   assert.deepEqual(between.high, { type: "value", value: 5 });
 
+  const rightBetween = applyOperatorChange({
+    id: "cal_right_between",
+    left: { type: "value", value: 0 },
+    operator: "greater_than",
+    right: calendarOperand,
+  }, "between");
+  assert.deepEqual(rightBetween.low, { type: "value", value: 1 });
+  assert.deepEqual(rightBetween.high, { type: "value", value: 5 });
+
   const html = renderConditionBuilder({
     id: "cal_1",
     left: calendarOperand,
@@ -307,6 +316,9 @@ test("UX-P1-5: 외부 시리즈·벤치마크·다른 봉 주기는 미리보기
   assert.match(panel, /\{!previewable && <p role="status" className="ds-caption ds-signal-preview-empty" data-testid="signal-preview-empty">\{emptyMessage\}<\/p>\}/);
   assert.match(panel, /aria-disabled=\{Boolean\(externalNotice\) \|\| undefined\}/);
   assert.match(panel, /if \(!effectivePreviewable\) return;/);
+
+  const css = read("../../app/globals.css");
+  assert.match(css, /\.ds-signal-preview-empty\s*\{/);
 });
 
 test("UX-P2-1: 호환성 배지 버튼·확장 높이·빠른 종목 칩·자동 갱신 정렬·로딩 안내를 보장한다", () => {
