@@ -70,6 +70,8 @@ struct Record {
     done: usize,
     failed_legs: Vec<String>,
     daily_retries: Vec<UsDailyRetry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resolved_daily_retries: Vec<(String, String)>,
     no_trade: Vec<String>,
     stopped: String,
     /// Older records predate carried scheduling and always counted as campaign work.
@@ -123,6 +125,10 @@ impl Record {
             st.daily_retries
                 .retain(|old| old.symbol != retry.symbol || old.trading_date != retry.trading_date);
             st.daily_retries.push(retry);
+        }
+        for (symbol, trading_date) in self.resolved_daily_retries {
+            st.daily_retries
+                .retain(|old| old.symbol != symbol || old.trading_date != trading_date);
         }
         st.daily_retries
             .sort_by(|a, b| (&a.symbol, &a.trading_date).cmp(&(&b.symbol, &b.trading_date)));
@@ -367,6 +373,7 @@ pub(super) fn save(root: &str, local: &UsUpdateState, budget: &RunBudget) -> Opt
                         + local.failed_legs.len().saturating_sub(previous.2)
                 ],
                 daily_retries: local.daily_retries.clone(),
+                resolved_daily_retries: local.resolved_daily_retries.clone(),
                 no_trade: local.daily_no_trade_skips.clone(),
                 stopped: local.stopped_because.clone(),
                 counts: worker.counts,
@@ -678,6 +685,7 @@ async fn run_common<E: Executor>(
     template.frozen_legs.clear();
     template.frozen_plan = None;
     template.daily_retries.clear();
+    template.resolved_daily_retries.clear();
     template.failed_legs.clear();
     template.daily_no_trade_skips.clear();
     template.errors = 0;
@@ -1047,6 +1055,64 @@ mod retain_isolated_tests {
         assert!(should_retain_isolated(true, true));
         assert!(should_retain_isolated(false, false));
         assert!(should_retain_isolated(false, true));
+    }
+}
+
+#[cfg(test)]
+mod d573_resolved_daily_retry_tests {
+    use super::*;
+    #[test]
+    fn record_apply_removes_resolved_daily_retry_and_keeps_others() {
+        let mut st = UsUpdateState::default();
+        st.daily_retries = vec![
+            UsDailyRetry {
+                symbol: "AAA".into(),
+                trading_date: "2026-12-21".into(),
+                ..Default::default()
+            },
+            UsDailyRetry {
+                symbol: "BBB".into(),
+                trading_date: "2026-12-21".into(),
+                ..Default::default()
+            },
+        ];
+        let leg = UpdateLeg {
+            symbol: UsSymbol {
+                security_key: None,
+                symbol: "AAA".into(),
+                exchcd: "82".into(),
+                exchange: "NAS".into(),
+                active: true,
+                source: vec![],
+                extra: BTreeMap::new(),
+            },
+            period: "D".into(),
+            security_key: None,
+            tier: UpdateTier::Hot,
+            daily_back_days: 0,
+            target_date: "2026-12-21".into(),
+            bucket_id: "2026-12-21".into(),
+            completion: None,
+        };
+        let item = incremental::fresh(&st, &leg);
+        let record = Record {
+            revision: 1,
+            updated_at: String::new(),
+            id: incremental::key(&leg),
+            item,
+            errors: 0,
+            calls: 0,
+            done: 0,
+            failed_legs: Vec::new(),
+            daily_retries: Vec::new(),
+            resolved_daily_retries: vec![("AAA".into(), "2026-12-21".into())],
+            no_trade: Vec::new(),
+            stopped: String::new(),
+            counts: false,
+        };
+        record.apply(&mut st);
+        assert_eq!(st.daily_retries.len(), 1);
+        assert_eq!(st.daily_retries[0].symbol, "BBB");
     }
 }
 

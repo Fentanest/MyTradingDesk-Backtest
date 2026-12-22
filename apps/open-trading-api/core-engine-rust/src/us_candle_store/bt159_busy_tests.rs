@@ -1741,6 +1741,154 @@ fn bt_ui_12_assert_updated_recently(updated_at: &str, run_started: chrono::DateT
 }
 
 #[tokio::test]
+async fn d573_d_lane_slice_yields_to_due_daily_retry_then_update_alternates() {
+    let _serial = crate::test_update_gate::us().await;
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let dir = crate::test_temp::TestTempDir::new("d573-d-lane-yield");
+    let root = dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["AAA"]);
+    let now = Utc::now();
+    let target = full_session_settled_date(now.timestamp());
+    let retry_date = daily_storage_settled_date(now.timestamp());
+    let row_date = retry_date.replace('-', "");
+    let date = NaiveDate::parse_from_str(&target, "%Y-%m-%d").unwrap();
+    let plan = target_plan(vec![us_symbol("AAA")]);
+    let mut legs = build_update_legs_for_periods(
+        &plan,
+        date,
+        &plan.hot,
+        &["1m".into()],
+        now.timestamp(),
+    );
+    legs.sort_by_key(|leg| leg.period != "D");
+    let minute_start = legs
+        .iter()
+        .position(|leg| leg.period == "1m")
+        .expect("minute leg");
+    assert!(minute_start > 0);
+    let mut st = UsUpdateState {
+        campaign_id: "d573-d-lane".into(),
+        target_date: target.clone(),
+        running: true,
+        resume_pending: true,
+        execution_settled: false,
+        coverage_complete: false,
+        regular_zero_scope_checked: true,
+        frozen_work_ref: crate::candle_due::freeze_work(&root, &(&plan, &legs)).unwrap(),
+        denominator: Some(crate::candle_due::Denominator {
+            coordinates_count: legs.len(),
+            coordinates_hash: crate::calendar_contract::hash(
+                &serde_json::to_vec(&legs).unwrap(),
+            ),
+            ..Default::default()
+        }),
+        next_leg: 0,
+        legs_total: legs.len(),
+        daily_retries: vec![UsDailyRetry {
+            symbol: "AAA".into(),
+            exchcd: "82".into(),
+            exchange: "NAS".into(),
+            trading_date: retry_date.clone(),
+            retry_at: "2000-01-01T00:00:00Z".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    st.journal.campaign = st.campaign_id.clone();
+    let minute_id = incremental::key(&legs[minute_start]);
+    st.journal.settled.insert(minute_id, true);
+    save_update_state(&root, &st);
+    let period_plan = target_plan(Vec::new());
+    let period_legs: Vec<UpdateLeg> = Vec::new();
+    let period_state = UsUpdateState {
+        period_only: true,
+        campaign_id: "d573-d-lane-period".into(),
+        target_date: target,
+        resume_pending: true,
+        stopped_because: "daily_family_busy_exhausted".into(),
+        frozen_work_ref: crate::candle_due::freeze_work(
+            &root,
+            &(&period_plan, &period_legs),
+        )
+        .unwrap(),
+        denominator: Some(crate::candle_due::Denominator {
+            coordinates_count: 0,
+            coordinates_hash: crate::calendar_contract::hash(
+                &serde_json::to_vec(&period_legs).unwrap(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    save_update_state(&root, &period_state);
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (url, server) = serve_d_rows(row_date.clone(), requests.clone()).await;
+    let state = Arc::new(EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+        candle_ingestion: Arc::new(
+            crate::candle_ingestion::CandleIngestionService::open(&root).unwrap(),
+        ),
+        data_root: root.clone(),
+        gateway_internal_url: url,
+        backtest_jobs: crate::backtester::JobStore::new(),
+    });
+    struct LaneSliceGuard(std::path::PathBuf);
+    impl Drop for LaneSliceGuard {
+        fn drop(&mut self) {
+            D_LANE_SLICE_OVERRIDES.lock().unwrap().remove(&self.0);
+        }
+    }
+    let canonical_root = crate::candle_store::collection_gate::canonical_root_path(&root);
+    D_LANE_SLICE_OVERRIDES.lock().unwrap().insert(canonical_root.clone(), 0);
+    let slice_guard = LaneSliceGuard(canonical_root);
+
+    let starts = crate::backfill_util::test_watch_worker_starts(&root);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        run_daily_update(state.clone(), 20, now),
+    )
+    .await
+    .expect("run_daily_update yields at the D slice boundary");
+    let after = checked_update_state(&root, false).unwrap();
+    assert_eq!(after.stopped_because, "window_exceeded");
+    assert!(!after.running);
+    assert!(after.resume_pending);
+    assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
+    assert!(requests.lock().unwrap().is_empty(), "D slice made no provider call");
+
+    // First tick runs the due daily retry and promotes the settled observed row.
+    assert!(daily_retry_tick(state.clone(), 20, true, now));
+    wait_update_idle().await;
+    assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&1));
+    let after_retry = checked_update_state(&root, false).unwrap();
+    assert!(
+        after_retry.daily_retries.is_empty(),
+        "promoted retry must be removed: {:?}",
+        after_retry.daily_retries
+    );
+    assert!(
+        coverage(&root, "D", "AAA")
+            .is_some_and(|(_, to)| to >= row_date),
+        "settled observed row must be stored: {:?}",
+        coverage(&root, "D", "AAA")
+    );
+
+    // Next tick fairly hands the gate back to the pending daily update.
+    drop(slice_guard);
+    assert!(daily_retry_tick(state.clone(), 20, true, Utc::now()));
+    wait_update_idle().await;
+    assert_eq!(starts.snapshot().get("us_update"), Some(&1));
+    assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&1));
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn bt_ui_12_us_period_and_daily_resume_preserve_campaign_started_at() {
     let _serial = crate::test_update_gate::us().await;
     let _progress = progress_test_guard();

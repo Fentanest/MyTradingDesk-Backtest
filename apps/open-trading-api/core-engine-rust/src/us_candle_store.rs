@@ -4484,6 +4484,9 @@ struct UpdatePeriodOutcome {
     stored_rows: usize,
     proof_ids: Vec<String>,
     observed_target_row: bool,
+    /// The observed regular trading date was already storage-settled and was
+    /// committed in this same outcome, so no duplicate daily retry is needed.
+    pub observed_target_stored: bool,
     /// Exact target D row has volume=0 and the g3204 walk supplied a valid
     /// terminal proof. This is regular D evidence, never a g3203 exemption.
     verified_target_zero_volume: bool,
@@ -4662,6 +4665,7 @@ async fn update_symbol_period(
                 )
                 .await?,
                 observed_target_row: false,
+                observed_target_stored: false,
                 verified_target_zero_volume: false,
             });
         }
@@ -4710,6 +4714,7 @@ struct FetchedDailyStage {
     fetched: OverseasChartFetch,
     weekend_admission: Option<crate::weekend_period_queue::PeriodAdmission>,
     observed_target_row: bool,
+    observed_target_stored: bool,
     verified_target_zero_volume: bool,
     bars: Vec<Candle>,
     proofs: Vec<crate::candle_ingestion::ProviderProof>,
@@ -4736,6 +4741,8 @@ pub struct PendingDailyStorage {
     pub target_trading_date: String,
     pub daily_back_days: i64,
     pub observed_target_row: bool,
+    #[serde(default)]
+    pub observed_target_stored: bool,
     pub verified_target_zero_volume: bool,
     pub bars: Vec<Candle>,
     pub proofs: Vec<crate::candle_ingestion::ProviderProof>,
@@ -4773,6 +4780,7 @@ impl PendingDailyStorage {
             target_trading_date: stage.target_trading_date.clone(),
             daily_back_days: stage.daily_back_days,
             observed_target_row: stage.observed_target_row,
+            observed_target_stored: stage.observed_target_stored,
             verified_target_zero_volume: stage.verified_target_zero_volume,
             bars: stage.bars.clone(),
             raw_responses: stage
@@ -4908,10 +4916,21 @@ async fn fetch_daily_period_stage(
         });
         let verified_target_zero_volume =
             period == "D" && verified_daily_zero(&fetched, target_trading_date);
+        let settled_date = daily_storage_settled_date(now_ts);
+        let store_target = if period == "D" {
+            observe_trading_date
+                .filter(|obs| *obs > target_trading_date && *obs <= settled_date.as_str())
+                .unwrap_or(target_trading_date)
+        } else {
+            target_trading_date
+        };
+        let observed_target_stored = period == "D"
+            && observed_target_row
+            && observe_trading_date == Some(store_target);
         let bars = filter_update_store_bars(
             &fetched.candles,
             period,
-            target_trading_date,
+            store_target,
             now_ts,
         );
         Ok(FetchedDailyStage {
@@ -4922,6 +4941,7 @@ async fn fetch_daily_period_stage(
             fetched,
             weekend_admission,
             observed_target_row,
+            observed_target_stored,
             verified_target_zero_volume,
             bars,
             proofs: crate::candle_provenance::captured(),
@@ -5006,6 +5026,7 @@ async fn commit_daily_storage(
         target_trading_date,
         daily_back_days,
         observed_target_row,
+        observed_target_stored,
         verified_target_zero_volume,
         bars,
         proofs,
@@ -5107,6 +5128,7 @@ async fn commit_daily_storage(
             )
             .await?,
             observed_target_row,
+            observed_target_stored: complete && observed_target_stored,
             verified_target_zero_volume,
         })
     })
@@ -5652,6 +5674,10 @@ pub struct UsUpdateState {
     pub failed_legs: Vec<String>,
     /// 16:00 g3204 결과를 20:00 D-only 승격까지 추적하는 종목별 durable 원장.
     pub daily_retries: Vec<UsDailyRetry>,
+    /// Parallel worker local: (symbol, trading_date) D retries already committed
+    /// to canonical storage and therefore removed from the shared ledger.
+    #[serde(skip)]
+    pub(super) resolved_daily_retries: Vec<(String, String)>,
     /// Legacy wire name: actual `SYMBOL:trading_date` regular g3204 D evidence.
     /// It never proves all-session minute completeness.
     pub daily_no_trade_skips: Vec<String>,
@@ -6061,6 +6087,38 @@ fn daily_d_lane_complete(root: &str, daily: &UsUpdateState) -> bool {
 }
 
 const D_LANE_PERIOD_SLICE_SECONDS: u64 = 300;
+
+#[cfg(test)]
+static D_LANE_SLICE_OVERRIDES: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+    LazyLock::new(Default::default);
+
+fn d_lane_slice_seconds(root: &str) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(seconds) = D_LANE_SLICE_OVERRIDES
+        .lock()
+        .unwrap()
+        .get(&crate::candle_store::collection_gate::canonical_root_path(root))
+    {
+        return Some(*seconds);
+    }
+    #[cfg(not(test))]
+    let _ = root;
+    env_bool("US_CANDLE_UPDATE_ENABLED", false).then_some(D_LANE_PERIOD_SLICE_SECONDS)
+}
+
+fn daily_pool_open(state: &EngineState) -> bool {
+    state
+        .ls_auth
+        .as_ref()
+        .and_then(|ls| ls.cached_collection_key_health(collection_tr("D")))
+        .is_none_or(|keys| keys > 0)
+}
+
+fn has_due_daily_retry(st: &UsUpdateState, now: i64) -> bool {
+    st.daily_retries
+        .iter()
+        .any(|retry| retry_due_at(&retry.retry_at, now))
+}
 
 fn record_period_campaign_error(root: &str, message: &str) -> Result<()> {
     let mut st = checked_update_state(root, true)?;
@@ -6720,13 +6778,72 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                     shutdown_gate::automatic_collection_paused(&state.data_root)
                         || shutdown_gate::is_shutting_down(&state.data_root)
                 };
+                let slice_seconds = d_lane_slice_seconds(&state.data_root);
                 let mut due = period_resume_due(&state.data_root, Utc::now().timestamp());
                 if due && !paused_or_stopping() {
                     period_ran_for_due = true;
                     run_period_slice_best_effort(&state, max_calls).await;
                     due = period_resume_due(&state.data_root, Utc::now().timestamp());
                 }
-                if !due {
+                if let Some(slice_seconds) = slice_seconds {
+                    // Production schedule mode: never hold the shared updater gate
+                    // for an unbounded D sweep. Yield to due daily retries or a new
+                    // settlement day at the slice boundary.
+                    loop {
+                        if st.next_leg >= minute_start
+                            || (!st.stopped_because.is_empty()
+                                && st.stopped_because != "window_exceeded")
+                            || paused_or_stopping()
+                        {
+                            break;
+                        }
+                        let slice_policy = incremental::Policy {
+                            deadline: Some(
+                                std::time::Instant::now()
+                                    + std::time::Duration::from_secs(slice_seconds),
+                            ),
+                            delays: [
+                                std::time::Duration::from_secs(60),
+                                std::time::Duration::from_secs(300),
+                            ],
+                        };
+                        parallel_update::run(&state.data_root, &mut st, &legs[..minute_start], &[],
+                            &executor, &mut budget, &slice_policy).await?;
+                        if st.next_leg >= minute_start {
+                            break;
+                        }
+                        if st.stopped_because == "window_exceeded" {
+                            let now_ts = Utc::now().timestamp();
+                            if full_session_settled_date(now_ts).as_str()
+                                > st.target_date.as_str()
+                            {
+                                break;
+                            }
+                            if daily_pool_open(&state) && has_due_daily_retry(&st, now_ts) {
+                                break;
+                            }
+                            if period_resume_due(&state.data_root, now_ts) {
+                                st.stopped_because.clear();
+                                period_ran_for_due = true;
+                                run_period_slice_best_effort(&state, max_calls).await;
+                                continue;
+                            }
+                            st.stopped_because.clear();
+                            continue;
+                        }
+                        if !st.stopped_because.is_empty() {
+                            break;
+                        }
+                        if paused_or_stopping() {
+                            break;
+                        }
+                        due = period_resume_due(&state.data_root, Utc::now().timestamp());
+                        if due {
+                            period_ran_for_due = true;
+                            run_period_slice_best_effort(&state, max_calls).await;
+                        }
+                    }
+                } else if !due {
                     parallel_update::run(&state.data_root, &mut st, &legs[..minute_start], &[],
                         &executor, &mut budget, &policy).await?;
                 } else {
@@ -6827,7 +6944,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             st.execution_settled = false;
             st.resume_pending = true;
             save_update_state(&state.data_root, &st);
-            if matches!(st.stopped_because.as_str(), "period_lane_pending" | "collectors_paused")
+            if matches!(st.stopped_because.as_str(), "period_lane_pending" | "window_exceeded" | "collectors_paused")
                 || (busy_auto_resume && !shutdown_gate::is_shutting_down(&state.data_root))
             {
                 DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
@@ -8997,16 +9114,12 @@ fn daily_retry_tick(
     // An unobserved pool keeps the legacy retry-first order; a confirmed closed
     // D pool must not starve the pending minute resume behind a send that cannot
     // be admitted.
-    let daily_pool_open = state
-        .ls_auth
-        .as_ref()
-        .and_then(|ls| ls.cached_collection_key_health(collection_tr("D")))
-        .is_none_or(|keys| keys > 0);
+    let pool_open = daily_pool_open(&state);
     let yielded_turn = update_enabled
         && crate::backfill_util::take_yielded_turn("us", &state.data_root);
     if update_enabled
         && DAILY_UPDATE_PENDING.load(Ordering::SeqCst)
-        && daily_pool_open
+        && pool_open
         && matches!(
             current.stopped_because.as_str(),
             "period_lane_pending" | "window_exceeded"
@@ -9044,7 +9157,7 @@ fn daily_retry_tick(
             spawn_update_with_trigger(state, max_calls, "period_resume_after_daily");
             return true;
         }
-        if daily_pool_open
+        if pool_open
             && !yielded_turn
             && retry_due()
             && spawn_due_daily_retries(state.clone(), max_calls)
