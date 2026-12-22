@@ -44,6 +44,8 @@ import {
   addChildGroup,
   addConditionAt,
   barsProblem,
+  buildLeftOperandUpdate,
+  buildRightOperandUpdate,
   canAddChildGroup,
   canUseStageAction,
   countConditionsDeep,
@@ -1337,41 +1339,10 @@ function ConditionCard({
   const slopePreview = slopeLivePreviewText(condition, indicators, runtimeParams);
   const showSlopeUnitGuard = shouldShowSlopeUnitMismatchGuard(condition);
   const updateLeft = (operand: ConditionOperand) => {
-    if (operand.type === "event" && operand.eventField === "side") {
-      onUpdate({ left: operand, operator: "equals", right: { type: "value", value: "SELL" } });
-    } else if (operand.type === "event" && operand.eventField === "order_id") {
-      onUpdate({ left: operand, operator: "equals", right: { type: "value", value: "" } });
-    } else if (
-      operand.type === "event" &&
-      (operand.eventField === "fill_qty" || operand.eventField === "fill_price") &&
-      condition.right.type === "value" &&
-      typeof condition.right.value === "string"
-    ) {
-      onUpdate({ left: operand, right: { type: "value", value: 0 } });
-    } else if (operand.type === "calendar") {
-      const nextOperator = CALENDAR_OPERATORS.includes(condition.operator) ? condition.operator : "equals";
-      if (nextOperator === "between") {
-        onUpdate({ left: operand, operator: nextOperator, low: { type: "value", value: 1 }, high: { type: "value", value: 5 } });
-      } else {
-        const keepRight = condition.right.type === "value" && isWeekdayNumber(condition.right.value);
-        onUpdate({ left: operand, operator: nextOperator, ...(keepRight ? {} : { right: { type: "value", value: 1 } as ConditionOperand }) });
-      }
-    } else {
-      onUpdate({ left: operand });
-    }
+    onUpdate(buildLeftOperandUpdate(condition, operand));
   };
   const updateRight = (operand: ConditionOperand) => {
-    if (operand.type === "calendar") {
-      const nextOperator = CALENDAR_OPERATORS.includes(condition.operator) ? condition.operator : "equals";
-      if (nextOperator === "between") {
-        onUpdate({ right: operand, operator: nextOperator, low: { type: "value", value: 1 }, high: { type: "value", value: 5 } });
-      } else {
-        const keepLeft = condition.left.type === "value" && isWeekdayNumber(condition.left.value);
-        onUpdate({ right: operand, operator: nextOperator, ...(keepLeft ? {} : { left: { type: "value", value: 1 } as ConditionOperand }) });
-      }
-    } else {
-      onUpdate({ right: operand });
-    }
+    onUpdate(buildRightOperandUpdate(condition, operand));
   };
   return (
     <div

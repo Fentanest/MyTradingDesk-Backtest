@@ -227,3 +227,91 @@ export function barsProblem(value: number | string | undefined, min: number): st
 export function isWeekdayNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 7;
 }
+
+/** 좌변 선택 변경 시 연산자·우변·구간 기본값 전환. */
+export function buildLeftOperandUpdate(
+  condition: BuilderCondition,
+  nextLeft: ConditionOperand,
+): Partial<BuilderCondition> {
+  if (nextLeft.type === "event" && nextLeft.eventField === "side") {
+    return { left: nextLeft, operator: "equals", right: { type: "value", value: "SELL" } };
+  }
+  if (nextLeft.type === "event" && nextLeft.eventField === "order_id") {
+    return { left: nextLeft, operator: "equals", right: { type: "value", value: "" } };
+  }
+  if (nextLeft.type === "calendar") {
+    const nextOperator = CALENDAR_OPERATORS.includes(condition.operator) ? condition.operator : "equals";
+    if (nextOperator === "between") {
+      return { left: nextLeft, operator: nextOperator, low: { type: "value", value: 1 }, high: { type: "value", value: 5 } };
+    }
+    const keepRight = condition.right.type === "value" && isWeekdayNumber(condition.right.value);
+    return {
+      left: nextLeft,
+      operator: nextOperator,
+      ...(keepRight ? {} : { right: { type: "value", value: 1 } as ConditionOperand }),
+    };
+  }
+  const updates: Partial<BuilderCondition> = { left: nextLeft };
+  if (
+    nextLeft.type === "event" &&
+    (nextLeft.eventField === "fill_qty" || nextLeft.eventField === "fill_price") &&
+    condition.right.type === "value" &&
+    typeof condition.right.value === "string"
+  ) {
+    updates.right = { type: "value", value: 0 };
+  }
+  if (condition.left.type === "calendar" && condition.right.type !== "calendar") {
+    if (
+      condition.operator === "between" &&
+      condition.low?.type === "value" &&
+      condition.low.value === 1 &&
+      condition.high?.type === "value" &&
+      condition.high.value === 5
+    ) {
+      Object.assign(updates, defaultBetweenBounds());
+    } else if (
+      condition.operator !== "between" &&
+      condition.right.type === "value" &&
+      isWeekdayNumber(condition.right.value)
+    ) {
+      updates.right = { type: "value", value: 0 };
+    }
+  }
+  return updates;
+}
+
+/** 우변 선택 변경 시 연산자·좌변·구간 기본값 전환. */
+export function buildRightOperandUpdate(
+  condition: BuilderCondition,
+  nextRight: ConditionOperand,
+): Partial<BuilderCondition> {
+  if (nextRight.type === "calendar") {
+    const nextOperator = CALENDAR_OPERATORS.includes(condition.operator) ? condition.operator : "equals";
+    if (nextOperator === "between") {
+      return { right: nextRight, operator: nextOperator, low: { type: "value", value: 1 }, high: { type: "value", value: 5 } };
+    }
+    const keepLeft = condition.left.type === "value" && isWeekdayNumber(condition.left.value);
+    return {
+      right: nextRight,
+      operator: nextOperator,
+      ...(keepLeft ? {} : { left: { type: "value", value: 1 } as ConditionOperand }),
+    };
+  }
+  const updates: Partial<BuilderCondition> = { right: nextRight };
+  if (condition.right.type === "calendar") {
+    if (condition.left.type === "value") {
+      updates.left = { type: "price", priceField: "close" };
+    }
+    if (
+      condition.left.type !== "calendar" &&
+      condition.operator === "between" &&
+      condition.low?.type === "value" &&
+      condition.low.value === 1 &&
+      condition.high?.type === "value" &&
+      condition.high.value === 5
+    ) {
+      Object.assign(updates, defaultBetweenBounds());
+    }
+  }
+  return updates;
+}
