@@ -160,7 +160,13 @@ impl MetadataEntryV2 {
     }
 }
 pub fn logical_identity(s: &SeriesLedgerSeries) -> Identity {
-    MetadataEntryV2::from_logical(s, String::new()).identity()
+    Identity {
+        asset: s.asset.clone(),
+        market: s.market.clone(),
+        venue: s.venue.clone(),
+        symbol: s.symbol.clone(),
+        timeframe: s.timeframe.clone(),
+    }
 }
 pub fn projection_digest(logical: &SeriesLedgerSeries) -> Result<String> {
     Ok(sha(&encode(logical)?))
@@ -1280,9 +1286,15 @@ pub fn decode_page(bytes: &[u8], caps: &Caps) -> Result<(MetadataPageV2, usize)>
     {
         return Err(invalid("duplicate or unsorted store_ref"));
     }
-    let mut ids = BTreeSet::new();
+    let mut ids = HashSet::with_capacity(p.entries.len());
     for e in &p.entries {
-        if !ids.insert(e.identity()) {
+        if !ids.insert((
+            e.asset.as_str(),
+            e.market.as_str(),
+            e.venue.as_str(),
+            e.symbol.as_str(),
+            e.timeframe.as_str(),
+        )) {
             return Err(invalid("duplicate identity"));
         }
     }

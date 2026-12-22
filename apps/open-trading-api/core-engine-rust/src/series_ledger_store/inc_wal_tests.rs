@@ -129,8 +129,9 @@ fn inc_wal_r1_hot_pressure_refused_before_prepare_and_historical_pending_recover
         commit(&data, &handle, c, &rows(&data, c, DAY)).unwrap();
     }
     let permit = handle.try_new_write().unwrap();
-    let a = permit.begin_hot_projection().unwrap();
-    let b = permit.begin_hot_projection().unwrap();
+    let slots: Vec<_> = (0..handle.caps.hot_projection_concurrency)
+        .map(|_| permit.begin_hot_projection().unwrap())
+        .collect();
     for c in &coordinates {
         let next = rows(&data, c, DAY + 86_400);
         let before = tree_bytes(data.path());
@@ -141,7 +142,7 @@ fn inc_wal_r1_hot_pressure_refused_before_prepare_and_historical_pending_recover
         assert_eq!(before, tree_bytes(data.path()));
         stage_pending(&data, c, &next);
     }
-    drop((a, b, permit, handle));
+    drop((slots, permit, handle));
     let mut startup = Startup::acquire(data.path().to_str().unwrap());
     startup.error = candle_wal::recover_all(data.path().to_str().unwrap())
         .err()
@@ -555,10 +556,9 @@ fn inc_wal_new_and_existing_pressure_rejected_before_any_wal_mutation() {
             let next = rows(&data, COORDINATE, DAY + 86_400);
             let permit = handle.try_new_write().unwrap();
             let slots = (pressure == "slots").then(|| {
-                (
-                    permit.begin_hot_projection().unwrap(),
-                    permit.begin_hot_projection().unwrap(),
-                )
+                (0..handle.caps.hot_projection_concurrency)
+                    .map(|_| permit.begin_hot_projection().unwrap())
+                    .collect::<Vec<_>>()
             });
             let parser = (pressure == "parser").then(|| handle.parse.lock().unwrap());
             let metadata =
@@ -1060,7 +1060,7 @@ fn inc_wal_prepared_projection_holds_slot_and_does_not_reload_calendar_or_parser
         let input = rows(&data, COORDINATE, DAY + 86_400);
         let permit = handle.try_new_write().unwrap();
         let mut parser = None;
-        let mut second_slot = None;
+        let mut extra_slots = Vec::new();
         writer::with_wal_projection(
             data.path().to_str().unwrap(),
             COORDINATE,
@@ -1074,7 +1074,9 @@ fn inc_wal_prepared_projection_holds_slot_and_does_not_reload_calendar_or_parser
                 // This callback is the boundary where commit_new writes PREPARE
                 // and COMMIT. The reserved slot and prepared calendar decisions
                 // must survive resource pressure after this point.
-                second_slot = Some(permit.begin_hot_projection().unwrap());
+                for _ in 1..handle.caps.hot_projection_concurrency {
+                    extra_slots.push(permit.begin_hot_projection().unwrap());
+                }
                 assert!(permit.begin_hot_projection().is_err());
                 parser = Some(handle.parse.lock().unwrap());
                 fs::remove_file(
@@ -1086,7 +1088,7 @@ fn inc_wal_prepared_projection_holds_slot_and_does_not_reload_calendar_or_parser
             },
         )
         .unwrap();
-        drop((parser, second_slot, permit));
+        drop((parser, extra_slots, permit));
         let view = handle.try_read_view().unwrap();
         assert_eq!(
             view.coordinate(COORDINATE)
@@ -2653,4 +2655,153 @@ fn uncover_optional_proof_absence_and_marker_preserve_applied_values() {
     assert!(candle_wal::commit_new(match &permit { crate::series_ledger_store::RuntimeWritePermit::New(p) => p, _ => unreachable!() },
         root, &path, &damaged).is_err());
     assert_eq!(tree_bytes(data.path()), before, "actual receipt/CSV contradiction cannot be overwritten");
+}
+
+struct HotSlotBarrier {
+    parties: usize,
+    count: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+impl HotSlotBarrier {
+    fn new(parties: usize) -> Self {
+        Self {
+            parties,
+            count: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+    fn wait(&self, timeout: std::time::Duration) -> bool {
+        let mut count = self.count.lock().unwrap();
+        *count += 1;
+        if *count >= self.parties {
+            self.cv.notify_all();
+            return true;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        while *count < self.parties {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (guard, result) = self.cv.wait_timeout(count, remaining).unwrap();
+            count = guard;
+            if result.timed_out() && *count < self.parties {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[test]
+fn inc_wal_four_krx_workers_hold_hot_slots_concurrently_and_commit() {
+    let (data, handle) = empty_store();
+    let coordinates = [
+        "candle-store/krx/D/005305.csv",
+        "candle-store/krx/D/005300.csv",
+        "candle-store/krx/D/005320.csv",
+        "candle-store/krx/D/005360.csv",
+    ];
+    assert_eq!(handle.caps.hot_projection_concurrency, 4);
+    for coordinate in coordinates {
+        commit(&data, &handle, coordinate, &rows(&data, coordinate, DAY)).unwrap();
+    }
+    let root = data.path().to_str().unwrap().to_owned();
+    let barrier = Arc::new(HotSlotBarrier::new(coordinates.len()));
+    let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let workers: Vec<_> = coordinates
+        .iter()
+        .map(|coordinate| {
+            let coordinate = (*coordinate).to_owned();
+            let input = rows(&data, &coordinate, DAY + 86_400);
+            let handle = handle.clone();
+            let root = root.clone();
+            let barrier = barrier.clone();
+            let peak = peak.clone();
+            let errors = errors.clone();
+            std::thread::spawn(move || {
+                let path = Path::new(&root).join(&coordinate);
+                let permit = match handle.try_new_write() {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        errors
+                            .lock()
+                            .unwrap()
+                            .push(format!("{coordinate}: permit {error:?}"));
+                        return;
+                    }
+                };
+                let barrier_for_hook = barrier.clone();
+                let peak_for_hook = peak.clone();
+                writer::TEST_HOT_SLOT_HOOK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move |store: &StoreHandle| {
+                        if !barrier_for_hook.wait(std::time::Duration::from_secs(3)) {
+                            return Err(StoreError::new(
+                                ErrorKind::InvalidFormat,
+                                "hot-slot barrier timed out",
+                            ));
+                        }
+                        peak_for_hook.fetch_max(
+                            store.hot_projection_in_use(),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                        Ok(())
+                    }));
+                });
+                let lock = crate::backfill_util::file_lock(&path);
+                let _csv = lock.try_lock().unwrap();
+                if let Err(error) = candle_wal::merge_runtime(
+                    &RuntimeWritePermit::New(permit),
+                    &root,
+                    &path,
+                    input.as_slice(),
+                    "D",
+                    candle_wal::MergeMode::Upsert,
+                ) {
+                    errors
+                        .lock()
+                        .unwrap()
+                        .push(format!("{coordinate}: {error:#}"));
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let failures = errors.lock().unwrap().clone();
+    assert!(
+        failures.is_empty(),
+        "concurrent hot projection failures: {failures:?}"
+    );
+    let peak_slots = peak.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        peak_slots >= coordinates.len(),
+        "all four workers must hold hot slots concurrently, peak={peak_slots}"
+    );
+    for coordinate in coordinates {
+        let path = data.path().join(coordinate);
+        assert_eq!(
+            crate::candle_csv::read(&path).unwrap().len(),
+            2,
+            "{coordinate}"
+        );
+        let (tx, new_sha) = candle_wal::test_committed_receipt(&root, coordinate);
+        assert_eq!(
+            crate::candle_csv::sha(&fs::read(&path).unwrap()),
+            new_sha,
+            "{coordinate} CSV/WAL hash"
+        );
+        assert_applied(&data, &handle, coordinate);
+        let view = handle.try_read_view().unwrap();
+        let receipt = view
+            .coordinate(coordinate)
+            .unwrap()
+            .envelope
+            .projection_receipt
+            .unwrap();
+        assert_eq!(receipt.tx_id, tx, "{coordinate}");
+        assert_eq!(receipt.new_sha, new_sha, "{coordinate}");
+    }
+    assert_eq!(handle.memory_usage().1, 0);
 }

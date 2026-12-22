@@ -221,35 +221,56 @@ impl<T> DecodeCache<T> {
         self.entries.push((key.to_owned(), value, bytes));
     }
 }
-pub(crate) type PageCache = DecodeCache<(MetadataPageV2, usize)>;
+/// Decoded page cache value: the shared immutable page Arc plus the existing
+/// parse-budget charge returned to `h.metadata.reserve` on every hit/miss.
+pub(crate) struct PageCacheValue {
+    page: std::sync::Arc<MetadataPageV2>,
+    parse_bytes: usize,
+}
+pub(crate) type PageCache = DecodeCache<PageCacheValue>;
 pub(crate) type CoordinateCache = DecodeCache<(CoordinateEnvelopeV2, usize)>;
 const PAGE_CACHE_ENTRIES: usize = 256;
 const COORDINATE_CACHE_ENTRIES: usize = 16;
 const COORDINATE_CACHE_BYTES_MAX: usize = 4 * 1024 * 1024;
 pub(crate) const LISTING_PAGE_BUSY_BACKOFF_MS: &[u64] = &[20, 50, 100];
+/// Exact retained memory of a decoded page: struct, Vec allocation, every
+/// owned string length, and eligibility string bytes. Parse-time accounting
+/// (the `usize` returned by `decode_page`) is deliberately separate.
+pub(crate) fn retained_page_bytes(page: &MetadataPageV2) -> usize {
+    std::mem::size_of::<MetadataPageV2>()
+        + page.ledger_epoch.len()
+        + page.bucket.len()
+        + page.entries.capacity() * std::mem::size_of::<MetadataEntryV2>()
+        + page
+            .entries
+            .iter()
+            .map(|e| {
+                e.asset.len()
+                    + e.market.len()
+                    + e.venue.len()
+                    + e.symbol.len()
+                    + e.timeframe.len()
+                    + e.store_ref.len()
+                    + e.payload_ref.len()
+                    + eligibility_bytes(&e.eligibility)
+            })
+            .sum::<usize>()
+}
 fn page_cache_byte_cap(h: &StoreHandle) -> usize {
-    (h.caps.max_metadata_lock_pin_cache_bytes / 2).max(1)
+    (h.caps.max_metadata_lock_pin_cache_bytes * 3 / 4).max(1)
 }
 fn coordinate_cache_byte_cap(h: &StoreHandle) -> usize {
     (h.caps.max_hot_transient_bytes / 4).min(COORDINATE_CACHE_BYTES_MAX)
 }
-/// Content-addressed read of an already decoded page. Advances the LRU only;
-/// no decode or parser lock is taken on a hit.
-pub(crate) fn cached_page(
-    h: &StoreHandle,
-    sha256: &str,
-) -> Option<std::sync::Arc<(MetadataPageV2, usize)>> {
-    h.page_cache.lock().ok()?.get(sha256)
-}
 /// Decode (never validate) a page, reusing a prior decode of the exact same
 /// SHA-256-verified bytes. Identity validation always re-runs on the caller.
-fn decode_page_cached(
+pub(crate) fn decode_page_cached(
     h: &StoreHandle,
     raw: &paths::ReadFile,
-) -> Result<std::sync::Arc<(MetadataPageV2, usize)>> {
+) -> Result<(std::sync::Arc<MetadataPageV2>, usize)> {
     if let Ok(mut cache) = h.page_cache.lock() {
         if let Some(hit) = cache.get(&raw.sha256) {
-            return Ok(hit);
+            return Ok((hit.page.clone(), hit.parse_bytes));
         }
     }
     let parse = h.acquire_parse_op("decode_page")?;
@@ -257,33 +278,45 @@ fn decode_page_cached(
     // reuses the first decode instead of deserializing the same page twice.
     if let Ok(mut cache) = h.page_cache.lock() {
         if let Some(hit) = cache.get(&raw.sha256) {
-            return Ok(hit);
+            return Ok((hit.page.clone(), hit.parse_bytes));
         }
     }
     #[cfg(test)]
     TEST_PAGE_CACHE_DECODES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let decoded = std::sync::Arc::new(decode_page(&raw.bytes, &h.caps)?);
+    let (page, parse_bytes) = decode_page(&raw.bytes, &h.caps)?;
+    let retained = retained_page_bytes(&page);
+    let page = std::sync::Arc::new(page);
+    let cached = std::sync::Arc::new(PageCacheValue {
+        page: page.clone(),
+        parse_bytes,
+    });
     if let Ok(mut cache) = h.page_cache.lock() {
-        cache.insert(&raw.sha256, decoded.clone(), decoded.1, PAGE_CACHE_ENTRIES, page_cache_byte_cap(h));
+        cache.insert(
+            &raw.sha256,
+            cached,
+            retained,
+            PAGE_CACHE_ENTRIES,
+            page_cache_byte_cap(h),
+        );
     }
     drop(parse);
-    Ok(decoded)
+    Ok((page, parse_bytes))
 }
 /// Full-scan decode: reuse a hot cached page (promoting on hit) but never
 /// insert a miss into the shared page cache or evict its hot working set.
 fn decode_page_for_scan(
     h: &StoreHandle,
     raw: &paths::ReadFile,
-) -> Result<std::sync::Arc<(MetadataPageV2, usize)>> {
+) -> Result<(std::sync::Arc<MetadataPageV2>, usize)> {
     if let Ok(mut cache) = h.page_cache.lock() {
         if let Some(hit) = cache.get(&raw.sha256) {
-            return Ok(hit);
+            return Ok((hit.page.clone(), hit.parse_bytes));
         }
     }
     let parse = h.acquire_parse_op("decode_page_scan")?;
-    let decoded = std::sync::Arc::new(decode_page(&raw.bytes, &h.caps)?);
+    let (page, parse_bytes) = decode_page(&raw.bytes, &h.caps)?;
     drop(parse);
-    Ok(decoded)
+    Ok((std::sync::Arc::new(page), parse_bytes))
 }
 /// Decode (never validate) a coordinate envelope; same contract as pages.
 fn decode_coordinate_cached(
@@ -379,7 +412,13 @@ pub(crate) fn validate_page(h: &StoreHandle, active: &ActiveV2, reference: &Page
             return Err(format::invalid("root/page binding"));
         }
         for e in &page.entries {
-            if resolve(h, &e.store_ref)? != e.identity() {
+            let resolved = resolve(h, &e.store_ref)?;
+            if resolved.asset != e.asset
+                || resolved.market != e.market
+                || resolved.venue != e.venue
+                || resolved.symbol != e.symbol
+                || resolved.timeframe != e.timeframe
+            {
                 return Err(StoreError::new(
                     ErrorKind::IdentityMismatch,
                     "page identity",
@@ -387,7 +426,7 @@ pub(crate) fn validate_page(h: &StoreHandle, active: &ActiveV2, reference: &Page
             }
             let hash = format::sha(e.store_ref.as_bytes());
             if hash[..2] != page.bucket
-                || e.payload_ref != paths::payload_ref(&page.ledger_epoch, &e.store_ref)
+                || e.payload_ref != paths::payload_ref_from_hash(&page.ledger_epoch, &hash)
             {
                 return Err(StoreError::new(
                     ErrorKind::InvalidPath,
@@ -422,7 +461,7 @@ pub(crate) fn validate_coordinate(active: &ActiveV2, identity: &Identity, entry:
     Ok(receipt)
 }
 struct Page {
-    value: MetadataPageV2,
+    value: std::sync::Arc<MetadataPageV2>,
     _memory: Ticket,
 }
 struct NewSnapshot {
@@ -980,13 +1019,17 @@ impl ReadView {
     }
     /// Read, digest-check, decode and bind one metadata page of this snapshot.
     /// Callers own the memory accounting (pinned cache or scan-transient).
-    fn load_page(&self, index: usize) -> Result<(MetadataPageV2, usize)> {
+    fn load_page(&self, index: usize) -> Result<(std::sync::Arc<MetadataPageV2>, usize)> {
         self.load_page_mode(index, false)
     }
-    fn load_page_scan(&self, index: usize) -> Result<(MetadataPageV2, usize)> {
+    fn load_page_scan(&self, index: usize) -> Result<(std::sync::Arc<MetadataPageV2>, usize)> {
         self.load_page_mode(index, true)
     }
-    fn load_page_mode(&self, index: usize, scan: bool) -> Result<(MetadataPageV2, usize)> {
+    fn load_page_mode(
+        &self,
+        index: usize,
+        scan: bool,
+    ) -> Result<(std::sync::Arc<MetadataPageV2>, usize)> {
         let h = &self.lease.handle;
         let s = self
             .new
@@ -1006,12 +1049,11 @@ impl ReadView {
             return Err(StoreError::new(ErrorKind::GenerationBusy, "parser occupied"));
         }
         // Cache hits take no parser; identity validation re-runs on every load.
-        let decoded = if scan {
+        let (page, n) = if scan {
             decode_page_for_scan(h, &raw)?
         } else {
             decode_page_cached(h, &raw)?
         };
-        let (page, n) = (decoded.0.clone(), decoded.1);
         validate_page(h, &s.active, reference, &page)?;
         Ok((page, n))
     }

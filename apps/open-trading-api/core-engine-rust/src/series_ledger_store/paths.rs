@@ -970,5 +970,8 @@ pub fn page_ref(epoch: &str, bucket: &str, sha: &str) -> String {
 }
 pub fn payload_ref(epoch: &str, store_ref: &str) -> String {
     let h = format::sha(store_ref.as_bytes());
-    format!("epochs/{epoch}/series/{}/{}.json", &h[..2], h)
+    payload_ref_from_hash(epoch, &h)
+}
+pub fn payload_ref_from_hash(epoch: &str, hash: &str) -> String {
+    format!("epochs/{epoch}/series/{}/{}.json", &hash[..2], hash)
 }

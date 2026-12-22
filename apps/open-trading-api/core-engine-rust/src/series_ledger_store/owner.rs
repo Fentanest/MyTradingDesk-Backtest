@@ -304,6 +304,10 @@ impl StoreHandle {
     pub(crate) fn hot_slot_notify(&self) -> &(Mutex<u64>, std::sync::Condvar) {
         &self.hot_slot_notify
     }
+    #[cfg(test)]
+    pub(crate) fn hot_projection_in_use(&self) -> usize {
+        self.hot_projection_count.load(Ordering::Acquire)
+    }
     pub(crate) fn metadata_publication_notify(&self) -> &(Mutex<u64>, std::sync::Condvar) {
         &self.metadata_publication_notify
     }
@@ -438,7 +442,7 @@ impl StoreHandle {
             active_commits: Mutex::new(HashMap::new()),
             active_commits_changed: std::sync::Condvar::new(),
             root_cache: Mutex::new(None),
-            page_cache: Mutex::new(reader::DecodeCache::new()),
+            page_cache: Mutex::new(reader::PageCache::new()),
             coordinate_cache: Mutex::new(reader::DecodeCache::new()),
             metadata,
             transient: Budget::new(caps.max_hot_transient_bytes),

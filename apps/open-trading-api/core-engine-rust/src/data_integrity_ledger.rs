@@ -3344,11 +3344,14 @@ pub(crate) fn project_wal_image(
 pub(crate) fn summarize_wal_rows(data_root: &str, coordinate: &str, source: &mut crate::candle_authority::Rows<'_>) -> Result<crate::candle_authority::projection::Summary> {
     let root = Path::new(data_root);
     let key = series_key_from_path(root, &root.join(coordinate)).ok_or_else(|| anyhow!("unrecognized WAL series {coordinate}"))?;
+    let uses_bucket = domestic_periods::uses_bucket(&key);
+    let is_daily_or_above = matches!(key.timeframe.as_str(), "D" | "W" | "M" | "Y");
+    let tz = series_timezone(&key);
     crate::candle_authority::projection::summarize(data_root, source, |row| {
         let utc = DateTime::from_timestamp(row.candle.ts, 0).ok_or_else(|| anyhow!("invalid WAL timestamp"))?;
-        let date = if matches!(key.timeframe.as_str(), "D" | "W" | "M" | "Y") { utc.format("%Y%m%d").to_string() }
-            else { utc.with_timezone(&series_timezone(&key)).format("%Y%m%d").to_string() };
-        domestic_periods::date_key(&key, &date)
+        let date = if is_daily_or_above { utc.format("%Y%m%d").to_string() }
+            else { utc.with_timezone(&tz).format("%Y%m%d").to_string() };
+        if uses_bucket { domestic_periods::date_key(&key, &date) } else { Ok(date) }
     })
 }
 
@@ -3481,33 +3484,59 @@ pub(crate) fn project_wal_summary(
             }
         }
     }
+    let mut slots: Vec<Option<SeriesDateEntry>> = std::mem::take(&mut series.dates)
+        .into_iter()
+        .map(Some)
+        .collect();
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(slots.len());
+    for (position, slot) in slots.iter().enumerate() {
+        if let Some(entry) = slot {
+            index.entry(entry.trading_date.clone()).or_insert(position);
+        }
+    }
     for (date, observed) in dates {
-        let existing = series.dates.iter().find(|d| d.trading_date == *date);
+        let existing = index.get(date).and_then(|&position| slots[position].take());
+        let (provider_bad_rows, expected, attempt_count, next_retry_at, request_hash, calendar_proof_id) =
+            match existing {
+                Some(existing) => (
+                    existing.provider_bad_rows,
+                    existing.expected,
+                    existing.attempt_count,
+                    existing.next_retry_at,
+                    existing.request_hash,
+                    existing.calendar_proof_id,
+                ),
+                None => (Vec::new(), false, 0, None, String::new(), String::new()),
+            };
         let entry = SeriesDateEntry {
-            provider_bad_rows:existing.map(|d|d.provider_bad_rows.clone()).unwrap_or_default(),
+            provider_bad_rows,
             trading_date: date.clone(),
             state: if error.is_some() {
                 SeriesDateState::Retry
             } else {
                 SeriesDateState::Complete
             },
-            expected: existing.is_some_and(|d| d.expected),
-            attempt_count: existing.map_or(0, |d| d.attempt_count),
-            next_retry_at: existing.and_then(|d| d.next_retry_at.clone()),
+            expected,
+            attempt_count,
+            next_retry_at,
             last_error_class: error.map(str::to_string),
             proof_id: observed.proof.clone(),
-            request_hash: existing.map_or_else(String::new, |d| d.request_hash.clone()),
-            calendar_proof_id: existing.map_or_else(String::new, |d| d.calendar_proof_id.clone()),
+            request_hash,
+            calendar_proof_id,
             observed_rows: observed.count,
             observed_rows_hash: observed.hashes.clone(),
             proof_kind: error.unwrap_or("wal_commit").into(),
         };
-        if let Some(slot) = series.dates.iter_mut().find(|d| d.trading_date == *date) {
-            *slot = entry;
-        } else {
-            series.dates.push(entry);
+        match index.get(date).copied() {
+            Some(position) => slots[position] = Some(entry),
+            None => {
+                let position = slots.len();
+                index.insert(date.clone(), position);
+                slots.push(Some(entry));
+            }
         }
     }
+    series.dates = slots.into_iter().flatten().collect();
     series
         .dates
         .sort_by(|a, b| a.trading_date.cmp(&b.trading_date));
@@ -5071,5 +5100,85 @@ mod nxt_cutover_startup_tests {
             classify_nxt_cutover_startup(&root),
             NxtCutoverStartupStatus::LegacyUnavailable(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod bt147_projection_perf_tests {
+    use super::*;
+
+    #[test]
+    fn bt147_project_wal_image_3500_rows_is_linear_and_preserves_existing_evidence() {
+        let root_dir = crate::test_temp::TestTempDir::new("bt147-proj-3500");
+        let root = root_dir.to_path_buf();
+        let coordinate = "candle-store/krx/D/005305.csv";
+        let start = NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let rows: Vec<_> = (0..3500)
+            .map(|i| {
+                crate::candle_csv::Row::legacy(crate::candle::Candle::new(
+                    start + i as i64 * 86_400,
+                    100.0 + (i % 5) as f64,
+                    101.0,
+                    99.0,
+                    100.5,
+                    10.0,
+                ))
+            })
+            .collect();
+        let started = Instant::now();
+        let first = project_wal_image(
+            root.to_str().unwrap(),
+            coordinate,
+            None,
+            &rows,
+            None,
+            false,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("BT147 project_wal_image 3500 rows elapsed={elapsed:?}");
+        assert_eq!(first.dates.len(), 3500);
+        assert!(first
+            .dates
+            .windows(2)
+            .all(|pair| pair[0].trading_date < pair[1].trading_date));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "3500-row projection must stay linear and fast: {elapsed:?}"
+        );
+
+        let mut existing = first;
+        existing.dates[0].expected = true;
+        existing.dates[0].attempt_count = 7;
+        existing.dates[0].next_retry_at = Some("2026-10-25T00:00:00Z".into());
+        existing.dates[0].provider_bad_rows = vec!["bad-row".into()];
+        existing.dates[0].request_hash = "r".repeat(64);
+        existing.dates[0].calendar_proof_id = "cal:kr:regular:20200101".into();
+        let second = project_wal_image(
+            root.to_str().unwrap(),
+            coordinate,
+            Some(existing),
+            &rows,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(second.dates.len(), 3500);
+        let preserved = &second.dates[0];
+        assert!(preserved.expected);
+        assert_eq!(preserved.attempt_count, 7);
+        assert_eq!(
+            preserved.next_retry_at.as_deref(),
+            Some("2026-10-25T00:00:00Z")
+        );
+        assert_eq!(preserved.provider_bad_rows, vec!["bad-row".to_string()]);
+        assert_eq!(preserved.request_hash, "r".repeat(64));
+        assert_eq!(preserved.calendar_proof_id, "cal:kr:regular:20200101");
+        assert_eq!(preserved.observed_rows, 1);
     }
 }
