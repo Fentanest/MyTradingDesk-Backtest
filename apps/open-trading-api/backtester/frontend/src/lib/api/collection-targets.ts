@@ -1,4 +1,5 @@
 /** BT-C5: core owns membership and trash; the UI only projects its facts. */
+import { sha256Hex } from "@/lib/safe-crypto";
 import { searchSymbols } from "./symbols";
 import { apiGet, apiMutate } from "./client";
 import { opsAuthHeaders, withOpsSession } from "./ops-session";
@@ -134,8 +135,8 @@ export async function targetBinding(market: Market, action: Action, key: string)
     } else {
       value = action.kind === "mode" ? action.mode : action.codes.join(",");
     }
-    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${operation_class}|${market}|${value}`));
-    scope = { request_id: `targets1:${Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("")}` };
+    const digest = await sha256Hex(`${operation_class}|${market}|${value}`);
+    scope = { request_id: `targets1:${digest}` };
   }
   return { operation_class, scope, idempotency_key: key };
 }

@@ -10,6 +10,7 @@ import {
   type BadRowAction, type BadRowChunkProgress, type Detail, type Filters, type HistoryEvent, type ListPage, type Neighbors, type PublicItem, type Summary,
 } from "@/lib/api/provider-bad-rows";
 import { ensureOpsSession } from "@/lib/api/ops-session";
+import { safeRandomUUID } from "@/lib/safe-crypto";
 import { formatOperatorError } from "@/lib/api/system-status";
 import { filtersFromSearch, keepSelection, refreshList, resolveOpen, symbolQueryFor } from "@/lib/api/provider-bad-rows-view";
 import { statusTimestamp as fullTimestamp } from "@/lib/display";
@@ -230,12 +231,12 @@ export function ProviderBadRowsPanel() {
   async function run(action: BadRowAction) {
     if (lock.current || !canAct(action) || !reason.trim()) return;
     lock.current = true; setBusy(true); setError(""); setNotice(""); setChunkProgress(null);
-    const sig = `${action}|${picked.map(i => `${i.id}:${i.revision}`).sort().join(",")}|${reason.trim()}`;
-    // Same request after an ambiguous failure reuses its idempotency key.
-    const key = pending.current?.sig === sig ? pending.current.key : `badrow-${crypto.randomUUID()}`;
-    pending.current = { key, sig };
     let latestProgress: BadRowChunkProgress | null = null;
     try {
+      const sig = `${action}|${picked.map(i => `${i.id}:${i.revision}`).sort().join(",")}|${reason.trim()}`;
+      // Same request after an ambiguous failure reuses its idempotency key.
+      const key = pending.current?.sig === sig ? pending.current.key : `badrow-${safeRandomUUID()}`;
+      pending.current = { key, sig };
       await changeBadRowsInChunks(action, "", picked.map(i => ({ id: i.id, revision: i.revision, raw_row_sha256: i.raw_row_sha256 })), reason, key, progress => { latestProgress = progress; setChunkProgress(progress); });
       pending.current = null;
       setNotice(`${picked.length}건 ${action === "approve" ? "빈 날로 확정" : action === "revoke" ? "빈 날 확정 취소" : "다시 받아 보기 등록"} 완료`);

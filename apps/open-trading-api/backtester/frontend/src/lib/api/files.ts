@@ -3,6 +3,7 @@
  */
 
 import { apiGet, apiPostForm } from "./client";
+import { sha256Hex } from "@/lib/safe-crypto";
 import type {
   TemplateListResponse,
   TemplateDetailResponse,
@@ -65,9 +66,7 @@ export async function checkStrategyFile(
 /** One editor's current check; invalidate immediately whenever any input changes. */
 export function createStrategyValidationSession(request = checkStrategyFile) {
   let sequence = 0;
-  const hash = async (value: string) => Array.from(new Uint8Array(
-    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)),
-  ), byte => byte.toString(16).padStart(2, "0")).join("");
+  const hash = (value: string) => sha256Hex(value);
   return {
     invalidate() { sequence += 1; },
     async check(yaml: string, mode: "document" | "execution", target: "rust" | "lean", context: import("@/types/file").StrategyCheckContext = {}, signal?: AbortSignal) {

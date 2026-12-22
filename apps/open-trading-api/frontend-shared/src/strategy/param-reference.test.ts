@@ -6,7 +6,7 @@ import type { ParamValue } from "./file-types";
 const cases = allCases.filter(row => !('f10' in row)) as { id: string; location: string; default: ParamValue; status: string; kind: string; left: string; right?: ParamValue; output?: string; noIndicators?: boolean; expectedValue?: ParamValue }[];
 
 import { f10Cases, referenceDocument } from "./param-reference-fixture";
-import { resolveParamRef } from "./resolveParamRef";
+import { resolveParamRef, operandForDisplay } from "./resolveParamRef";
 import { deriveAlgorithmGraphFromLegacy } from "./algorithmGraph";
 import { movingAverageValidationErrors } from "./movingAverageValidation";
 import { movingAverageRuntimeParamLimits } from "./yamlImporter";
@@ -88,4 +88,36 @@ test("SW-P16-F10 pure reference preservation", () => {
     } catch (error) { failures.push(`${row.id}: ${String(error)}`); }
   }
   assert.deepEqual(failures, []);
+});
+
+test("calendar weekday operands resolve for display and indicator aliases keep priority", () => {
+  const calendar = operandForDisplay({ type: "calendar", calendarField: "weekday" }, [], [], "strategy.entry.conditions[].indicator");
+  assert.equal(calendar.result.status, "resolved");
+  assert.equal(calendar.result.kind, "calendar");
+  assert.equal(calendar.operand.type, "calendar");
+  assert.equal(calendar.result.label, undefined);
+
+  const viaString = operandForDisplay({ type: "value", value: "weekday" }, [], [], "strategy.entry.conditions[].value");
+  assert.equal(viaString.result.status, "resolved");
+  assert.equal(viaString.result.kind, "calendar");
+  assert.equal(viaString.operand.type, "calendar");
+
+  const aliased = resolveParamRef("strategy.entry.conditions[].indicator", "weekday", [], { indicatorAliases: [{ alias: "weekday" }] });
+  assert.equal(aliased.status, "resolved");
+  assert.equal(aliased.kind, "indicator");
+  assert.equal(aliased.value, "weekday");
+});
+
+test("between comparator bounds compare_low and compare_high accept literals and references", () => {
+  for (const location of ["strategy.entry.conditions[].compare_low", "strategy.entry.conditions[].compare_high"]) {
+    const literal = resolveParamRef(location, 3, []);
+    assert.equal(literal.status, "resolved", `${location} literal status`);
+    assert.equal(literal.kind, "number", `${location} literal kind`);
+    assert.equal(literal.value, 3, `${location} literal value`);
+
+    const reference = resolveParamRef(location, "$r", [{ name: "r", defaultValue: 2 }]);
+    assert.equal(reference.status, "resolved", `${location} ref status`);
+    assert.equal(reference.kind, "number", `${location} ref kind`);
+    assert.equal(reference.value, 2, `${location} ref value`);
+  }
 });

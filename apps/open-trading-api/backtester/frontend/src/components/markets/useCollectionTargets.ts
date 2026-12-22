@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ApiError } from "@/lib/api/client";
+import { safeRandomUUID } from "@/lib/safe-crypto";
 import {
   changeTargets,
   getStoredData,
@@ -167,8 +168,9 @@ export function useCollectionTargets(market: Market, tab: CollectionTab) {
       setToast(null);
       setUncertain(null);
     }
-    const request = retry ?? { action, key: `targets-${crypto.randomUUID()}` };
+    let request: UncertainRequest | null = retry ?? null;
     try {
+      request = retry ?? { action, key: `targets-${safeRandomUUID()}` };
       const next = await changeTargets(market, "", request.action, request.key);
       if (!mounted.current) return { ok: true, next };
       const isPartial = "partial" in next && next.partial;
@@ -195,7 +197,7 @@ export function useCollectionTargets(market: Market, tab: CollectionTab) {
         return { ok: false, cause, conflict: true };
       }
       setError({ message: formatOperatorError(cause), detail: operatorErrorDetail(cause) });
-      if (!(cause instanceof ApiError) || cause.statusCode >= 500) setUncertain(request);
+      if (request && (!(cause instanceof ApiError) || cause.statusCode >= 500)) setUncertain(request);
       return { ok: false, cause };
     } finally {
       mutationLock.current = false;
@@ -234,7 +236,7 @@ export function useCollectionTargets(market: Market, tab: CollectionTab) {
     try {
       for (let index = 0; index < codes.length; index += 1) {
         const action: Action = { kind: "remove", codes: [codes[index]] };
-        const key = `targets-${crypto.randomUUID()}`;
+        const key = `targets-${safeRandomUUID()}`;
         try {
           const next = await changeTargets(market, "", action, key);
           if (!mounted.current) return { ok: false };

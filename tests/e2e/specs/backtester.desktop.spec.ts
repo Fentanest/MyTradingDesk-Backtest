@@ -117,8 +117,9 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
     await expect.poll(() => main.evaluate((node) => node.scrollTop)).toBe(0);
     await expect(results).toBeFocused();
 
-    await page.getByRole("button", { name: "백테스트 설정으로 이동", exact: true }).click();
-    await expect(page.locator("#backtest-settings")).toBeFocused();
+    await page.getByRole("button", { name: "전략 선택 열기", exact: true }).click();
+    await expect(page.locator("#backtest-popover-strategy")).toBeVisible();
+    await expect(page.locator("#backtest-popover-strategy")).toHaveAttribute("role", "dialog");
     await expect(page.locator("#backtest-trades")).toContainText("거래 내역 (준비 전)");
   });
 

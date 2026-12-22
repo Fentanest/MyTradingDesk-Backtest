@@ -2,6 +2,7 @@
  * Core owns every fact; this module only builds queries, validates the shape it
  * renders, and binds operator challenges. Missing/unknown fields are never read
  * as "empty" or "healthy". */
+import { sha256Hex } from "@/lib/safe-crypto";
 import { apiGet, apiMutate } from "./client";
 import { opsAuthHeaders, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge } from "./system-status";
@@ -251,8 +252,7 @@ export async function badRowBinding(action: BadRowAction, items: Selection[], re
   const batch = normalizeBatch(items, reason);
   const itemJson = batch.items.map(i => `{"id":${goJsonString(i.id)},"revision":${i.revision},"raw_row_sha256":${goJsonString(i.raw_row_sha256)}}`).join(",");
   const canonical = `{"action":${goJsonString(action)},"items":[${itemJson}],"reason":${goJsonString(batch.reason)}}`;
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
-  const scope = { request_id: `badrow1:${Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("")}` };
+  const scope = { request_id: `badrow1:${await sha256Hex(canonical)}` };
   return { batch, binding: { operation_class: `provider_bad_row_${action}`, scope, idempotency_key: key } };
 }
 

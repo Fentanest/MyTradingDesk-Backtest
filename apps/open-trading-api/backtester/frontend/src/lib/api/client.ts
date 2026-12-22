@@ -89,13 +89,37 @@ export async function apiPost<T>(
   return handleResponse<T>(res);
 }
 
+const MUTATE_TIMEOUT_MS = 20_000;
+
+export type ApiMutateOptions = ApiRequestOptions & { timeoutMs?: number };
+
 /** Operator endpoints also accept JSON on PUT and DELETE. */
-export async function apiMutate<T>(path: string, method: "POST" | "PUT" | "DELETE", body: unknown, options?: ApiRequestOptions): Promise<T> {
-  const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
-    method, headers: mergeHeaders(true, options), credentials: "same-origin", signal: options?.signal,
-    body: JSON.stringify(body),
-  });
-  return handleResponse<T>(res);
+export async function apiMutate<T>(path: string, method: "POST" | "PUT" | "DELETE", body: unknown, options?: ApiMutateOptions): Promise<T> {
+  const timeoutMs = options?.timeoutMs ?? MUTATE_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  const external = options?.signal;
+  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs) : undefined;
+  const forwardExternalAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener("abort", forwardExternalAbort, { once: true });
+  }
+  try {
+    const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
+      method, headers: mergeHeaders(true, options), credentials: "same-origin", signal: controller.signal,
+      body: JSON.stringify(body),
+    });
+    return await handleResponse<T>(res);
+  } catch (cause) {
+    if (timedOut && !external?.aborted) {
+      throw new Error("서버 응답이 지연되고 있습니다. 잠시 후 다시 확인해 주세요.");
+    }
+    throw cause;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    external?.removeEventListener("abort", forwardExternalAbort);
+  }
 }
 
 export async function apiDelete<T>(

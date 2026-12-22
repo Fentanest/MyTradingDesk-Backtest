@@ -3,6 +3,7 @@
  * L is an immutable, server-issued snapshot. R accepts only the retry
  * descriptor carried by one L row. SPLIT-P5G excludes unused chart metadata.
  */
+import { sha256Hex } from "@/lib/safe-crypto";
 import { apiGet, apiPost, type ApiRequestOptions } from "./client";
 import { opsAuthHeaders, withOpsSession } from "./ops-session";
 
@@ -151,6 +152,5 @@ export async function coordinateRetryRef(row: ExpectedCoordinateRow): Promise<st
   if (!revision) throw new Error("protocol_error");
   const tuple = JSON.stringify(["n7-coordinate-retry.v1", "coordinate_retry", row.owner,
     row.snapshot_campaign_id, row.coordinate_id, revision]);
-  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(tuple)));
-  return `retry1:${Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("")}`;
+  return `retry1:${await sha256Hex(tuple)}`;
 }
