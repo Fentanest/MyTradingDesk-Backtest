@@ -7,13 +7,13 @@ import { apiPost } from "@/lib/api/client";
 import { ensureOpsSession, opsAuthHeaders, withOpsSession } from "@/lib/api/ops-session";
 import { formatOperatorError } from "@/lib/api/system-status";
 import { candlePeriodLabel, candleMarketLabel } from "@/lib/api/ingestion-observability";
-import { lastSuccessLabel, stablePresentationPerfNow, useStablePoll } from "@/lib/api/ingestion-stability";
+import { lastSuccessLabel, useStablePoll } from "@/lib/api/ingestion-stability";
 import { searchTargetSymbols } from "@/lib/api/collection-targets";
 import { CollectorControlBar } from "./CollectorControlBar";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { DataStatusTabs } from "./DataStatusTabs";
 import { ErrorNotice } from "./ErrorNotice";
-import { collectorAction, getCollectors, getMaintenanceRun, getMaintenanceRuns, maintenanceAction, phaseValue, reimportFamily, resetPath, validateCoordinates, type Collectors, type MaintenanceRun, type ReimportCoordinate, type ReimportFamily } from "@/lib/api/candle-reimport";
+import { collectorAction, evaluateReimportFreshness, getCollectors, getMaintenanceRun, getMaintenanceRuns, maintenanceAction, phaseValue, reimportFamily, resetPath, validateCoordinates, type Collectors, type MaintenanceRun, type ReimportCoordinate, type ReimportFamily } from "@/lib/api/candle-reimport";
 import "./markets-redesign.css";
 
 const phaseLabel: Record<string, string> = { complete: "완료", failed: "실패", stopped: "중단", interrupted: "중단 후 확인 필요", applying: "적용 중", accepted: "접수됨" };
@@ -42,14 +42,14 @@ export function CandleReimportPanel() {
   const symbolSearchSeq = useRef(0);
   const [plan, setPlan] = useState<ReimportCoordinate[]>([]);
   const [active, setActive] = useState<{ family: ReimportFamily; id: string } | null>(null);
-  const [run, setRun] = useState<MaintenanceRun | null>(null); const [history, setHistory] = useState<MaintenanceRun[]>([]);
-  const [collectors, setCollectors] = useState<Collectors | null>(null);
-  const poll = useStablePoll<Collectors>();
-  const { recordSuccess: recordPollSuccess, recordFailure: recordPollFailure, reset: resetPoll } = poll;
+  const collectorsPoll = useStablePoll<Collectors>();
+  const runsPoll = useStablePoll<{ history: MaintenanceRun[]; run: MaintenanceRun | null }>();
+  const { recordSuccess: recordCollectorsSuccess, recordFailure: recordCollectorsFailure, reset: resetCollectorsPoll } = collectorsPoll;
+  const { recordSuccess: recordRunsSuccess, recordFailure: recordRunsFailure, reset: resetRunsPoll } = runsPoll;
   const [error, setError] = useState(""); const [notice, setNotice] = useState(""); const [busy, setBusy] = useState(false);
   const [manual, setManual] = useState([false, false, false]); const [confirm, setConfirm] = useState<"inspect" | "apply" | "receive" | "resume-inspect" | null>(null);
   const [approvedHash, setApprovedHash] = useState("");
-  const [unknown, setUnknown] = useState(false); const [tick, setTick] = useState(0);
+  const [unknown, setUnknown] = useState(false); const [tick, setTick] = useState(0); const [collectorTick, setCollectorTick] = useState(0);
   const [, setFreshnessTick] = useState(0);
   const nameOf = useSymbolNames(plan.map(c => ({ market: c.venue === "us" ? "us" : "kr", code: c.code })));
   const loadedScope = useRef(""); const epoch = useRef(0); const gate = useRef(false);
@@ -61,38 +61,51 @@ export function CandleReimportPanel() {
   }
   useEffect(() => { void ensureOpsSession().catch(() => undefined); }, []);
   useEffect(() => {
+    // 수집기 상태는 작업 목록 조회와 독립적으로 2초마다 확인한다.
+    const controller = new AbortController(); let timer: ReturnType<typeof setTimeout>;
+    const load = async () => {
+      try {
+        const c = await getCollectors("", controller.signal);
+        if (controller.signal.aborted) return;
+        recordCollectorsSuccess(c);
+      } catch (cause) {
+        if (!controller.signal.aborted) recordCollectorsFailure(formatOperatorError(cause));
+      }
+      if (!controller.signal.aborted) timer = setTimeout(load, 2000);
+    };
+    void load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [collectorTick, recordCollectorsSuccess, recordCollectorsFailure]);
+  useEffect(() => {
     const revision = ++epoch.current; const controller = new AbortController(); let timer: ReturnType<typeof setTimeout>;
     // 새로고침(tick)만 바뀐 때는 화면 상태를 지우지 않는다. 주기군·작업이 바뀔 때만 초기화한다.
     const scope = `${chosenFamily}|${active?.id ?? ""}`;
-    if (scope !== loadedScope.current) { resetPoll(); setRun(null); setCollectors(null); setHistory([]); }
+    if (scope !== loadedScope.current) resetRunsPoll();
     loadedScope.current = scope;
     const load = async () => {
       try {
-        const [c, h, r] = await Promise.all([getCollectors("", controller.signal), getMaintenanceRuns(chosenFamily, "", controller.signal), active ? getMaintenanceRun(active.family, active.id, "", controller.signal) : Promise.resolve(null)]);
+        const [h, r] = await Promise.all([getMaintenanceRuns(chosenFamily, "", controller.signal), active ? getMaintenanceRun(active.family, active.id, "", controller.signal) : Promise.resolve(null)]);
         if (controller.signal.aborted || revision !== epoch.current) return;
-        setCollectors(c); setHistory(h); setRun(r); if (r?.target_coordinates) restorePlan(r.target_coordinates); recordPollSuccess(c); setError("");
-      } catch (cause) { if (!controller.signal.aborted && revision === epoch.current) recordPollFailure(formatOperatorError(cause)); }
+        recordRunsSuccess({ history: h, run: r });
+        if (r?.target_coordinates) restorePlan(r.target_coordinates);
+        setError("");
+      } catch (cause) { if (!controller.signal.aborted && revision === epoch.current) recordRunsFailure(formatOperatorError(cause)); }
       if (!controller.signal.aborted && revision === epoch.current) timer = setTimeout(load, 2000);
     };
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [chosenFamily, active, tick, recordPollSuccess, recordPollFailure, resetPoll]);
+  }, [chosenFamily, active, tick, recordRunsSuccess, recordRunsFailure, resetRunsPoll]);
   const livePerfNow = performance.now();
-  const pendingPerf = poll.failureSincePerfMs !== null && !poll.failed ? poll.failureSincePerfMs : null;
-  const displayPerfNow = stablePresentationPerfNow(poll.lastSuccessPerfMs, pendingPerf, livePerfNow);
-  // 표시는 유예 중 마지막 정상 신선도를 유지하되, 이미 15초를 넘긴 창은 되감지 않는다.
-  const fresh = poll.data !== null && !poll.failed && poll.lastSuccessPerfMs !== null && displayPerfNow - poll.lastSuccessPerfMs < 15_000;
-  // 파괴적 유지보수 실행 준비는 유예 중 잠그고, 단조 시계 15초 만료도 지킨다.
-  const readyFresh = poll.data !== null && !poll.failed && poll.failureSincePerfMs === null
-    && poll.lastSuccessPerfMs !== null && livePerfNow - poll.lastSuccessPerfMs < 15_000;
-  const ready = readyFresh && collectors?.drained === true && manual.every(Boolean);
+  const collectors = collectorsPoll.data;
+  const history = runsPoll.data?.history ?? [];
+  const run = runsPoll.data?.run ?? null;
+  const { collectorsFresh, runsFresh, readyFresh, ready, initialLoadFailed } = evaluateReimportFreshness({ collectorsPoll, runsPoll, manual, livePerfNow });
   const running = !!run && (run.inspecting === true || run.applying);
   const anotherRunning = history.some(r => r.run_id !== active?.id && (r.inspecting || r.applying));
   const inspection = run ? phaseValue(run, "inspection") : "";
   const application = run ? phaseValue(run, "application") : "";
   const frozen = !!active || busy;
   const codeList = codes.split(/[\s,]+/).filter(Boolean);
-  const initialLoadFailed = poll.failed && poll.data === null && collectors === null;
   function preview() {
     try {
       const selected = codeList.map(code => ({ venue, period, code: code.toUpperCase(), start: start.replaceAll("-", ""), target: target.replaceAll("-", "") }));
@@ -160,13 +173,18 @@ export function CandleReimportPanel() {
         }
         setNotice(action === "stop" ? "중단을 요청했습니다. 현재 처리의 저장 반영 후 중단 여부를 확인합니다. 이미 적용한 자료와 백업은 보존됩니다." : "요청을 접수했습니다. 아래 서버 상태로 진행을 확인합니다.");
       }
-      setTick(t => t + 1);
+      setCollectorTick(t => t + 1); setTick(t => t + 1);
     } catch (cause) {
       if (revision === epoch.current) {
-        setUnknown(action !== "drain" && action !== "resume"); resetPoll();
+        setUnknown(action !== "drain" && action !== "resume");
+        if (action === "drain" || action === "resume") resetCollectorsPoll();
+        else {
+          resetRunsPoll();
+          if (action === "receive" || action === "stop") resetCollectorsPoll();
+        }
         setError(`${formatOperatorError(cause)} 결과는 미확인입니다. 작업 목록에서 같은 작업을 조회한 뒤 계속하세요.`);
         if (action === "receive") setNotice("수집이 이미 허용되었을 수 있습니다. 상단에서 수집 일시 정지 → 정지 완료 확인 → 기존 작업에서 같은 작업 열기 순서로 확인하세요. 준비 확인 후 고정 범위 수신을 다시 시작하세요. 등록된 일부 대상은 그대로 남습니다.");
-        setTick(t => t + 1);
+        setCollectorTick(t => t + 1); setTick(t => t + 1);
       }
     } finally { gate.current = false; setBusy(false); }
   }
@@ -176,15 +194,19 @@ export function CandleReimportPanel() {
       if (saved) { const restored = saved.map(item => ({ ...item })) as ReimportCoordinate[]; validateCoordinates(restored); restorePlan(restored); }
       else setPlan([]);
     } catch { setPlan([]); }
-    setManual([false, false, false]); setActive({ family: chosenFamily, id }); setUnknown(false); setRun(null); resetPoll(); setNotice("기존 작업을 조회합니다. 수신 범위는 원래 계획과 대조해 주세요.");
+    setManual([false, false, false]); setActive({ family: chosenFamily, id }); setUnknown(false); resetRunsPoll(); setNotice("기존 작업을 조회합니다. 수신 범위는 원래 계획과 대조해 주세요.");
   }
   useEffect(() => {
-    if (poll.data === null || poll.failed || poll.failureSincePerfMs !== null || poll.lastSuccessPerfMs === null) return;
-    const remaining = 15_000 - (performance.now() - poll.lastSuccessPerfMs);
-    if (remaining <= 0) return;
-    const timer = window.setTimeout(() => setFreshnessTick(value => value + 1), remaining + 1);
+    const channels = [collectorsPoll, runsPoll];
+    const remaining = channels.flatMap(channel => {
+      if (channel.data === null || channel.failed || channel.failureSincePerfMs !== null || channel.lastSuccessPerfMs === null) return [];
+      const left = 15_000 - (performance.now() - channel.lastSuccessPerfMs);
+      return left > 0 ? [left + 1] : [];
+    });
+    if (remaining.length === 0) return;
+    const timer = window.setTimeout(() => setFreshnessTick(value => value + 1), Math.min(...remaining));
     return () => window.clearTimeout(timer);
-  }, [poll.data, poll.failed, poll.failureSincePerfMs, poll.lastSuccessPerfMs]);
+  }, [collectorsPoll.data, collectorsPoll.failed, collectorsPoll.failureSincePerfMs, collectorsPoll.lastSuccessPerfMs, runsPoll.data, runsPoll.failed, runsPoll.failureSincePerfMs, runsPoll.lastSuccessPerfMs]);
   const completed = run && !running && application === "complete" && run.unsettled_count === 0 && (chosenFamily === "reimport" ? run.settled_count === run.coordinate_count && run.applied_count === run.coordinate_count && run.failed_count === 0 : run.unreceived_count === 0);
   const permanentFailures = run?.permanent_failure_count ?? 0;
   const appliedWithPermanentFailures = chosenFamily === "reimport" && run && !running && application === "complete"
@@ -206,7 +228,7 @@ export function CandleReimportPanel() {
     {initialLoadFailed ? (
       <div className="mr-inline-controls" role="status">
         <span>다시 받기 상태를 불러오지 못했어요</span>
-        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => { resetPoll(); setTick(t => t + 1); }}>다시 시도</button>
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => { resetCollectorsPoll(); resetRunsPoll(); setCollectorTick(t => t + 1); setTick(t => t + 1); }}>다시 시도</button>
       </div>
     ) : (
       <>
@@ -215,7 +237,8 @@ export function CandleReimportPanel() {
         </p>
 
         {error && <ErrorNotice message={error} />}
-        {poll.failed && poll.pendingError && !initialLoadFailed ? <p role="status" className="ds-muted mr-status-line">{poll.pendingError} · {lastSuccessLabel(poll.lastSuccessAtMs)}</p> : null}
+        {collectorsPoll.failed && collectorsPoll.pendingError && !initialLoadFailed ? <p role="status" className="ds-muted mr-status-line">{collectorsPoll.pendingError} · {lastSuccessLabel(collectorsPoll.lastSuccessAtMs)}</p> : null}
+        {runsPoll.failed && runsPoll.pendingError && !initialLoadFailed ? <p role="status" className="ds-muted mr-status-line">{runsPoll.pendingError} · {lastSuccessLabel(runsPoll.lastSuccessAtMs)}</p> : null}
         {notice && <p role="status" className="ds-muted mr-status-line">{notice}</p>}
 
         <div className="mr-wizard">
@@ -272,7 +295,7 @@ export function CandleReimportPanel() {
                 <p className="mr-caption">자동 백업 · 복구 경로: 다시 받기 작업 기록과 기존 보관 자료를 유지한 채 교체합니다.</p>
               </div>
             </div>
-            <CollectorControlBar collectors={collectors} fresh={fresh} busy={busy} summaryPausedFallback={false} onDrain={() => void perform("drain")} onResume={() => void perform("resume")} onRefresh={() => setTick(t => t + 1)} />
+            <CollectorControlBar collectors={collectors} fresh={collectorsFresh} busy={busy} summaryPausedFallback={false} onDrain={() => void perform("drain")} onResume={() => void perform("resume")} onRefresh={() => { setCollectorTick(t => t + 1); setTick(t => t + 1); }} />
             <label className="mr-check-label">
               <input type="checkbox" checked={allConfirmed} disabled={busy || running} onChange={e => setManual([e.target.checked, e.target.checked, e.target.checked])} />
               <span>선택한 구간의 봉 데이터를 증권사에서 새로 받아 교체합니다. 자동 백업과 복구 경로 안내를 확인했습니다.</span>
@@ -300,7 +323,7 @@ export function CandleReimportPanel() {
             </div>
             {active && <>
               <div className="mr-row mr-row--between">
-                <strong>{!fresh ? "상태를 확인하고 있어요" : completed ? "다시 받기 완료" : run?.stopped ? "중단 확인 · 미완료" : run?.stop_requested ? "중단 요청 · 저장 반영 중" : running ? "처리 중" : application === "failed" ? "적용 실패 · 미완료" : appliedWithPermanentFailures ? "정상 대상 적용 완료 · 영구 실패 제외" : application === "complete" ? chosenFamily === "period-reset" ? "초기화 완료 · 수신 미완료" : "일부 제외 · 미완료" : inspection === "failed" ? "데이터 검사 실패 · 미완료" : "다음 단계 확인"}</strong>
+                <strong>{!runsFresh ? "상태를 확인하고 있어요" : completed ? "다시 받기 완료" : run?.stopped ? "중단 확인 · 미완료" : run?.stop_requested ? "중단 요청 · 저장 반영 중" : running ? "처리 중" : application === "failed" ? "적용 실패 · 미완료" : appliedWithPermanentFailures ? "정상 대상 적용 완료 · 영구 실패 제외" : application === "complete" ? chosenFamily === "period-reset" ? "초기화 완료 · 수신 미완료" : "일부 제외 · 미완료" : inspection === "failed" ? "데이터 검사 실패 · 미완료" : "다음 단계 확인"}</strong>
                 <details className="mr-details"><summary>작업 참조</summary><code>{active.id}</code></details>
               </div>
               <div className="mr-kv-grid">
@@ -312,7 +335,7 @@ export function CandleReimportPanel() {
                 <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={!ready || busy || running || unknown || chosenFamily !== "reimport" || application === "complete"} onClick={() => setConfirm("resume-inspect")}>같은 데이터 검사 이어받기…</button>
                 <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={!ready || busy || running || unknown || !run?.artifact_sha256 || inspection !== "complete" || completed || (chosenFamily === "reimport" && !run?.eligible_count)} onClick={() => { setApprovedHash(run?.artifact_sha256 ?? ""); setConfirm("apply"); }}>{chosenFamily === "reimport" ? "검사한 데이터로 교체…" : "검사한 대상 초기화…"}</button>
                 {chosenFamily === "period-reset" && <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={!ready || busy || running || unknown || application !== "complete" || !plan.length || !run?.unreceived_count} onClick={() => setConfirm("receive")}>고정 범위 수신 시작…</button>}
-                <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={!run || busy || run.stopped || !fresh} onClick={() => void perform("stop")}>다시 받기 중단</button>
+                <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={!run || busy || run.stopped || !runsFresh} onClick={() => void perform("stop")}>다시 받기 중단</button>
               </div>
               {chosenFamily === "period-reset" && <div className="ds-caption">
                 <p>수신 시작은 먼저 수집기 정지를 풀고 대상을 차례로 등록합니다. 다른 대기 수집도 함께 시작될 수 있으며, 등록 중 실패해도 수집기는 자동으로 멈추지 않습니다.</p>
@@ -340,7 +363,12 @@ export function CandleReimportPanel() {
         />
 
         <section className="ds-card mr-card mr-stack"><h2 className="mr-section-title">기존 다시 받기 작업</h2><small className="ds-muted">브라우저를 닫아도 서버 작업은 중단되지 않습니다. 응답이 끊겼다면 같은 작업부터 조회합니다.</small>
-          {!fresh ? <div className="mr-skeleton-block" aria-busy="true" aria-label="작업 목록을 준비하고 있어요"><span className="mr-skeleton-line mr-skeleton-line--wide" /><span className="mr-skeleton-line mr-skeleton-line--short" /></div> : history.length === 0 ? <p className="mr-status-line">기록된 작업이 없습니다.</p> : <div className="mr-table-scroll"><table className="ds-table"><thead><tr><th>작업</th><th>대상</th><th>저장 반영</th><th>상태</th><th>조회</th></tr></thead><tbody>{history.map((h, index) => <tr key={h.run_id}><td>{chosenFamily === "reimport" ? "데이터" : "기간봉"} 작업 {index + 1}</td><td>{h.coordinate_count}</td><td>{h.settled_count}</td><td>{phaseValue(h, "application") === "complete" && h.unsettled_count === 0 && (chosenFamily === "period-reset" ? h.unreceived_count === 0 : h.ineligible_count === 0 && h.settled_count === h.coordinate_count) ? "다시 받기 완료" : h.stopped ? "중단" : h.inspecting || h.applying ? "처리 중" : phaseValue(h, "application") === "complete" && (chosenFamily === "period-reset" ? h.unreceived_count !== 0 : h.ineligible_count !== 0 || h.settled_count !== h.coordinate_count) ? "일부 미완료" : phaseLabel[phaseValue(h, "application")] ?? "대기"}</td><td><button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy} onClick={() => selectRun(h.run_id)}>열기</button></td></tr>)}</tbody></table></div>}
+          {runsPoll.failed && runsPoll.data === null ? (
+            <div className="mr-inline-controls" role="status">
+              <span>작업 목록을 확인하지 못했어요</span>
+              <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => { resetRunsPoll(); setTick(t => t + 1); }}>다시 시도</button>
+            </div>
+          ) : !runsFresh ? <div className="mr-skeleton-block" aria-busy="true" aria-label="작업 목록을 준비하고 있어요"><span className="mr-skeleton-line mr-skeleton-line--wide" /><span className="mr-skeleton-line mr-skeleton-line--short" /></div> : history.length === 0 ? <p className="mr-status-line">기록된 작업이 없습니다.</p> : <div className="mr-table-scroll"><table className="ds-table"><thead><tr><th>작업</th><th>대상</th><th>저장 반영</th><th>상태</th><th>조회</th></tr></thead><tbody>{history.map((h, index) => <tr key={h.run_id}><td>{chosenFamily === "reimport" ? "데이터" : "기간봉"} 작업 {index + 1}</td><td>{h.coordinate_count}</td><td>{h.settled_count}</td><td>{phaseValue(h, "application") === "complete" && h.unsettled_count === 0 && (chosenFamily === "period-reset" ? h.unreceived_count === 0 : h.ineligible_count === 0 && h.settled_count === h.coordinate_count) ? "다시 받기 완료" : h.stopped ? "중단" : h.inspecting || h.applying ? "처리 중" : phaseValue(h, "application") === "complete" && (chosenFamily === "period-reset" ? h.unreceived_count !== 0 : h.ineligible_count !== 0 || h.settled_count !== h.coordinate_count) ? "일부 미완료" : phaseLabel[phaseValue(h, "application")] ?? "대기"}</td><td><button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy} onClick={() => selectRun(h.run_id)}>열기</button></td></tr>)}</tbody></table></div>}
         </section>
       </>
     )}

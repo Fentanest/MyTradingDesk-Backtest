@@ -7,10 +7,10 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { statusTimestamp } from "../../lib/display";
-import { aggregateCoverageMatrix, basisReimportHref, shortTime } from "../../lib/api/ingestion-display";
+import { aggregateCoverageMatrix, basisReimportHref, isMarketIncrementalUpdateActive, shortTime } from "../../lib/api/ingestion-display";
 import { campaignHealth, coordinateStateLabel, issueKindLabel, OBSERVATION_OWNERS, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
 import { initialOwnerStaleStability, lastSuccessLabel, stablePresentationPerfNow, stabilizeObservationOwners } from "../../lib/api/ingestion-stability";
-import { formatEta, formatRate, type TimeframeProgress } from "../../lib/api/timeframe-progress";
+import { formatRate, resolveBackfillDisplay, type TimeframeProgress } from "../../lib/api/timeframe-progress";
 import { BasisChangePanel } from "./BasisChangePanel";
 
 export type BadRowSummaryState = {
@@ -155,11 +155,12 @@ export function IngestionObservationCards({
       }
     }
     const backfill = marketProgress?.backfill ?? null;
+    const backfillDisplay = backfill ? resolveBackfillDisplay(backfill, { observedAt: progress?.observed_at, updateRunning: marketProgress?.update?.running === true, incrementalUpdateActive: isMarketIncrementalUpdateActive(observations, market) }) : null;
     const isTrulyComplete = entry.view.complete && (pct === null || pct >= 99.95);
     const remainingText = statusUnavailable
       ? ""
-      : backfill?.running
-        ? `나머지 받는 중 · ${formatEta(backfill.eta_seconds, backfill.eta_status)}`
+      : backfill && (backfill.running || backfill.eta_status === "yielded")
+        ? backfillDisplay!.summaryText
         : summary?.daily && summary.daily.remainingCount > 0
           ? `남은 ${summary.daily.remainingCount.toLocaleString("ko-KR")}종목`
           : backfill && backfill.total > backfill.done
@@ -176,7 +177,7 @@ export function IngestionObservationCards({
       pct,
       targetCount: summary?.targetCount ?? null,
       remainingText,
-      rateText: backfill?.running ? formatRate(backfill.rate_per_hour) : null,
+      rateText: backfill?.running && backfillDisplay?.showRate ? formatRate(backfill.rate_per_hour) : null,
     };
   });
 
