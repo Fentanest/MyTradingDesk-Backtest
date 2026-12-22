@@ -5121,6 +5121,68 @@ fn settle_task(
     }
 }
 
+/// A carried `basis_mismatch` hold is already terminal for the provider: a new
+/// nightly campaign must settle it without spending KIS calls again until an
+/// operator starts a period reset (receiving) or explicitly requests a manual
+/// retry. The original basis detail and detected_at survive exactly.
+fn settle_basis_hold_task(
+    progress: &mut UpdateProgress,
+    task: &UpdateTask,
+    marker: &UpdateCoordinateState,
+    now: &str,
+) {
+    let id = coordinate_id(progress, task);
+    let marker_key = basis_marker_key(&task.venue, &task.code, &task.period);
+    let bucket_id = task_bucket_id(progress, task);
+    let was_isolated = progress
+        .coordinates
+        .get(&id)
+        .is_some_and(|state| state.was_isolated);
+    settle_task(
+        progress,
+        task,
+        UpdateCoverageState::MissingTerminal,
+        "kis",
+        &[],
+        now,
+    );
+    let state = progress
+        .coordinates
+        .get_mut(&id)
+        .expect("basis hold coordinate");
+    if state.basis_change.is_none() {
+        state.basis_change = marker.basis_change.clone();
+    }
+    state.last_error_class = "basis_mismatch".into();
+    if state.last_error.is_empty() {
+        state.last_error = marker.last_error.clone();
+    }
+    state.was_isolated = true;
+    state.resolved_at = None;
+    state.source = "kis".into();
+    let last_error = state.last_error.clone();
+    let proofs = state.proof_ids.clone();
+    progress.basis_markers.remove(&marker_key);
+    if !was_isolated {
+        progress.errors = progress.errors.saturating_add(1);
+    }
+    let failure = progress.failures.entry(task.key.clone()).or_default();
+    failure.attempts = failure.attempts.saturating_add(1);
+    failure.last_error = last_error;
+    failure.last_failed_at = now.to_string();
+    failure.resolved_at = None;
+    record_alert(
+        progress,
+        &id,
+        &bucket_id,
+        "basis_mismatch",
+        "error",
+        None,
+        &proofs,
+        now,
+    );
+}
+
 // Shared by the D/W/M/Y loop and the retired-minute stage: a breaker/window stop
 // must leave the campaign resumable, never settle it.
 fn stop_update_preserving_progress(data_root: &str, progress: &mut UpdateProgress) -> Result<()> {
@@ -6003,14 +6065,14 @@ async fn run_one_update_task<E: UpdateExecutor>(
                 bucket_id,
                 ..Default::default()
             };
-            if let Some(marker) = carried_marker {
-                state.basis_change = marker.basis_change;
+            if let Some(marker) = carried_marker.as_ref() {
+                state.basis_change = marker.basis_change.clone();
                 if matches!(
                     marker.last_error_class.as_str(),
                     "basis_mismatch" | "period_reset_receiving"
                 ) {
-                    state.last_error_class = marker.last_error_class;
-                    state.last_error = marker.last_error;
+                    state.last_error_class = marker.last_error_class.clone();
+                    state.last_error = marker.last_error.clone();
                 }
                 state.was_isolated = marker.was_isolated;
                 state.coverage_state = if marker.coverage_state.is_complete() {
@@ -6021,8 +6083,28 @@ async fn run_one_update_task<E: UpdateExecutor>(
             }
             state
         });
-    let target_date = task_target_date(progress, task).to_string();
     let id = coordinate_id(progress, task);
+    let now = Utc::now().to_rfc3339();
+    let coordinate = crate::candle_wal::coordinate(
+        data_root,
+        &csv_path(data_root, &task.venue, &task.period, &task.code),
+    )?;
+    if !timing.manual
+        && carried_marker
+            .as_ref()
+            .is_some_and(|marker| marker.last_error_class == "basis_mismatch")
+        && progress
+            .coordinates
+            .get(&id)
+            .is_some_and(|state| !state.coverage_state.is_complete())
+        && matches!(period_reset::receiving(data_root, &coordinate), Ok(false))
+    {
+        let marker = carried_marker.as_ref().expect("carried marker checked");
+        settle_basis_hold_task(progress, task, marker, &now);
+        save_update_progress_async(data_root, progress).await?;
+        return Ok(TaskDisposition::Settled);
+    }
+    let target_date = task_target_date(progress, task).to_string();
     if !kr_minute_leg_admitted(data_root, &task.venue, &task.code, &task.period) {
         retire_kr_minute(progress, &id);
         return Ok(TaskDisposition::Settled);
