@@ -40,6 +40,28 @@ const PRICE_TEXT: Record<string, string> = {
   volume: "거래량",
 };
 
+const TRAILING_PUNCTUATION = /[\s()\[\]{}]+$/;
+
+/** 한국어 받침 여부. 끝부분 공백·괄호는 제외한 마지막 유효 문자 기준. */
+export function hasBatchim(text: string): boolean {
+  const trimmed = text.replace(TRAILING_PUNCTUATION, "");
+  if (!trimmed) return false;
+  const code = trimmed.charCodeAt(trimmed.length - 1);
+  if (code >= 0xac00 && code <= 0xd7a3) return (code - 0xac00) % 28 !== 0;
+  if (code >= 0x30 && code <= 0x39) return "013678".includes(String.fromCharCode(code));
+  const lower = String.fromCharCode(code).toLowerCase();
+  if (lower >= "a" && lower <= "z") return "lmnr".includes(lower);
+  return false;
+}
+
+export function attachSubjectParticle(text: string): string {
+  return `${text}${hasBatchim(text) ? "이" : "가"}`;
+}
+
+export function attachObjectParticle(text: string): string {
+  return `${text}${hasBatchim(text) ? "을" : "를"}`;
+}
+
 function indicatorText(
   indicator: BuilderIndicator | undefined,
   alias: string,
@@ -115,10 +137,10 @@ function conditionText(
   let core: string;
   switch (condition.operator) {
     case "cross_above":
-      core = `${left}이 ${right}을 위로 넘으면`;
+      core = `${attachSubjectParticle(left)} ${attachObjectParticle(right)} 위로 넘으면`;
       break;
     case "cross_below":
-      core = `${left}이 ${right}을 아래로 넘으면`;
+      core = `${attachSubjectParticle(left)} ${attachObjectParticle(right)} 아래로 넘으면`;
       break;
     case "greater_than":
       core = `${left} > ${right}`;
@@ -139,13 +161,13 @@ function conditionText(
       core = `${left} ≠ ${right}`;
       break;
     case "breaks":
-      core = `${left}이 ${right}을 돌파`;
+      core = `${attachSubjectParticle(left)} ${attachObjectParticle(right)} 돌파`;
       break;
     case "between": {
       const calendarPeer = calendarLeft || calendarRight;
       const lowText = condition.low ? operandText(condition.low, indicators, runtimeParams, calendarPeer) : "?";
       const highText = condition.high ? operandText(condition.high, indicators, runtimeParams, calendarPeer) : "?";
-      core = `${left}이 ${lowText} ~ ${highText} 사이`;
+      core = `${attachSubjectParticle(left)} ${lowText} ~ ${highText} 사이`;
       break;
     }
     case "rising":
