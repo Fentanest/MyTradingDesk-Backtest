@@ -2,9 +2,10 @@
 //! backfill ETA. Read-only projection of the on-disk candle store.
 //!
 //! The disk scan (file count + first/last row timestamp per CSV) runs on
-//! `spawn_blocking`, is cached for 60 s per data root and is single-flight: a
-//! per-root async mutex is held across the scan, so concurrent callers wait for
-//! one scan instead of repeating it, and no global lock is held during IO.
+//! `spawn_blocking`, is cached for 60 s per data root, and is single-flight via
+//! an atomic refresh flag. Locks are never held across IO: warm callers always
+//! get the cached snapshot immediately (stale-while-revalidate) while at most
+//! one background refresh runs; only a cold start waits for the initial scan.
 //! ETA is only reported while a backfill is really running and has throughput.
 use crate::collection_targets::{self, Market};
 use axum::{extract::{RawQuery, State}, http::StatusCode, Json};
@@ -14,7 +15,10 @@ use std::{
     collections::HashMap,
     io::{Read, Seek, SeekFrom},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -22,8 +26,40 @@ const TTL: Duration = Duration::from_secs(60);
 const KR_TF: &[&str] = &["D", "W", "M", "Y", "1m"];
 const US_TF: &[&str] = &["D", "W", "M", "Y", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"];
 
-type Slot = Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>;
+struct CacheSlot {
+    /// Held only briefly to clone or replace the `Arc<Value>`, never across IO.
+    snapshot: RwLock<Option<(Instant, Arc<Value>)>>,
+    /// Single-flight deduplication for the background/stale refresh scan.
+    refreshing: AtomicBool,
+    /// Wakes cold-start callers when the refresh task completes.
+    ready: tokio::sync::Notify,
+}
+
+impl CacheSlot {
+    fn new() -> Self {
+        Self {
+            snapshot: RwLock::new(None),
+            refreshing: AtomicBool::new(false),
+            ready: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+type Slot = Arc<CacheSlot>;
+type Scanner = Arc<dyn Fn(&str) -> Value + Send + Sync>;
 static CACHE: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
+
+/// Clears `refreshing` and wakes waiters even if the scan task panics or errors.
+struct RefreshGuard {
+    slot: Arc<CacheSlot>,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.slot.refreshing.store(false, Ordering::Release);
+        self.slot.ready.notify_waiters();
+    }
+}
 
 pub async fn handler(
     State(engine): State<Arc<crate::state::EngineState>>,
@@ -38,21 +74,101 @@ pub async fn handler(
 }
 
 async fn projection(root: &str, ttl: Duration) -> Result<Value, ()> {
-    let slot: Slot = {
-        let mut map = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        map.get_or_insert_with(HashMap::new).entry(root.to_string()).or_default().clone()
-    };
-    let mut guard = slot.lock().await; // per-root single flight
-    let (mut scan, cached) = match guard.as_ref() {
-        Some((at, value)) if at.elapsed() < ttl => (value.clone(), true),
-        _ => {
-            let r = root.to_string();
-            let fresh = tokio::task::spawn_blocking(move || scan_all(&r)).await.map_err(|_| ())?;
-            *guard = Some((Instant::now(), fresh.clone()));
-            (fresh, false)
+    projection_with_scanner(root, ttl, Arc::new(scan_all)).await
+}
+
+fn slot_for(root: &str) -> Slot {
+    let mut map = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(HashMap::new)
+        .entry(root.to_string())
+        .or_insert_with(|| Arc::new(CacheSlot::new()))
+        .clone()
+}
+
+fn read_snapshot(slot: &CacheSlot) -> Option<(Instant, Arc<Value>)> {
+    slot.snapshot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(at, value)| (*at, Arc::clone(value)))
+}
+
+fn spawn_refresh(slot: Arc<CacheSlot>, root: String, scanner: Scanner) {
+    let guard = RefreshGuard { slot: slot.clone() };
+    tokio::spawn(async move {
+        let _guard = guard;
+        let scanned = tokio::task::spawn_blocking(move || scanner(&root)).await;
+        if let Ok(fresh) = scanned {
+            let value = Arc::new(fresh);
+            *slot.snapshot.write().unwrap_or_else(|e| e.into_inner()) =
+                Some((Instant::now(), value));
         }
+        // `_guard` clears `refreshing` and notifies waiters on every exit path.
+    });
+}
+
+/// Cold-start wait: registers the `Notify` waiter before checking/spawning so a
+/// refresh that finishes immediately cannot be missed. Returns the initial
+/// snapshot with `cached = false`; a failed/panicked scan fails closed.
+async fn wait_for_cold_snapshot(
+    slot: Arc<CacheSlot>,
+    root: &str,
+    scanner: Scanner,
+) -> Result<Arc<Value>, ()> {
+    let mut attempted = false;
+    loop {
+        let notified = slot.ready.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some((_, value)) = read_snapshot(&slot) {
+            return Ok(value);
+        }
+        if slot.refreshing.load(Ordering::Acquire) {
+            attempted = true;
+            notified.await;
+            continue;
+        }
+        if attempted {
+            if let Some((_, value)) = read_snapshot(&slot) {
+                return Ok(value);
+            }
+            return Err(());
+        }
+        if slot
+            .refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            attempted = true;
+            spawn_refresh(slot.clone(), root.to_string(), scanner.clone());
+            continue;
+        }
+        attempted = true;
+    }
+}
+
+async fn projection_with_scanner(
+    root: &str,
+    ttl: Duration,
+    scanner: Scanner,
+) -> Result<Value, ()> {
+    let slot = slot_for(root);
+    let (snapshot, cached) = match read_snapshot(&slot) {
+        Some((at, value)) if at.elapsed() < ttl => (value, true),
+        Some((_at, stale)) => {
+            // Warm stale: serve immediately and refresh in the background once.
+            if slot
+                .refreshing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                spawn_refresh(slot.clone(), root.to_string(), scanner);
+            }
+            (stale, true)
+        }
+        None => (wait_for_cold_snapshot(slot, root, scanner).await?, false),
     };
-    drop(guard);
+    let mut scan = (*snapshot).clone();
     // Backfill state is cheap and must not be up to 60 s stale (running/paused flip).
     let r = root.to_string();
     let backfill = tokio::task::spawn_blocking(move || backfill_all(&r)).await.map_err(|_| ())?;
@@ -256,5 +372,98 @@ mod tests {
         let b = projection(root.as_str(), Duration::from_secs(60)).await.unwrap();
         assert_eq!((a["cached"].clone(), b["cached"].clone()), (json!(false), json!(true)));
         assert_eq!(b["markets"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stale_snapshot_is_served_immediately_and_refreshed_single_flight() {
+        let root = crate::test_temp::TestTempDir::new("bt-d571-stale-cache");
+        let root_s = root.as_str().to_string();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let block_after_first = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let scanner: Scanner = {
+            let calls = calls.clone();
+            let block_after_first = block_after_first.clone();
+            let gate = gate.clone();
+            Arc::new(move |_r: &str| -> Value {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if block_after_first.load(Ordering::SeqCst) {
+                    let (lock, cv) = &*gate;
+                    let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*released {
+                        released = cv.wait(released).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                json!({"schema_version": 1, "scan_seq": n, "markets": []})
+            })
+        };
+
+        let first = projection_with_scanner(&root_s, Duration::from_secs(60), scanner.clone())
+            .await
+            .unwrap();
+        assert_eq!(first["cached"], json!(false));
+        assert_eq!(first["scan_seq"], json!(1));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        block_after_first.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        let stale = projection_with_scanner(&root_s, Duration::ZERO, scanner.clone())
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
+        assert_eq!(stale["cached"], json!(true));
+        assert_eq!(stale["scan_seq"], json!(1));
+
+        // Wait until the single background scan has entered the scanner.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calls.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Multiple concurrent stale callers all return the stale snapshot promptly
+        // and must not launch additional background scans.
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let r = root_s.clone();
+            let s = scanner.clone();
+            tasks.push(tokio::spawn(async move {
+                let started = Instant::now();
+                let value = projection_with_scanner(&r, Duration::ZERO, s).await.unwrap();
+                (value, started.elapsed())
+            }));
+        }
+        for task in tasks {
+            let (value, elapsed) = task.await.unwrap();
+            assert_eq!(value["cached"], json!(true));
+            assert_eq!(value["scan_seq"], json!(1));
+            assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "concurrent stale calls must dedupe the background refresh"
+        );
+
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let value =
+                projection_with_scanner(&root_s, Duration::from_secs(60), scanner.clone())
+                    .await
+                    .unwrap();
+            if value["scan_seq"] == json!(2) {
+                assert_eq!(value["cached"], json!(true));
+                break;
+            }
+            assert!(Instant::now() < deadline, "background refresh did not complete");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

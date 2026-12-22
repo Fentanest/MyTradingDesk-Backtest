@@ -174,6 +174,39 @@ func TestManualIngestionRunsStatus(t *testing.T) {
 	}
 }
 
+func TestManualIngestionRunsStatusRequestsUpdateSummary(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var backfillURI, updateURI atomic.Value
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/candles/markets/us/backfill/status" {
+			backfillURI.Store(r.URL.RequestURI())
+		}
+		if r.URL.Path == "/api/candles/markets/us/update/status" {
+			updateURI.Store(r.URL.RequestURI())
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"running":false}`)
+	}))
+	defer core.Close()
+	app := systemOpsTestApp(control, &Deps{RustEngine: core.URL})
+	request := httptest.NewRequest(http.MethodGet, manualBase+"us/runs/status", nil)
+	request.Header.Set(fiber.HeaderAuthorization, "Bearer "+testOperatorToken)
+	resp, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d", resp.StatusCode)
+	}
+	if got := backfillURI.Load(); got != "/api/candles/markets/us/backfill/status" {
+		t.Fatalf("backfill upstream %v", got)
+	}
+	if got := updateURI.Load(); got != "/api/candles/markets/us/update/status?summary=1" {
+		t.Fatalf("update upstream %v, want summary=1", got)
+	}
+}
+
 func TestManualIngestionRunsStatusLargePayloadSummarized(t *testing.T) {
 	control, _ := newTestOperatorControl(t)
 	big := make([]string, 30000)

@@ -416,15 +416,277 @@ pub(crate) async fn market_update_start(
 }
 
 /// GET /api/candles/markets/:market/update/status
+///
+/// `?summary=1` serves a lightweight projection containing only the scalar
+/// metadata fields (never the huge coordinate/alert/failure maps) so the
+/// gateway's runs-status summary stays small and fast even with a 115 MiB
+/// `_update.json`.
 pub(crate) async fn market_update_status(
     state: State<Arc<EngineState>>,
     Path(market): Path<String>,
+    RawQuery(raw): RawQuery,
 ) -> Response {
+    let summary = update_status_summary_requested(raw.as_deref());
     match parse_ingest_market(&market) {
+        Some("kr") if summary => Json(kr_update_summary(&state.data_root).await).into_response(),
         Some("kr") => candle_update_status(state).await.into_response(),
+        Some(_) if summary => Json(us_update_summary(&state.data_root).await).into_response(),
         Some(_) => us_candle_update_status(state).await.into_response(),
         None => unsupported_market(),
     }
+}
+
+fn update_status_summary_requested(raw: Option<&str>) -> bool {
+    raw.is_some_and(|query| {
+        query.split('&').any(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            key == "summary" && (value == "1" || value == "true")
+        })
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UpdateSummaryStamp {
+    len: u64,
+    modified: Option<(u64, u32)>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+fn update_summary_stamp(path: &std::path::Path) -> Option<UpdateSummaryStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()));
+    Some(UpdateSummaryStamp {
+        len: metadata.len(),
+        modified,
+        #[cfg(unix)]
+        inode: (metadata.dev(), metadata.ino()),
+    })
+}
+
+/// Field-for-field superset of the scalar update-checkpoint fields across KR
+/// `_update.json` and US `_us_update.json`. Unknown fields (notably the huge
+/// `coordinates`, `alerts`, `failures`, `period_exhausted`, etc.) are skipped
+/// by serde without heap allocation; there is intentionally no
+/// `deny_unknown_fields`.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct UpdateSummaryFile {
+    running: bool,
+    target_date: String,
+    total: usize,
+    legs_total: usize,
+    done: usize,
+    errors: usize,
+    current: String,
+    next_key: String,
+    periods: Vec<String>,
+    venues: Vec<String>,
+    throttle_ms: u64,
+    started_at: String,
+    updated_at: String,
+    finished_at: Option<String>,
+    elapsed_seconds: i64,
+    stopped_because: String,
+    last_error: Option<String>,
+    campaign_id: String,
+    superseded_count: u64,
+    legs_attempted: usize,
+    cursor: String,
+}
+
+#[derive(Clone)]
+struct UpdateSummaryCacheEntry {
+    stamp: Option<UpdateSummaryStamp>,
+    data: UpdateSummaryFile,
+}
+
+const UPDATE_SUMMARY_CACHE_CAPACITY: usize = 64;
+static UPDATE_SUMMARY_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, UpdateSummaryCacheEntry>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static UPDATE_SUMMARY_REFRESHING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+fn update_summary_path(market: &str, root: &str) -> std::path::PathBuf {
+    let store = std::path::Path::new(root).join("candle-store");
+    match market {
+        "kr" => store.join("_update.json"),
+        _ => store.join("_us_update.json"),
+    }
+}
+
+fn parse_update_summary_file(path: &std::path::Path) -> Option<UpdateSummaryFile> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(UpdateSummaryFile::default())
+        }
+        Err(_) => return None,
+    };
+    // Streaming reader: serde skips unknown large fields without buffering the
+    // whole 115 MiB `_update.json` in memory.
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+
+fn store_update_summary_cache(
+    path: std::path::PathBuf,
+    stamp: Option<UpdateSummaryStamp>,
+    data: UpdateSummaryFile,
+) {
+    let Ok(mut cache) = UPDATE_SUMMARY_CACHE.lock() else {
+        return;
+    };
+    if cache.len() >= UPDATE_SUMMARY_CACHE_CAPACITY && !cache.contains_key(&path) {
+        cache.clear();
+    }
+    cache.insert(path, UpdateSummaryCacheEntry { stamp, data });
+}
+
+fn spawn_update_summary_refresh(
+    path: std::path::PathBuf,
+    stamp: Option<UpdateSummaryStamp>,
+) {
+    struct RefreshSlotGuard(std::path::PathBuf);
+    impl Drop for RefreshSlotGuard {
+        fn drop(&mut self) {
+            if let Ok(mut refreshing) = UPDATE_SUMMARY_REFRESHING.lock() {
+                refreshing.remove(&self.0);
+            }
+        }
+    }
+    let inserted = UPDATE_SUMMARY_REFRESHING
+        .lock()
+        .map(|mut set| set.insert(path.clone()))
+        .unwrap_or(false);
+    if !inserted {
+        return;
+    }
+    let guard = RefreshSlotGuard(path.clone());
+    tokio::spawn(async move {
+        let _guard = guard;
+        let p = path.clone();
+        let parsed = tokio::task::spawn_blocking(move || {
+            let data = parse_update_summary_file(&p);
+            let after = update_summary_stamp(&p);
+            (data, after)
+        })
+        .await;
+        if let Ok((Some(data), after)) = parsed {
+            if after == stamp {
+                store_update_summary_cache(path, stamp, data);
+            }
+        }
+    });
+}
+
+async fn load_update_summary(market: &'static str, root: &str) -> UpdateSummaryFile {
+    let path = update_summary_path(market, root);
+    let stamp = update_summary_stamp(&path);
+    let cached = UPDATE_SUMMARY_CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&path).cloned());
+    if let Some(entry) = &cached {
+        if entry.stamp == stamp {
+            return entry.data.clone();
+        }
+        // Stale while revalidate: return the cached summary immediately while
+        // one background task streams the changed file.
+        spawn_update_summary_refresh(path.clone(), stamp);
+        return entry.data.clone();
+    }
+    let p = path.clone();
+    let parsed = tokio::task::spawn_blocking(move || {
+        let before = stamp;
+        let data = parse_update_summary_file(&p);
+        let after = update_summary_stamp(&p);
+        if before == after {
+            data
+        } else {
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    match parsed {
+        Some(data) => {
+            store_update_summary_cache(path, stamp, data.clone());
+            data
+        }
+        None => {
+            let p = update_summary_path(market, root);
+            tokio::task::spawn_blocking(move || {
+                parse_update_summary_file(&p).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default()
+        }
+    }
+}
+
+async fn kr_update_summary(root: &str) -> Value {
+    let data = load_update_summary("kr", root).await;
+    let last_error = crate::backfill_util::memory_startup_error(
+        root,
+        crate::backfill_util::StartupTask::KrUpdate,
+    )
+    .or_else(|| data.last_error.clone());
+    json!({
+        "running": candle_store::update_is_running(),
+        "checkpoint_running": data.running,
+        "target_date": data.target_date,
+        "total": data.total,
+        "done": data.done,
+        "errors": data.errors,
+        "current": data.current,
+        "next_key": data.next_key,
+        "periods": data.periods,
+        "venues": data.venues,
+        "throttle_ms": data.throttle_ms,
+        "started_at": data.started_at,
+        "updated_at": data.updated_at,
+        "finished_at": data.finished_at,
+        "stopped_because": data.stopped_because,
+        "last_error": last_error,
+        "campaign_id": data.campaign_id,
+    })
+}
+
+async fn us_update_summary(root: &str) -> Value {
+    let data = load_update_summary("us", root).await;
+    let last_error = crate::backfill_util::memory_startup_error(
+        root,
+        crate::backfill_util::StartupTask::UsUpdate,
+    )
+    .or_else(|| data.last_error.clone());
+    json!({
+        "running": us_candle_store::update_is_running(),
+        "checkpoint_running": data.running,
+        "campaign_id": data.campaign_id,
+        "superseded_count": data.superseded_count,
+        "target_date": data.target_date,
+        "started_at": data.started_at,
+        "updated_at": data.updated_at,
+        "finished_at": data.finished_at,
+        "elapsed_seconds": data.elapsed_seconds,
+        "current": data.current,
+        "legs_total": data.legs_total,
+        "legs_attempted": data.legs_attempted,
+        "done": data.done,
+        "errors": data.errors,
+        "cursor": data.cursor,
+        "stopped_because": data.stopped_because,
+        "last_error": last_error,
+    })
 }
 
 /// Kick off the slow all-symbols (KOSPI/KOSDAQ) D/W/M/Y candle backfill into the
@@ -489,12 +751,18 @@ pub(crate) async fn candle_update_start(
 }
 
 pub(crate) async fn candle_backfill_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
-    let p = candle_store::current_progress(&state.data_root);
-    let last_error = crate::backfill_util::memory_startup_error(
-        &state.data_root,
-        crate::backfill_util::StartupTask::KrBackfill,
-    )
-    .or_else(|| p.last_error.clone());
+    let root = state.data_root.clone();
+    let (p, last_error) = tokio::task::spawn_blocking(move || {
+        let p = candle_store::current_progress(&root);
+        let last_error = crate::backfill_util::memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::KrBackfill,
+        )
+        .or_else(|| p.last_error.clone());
+        (p, last_error)
+    })
+    .await
+    .unwrap_or_else(|_| (Default::default(), None));
     Json(json!({
         "running": candle_store::is_running(),
         "total": p.total,
@@ -518,12 +786,18 @@ pub(crate) async fn candle_backfill_status(State(state): State<Arc<EngineState>>
 /// Incremental update status is separate from deep-backfill status because the
 /// two jobs intentionally run independently and persist different checkpoints.
 pub(crate) async fn candle_update_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
-    let p = candle_store::current_update_progress(&state.data_root);
-    let last_error = crate::backfill_util::memory_startup_error(
-        &state.data_root,
-        crate::backfill_util::StartupTask::KrUpdate,
-    )
-    .or_else(|| p.last_error.clone());
+    let root = state.data_root.clone();
+    let (p, last_error) = tokio::task::spawn_blocking(move || {
+        let p = candle_store::current_update_progress(&root);
+        let last_error = crate::backfill_util::memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::KrUpdate,
+        )
+        .or_else(|| p.last_error.clone());
+        (p, last_error)
+    })
+    .await
+    .unwrap_or_else(|_| (Default::default(), None));
     Json(json!({
         "running": candle_store::update_is_running(),
         "checkpoint_running": p.running,
@@ -673,12 +947,18 @@ pub(crate) async fn us_candle_backfill_start(
 pub(crate) async fn us_candle_backfill_status(
     State(state): State<Arc<EngineState>>,
 ) -> Json<Value> {
-    let p = us_candle_store::current_progress(&state.data_root);
-    let last_error = crate::backfill_util::memory_startup_error(
-        &state.data_root,
-        crate::backfill_util::StartupTask::UsBackfill,
-    )
-    .or_else(|| p.last_error.clone());
+    let root = state.data_root.clone();
+    let (p, last_error) = tokio::task::spawn_blocking(move || {
+        let p = us_candle_store::current_progress(&root);
+        let last_error = crate::backfill_util::memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsBackfill,
+        )
+        .or_else(|| p.last_error.clone());
+        (p, last_error)
+    })
+    .await
+    .unwrap_or_else(|_| (Default::default(), None));
     Json(json!({
         "ticker_identity": crate::us_ticker_identity::summary(),
         "running": us_candle_store::is_running(),
@@ -759,12 +1039,18 @@ pub(crate) async fn us_candle_update_start(
 
 /// GET /api/us-candles/update/status — 백필 상태와 섞지 않는 미장 증분 체크포인트.
 pub(crate) async fn us_candle_update_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
-    let p = us_candle_store::current_update_state(&state.data_root);
-    let last_error = crate::backfill_util::memory_startup_error(
-        &state.data_root,
-        crate::backfill_util::StartupTask::UsUpdate,
-    )
-    .or_else(|| p.last_error.clone());
+    let root = state.data_root.clone();
+    let (p, last_error) = tokio::task::spawn_blocking(move || {
+        let p = us_candle_store::current_update_state(&root);
+        let last_error = crate::backfill_util::memory_startup_error(
+            &root,
+            crate::backfill_util::StartupTask::UsUpdate,
+        )
+        .or_else(|| p.last_error.clone());
+        (p, last_error)
+    })
+    .await
+    .unwrap_or_else(|_| (Default::default(), None));
     let mut body = json!({
         "ticker_identity": crate::us_ticker_identity::summary(),
         "running": us_candle_store::update_is_running(),
@@ -2506,7 +2792,7 @@ mod tests {
             for r in [
                 market_backfill_status(State(state.clone()), Path(market.into())).await,
                 market_update_start(State(state.clone()), Path(market.into()), RawQuery(None)).await,
-                market_update_status(State(state.clone()), Path(market.into())).await,
+                market_update_status(State(state.clone()), Path(market.into()), RawQuery(None)).await,
             ] {
                 assert_eq!(r.status(), StatusCode::BAD_REQUEST);
             }
@@ -2517,9 +2803,69 @@ mod tests {
                 StatusCode::OK
             );
             assert_eq!(
-                market_update_status(State(state.clone()), Path(market.into())).await.status(),
+                market_update_status(State(state.clone()), Path(market.into()), RawQuery(None)).await.status(),
                 StatusCode::OK
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn market_update_status_summary_projects_scalars_without_large_maps() {
+        let root_dir = crate::test_temp::TestTempDir::new("bt-d571-update-summary");
+        let root = root_dir.to_path_buf();
+        let state = n7s9_2f_engine(&root, None);
+        std::fs::create_dir_all(root.join("candle-store")).unwrap();
+        let update = json!({
+            "running": true,
+            "target_date": "2026-12-19",
+            "total": 30,
+            "done": 12,
+            "errors": 2,
+            "current": "krx:005930:D",
+            "next_key": "krx:000660:D",
+            "periods": ["D", "1m"],
+            "venues": ["krx"],
+            "throttle_ms": 250,
+            "started_at": "2026-12-19T23:00:00Z",
+            "updated_at": "2026-12-20T00:00:00Z",
+            "finished_at": null,
+            "stopped_because": "",
+            "last_error": "checkpoint error",
+            "campaign_id": "camp-1",
+            "coordinates": {"krx:005930:D": {"bucket_id": "2026-12-19"}},
+            "alerts": {"a": {"count": 1}},
+            "failures": {"k": {"attempts": 2}},
+            "daily_targets": {"krx": {"date": "2026-12-19"}},
+        });
+        std::fs::write(
+            root.join("candle-store/_update.json"),
+            serde_json::to_vec(&update).unwrap(),
+        )
+        .unwrap();
+        for raw in ["summary=1", "summary=true"] {
+            let response = market_update_status(
+                State(state.clone()),
+                Path("kr".into()),
+                RawQuery(Some(raw.into())),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["checkpoint_running"], json!(true), "{body}");
+            assert_eq!(body["target_date"], json!("2026-12-19"));
+            assert_eq!(body["total"], json!(30));
+            assert_eq!(body["done"], json!(12));
+            assert_eq!(body["errors"], json!(2));
+            assert_eq!(body["current"], json!("krx:005930:D"));
+            assert_eq!(body["next_key"], json!("krx:000660:D"));
+            assert_eq!(body["campaign_id"], json!("camp-1"));
+            assert_eq!(body["last_error"], json!("checkpoint error"));
+            for key in ["coordinates", "alerts", "failures", "daily_targets"] {
+                assert!(body.get(key).is_none(), "{key} leaked: {body}");
+            }
         }
     }
 
