@@ -451,6 +451,9 @@ export function StrategyEditor() {
     const sizingEnabled = Boolean(sizing?.enabled);
     const sizingBasis = sizing?.basis ?? "equity_pct";
     const sizingValue = sizing?.value ?? 10;
+    const hasFixedCash = typeof sizing?.fixedCash === "number" && sizing.fixedCash > 0;
+    const riskPctNeedsStopLoss = sizingEnabled && !hasFixedCash && sizingBasis === "risk_pct" && !risk.stopLoss.enabled;
+    const takeProfitNeedsStopLoss = risk.takeProfit.enabled && risk.takeProfit.basis === "r_multiple" && !risk.stopLoss.enabled;
     const setSizing = (updates: Partial<NonNullable<typeof sizing>>) => builder.setPositionSizing(updates);
     return (
       <section className="se-risk-grid" id="strategy-risk-core" aria-label="핵심 손익·위험 관리">
@@ -462,15 +465,26 @@ export function StrategyEditor() {
           <p className="ds-hint">한 번 진입할 때 투입할 금액·수량 기준</p>
           {sizingEnabled && (
             <div className="se-risk-controls">
-              <select className="ds-select" aria-label="진입 비중 기준" value={sizingBasis} onChange={e => setSizing({ basis: e.target.value as NonNullable<typeof sizing>["basis"] })}>
+              <select className="ds-select" aria-label="진입 비중 기준" value={sizingBasis} disabled={hasFixedCash} onChange={e => setSizing({ basis: e.target.value as NonNullable<typeof sizing>["basis"] })}>
                 <option value="equity_pct">계좌 평가금액+현금 비중 (%)</option>
                 <option value="cash_pct">보유 현금 비중 (%)</option>
                 <option value="fixed_qty">고정 주수</option>
                 <option value="risk_pct">손절폭 기준 위험 (%)</option>
                 <option value="atr_risk">ATR 위험 비율 (%)</option>
               </select>
-              <input className="ds-input ds-num" type="number" min={0} aria-label="진입 비중 값" value={sizingValue} onChange={e => setSizing({ value: Number(e.target.value) })} />
+              <input className="ds-input ds-num" type="number" min={0} aria-label="진입 비중 값" value={sizingValue} disabled={hasFixedCash} onChange={e => setSizing({ value: Number(e.target.value) })} />
               <input className="ds-input ds-num" type="number" min={0} aria-label="고정 금액(선택)" placeholder="고정 금액(선택)" value={sizing?.fixedCash ?? ""} onChange={e => setSizing({ fixedCash: e.target.value === "" ? null : Number(e.target.value) })} />
+              {hasFixedCash && (
+                <span data-testid="core-sizing-fixed-cash-chip" className="se-smart-chip se-smart-chip--info">
+                  고정 금액 우선 적용
+                </span>
+              )}
+            </div>
+          )}
+          {riskPctNeedsStopLoss && (
+            <div data-testid="core-risk-pct-needs-stoploss" className="se-smart-chip se-smart-chip--warn">
+              <span>손절이 꺼져 있으면 0주(미진입)로 건너뛰어요</span>
+              <button type="button" className="se-smart-chip-btn" onClick={quickStopLoss}>손절 5% 켜기</button>
             </div>
           )}
         </div>
@@ -540,8 +554,11 @@ export function StrategyEditor() {
                   <span className="ds-caption">%</span>
                 </>
               )}
-              {risk.takeProfit.enabled && risk.takeProfit.basis === "r_multiple" && !risk.stopLoss.enabled && (
-                <p role="alert" className="ds-hint ds-backtest-danger-text">{TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE}</p>
+              {takeProfitNeedsStopLoss && (
+                <div role="alert" className="flex flex-wrap items-center gap-2">
+                  <p className="ds-hint ds-backtest-danger-text">{TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE}</p>
+                  <button type="button" className="se-smart-chip-btn" onClick={quickStopLoss}>손절 5% 켜기</button>
+                </div>
               )}
             </div>
           )}
@@ -582,6 +599,7 @@ export function StrategyEditor() {
   };
   const activeRiskCount = advancedRiskCount(state);
   const quickStopLoss = () => builder.setRisk({ stopLoss: { ...state.risk.stopLoss, enabled: true, basis: "entry_pct", percent: 5 } });
+  const quickReentryCooldown = () => builder.setRisk({ reentryCooldown: { enabled: true, bars: 3, after: "loss_exit" } });
   const runBacktest = async () => {
     if (formError) return report(formError);
     const snapshot = yaml; setBusy(true);
@@ -710,6 +728,7 @@ export function StrategyEditor() {
       activeTarget={activeTarget}
       onFocusTarget={handleFocusTarget}
       onAddStopLoss={quickStopLoss}
+      onAddReentryCooldown={quickReentryCooldown}
       onValidate={() => void validate()}
       validating={checking}
     />

@@ -30,7 +30,6 @@ import type {
   RuntimeEventField,
 } from "@/generated/frontend-shared/strategy/builder-types";
 import {
-  OPERATOR_OPTIONS,
   OPERATOR_SENTENCE_LABELS,
   CONDITION_TEMPLATES,
   CANDLESTICK_TEMPLATES,
@@ -58,6 +57,20 @@ import {
   updateConditionAt,
 } from "@/lib/strategy-editor/conditionGroupHelpers";
 import { numericInputDisplay, operandForDisplay, refDisplay, refOptionLabel, resolveParamRef } from "../builder-workspace-model";
+import {
+  SLOPE_UNIT_MISMATCH_FIX_LABEL,
+  SLOPE_UNIT_MISMATCH_TEXT,
+  closedOffsetAxisLabel,
+  compareOperationPreviewText,
+  compareOperationProblem,
+  conditionOperandLabel,
+  getVisibleOperators,
+  groupNegateHint,
+  shouldShowFormingRepaintHint,
+  shouldShowSlopeUnitMismatchGuard,
+  slopeLivePreviewText,
+  temporalPreviewText,
+} from "@/lib/strategy-editor/condition-smart-hints";
 import type { ParamValue } from "@/generated/frontend-shared/strategy/file-types";
 import {
   CANDLE_REFERENCE_OPTIONS,
@@ -92,6 +105,7 @@ interface ConditionBuilderProps {
 }
 
 export { CALENDAR_OPERATORS };
+export { compareOperationProblem };
 
 const CALENDAR_OPERATOR_LABELS: Partial<Record<ConditionOperator, string>> = {
   equals: "같음 (= 선택한 요일)",
@@ -708,6 +722,11 @@ export function ConditionBuilder({
             </button>
           </div>
         </div>
+        {group.negate ? (
+          <p data-testid="group-negate-hint" className="se-smart-chip se-smart-chip--info mb-2">
+            {groupNegateHint(group.logic)}
+          </p>
+        ) : null}
         {body}
       </section>
     );
@@ -748,6 +767,12 @@ export function ConditionBuilder({
           </select>
         </div>
       </div>
+
+      {conditionGroup.negate ? (
+        <p data-testid="group-negate-hint" className="se-smart-chip se-smart-chip--info">
+          {groupNegateHint(conditionGroup.logic)}
+        </p>
+      ) : null}
 
       {/* 인라인 지표 바로 추가 */}
       <div data-testid="inline-indicator-quick-add" className="se-inline-ind-bar" aria-label="지표 바로 추가">
@@ -1117,6 +1142,11 @@ function TemporalEditor({ condition, onUpdate }: { condition: BuilderCondition; 
           onChange={(bars) => onUpdate({ temporal: { kind: temporal.kind, bars: bars ?? 1 } })}
         />
       ) : null}
+      {temporalPreviewText(temporal) ? (
+        <span data-testid="temporal-preview" className="se-smart-chip se-smart-chip--info">
+          {temporalPreviewText(temporal)}
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -1159,6 +1189,8 @@ function ConditionCard({
   const scopedTarget = refDisplay(scoped.seriesTarget, runtimeParams, "strategy.entry.conditions[].series_target");
   const scopedTimeframe = refDisplay(scoped.timeframe, runtimeParams, "strategy.entry.conditions[].series_timeframe");
   const isDefaultScope = scoped.seriesTarget === "self" && scoped.timeframe === "context" && scoped.reference === "last_closed";
+  const slopePreview = slopeLivePreviewText(condition, indicators, runtimeParams);
+  const showSlopeUnitGuard = shouldShowSlopeUnitMismatchGuard(condition);
   const updateLeft = (operand: ConditionOperand) => {
     if (operand.type === "event" && operand.eventField === "side") {
       onUpdate({ left: operand, operator: "equals", right: { type: "value", value: "SELL" } });
@@ -1295,9 +1327,9 @@ function ConditionCard({
                   </option>
                 ))}
               </>
-            ) : OPERATOR_OPTIONS.map((op) => (
+            ) : getVisibleOperators(condition.operator).map((op) => (
               <option key={op.value} value={op.value}>
-                {OPERATOR_SENTENCE_LABELS[op.value]}
+                {op.label}
               </option>
             ))}
           </select>
@@ -1361,6 +1393,7 @@ function ConditionCard({
         <CompareOperationEditor
           operation={condition.compareOperation}
           scalar={condition.compareScalar}
+          rightLabel={conditionOperandLabel(condition.right, indicators, runtimeParams)}
           onChange={onUpdate}
         />
       ) : null}
@@ -1374,11 +1407,30 @@ function ConditionCard({
               value={condition.slopeBars}
               min={2}
               label="기울기 기간(봉)"
-              placeholder="사용 안 함"
+              placeholder="예: 5"
               onChange={(slopeBars) => onUpdate({ slopeBars })}
             />
-            <span>비우면 왼쪽 값 그대로 비교하고, 입력하면 그 기간의 기울기로 비교합니다.</span>
+            <span>봉당 변화량</span>
           </label>
+          {slopePreview ? (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <span data-testid="slope-live-preview" className="se-smart-chip se-smart-chip--info">
+                {slopePreview}
+              </span>
+              {showSlopeUnitGuard ? (
+                <span data-testid="slope-unit-mismatch-guard" className="se-smart-chip se-smart-chip--warn">
+                  <span>{SLOPE_UNIT_MISMATCH_TEXT}</span>
+                  <button
+                    type="button"
+                    className="se-smart-chip-btn"
+                    onClick={() => onUpdate({ right: { type: "value", value: 0 } })}
+                  >
+                    {SLOPE_UNIT_MISMATCH_FIX_LABEL}
+                  </button>
+                </span>
+              ) : null}
+            </div>
+          ) : null}
         </details>
       ) : null}
 
@@ -1413,23 +1465,19 @@ export const COMPARE_OPERATION_OPTIONS: { value: "mul" | "div" | "add" | "sub"; 
 ];
 
 /** 오른쪽 값에 숫자 하나를 곱·나눔·더함·뺀 값과 비교한다(compare_operation/compare_scalar). */
-export function compareOperationProblem(operation?: string, scalar?: number): string | null {
-  if (!operation) return scalar === undefined ? null : "보정 방식을 고르거나 숫자를 지우세요.";
-  if (scalar === undefined || !Number.isFinite(scalar)) return "보정 숫자를 입력하세요.";
-  if (operation === "div" && scalar === 0) return "0으로 나눌 수 없습니다.";
-  return null;
-}
-
 function CompareOperationEditor({
   operation,
   scalar,
+  rightLabel,
   onChange,
 }: {
   operation?: "mul" | "div" | "add" | "sub";
   scalar?: number;
+  rightLabel: string;
   onChange: (compare: Pick<BuilderCondition, "compareOperation" | "compareScalar">) => void;
 }) {
   const problem = compareOperationProblem(operation, scalar);
+  const preview = compareOperationPreviewText(rightLabel, operation, scalar);
   return (
     <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] font-medium text-slate-500">
       <span>오른쪽 값 보정</span>
@@ -1459,6 +1507,11 @@ function CompareOperationEditor({
           aria-label="오른쪽 값 보정 숫자"
           aria-invalid={problem ? true : undefined}
         />
+      ) : null}
+      {preview ? (
+        <span data-testid="compare-op-preview" className="se-smart-chip se-smart-chip--info">
+          {preview}
+        </span>
       ) : null}
       {problem ? <span role="alert" className="text-[var(--ds-danger)]">{problem}</span> : null}
     </div>
@@ -1618,6 +1671,13 @@ function ConditionScopeEditor({ scope, onChange, runtimeParams = [] }: Condition
       </div>
 
       {reference.value === "forming" &&
+      shouldShowFormingRepaintHint(reference.value, target.value, timeframe.value) ? (
+        <p data-testid="forming-repaint-hint" className="se-smart-chip se-smart-chip--warn mt-2">
+          진행 중인 봉은 마감 전까지 값이 바뀌어 신호가 흔들릴 수 있어요
+        </p>
+      ) : null}
+
+      {reference.value === "forming" &&
       (target.value !== "self" || timeframe.value !== "context") ? (
         <p className="mt-2 rounded border border-[color-mix(in_srgb,var(--ds-warning)_45%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-warning)_10%,var(--ds-surface))] px-2 py-1.5 text-[11px] text-[var(--ds-ink-secondary)]">
           다른 종목/주기 계열에서 &lsquo;현재 그려지고 있는 봉&rsquo;은 <strong>실행 전용</strong>입니다 —
@@ -1628,7 +1688,11 @@ function ConditionScopeEditor({ scope, onChange, runtimeParams = [] }: Condition
 
       {reference.value === "closed_offset" ? (
         <label className="mt-2 block text-[11px] font-medium text-slate-500">
-          최근 완성봉으로부터 몇 봉 전
+          {closedOffsetAxisLabel(
+            target.label ?? seriesTargetLabel(target.value),
+            timeframe.label ?? seriesTimeframeLabel(timeframe.value),
+            target.value === "self" && timeframe.value === "context",
+          )}
           <input
             type="number"
             min={1}

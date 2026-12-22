@@ -52,6 +52,8 @@ export interface StrategyIntentSummaryCardProps {
   validating?: boolean;
   /** 손절 미설정 경고에서 원클릭 [손절 −5% 추가] 콜백. */
   onAddStopLoss?: () => void;
+  /** 단순 비교 경고에서 원클릭 [손절 후 3봉 대기] 재진입 대기 콜백. */
+  onAddReentryCooldown?: () => void;
 }
 
 /** 편집기 상단 고정 "요약:" 1줄 띠 + 경고 배지 + 펼침 상세. */
@@ -64,6 +66,7 @@ export function StrategyIntentSummaryCard({
   onValidate,
   validating = false,
   onAddStopLoss,
+  onAddReentryCooldown,
 }: StrategyIntentSummaryCardProps) {
   const [expanded, setExpanded] = useState(false);
   const summary = useMemo(() => summarizeStrategyIntent(state, check), [state, check]);
@@ -185,13 +188,26 @@ export function StrategyIntentSummaryCard({
                     <strong>{warning.severity === "warning" ? "⚠ " : "ℹ "}{warning.title}</strong>
                     <p>{warning.message}</p>
                   </div>
-                  <button
-                    type="button"
-                    className="ds-btn ds-btn--secondary ds-btn--sm"
-                    onClick={() => onFocusTarget(warning.target)}
-                  >
-                    {warning.actionLabel}
-                  </button>
+                  <div className="se-row">
+                    <button
+                      type="button"
+                      className="ds-btn ds-btn--secondary ds-btn--sm"
+                      onClick={() => onFocusTarget(warning.target)}
+                    >
+                      {warning.actionLabel}
+                    </button>
+                    {warning.code === "simple_comparison_no_cross" &&
+                      !state.risk.reentryCooldown?.enabled &&
+                      onAddReentryCooldown && (
+                        <button
+                          type="button"
+                          className="ds-btn ds-btn--secondary ds-btn--sm"
+                          onClick={onAddReentryCooldown}
+                        >
+                          손절 후 3봉 대기
+                        </button>
+                      )}
+                  </div>
                 </li>
               ))}
             </ul>

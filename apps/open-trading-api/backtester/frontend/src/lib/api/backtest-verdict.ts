@@ -1,3 +1,4 @@
+import yaml from "js-yaml";
 import type { BacktestResult } from "@/types/backtest";
 import { benchmarkSeriesForResult, resultMarketDisplay } from "./backtest-benchmark";
 import { totalFeesRecorded } from "./backtest-display";
@@ -12,6 +13,8 @@ export interface BacktestVerdictOptions {
   formatMoney?: (value: number) => string;
   /** 단일 종목 보유 비교에 쓸 종목 이름. */
   symbolLabel?: string | null;
+  /** 0거래 원인 진단에 쓰는 활성 전략 YAML. 없으면 기존 원인만 표시한다. */
+  activeYaml?: string | null;
 }
 
 export interface BacktestKpiCaptions {
@@ -25,7 +28,11 @@ export interface BacktestKpiCaptions {
 
 export interface ZeroTradeCause {
   rank: number;
-  kind: "warmup_shortage" | "no_signal_match";
+  kind:
+    | "warmup_shortage"
+    | "risk_pct_without_stop_loss"
+    | "no_signal_match"
+    | "minute_data_missing";
   title: string;
   description: string;
   suggestedStartDate?: string | null;
@@ -138,12 +145,40 @@ function resolveWarmupDiagnostic(result: BacktestResult): PrerollDiagnostic | nu
     ?? null;
 }
 
-export function buildZeroTradeCauses(result: BacktestResult): ZeroTradeCause[] {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/** 0거래 YAML이 `risk_pct` 진입 크기인데 손절이 꺼져 있는지 본다. 잘못된 YAML은 조용히 무시한다. */
+function yamlHasRiskPctWithoutStopLoss(activeYaml: string): boolean {
+  try {
+    const parsed = yaml.load(activeYaml);
+    if (!isRecord(parsed)) return false;
+    const risk = isRecord(parsed.risk) ? parsed.risk : {};
+    const strategy = isRecord(parsed.strategy) ? parsed.strategy : {};
+    const sizing = isRecord(risk.position_sizing)
+      ? risk.position_sizing
+      : isRecord(strategy.position_sizing)
+        ? strategy.position_sizing
+        : null;
+    if (!sizing) return false;
+    if (sizing.enabled === false) return false;
+    if (sizing.basis !== "risk_pct") return false;
+    if (typeof sizing.fixed_cash === "number" && sizing.fixed_cash > 0) return false;
+    const stopLoss = isRecord(risk.stop_loss) ? risk.stop_loss : null;
+    return stopLoss?.enabled !== true;
+  } catch {
+    return false;
+  }
+}
+
+export function buildZeroTradeCauses(result: BacktestResult, activeYaml?: string | null): ZeroTradeCause[] {
   const market: "kr" | "us" = result.assumptions?.market === "us" ? "us" : "kr";
   const symbol = result.assumptions?.symbols?.[0] ?? result.preroll_diagnostics?.[0]?.symbol;
   const diagnostic = resolveWarmupDiagnostic(result);
   const warning = result.data_warnings?.find(isPrerollWarning);
   const causes: ZeroTradeCause[] = [];
+  const hasWarmup = Boolean(diagnostic || warning);
   if (diagnostic || warning) {
     const description = diagnostic
       ? humanizePrerollDiagnostic(diagnostic)
@@ -161,6 +196,16 @@ export function buildZeroTradeCauses(result: BacktestResult): ZeroTradeCause[] {
       market: diagnostic?.market === "us" ? "us" : market,
     });
   }
+  if (activeYaml && yamlHasRiskPctWithoutStopLoss(activeYaml)) {
+    causes.push({
+      rank: causes.length + 1,
+      kind: "risk_pct_without_stop_loss",
+      title: "손절폭 기준 진입인데 손절이 꺼져 있어요",
+      description: "손절 거리를 계산할 수 없어 모든 진입이 0주로 건너뛰어집니다.",
+      symbol,
+      market,
+    });
+  }
   causes.push({
     rank: causes.length + 1,
     kind: "no_signal_match",
@@ -169,6 +214,17 @@ export function buildZeroTradeCauses(result: BacktestResult): ZeroTradeCause[] {
     symbol,
     market,
   });
+  const interval = result.interval ?? result.assumptions?.interval ?? "";
+  if (!hasWarmup && /^\d+m$/i.test(interval)) {
+    causes.push({
+      rank: causes.length + 1,
+      kind: "minute_data_missing",
+      title: "분봉 데이터가 비어 있을 수 있어요",
+      description: "분봉 백테스트는 1분봉 수집이 켜진 종목만 실행됩니다. 내 수집 종목에서 분봉 수집 상태를 확인해 보세요.",
+      symbol,
+      market,
+    });
+  }
   return causes;
 }
 
@@ -404,7 +460,7 @@ export function buildBacktestVerdictSummary(
   const period = facts.period;
 
   if (facts.tradesCount === 0) {
-    const causes = buildZeroTradeCauses(result);
+    const causes = buildZeroTradeCauses(result, options.activeYaml);
     const headline = "이 기간에는 매매가 한 번도 없었어요.";
     const detail = "가능성이 높은 원인부터 확인해 보세요.";
     return {

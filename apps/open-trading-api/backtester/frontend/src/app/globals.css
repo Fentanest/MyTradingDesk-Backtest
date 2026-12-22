@@ -1727,6 +1727,49 @@ body {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+.se-smart-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-full);
+  background: var(--ds-surface-sunken);
+  color: var(--ds-ink-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.se-smart-chip--info {
+  border-color: color-mix(in srgb, var(--ds-primary) 35%, var(--ds-hairline));
+  background: var(--ds-primary-soft);
+  color: var(--ds-ink-secondary);
+}
+.se-smart-chip--warn {
+  border-color: color-mix(in srgb, var(--ds-warning) 45%, var(--ds-hairline));
+  background: color-mix(in srgb, var(--ds-warning) 10%, var(--ds-surface));
+  color: var(--ds-ink-secondary);
+}
+.se-smart-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid color-mix(in srgb, var(--ds-primary) 40%, var(--ds-hairline));
+  border-radius: var(--ds-radius-full);
+  background: var(--ds-surface);
+  color: var(--ds-primary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.se-page .se-smart-chip-btn {
+  min-height: 24px;
+  padding: 2px 8px;
+}
 
 /* UX-P1-2: 조건 카드 폭 기반 유연 그리드(뷰포트 sm:) 대체 */
 .se-page .condition-card {

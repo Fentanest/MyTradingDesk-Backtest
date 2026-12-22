@@ -1316,10 +1316,11 @@ export default function BacktestPage() {
       benchmarkLabel: resultBenchmark?.label,
       formatMoney: formatCurrency,
       symbolLabel: singleSymbolLabel,
+      activeYaml,
     }),
     // formatCurrency follows resultDisplay(currency), which changes together with result.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [result, resultBenchmark, singleSymbolLabel],
+    [result, resultBenchmark, singleSymbolLabel, activeYaml],
   );
   const relaxSuggestion = useMemo(() => {
     const runtime = executionParams.find((param) =>
@@ -2130,6 +2131,16 @@ export default function BacktestPage() {
                                   href={`/markets/candle-reimport?${new URLSearchParams({ symbol: cause.symbol ?? selectedStocks[0] ?? "", market: cause.market ?? market }).toString()}`}
                                 >
                                   과거 데이터 받기
+                                </Link>
+                              )}
+                              {cause.kind === "risk_pct_without_stop_loss" && (
+                                <Link className="ds-btn ds-btn--secondary ds-btn--sm" href="/strategies">
+                                  전략 만들기에서 손절 켜기
+                                </Link>
+                              )}
+                              {cause.kind === "minute_data_missing" && (
+                                <Link className="ds-btn ds-btn--secondary ds-btn--sm" href="/markets">
+                                  내 수집 종목 확인
                                 </Link>
                               )}
                               {cause.kind === "no_signal_match" && relaxSuggestion && (
