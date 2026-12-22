@@ -247,6 +247,8 @@ export function RiskManager({
   const hasFixedCash = typeof sizing.fixedCash === "number" && sizing.fixedCash > 0;
   const needsStopLoss =
     sizing.enabled && !hasFixedCash && sizing.basis === "risk_pct" && !risk.stopLoss.enabled;
+  const quickStopLoss = () =>
+    onChange({ stopLoss: { ...risk.stopLoss, enabled: true, basis: "entry_pct", percent: 5 } });
 
   const handleSizingChange = useCallback(
     (updates: Partial<PositionSizing>) => {
@@ -518,10 +520,11 @@ export function RiskManager({
         ) : null}
       </RuleCard>
 
-      {sizing.enabled && !hasFixedCash && sizing.basis === "risk_pct" && !risk.stopLoss.enabled ? (
-        <p className="rounded border border-[color-mix(in_srgb,var(--ds-warning)_45%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-warning)_10%,var(--ds-surface))] px-3 py-2 text-xs text-[var(--ds-ink-secondary)]">
-          진입 크기가 <strong>손절폭 기준</strong>입니다. 진입하려면 손절을 켜 주세요.
-        </p>
+      {needsStopLoss ? (
+        <div className="flex flex-wrap items-center gap-2 rounded border border-[color-mix(in_srgb,var(--ds-warning)_45%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-warning)_10%,var(--ds-surface))] px-3 py-2 text-xs text-[var(--ds-ink-secondary)]">
+          <span>진입 크기가 <strong>손절폭 기준</strong>입니다. 진입하려면 손절을 켜 주세요.</span>
+          <button type="button" className="se-smart-chip-btn" onClick={quickStopLoss}>손절 5% 켜기</button>
+        </div>
       ) : null}
 
       <RiskItem
@@ -619,9 +622,10 @@ export function RiskManager({
               />
             ) : null}
             {rNeedsStop ? (
-              <p role="alert" className="rounded border border-[color-mix(in_srgb,var(--ds-warning)_45%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-warning)_10%,var(--ds-surface))] px-3 py-2 text-xs text-[var(--ds-ink-secondary)]">
-                {TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE}
-              </p>
+              <div role="alert" className="flex flex-wrap items-center gap-2 rounded border border-[color-mix(in_srgb,var(--ds-warning)_45%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-warning)_10%,var(--ds-surface))] px-3 py-2 text-xs text-[var(--ds-ink-secondary)]">
+                <span>{TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE}</span>
+                <button type="button" className="se-smart-chip-btn" onClick={quickStopLoss}>손절 5% 켜기</button>
+              </div>
             ) : null}
           </div>
         }

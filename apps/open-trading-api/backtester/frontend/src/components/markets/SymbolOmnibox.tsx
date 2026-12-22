@@ -48,6 +48,7 @@ export function SymbolOmnibox({
   const searchSequence = useRef(0);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const suppressNextFocusOpenRef = useRef(false);
 
   const trimmed = query.trim();
   const bulkMode = /[,\n]/.test(trimmed);
@@ -88,7 +89,9 @@ export function SymbolOmnibox({
       if (document.querySelector(".mr-modal-layer, .mr-drawer-layer")) return;
       event.preventDefault();
       setPanelOpen(false);
+      suppressNextFocusOpenRef.current = true;
       inputRef.current?.focus();
+      window.setTimeout(() => { suppressNextFocusOpenRef.current = false; }, 0);
     }
     document.addEventListener("keydown", handleEscape);
     return () => document.removeEventListener("keydown", handleEscape);
@@ -234,6 +237,11 @@ export function SymbolOmnibox({
         autoComplete="off"
         value={query}
         onFocus={() => { if (trimmed) setPanelOpen(true); }}
+        onFocusCapture={(event) => {
+          if (!suppressNextFocusOpenRef.current) return;
+          suppressNextFocusOpenRef.current = false;
+          event.stopPropagation();
+        }}
         onChange={event => {
           const val = event.target.value;
           setQuery(val);
