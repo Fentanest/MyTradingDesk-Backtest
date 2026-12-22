@@ -5681,10 +5681,38 @@ pub(crate) fn persist_provider_proof_with(
     proof: &mut ProviderProof,
     private: bool,
 ) -> Result<String> {
-    let response_hash = proof.response_hash.clone();
     let raw_relative = persist_provider_raw(data_root, proof, private)?;
     proof.raw_response_ref = raw_relative;
-    let encoded = serde_json::to_string(&serde_json::to_value(&*proof)?)?;
+    persist_provider_proof_document(data_root, request_id, proof, private)
+}
+
+/// Persist only the proof document for a raw response the caller has just
+/// verified and stored under this proof's content-addressed raw reference.
+/// Falls back to the full path when the reference does not match.
+pub(crate) fn persist_provider_proof_with_existing_raw(
+    data_root: &str,
+    request_id: &str,
+    proof: &mut ProviderProof,
+    private: bool,
+) -> Result<String> {
+    let expected_raw_ref = format!(
+        "candle-ingestion/provider-raw/{}.json",
+        proof.response_hash
+    );
+    if proof.raw_response_ref != expected_raw_ref {
+        return persist_provider_proof_with(data_root, request_id, proof, private);
+    }
+    persist_provider_proof_document(data_root, request_id, proof, private)
+}
+
+fn persist_provider_proof_document(
+    data_root: &str,
+    request_id: &str,
+    proof: &ProviderProof,
+    private: bool,
+) -> Result<String> {
+    let response_hash = proof.response_hash.clone();
+    let encoded = serde_json::to_string(&serde_json::to_value(proof)?)?;
     let document_hash = crate::candle_csv::sha(encoded.as_bytes());
     let stage = if proof.rows_written == 0 {
         "pre"

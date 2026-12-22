@@ -384,6 +384,23 @@ pub(super) fn revision(root: &str, progress: &UpdateProgress, id: &str) -> Resul
     }
 }
 
+#[cfg(test)]
+pub(super) async fn with_test_worker<T>(
+    task: UpdateTask,
+    tasks: Arc<Vec<UpdateTask>>,
+    shared: Arc<Mutex<UpdateProgress>>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    let worker = Worker {
+        task,
+        tasks,
+        shared,
+        fallback: RefCell::new(Default::default()),
+        scheduler_wait: std::time::Duration::ZERO,
+    };
+    WORKER.scope(worker, future).await
+}
+
 pub(super) fn save_worker(root: &str, local: &UpdateProgress) -> Option<Result<()>> {
     WORKER
         .try_with(|worker| save_worker_with(root, local, worker))
@@ -391,8 +408,9 @@ pub(super) fn save_worker(root: &str, local: &UpdateProgress) -> Option<Result<(
 }
 
 /// BT #147: production workers persist their coordinate record, fallback
-/// deltas and (every 128 revisions) the full checkpoint on the blocking pool so
+/// deltas and (every 1024 revisions) the full checkpoint on the blocking pool so
 /// the Tokio runtime can keep polling peer workers and HTTP requests.
+pub(super) const SNAPSHOT_COMPACTION_REVISION_INTERVAL: u64 = 1024;
 pub(super) async fn save_worker_async(root: &str, local: &UpdateProgress) -> Option<Result<()>> {
     let worker = WORKER.try_with(Clone::clone).ok()?;
     let root_owned = root.to_owned();
@@ -469,12 +487,12 @@ fn save_worker_with(root: &str, local: &UpdateProgress, worker: &Worker) -> Resu
     *previous = local.fallback_counts.clone();
     // At most ~1 GB of full snapshots for 8,612 normal two-save coordinates,
     // instead of ~120 GB. The coordinate file always lands BEFORE its watermark.
-    if merged.coordinate_revision & 127 == 0 {
+    if merged.coordinate_revision % SNAPSHOT_COMPACTION_REVISION_INTERVAL == 0 {
         project(&mut merged, &worker.tasks);
-        crate::backfill_util::write_atomic(
-            &update_progress_path(root),
-            &serde_json::to_string(&*merged)?,
-        )?;
+        let snapshot_json = serde_json::to_string(&*merged)?;
+        drop(merged);
+        drop(previous);
+        crate::backfill_util::write_atomic(&update_progress_path(root), &snapshot_json)?;
     }
     Ok(())
 }
