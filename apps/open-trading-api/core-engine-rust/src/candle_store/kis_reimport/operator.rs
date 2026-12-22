@@ -81,6 +81,148 @@ fn write(path: &Path, value: &impl Serialize) -> Result<()> {
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ManifestFileStamp {
+    len: u64,
+    modified: Option<u128>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+fn manifest_file_stamp(path: &Path) -> Option<ManifestFileStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Some(ManifestFileStamp {
+        len: metadata.len(),
+        modified,
+        #[cfg(unix)]
+        inode: (metadata.dev(), metadata.ino()),
+    })
+}
+
+#[derive(Clone)]
+struct HeaderSummary {
+    spec: RunSpec,
+    calls: u64,
+    remaining_calls: u64,
+    eligible: usize,
+    inspected: usize,
+    failures: Vec<Value>,
+    permanent_failures: usize,
+    artifact_sha256: String,
+}
+
+const MANIFEST_HEADER_CACHE_CAPACITY: usize = 512;
+type ManifestHeaderKey = (PathBuf, ManifestFileStamp);
+static MANIFEST_HEADER_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<ManifestHeaderKey, HeaderSummary>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(super) fn manifest_header_cache_len() -> usize {
+    MANIFEST_HEADER_CACHE
+        .lock()
+        .map(|cache| cache.len())
+        .unwrap_or(0)
+}
+
+/// Manifest files are immutable per run; cache only the lightweight status
+/// header fields keyed by file stamp instead of re-reading 6 MiB of candidates
+/// on every `reimport/status` poll.
+fn manifest_header(run: &Path) -> Result<Option<HeaderSummary>> {
+    let path = run.join("manifest.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let stamp = manifest_file_stamp(&path);
+    if let Some(stamp) = &stamp {
+        let key = (path.clone(), stamp.clone());
+        if let Some(hit) = MANIFEST_HEADER_CACHE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned())
+        {
+            return Ok(Some(hit));
+        }
+    }
+    #[derive(Deserialize)]
+    struct CandidateStatus {
+        comparison: EligibilityWithReasons,
+        coordinate: Coordinate,
+        #[serde(default)]
+        failure_detail: Option<String>,
+        #[serde(default)]
+        termination: String,
+        #[serde(default)]
+        last_page_failure_class: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct EligibilityWithReasons {
+        eligible: bool,
+        #[serde(default)]
+        reasons: Vec<String>,
+    }
+    #[derive(Deserialize)]
+    struct Header {
+        spec: RunSpec,
+        calls: u64,
+        remaining_calls: u64,
+        candidates: Vec<CandidateStatus>,
+    }
+    let bytes = std::fs::read(&path)?;
+    let h: Header = serde_json::from_slice(&bytes)?;
+    let mut permanent_failures = 0;
+    let failures: Vec<_> = h
+        .candidates
+        .iter()
+        .filter_map(|c| {
+            let permanent = c.termination == PERMANENT_PAGE_FETCH_FAILED;
+            permanent_failures += usize::from(permanent);
+            let reason = public_failure_reason(
+                c.failure_detail.as_deref(),
+                &c.comparison.reasons,
+                c.last_page_failure_class.as_deref(),
+            )?;
+            let mut failure = json!({"coordinate": c.coordinate, "reason": reason});
+            if permanent {
+                failure["permanent_failure"] = json!(true);
+            }
+            Some(failure)
+        })
+        .collect();
+    let inspected = h
+        .candidates
+        .iter()
+        .filter(|c| !c.termination.is_empty() && c.termination != "pending")
+        .count();
+    let summary = HeaderSummary {
+        spec: h.spec,
+        calls: h.calls,
+        remaining_calls: h.remaining_calls,
+        eligible: h.candidates.iter().filter(|c| c.comparison.eligible).count(),
+        inspected,
+        failures,
+        permanent_failures,
+        artifact_sha256: sha(&bytes),
+    };
+    if let Some(stamp) = stamp {
+        let key = (path, stamp);
+        if let Ok(mut cache) = MANIFEST_HEADER_CACHE.lock() {
+            if cache.len() >= MANIFEST_HEADER_CACHE_CAPACITY && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.insert(key, summary.clone());
+        }
+    }
+    Ok(Some(summary))
+}
 fn manifest(run: &Path, root: &Path, expected: &str) -> Result<Manifest> {
     let bytes = std::fs::read(run.join("manifest.json"))?;
     ensure!(sha(&bytes) == expected, "artifact hash mismatch");
@@ -171,6 +313,200 @@ pub(super) fn capture(root: &str, c: &Coordinate, hash: &str) -> Result<Settleme
     })
 }
 
+/// Strict, fail-closed verifier for a committed replacement that was later
+/// superseded by legitimate subsequent WAL transactions (e.g. normal daily
+/// updates advancing the CSV hash). Requires a complete, checksum-valid WAL,
+/// no unsettled transaction, an unbroken hash chain from `new` to `current`,
+/// and a readable canonical CSV. Anything else returns `Ok(None)` so callers
+/// keep the `binding_alarm` fail-closed path.
+fn verify_superseded_replacement(
+    root: &Path,
+    coord: &str,
+    old: &str,
+    new: &str,
+    current: &str,
+    expected_tx: Option<&str>,
+) -> Result<Option<String>> {
+    use std::io::ErrorKind;
+    const MAGIC: &[u8; 4] = b"NCW2";
+    const HEADER: usize = 40;
+    const MAX_FRAME: usize = 64 * 1024 * 1024;
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
+    enum WalRecord {
+        Prepare {
+            tx_id: String,
+            coordinate: String,
+            old_sha: Option<String>,
+            new_sha: String,
+            #[serde(default)]
+            replace_image: bool,
+        },
+        Commit {
+            tx_id: String,
+        },
+        Abort {
+            tx_id: String,
+        },
+        Applied {
+            tx_id: String,
+        },
+    }
+    let root_str = root.to_str().context("root encoding")?;
+    let wal = crate::candle_wal::wal_path(root_str, coord);
+    let bytes = match std::fs::read(&wal) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut at = 0usize;
+    let mut records = Vec::new();
+    while at < bytes.len() {
+        let Some(header) = bytes.get(at..at + HEADER) else {
+            return Ok(None);
+        };
+        if &header[..4] != MAGIC {
+            return Ok(None);
+        }
+        let Ok(length) = <[u8; 4]>::try_from(&header[4..8]) else {
+            return Ok(None);
+        };
+        let len = u32::from_be_bytes(length) as usize;
+        if len > MAX_FRAME {
+            return Ok(None);
+        }
+        let Some(payload) = bytes.get(at + HEADER..at + HEADER + len) else {
+            return Ok(None);
+        };
+        let mut hashed = header[4..8].to_vec();
+        hashed.extend_from_slice(payload);
+        if hex::encode(&header[8..40]) != sha(&hashed) {
+            return Ok(None);
+        }
+        let Ok(record) = serde_json::from_slice::<WalRecord>(payload) else {
+            return Ok(None);
+        };
+        records.push(record);
+        at += HEADER + len;
+    }
+    if at != bytes.len() || records.is_empty() {
+        return Ok(None);
+    }
+    struct Tx {
+        tx_id: String,
+        coordinate: String,
+        old_sha: Option<String>,
+        new_sha: String,
+        replace_image: bool,
+        committed: bool,
+        applied: bool,
+        aborted: bool,
+    }
+    let mut txs: Vec<Tx> = Vec::new();
+    let mut current_tx: Option<usize> = None;
+    for record in records {
+        match record {
+            WalRecord::Prepare {
+                tx_id,
+                coordinate,
+                old_sha,
+                new_sha,
+                replace_image,
+            } => {
+                if let Some(index) = current_tx {
+                    let previous = &txs[index];
+                    if previous.committed && !previous.applied {
+                        return Ok(None);
+                    }
+                    if !previous.committed && !previous.aborted {
+                        return Ok(None);
+                    }
+                }
+                txs.push(Tx {
+                    tx_id,
+                    coordinate,
+                    old_sha,
+                    new_sha,
+                    replace_image,
+                    committed: false,
+                    applied: false,
+                    aborted: false,
+                });
+                current_tx = Some(txs.len() - 1);
+            }
+            WalRecord::Commit { tx_id } => {
+                let Some(index) = current_tx else {
+                    return Ok(None);
+                };
+                if txs[index].tx_id != tx_id || txs[index].committed || txs[index].aborted {
+                    return Ok(None);
+                }
+                txs[index].committed = true;
+            }
+            WalRecord::Applied { tx_id } => {
+                let Some(index) = current_tx else {
+                    return Ok(None);
+                };
+                if txs[index].tx_id != tx_id
+                    || !txs[index].committed
+                    || txs[index].applied
+                    || txs[index].aborted
+                {
+                    return Ok(None);
+                }
+                txs[index].applied = true;
+            }
+            WalRecord::Abort { tx_id } => {
+                let Some(index) = current_tx else {
+                    return Ok(None);
+                };
+                if txs[index].tx_id != tx_id || txs[index].committed || txs[index].aborted {
+                    return Ok(None);
+                }
+                txs[index].aborted = true;
+            }
+        }
+    }
+    if txs.iter().any(|tx| tx.committed && !tx.applied) {
+        return Ok(None);
+    }
+    let Some(replacement_index) = txs.iter().position(|tx| {
+        tx.replace_image
+            && tx.coordinate == coord
+            && tx.old_sha.as_deref() == Some(old)
+            && tx.new_sha == new
+            && tx.committed
+            && tx.applied
+    }) else {
+        return Ok(None);
+    };
+    let tx_id = txs[replacement_index].tx_id.clone();
+    if let Some(expected) = expected_tx {
+        if expected != tx_id {
+            anyhow::bail!("committed image/candidate binding mismatch");
+        }
+    }
+    let mut chain_sha = new;
+    let mut subsequent = 0usize;
+    for tx in txs.iter().skip(replacement_index + 1) {
+        if !(tx.committed && tx.applied) {
+            continue;
+        }
+        subsequent += 1;
+        if tx.coordinate != coord || tx.old_sha.as_deref() != Some(chain_sha) {
+            return Ok(None);
+        }
+        chain_sha = tx.new_sha.as_str();
+    }
+    if subsequent == 0 || chain_sha != current {
+        return Ok(None);
+    }
+    if crate::candle_wal::check_readable(&root.join(coord)).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(tx_id))
+}
+
 // WAL has already recovered. A receipt alone never establishes application.
 pub(super) fn reconcile(
     root: &Path,
@@ -227,7 +563,27 @@ pub(super) fn reconcile(
                 Ok("applied".into())
             }
             None if current == old => Ok("not_applied".into()),
-            _ => anyhow::bail!("WAL commit/projection/candidate binding unconfirmed"),
+            _ => {
+                if current != old {
+                    if let Some(tx) = verify_superseded_replacement(
+                        root,
+                        &c.coordinate.path(),
+                        old,
+                        new,
+                        &current,
+                        r.wal_tx.as_deref(),
+                    )? {
+                        ensure!(
+                            r.backup_sha256.as_deref() == Some(old)
+                                && sha(&std::fs::read(attempt.join("canonical.csv"))?) == old,
+                            "backup binding mismatch"
+                        );
+                        r.wal_tx = Some(tx);
+                        return Ok("superseded".into());
+                    }
+                }
+                anyhow::bail!("WAL commit/projection/candidate binding unconfirmed")
+            }
         }
     })();
     match checked {
@@ -273,6 +629,11 @@ fn backfill_hold_covered_by_candidate(state: &store::UpdateCoordinateState, c: &
 pub(crate) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> Result<()> {
     let mut s: Settlement = read(path)?;
     if s.result != "pending" {
+        return Ok(());
+    }
+    if status == "superseded" {
+        s.result = "superseded".into();
+        write(path, &s)?;
         return Ok(());
     }
     if status != "applied" {
@@ -612,7 +973,7 @@ async fn auto_apply_in_scope(
     .await?;
     let status = statuses.first().cloned().unwrap_or_else(|| "not_applied".into());
     match status.as_str() {
-        "applied" | "settled" => Ok(status),
+        "applied" | "settled" | "superseded" => Ok(status),
         other => anyhow::bail!("auto_reimport_settlement: {other}"),
     }
 }
@@ -886,37 +1247,9 @@ fn permanent_failure_reason(class: Option<&str>) -> String {
 fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
     ensure!(valid_id(id), "invalid run ID");
     let run = parent.join(id);
-    // Ignore candidate/page proof fields during decoding. They are only exposed
-    // through the authenticated coordinate query, never copied into polling JSON.
-    #[derive(Deserialize)]
-    struct CandidateStatus {
-        comparison: EligibilityWithReasons, coordinate: Coordinate,
-        #[serde(default)] failure_detail: Option<String>,
-        #[serde(default)] termination: String,
-        #[serde(default)] last_page_failure_class: Option<String>,
-    }
-    #[derive(Deserialize)]
-    struct EligibilityWithReasons { eligible: bool, #[serde(default)] reasons: Vec<String> }
-    #[derive(Deserialize)]
-    struct Header { spec: RunSpec, calls: u64, remaining_calls: u64, candidates: Vec<CandidateStatus> }
-    let bytes = if run.join("manifest.json").exists() {
-        Some(std::fs::read(run.join("manifest.json"))?)
-    } else { None };
-    let (spec, calls, remaining, eligible, inspected, failures, permanent_failures) = if let Some(bytes) = &bytes {
-        let h: Header = serde_json::from_slice(bytes)?;
-        let mut permanent_failures = 0;
-        let failures: Vec<_> = h.candidates.iter().filter_map(|c| {
-            let permanent = c.termination == PERMANENT_PAGE_FETCH_FAILED;
-            permanent_failures += usize::from(permanent);
-            let reason = public_failure_reason(c.failure_detail.as_deref(), &c.comparison.reasons, c.last_page_failure_class.as_deref())?;
-            let mut failure = json!({"coordinate":c.coordinate,"reason":reason});
-            if permanent {
-                failure["permanent_failure"] = json!(true);
-            }
-            Some(failure)
-        }).collect();
-        let inspected = h.candidates.iter().filter(|c| !c.termination.is_empty() && c.termination != "pending").count();
-        (h.spec, Some(h.calls), Some(h.remaining_calls), h.candidates.iter().filter(|c| c.comparison.eligible).count(), inspected, failures, permanent_failures)
+    let header = manifest_header(&run)?;
+    let (spec, calls, remaining, eligible, inspected, failures, permanent_failures) = if let Some(h) = &header {
+        (h.spec.clone(), Some(h.calls), Some(h.remaining_calls), h.eligible, h.inspected, h.failures.clone(), h.permanent_failures)
     } else {
         (read::<RunSpec>(&parent.join(format!("{id}.intent.json")))?, None, None, 0, 0, vec![], 0)
     };
@@ -926,7 +1259,10 @@ fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
     let (mut applied, mut settled, mut unsettled, mut failed) = (0, 0, 0, 0);
     for i in 0..spec.coordinates.len() {
         let item = application(&run, i)?;
-        applied += usize::from(item["receipt"]["projection"] == "applied");
+        applied += usize::from(matches!(
+            item["receipt"]["projection"].as_str(),
+            Some("applied" | "superseded")
+        ));
         settled += usize::from(item["settlement"]["result"].as_str().is_some_and(|s| s != "pending"));
         failed += usize::from(!item["receipt"]["error"].is_null());
         if let Some(reason) = item["reason"].as_str() {
@@ -970,7 +1306,7 @@ fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
     value["stopped"] = json!(value["stop_requested"] == true && value["inspecting"] == false && value["applying"] == false);
     if detail {
         value["target_coordinates"] = json!(spec.coordinates);
-        value["artifact_sha256"] = json!(bytes.as_ref().map(|b| sha(b)));
+        value["artifact_sha256"] = json!(header.as_ref().map(|h| h.artifact_sha256.clone()));
         value["applications"] = bounded(json!(applications), DETAIL_BYTES)?;
         value["coordinate_detail_query"] = json!("?coordinate_index=<0-based index>[&page_index=<0-based index>]");
         if run.join("acknowledgement.json").exists() {
@@ -1071,7 +1407,7 @@ pub(crate) fn summary(root: &str) -> Result<Value> {
 }
 
 pub(super) fn status_envelope(root: &str) -> Result<Value> {
-    let policy=crate::provider_bad_rows::policy::current(root)?;
+    let policy=crate::provider_bad_rows::policy::current_for_status(root)?;
     Ok(json!({"current_approval_source":"operational","badrow_policy_version":policy.version,"current_approval_revision":policy.approval_revision,
         "current_approval_file_sha256":policy.approval_snapshot_sha256,"current_approval_entry_count":policy.count()?,"runs":summary(root)?}))
 }

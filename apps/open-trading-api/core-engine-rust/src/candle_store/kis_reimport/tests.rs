@@ -2460,3 +2460,217 @@ async fn bt170_us_cik_by_id_applied_pending_settlement_recovers_to_settled() {
         "EWY basis hold must be released: {update}"
     );
 }
+
+// ---- BT D571 ING-P1-5: superseded replacement binding ----
+
+async fn d571_pending_replacement() -> (
+    Fixture,
+    Arc<crate::series_ledger_store::StoreHandle>,
+    RunSpec,
+    String,
+    String,
+    String,
+) {
+    let (f, owner, spec, _) = p5f3_fixture().await;
+    let root = f.canonical.to_str().unwrap().to_string();
+    let (id, _) = p5f3_basis(&f, &spec);
+    let hash = sha(&std::fs::read(f.staging.join("fixed-run/manifest.json")).unwrap());
+    operator::SETTLEMENT_FAILURE.with(|slot| *slot.borrow_mut() = Some(root.clone()));
+    assert!(
+        operator::apply(&f.staging, &f.canonical, &spec.run_id, &hash)
+            .await
+            .is_err()
+    );
+    operator::SETTLEMENT_FAILURE.with(|slot| *slot.borrow_mut() = None);
+    let receipt: Value = serde_json::from_slice(
+        &std::fs::read(f.staging.join("fixed-run/applications/0/receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["projection"], "applied", "{receipt}");
+    let settlement: Value = serde_json::from_slice(
+        &std::fs::read(f.staging.join("fixed-run/settlement-0.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settlement["result"], "pending");
+    (f, owner, spec, hash, root, id)
+}
+
+fn d571_apply_normal_followup(f: &Fixture, spec: &RunSpec, root: &str) -> String {
+    let coordinate_path = spec.coordinates[0].path();
+    let csv = f.canonical.join(&coordinate_path);
+    let existing = crate::candle_csv::read(&csv).unwrap();
+    let source = existing
+        .first()
+        .map(|r| r.source.clone())
+        .unwrap_or_else(|| "kis".into());
+    let basis = existing
+        .first()
+        .map(|r| r.price_basis.clone())
+        .unwrap_or_else(|| "adjusted".into());
+    let (provider, endpoint) = if source == "ls" {
+        ("ls", "t8451")
+    } else {
+        ("kis", "FHKST03010100")
+    };
+    let raw = json!({"output2": []}).to_string();
+    let proof = crate::candle_ingestion::ProviderProof {
+        provider: provider.into(),
+        endpoint_tr: endpoint.into(),
+        raw_response: raw.clone(),
+        response_hash: sha(raw.as_bytes()),
+        response_at: "2026-09-19T00:00:00Z".into(),
+        http_status: 200,
+        ..Default::default()
+    };
+    let rows = crate::candle_provenance::attribute_with(
+        root,
+        &coordinate_path,
+        &[row("20260919").candle],
+        "D",
+        vec![proof],
+    )
+    .unwrap();
+    assert_eq!(rows[0].source, source, "follow-up provider must match canonical");
+    assert_eq!(rows[0].price_basis, basis);
+    let permit = crate::series_ledger_store::runtime_write(root).unwrap();
+    crate::candle_wal::merge_runtime(
+        &permit,
+        root,
+        &csv,
+        rows,
+        "D",
+        crate::candle_wal::MergeMode::Upsert,
+    )
+    .unwrap();
+    sha(&std::fs::read(&csv).unwrap())
+}
+
+#[tokio::test]
+async fn d571_superseded_replacement_settles_after_normal_followup_wal_commit() {
+    let (f, _owner, spec, hash, root, id) = d571_pending_replacement().await;
+    let before_progress = store_alias::current_update_progress(&root);
+    let current = d571_apply_normal_followup(&f, &spec, &root);
+    let run = f.staging.join("fixed-run");
+    let m: Manifest =
+        serde_json::from_slice(&std::fs::read(run.join("manifest.json")).unwrap()).unwrap();
+    assert_ne!(
+        current,
+        m.candidates[0].candidate_sha256.clone().unwrap(),
+        "follow-up must advance the CSV hash past the replacement"
+    );
+    let sibling = f.root.join("canonical-kis-reimport");
+    std::fs::rename(&f.staging, &sibling).unwrap();
+    operator::recover(&root).unwrap();
+
+    let run = sibling.join("fixed-run");
+    let receipt: Value = serde_json::from_slice(
+        &std::fs::read(run.join("applications/0/receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["projection"], "superseded", "{receipt}");
+    assert!(receipt["error"].is_null(), "{receipt}");
+    let settlement: Value = serde_json::from_slice(
+        &std::fs::read(run.join("settlement-0.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settlement["result"], "superseded", "{settlement}");
+
+    let status = operator::status(&sibling, "fixed-run").unwrap();
+    assert_eq!(status["applied_count"], json!(1), "{status}");
+    assert_eq!(status["unsettled_count"], json!(0), "{status}");
+    assert_eq!(status["failed_count"], json!(0), "{status}");
+    assert_eq!(
+        store_alias::current_update_progress(&root)
+            .coordinates
+            .get(&id)
+            .map(|state| state.last_error.clone()),
+        before_progress.coordinates.get(&id).map(|state| state.last_error.clone()),
+        "superseded settlement must not clobber coordinate progress"
+    );
+
+    let receipt_bytes = std::fs::read(run.join("applications/0/receipt.json")).unwrap();
+    let settlement_bytes = std::fs::read(run.join("settlement-0.json")).unwrap();
+    operator::recover(&root).unwrap();
+    assert_eq!(
+        std::fs::read(run.join("applications/0/receipt.json")).unwrap(),
+        receipt_bytes,
+        "second recovery must be an idempotent no-op"
+    );
+    assert_eq!(
+        std::fs::read(run.join("settlement-0.json")).unwrap(),
+        settlement_bytes
+    );
+    let _ = hash;
+}
+
+#[tokio::test]
+async fn d571_direct_disk_tamper_without_wal_commit_stays_binding_alarm() {
+    let (f, _owner, spec, hash, _root, _id) = d571_pending_replacement().await;
+    let run = f.staging.join("fixed-run");
+    let m: Manifest =
+        serde_json::from_slice(&std::fs::read(run.join("manifest.json")).unwrap()).unwrap();
+    let csv = f.canonical.join(spec.coordinates[0].path());
+    let mut bytes = std::fs::read(&csv).unwrap();
+    bytes.extend_from_slice(b"\n");
+    std::fs::write(&csv, &bytes).unwrap();
+    assert_eq!(
+        operator::reconcile(&f.canonical, &run, &m, 0, &hash).unwrap(),
+        "binding_alarm"
+    );
+}
+
+#[tokio::test]
+async fn d571_replacement_with_different_new_sha_stays_binding_alarm() {
+    let (f, _owner, spec, hash, _root, _id) = d571_pending_replacement().await;
+    let run = f.staging.join("fixed-run");
+    let mut m: Manifest =
+        serde_json::from_slice(&std::fs::read(run.join("manifest.json")).unwrap()).unwrap();
+    let different = "b".repeat(64);
+    m.candidates[0].candidate_sha256 = Some(different.clone());
+    let receipt_path = run.join("applications/0/receipt.json");
+    let mut receipt: Value = serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+    receipt["candidate_sha256"] = json!(different);
+    std::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    assert_eq!(
+        operator::reconcile(&f.canonical, &run, &m, 0, &hash).unwrap(),
+        "binding_alarm"
+    );
+    let _ = spec;
+}
+
+#[tokio::test]
+async fn d571_modified_backup_csv_stays_binding_alarm() {
+    let (f, _owner, spec, hash, root, _id) = d571_pending_replacement().await;
+    let _current = d571_apply_normal_followup(&f, &spec, &root);
+    let run = f.staging.join("fixed-run");
+    let m: Manifest =
+        serde_json::from_slice(&std::fs::read(run.join("manifest.json")).unwrap()).unwrap();
+    let backup = run.join("applications/0/canonical.csv");
+    let mut bytes = std::fs::read(&backup).unwrap();
+    bytes.extend_from_slice(b"\n");
+    std::fs::write(&backup, &bytes).unwrap();
+    assert_eq!(
+        operator::reconcile(&f.canonical, &run, &m, 0, &hash).unwrap(),
+        "binding_alarm"
+    );
+}
+
+#[tokio::test]
+async fn d571_status_envelope_uses_cached_snapshot_and_manifest_header() {
+    let (f, _owner, _spec, _) = p5f3_fixture().await;
+    let sibling = f.root.join("canonical-kis-reimport");
+    std::fs::rename(&f.staging, &sibling).unwrap();
+    let root = f.canonical.to_str().unwrap();
+    crate::provider_bad_rows::tests::initialize(root);
+    let before_cache = operator::manifest_header_cache_len();
+    let first = operator::status_envelope(root).unwrap();
+    assert_eq!(first["current_approval_source"], "operational");
+    assert_eq!(first["current_approval_entry_count"], 18);
+    assert_eq!(first["runs"][0]["run_id"], "fixed-run");
+    assert_eq!(first["runs"][0]["coordinate_count"], 1);
+    assert!(operator::manifest_header_cache_len() > before_cache);
+    let cached_len = operator::manifest_header_cache_len();
+    let second = operator::status_envelope(root).unwrap();
+    assert_eq!(second, first);
+    assert_eq!(operator::manifest_header_cache_len(), cached_len);
+}

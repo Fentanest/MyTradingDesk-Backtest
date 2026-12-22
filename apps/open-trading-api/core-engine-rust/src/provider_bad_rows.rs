@@ -317,6 +317,42 @@ impl SummaryCacheKey {
 static LAST_CONFIRMED_SUMMARY: LazyLock<Mutex<HashMap<SummaryCacheKey, Value>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+const LAST_CONFIRMED_LIST_CAPACITY: usize = 128;
+type ListCacheKey = (SummaryCacheKey, usize, usize);
+struct HttpListCacheEntry {
+    value: Value,
+    inserted_at: Instant,
+    invalidation_epoch: u64,
+    state_stamp: FileStamp,
+    migration_stamp: FileStamp,
+}
+static LAST_CONFIRMED_LIST: LazyLock<Mutex<HashMap<ListCacheKey, Value>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static HTTP_LIST_CACHE: LazyLock<Mutex<HashMap<ListCacheKey, HttpListCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const HTTP_LIST_CACHE_CAPACITY: usize = 128;
+
+const LAST_CONFIRMED_SNAPSHOT_CAPACITY: usize = 8;
+static LAST_CONFIRMED_SNAPSHOT: LazyLock<Mutex<HashMap<String, Arc<Snapshot>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn store_last_confirmed_snapshot(canonical_root: &str, doc: &Arc<Snapshot>) {
+    if let Ok(mut cache) = LAST_CONFIRMED_SNAPSHOT.lock() {
+        if cache.len() >= LAST_CONFIRMED_SNAPSHOT_CAPACITY
+            && !cache.contains_key(canonical_root)
+        {
+            cache.clear();
+        }
+        cache.insert(canonical_root.to_owned(), Arc::clone(doc));
+    }
+}
+
+fn evict_last_confirmed_snapshot(canonical_root: &str) {
+    if let Ok(mut cache) = LAST_CONFIRMED_SNAPSHOT.lock() {
+        cache.remove(canonical_root);
+    }
+}
+
 const HTTP_SUMMARY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(20);
 const HTTP_SUMMARY_CACHE_CAPACITY: usize = 64;
 struct HttpSummaryCacheEntry {
@@ -341,16 +377,19 @@ fn http_summary_epoch(canonical_root: &str) -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn invalidate_http_summary_cache(root: &str) {
-    let key = canonical_root_string(root);
+fn bump_http_summary_epoch(canonical_root: &str) {
     let mut epochs = HTTP_SUMMARY_EPOCHS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let epoch = epochs
-        .entry(key)
+        .entry(canonical_root.to_owned())
         .or_insert_with(|| Arc::new(AtomicU64::new(0)))
         .clone();
     epoch.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn invalidate_http_summary_cache(root: &str) {
+    bump_http_summary_epoch(&canonical_root_string(root));
 }
 
 #[cfg(test)]
@@ -1035,23 +1074,27 @@ fn publish_saved_snapshot(root: &str, payload: Arc<Snapshot>, encoded: &str) {
         Ok(migration) => migration,
         Err(_) => {
             evict_snapshot_witness(&key);
+            evict_last_confirmed_snapshot(&key);
             return;
         }
     };
     if validate_snapshot(&payload, migration.as_deref()).is_err() {
         evict_snapshot_witness(&key);
+        evict_last_confirmed_snapshot(&key);
         return;
     }
     let body_sha = crate::candle_csv::sha(encoded.as_bytes());
     let cache_key = (body_sha, migration.as_deref().map(crate::candle_csv::sha));
     if snapshot_cache_publish(&key, cache_key, Arc::clone(&payload)).is_err() {
         evict_snapshot_witness(&key);
+        evict_last_confirmed_snapshot(&key);
         return;
     }
     let (Ok(state_stamp), Ok(migration_stamp)) =
         (FileStamp::read(&path(root)), FileStamp::read(&marker(root)))
     else {
         evict_snapshot_witness(&key);
+        evict_last_confirmed_snapshot(&key);
         return;
     };
     if !matches!(
@@ -1059,14 +1102,19 @@ fn publish_saved_snapshot(root: &str, payload: Arc<Snapshot>, encoded: &str) {
         FileStamp::Present { len, .. } if *len == encoded.len() as u64
     ) {
         evict_snapshot_witness(&key);
+        evict_last_confirmed_snapshot(&key);
         return;
     }
     let stable = FileStamp::read(&path(root)).ok().as_ref() == Some(&state_stamp)
         && FileStamp::read(&marker(root)).ok().as_ref() == Some(&migration_stamp);
     if !stable {
         evict_snapshot_witness(&key);
+        evict_last_confirmed_snapshot(&key);
         return;
     }
+    // A completed validated save is our own last-confirmed snapshot even while
+    // the racy witness keeps strict readers re-reading.
+    store_last_confirmed_snapshot(&key, &payload);
     let verified_at = stamp_now_unix_secs(root);
     let now = Utc::now();
     let trusted = !state_stamp.racy(verified_at) && !migration_stamp.racy(verified_at);
@@ -1924,13 +1972,18 @@ pub(crate) fn public_item(root: &str, item: &Item) -> Result<Value> {
     public_item_with_lookup(root, item, &mut CanonicalLookup::default())
 }
 
-fn public_item_with_lookup(root: &str, item: &Item, lookup: &mut CanonicalLookup) -> Result<Value> {
+fn public_item_value(item: &Item, canonical_present: Option<bool>) -> Result<Value> {
     let o = &item.observation;
-    let mut value = json!({"id":item.id,"revision":item.revision,"observation_revision":item.observation_revision,"market":o.market,"venue":o.venue,"session":o.session,"symbol":o.symbol,"period":o.period,"provider":o.provider,"tr_id":o.tr_id,"price_basis":o.price_basis,"date":o.date,"timestamp":o.timestamp,"bucket":bucket(o)?,"status":item.status,"violation_kinds":o.violation_kinds,"problem_fields":o.problem_fields,"parsed_ohlcv":o.parsed_ohlcv,"raw_row_sha256":o.raw_row_sha256,"current_raw_row_sha256s":current_hashes(item),"conflict_count":item.conflicting_observations.len(),"first_detected_at":item.first_detected_at,"last_seen_at":item.last_seen_at,"last_checked_at":item.last_checked_at,"next_check_at":item.next_check_at,"canonical_present":lookup.present(root,o)?,"refetch":item.refetch,"refetch_is_current":item.refetch.as_ref().is_some_and(|r|r.observation_revision==item.observation_revision),"correction":item.correction,"resolution":item.resolution});
+    let mut value = json!({"id":item.id,"revision":item.revision,"observation_revision":item.observation_revision,"market":o.market,"venue":o.venue,"session":o.session,"symbol":o.symbol,"period":o.period,"provider":o.provider,"tr_id":o.tr_id,"price_basis":o.price_basis,"date":o.date,"timestamp":o.timestamp,"bucket":bucket(o)?,"status":item.status,"violation_kinds":o.violation_kinds,"problem_fields":o.problem_fields,"parsed_ohlcv":o.parsed_ohlcv,"raw_row_sha256":o.raw_row_sha256,"current_raw_row_sha256s":current_hashes(item),"conflict_count":item.conflicting_observations.len(),"first_detected_at":item.first_detected_at,"last_seen_at":item.last_seen_at,"last_checked_at":item.last_checked_at,"next_check_at":item.next_check_at,"canonical_present":canonical_present,"refetch":item.refetch,"refetch_is_current":item.refetch.as_ref().is_some_and(|r|r.observation_revision==item.observation_revision),"correction":item.correction,"resolution":item.resolution});
     if let Some(key) = o.security_key.as_deref() {
         value["security_key"] = json!(key);
     }
     Ok(value)
+}
+
+fn public_item_with_lookup(root: &str, item: &Item, lookup: &mut CanonicalLookup) -> Result<Value> {
+    let present = lookup.present(root, &item.observation)?;
+    public_item_value(item, present)
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -2177,6 +2230,15 @@ fn evict_root_summary_caches(canonical_root: &str) {
     if let Ok(mut cache) = HTTP_SUMMARY_CACHE.lock() {
         cache.retain(|key, _| key.canonical_root != canonical_root);
     }
+    if let Ok(mut cache) = LAST_CONFIRMED_LIST.lock() {
+        cache.retain(|key, _| key.0.canonical_root != canonical_root);
+    }
+    if let Ok(mut cache) = HTTP_LIST_CACHE.lock() {
+        cache.retain(|key, _| key.0.canonical_root != canonical_root);
+    }
+    evict_last_confirmed_snapshot(canonical_root);
+    policy::evict_status_cache(canonical_root);
+    bump_http_summary_epoch(canonical_root);
     let removed_witness = SNAPSHOT_WITNESS
         .lock()
         .ok()
@@ -2653,6 +2715,578 @@ fn finish_summary(cache_key: SummaryCacheKey, outcome: SummaryFlightOutcome) -> 
     }
 }
 
+// ---------------------------------------------------------------------------
+// HTTP list / status fast path.
+//
+// The strict readers (`load`, `load_cached`, `load_cached_witnessed`, `list`)
+// remain unchanged and fail closed on any stamp mismatch. HTTP reads add a
+// stale-while-revalidate snapshot flight plus last-confirmed snapshot/list
+// fallbacks so a 141 MiB state.json rewrite never stalls status/detail reads.
+// ---------------------------------------------------------------------------
+pub(crate) const HTTP_LIST_STALE_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(500);
+#[cfg(test)]
+static HTTP_LIST_STALE_WAIT_MS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
+static HTTP_LIST_WORKER_DELAY_MS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn http_list_stale_wait(canonical_root: &str) -> std::time::Duration {
+    #[cfg(test)]
+    {
+        if let Some(ms) = HTTP_LIST_STALE_WAIT_MS
+            .lock()
+            .ok()
+            .and_then(|map| map.get(canonical_root).copied())
+        {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    let _ = canonical_root;
+    HTTP_LIST_STALE_WAIT
+}
+
+#[cfg(test)]
+pub(crate) fn set_http_list_stale_wait_for_test(root: &str, ms: u64) {
+    let key = canonical_root_string(root);
+    if ms == 500 {
+        HTTP_LIST_STALE_WAIT_MS.lock().unwrap().remove(&key);
+    } else {
+        HTTP_LIST_STALE_WAIT_MS
+            .lock()
+            .unwrap()
+            .insert(key, ms);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_http_list_worker_delay_for_test(root: &str, ms: u64) {
+    let key = canonical_root_string(root);
+    if ms == 0 {
+        HTTP_LIST_WORKER_DELAY_MS.lock().unwrap().remove(&key);
+    } else {
+        HTTP_LIST_WORKER_DELAY_MS
+            .lock()
+            .unwrap()
+            .insert(key, ms);
+    }
+}
+
+#[derive(Debug)]
+struct SharedSnapshotError(Arc<anyhow::Error>);
+impl SharedSnapshotError {
+    fn is_transient(&self) -> bool {
+        is_transient_canonical_contention(&self.0)
+    }
+}
+impl std::fmt::Display for SharedSnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for SharedSnapshotError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.chain().nth(1)
+    }
+}
+
+type SnapshotFlightOutcome = std::result::Result<Arc<Snapshot>, Arc<anyhow::Error>>;
+struct HttpSnapshotFlight {
+    outcome: Mutex<Option<SnapshotFlightOutcome>>,
+    done: Condvar,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
+}
+impl Default for HttpSnapshotFlight {
+    fn default() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            done: Condvar::new(),
+            #[cfg(test)]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+static INFLIGHT_HTTP_SNAPSHOT: LazyLock<Mutex<HashMap<String, Arc<HttpSnapshotFlight>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
+static HTTP_SNAPSHOT_LEADER_HOLD: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct HttpSnapshotFlightGuard {
+    key: String,
+    flight: Arc<HttpSnapshotFlight>,
+}
+impl Drop for HttpSnapshotFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut outcome = self
+                .flight
+                .outcome
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if outcome.is_none() {
+                *outcome = Some(Err(Arc::new(anyhow!("snapshot_refresh_aborted"))));
+            }
+        }
+        let mut inflight = INFLIGHT_HTTP_SNAPSHOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if inflight
+            .get(&self.key)
+            .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
+        {
+            inflight.remove(&self.key);
+        }
+        drop(inflight);
+        self.flight.done.notify_all();
+    }
+}
+
+fn start_http_snapshot_flight(
+    root: String,
+    canonical_root: String,
+    flight: Arc<HttpSnapshotFlight>,
+) {
+    let thread_key = canonical_root.clone();
+    let thread_flight = flight.clone();
+    let spawned = std::thread::Builder::new()
+        .name("badrow-snapshot-refresh".into())
+        .spawn(move || {
+            let guard = HttpSnapshotFlightGuard {
+                key: thread_key.clone(),
+                flight: thread_flight.clone(),
+            };
+            #[cfg(test)]
+            {
+                let want = HTTP_SNAPSHOT_LEADER_HOLD
+                    .lock()
+                    .unwrap()
+                    .get(&thread_key)
+                    .copied();
+                if let Some(want) = want {
+                    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+                    while thread_flight.waiters.load(Ordering::SeqCst) < want
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                if let Some(delay_ms) = HTTP_LIST_WORKER_DELAY_MS
+                    .lock()
+                    .unwrap()
+                    .get(&thread_key)
+                    .copied()
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+            }
+            let result = load_cached_witnessed(&root).map_err(|error| {
+                if !is_transient_canonical_contention(&error) {
+                    evict_root_summary_caches(&thread_key);
+                }
+                Arc::new(error)
+            });
+            *thread_flight
+                .outcome
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(result);
+            drop(guard);
+        });
+    if let Err(error) = spawned {
+        let mut inflight = INFLIGHT_HTTP_SNAPSHOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if inflight
+            .get(&canonical_root)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &flight))
+        {
+            inflight.remove(&canonical_root);
+        }
+        drop(inflight);
+        *flight.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(Arc::new(anyhow!(
+            "snapshot_worker_spawn_failed: {error}"
+        ))));
+        flight.done.notify_all();
+    }
+}
+
+/// Fail-closed HTTP snapshot reader. Returns a zero-copy `Arc<Snapshot>` from:
+/// 1) a trusted unchanged witness (0 disk IO), 2) a single-flight background
+/// revalidation if it completes within `HTTP_LIST_STALE_WAIT` for warm callers,
+/// or 3) the last confirmed snapshot while a slow revalidation is still busy.
+/// Cold callers wait for the refresh and fail closed on any error.
+fn load_snapshot_for_http_read(root: &str) -> Result<Arc<Snapshot>> {
+    let canonical_root = canonical_root_string(root);
+    let state = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
+    ensure!(
+        matches!(state, FileStamp::Present { .. }),
+        "badrow_state_unavailable"
+    );
+    let migration = FileStamp::read(&marker(root))?;
+    let now = Utc::now();
+    let witness_hit = {
+        let witness = SNAPSHOT_WITNESS
+            .lock()
+            .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+        witness.get(&canonical_root).and_then(|w| {
+            (w.trusted
+                && w.state == state
+                && w.migration == migration
+                && !full_verify_expired(w.full_verified_at_unix_secs, now))
+                .then(|| Arc::clone(&w.doc))
+        })
+    };
+    if let Some(doc) = witness_hit {
+        store_last_confirmed_snapshot(&canonical_root, &doc);
+        return Ok(doc);
+    }
+    let has_confirmed = LAST_CONFIRMED_SNAPSHOT
+        .lock()
+        .ok()
+        .is_some_and(|cache| cache.contains_key(&canonical_root));
+    let (flight, leader) = {
+        let mut inflight = INFLIGHT_HTTP_SNAPSHOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match inflight.get(&canonical_root) {
+            Some(existing) => (Arc::clone(existing), false),
+            None => {
+                let flight = Arc::new(HttpSnapshotFlight::default());
+                inflight.insert(canonical_root.clone(), Arc::clone(&flight));
+                (flight, true)
+            }
+        }
+    };
+    if !leader {
+        #[cfg(test)]
+        flight.waiters.fetch_add(1, Ordering::SeqCst);
+    }
+    if leader {
+        start_http_snapshot_flight(root.to_owned(), canonical_root.clone(), Arc::clone(&flight));
+    }
+    let bounded = has_confirmed;
+    let mut outcome = flight
+        .outcome
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if bounded {
+        let deadline = Instant::now() + http_list_stale_wait(&canonical_root);
+        while outcome.is_none() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, wait) = flight
+                .done
+                .wait_timeout(outcome, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            outcome = guard;
+            if wait.timed_out() {
+                break;
+            }
+        }
+    } else {
+        while outcome.is_none() {
+            outcome = flight
+                .done
+                .wait(outcome)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    if let Some(result) = outcome.clone() {
+        return result.map_err(|shared| anyhow::Error::new(SharedSnapshotError(shared)));
+    }
+    drop(outcome);
+    if let Some(confirmed) = LAST_CONFIRMED_SNAPSHOT
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&canonical_root).cloned())
+    {
+        return Ok(confirmed);
+    }
+    // A concurrent non-transient failure evicted the confirmed snapshot before
+    // the worker published its outcome; wait for that outcome to fail closed.
+    let mut outcome = flight
+        .outcome
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    while outcome.is_none() {
+        outcome = flight
+            .done
+            .wait(outcome)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    outcome
+        .clone()
+        .expect("snapshot flight outcome set")
+        .map_err(|shared| anyhow::Error::new(SharedSnapshotError(shared)))
+}
+
+fn http_list_cache_lookup(
+    cache_key: &ListCacheKey,
+    epoch: u64,
+    state_stamp: &FileStamp,
+    migration_stamp: &FileStamp,
+) -> Option<Value> {
+    let mut cache = HTTP_LIST_CACHE.lock().ok()?;
+    match cache.get(cache_key) {
+        Some(entry)
+            if entry.inserted_at.elapsed() < HTTP_SUMMARY_CACHE_TTL
+                && entry.invalidation_epoch == epoch
+                && &entry.state_stamp == state_stamp
+                && &entry.migration_stamp == migration_stamp =>
+        {
+            Some(entry.value.clone())
+        }
+        Some(_) => {
+            cache.remove(cache_key);
+            None
+        }
+        None => None,
+    }
+}
+
+fn store_http_list_cache(
+    cache_key: ListCacheKey,
+    value: Value,
+    epoch: u64,
+    state_stamp: FileStamp,
+    migration_stamp: FileStamp,
+) {
+    let Ok(mut cache) = HTTP_LIST_CACHE.lock() else {
+        return;
+    };
+    if cache.len() >= HTTP_LIST_CACHE_CAPACITY && !cache.contains_key(&cache_key) {
+        cache.clear();
+    }
+    cache.insert(
+        cache_key,
+        HttpListCacheEntry {
+            value,
+            inserted_at: Instant::now(),
+            invalidation_epoch: epoch,
+            state_stamp,
+            migration_stamp,
+        },
+    );
+}
+
+fn store_last_confirmed_list(cache_key: ListCacheKey, value: Value) {
+    if let Ok(mut cache) = LAST_CONFIRMED_LIST.lock() {
+        if cache.len() >= LAST_CONFIRMED_LIST_CAPACITY && !cache.contains_key(&cache_key) {
+            cache.clear();
+        }
+        cache.insert(cache_key, value);
+    }
+}
+
+struct HttpListWitness {
+    root: String,
+    canonical_root: String,
+    now: DateTime<Utc>,
+    owner: Option<Arc<crate::series_ledger_store::StoreHandle>>,
+    view: Option<crate::series_ledger_store::ReadView>,
+}
+
+impl HttpListWitness {
+    fn new(root: &str, canonical_root: &str, now: DateTime<Utc>) -> Result<Self> {
+        use crate::series_ledger_store::{ErrorKind as StoreErrorKind, StoreHandle};
+        let owner = match StoreHandle::for_registered_root(Path::new(root)) {
+            Ok(owner) => Some(owner),
+            Err(e)
+                if e.kind == StoreErrorKind::OwnerMismatch
+                    && e.detail == "root is not registered" =>
+            {
+                None
+            }
+            Err(e) if e.is_not_found() => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut view = None;
+        if let Some(owner) = &owner {
+            owner.check_startup_write()?;
+            view = Some(match crate::candle_wal::open_read_view_with_retry(owner) {
+                Ok(v) => v,
+                Err(e) if is_transient_wal_contention(&e) => {
+                    return Err(e.context(CanonicalTransientContention(
+                        "canonical_transient_contention".into(),
+                    )))
+                }
+                Err(e) => return Err(e),
+            });
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            canonical_root: canonical_root.to_owned(),
+            now,
+            owner,
+            view,
+        })
+    }
+
+    fn present(&self, o: &Observation, lookup: &mut CanonicalLookup) -> Result<Option<bool>> {
+        use crate::series_ledger_store::StoreSelection;
+        let Some(wanted) = bucket(o)? else {
+            return Ok(None);
+        };
+        let path = canonical_path(&self.root, o)?;
+        let c = crate::candle_wal::coordinate(&self.root, &path)?;
+        let key: SummaryCoordKey = (
+            self.canonical_root.clone(),
+            c.clone(),
+            o.period.clone(),
+        );
+        let cached = VERIFIED_SUMMARY_COORDS
+            .lock()
+            .map_err(|_| anyhow!("badrow_lock_unavailable"))?
+            .get(&key)
+            .cloned();
+        if let Some(e) = cached {
+            let wal = crate::candle_wal::wal_path(&self.root, &c);
+            let csv = FileStamp::read(&path)?;
+            let wal_stamp = FileStamp::read(&wal)?;
+            let (commit_active, commit_seq) = self
+                .owner
+                .as_ref()
+                .map_or((0, 0), |o| o.active_commit_state(&c));
+            let (epoch, page_sha) = match self
+                .view
+                .as_ref()
+                .filter(|v| v.selection() == StoreSelection::New)
+            {
+                Some(v) => ledger_epoch_and_page(v, &c),
+                None => (String::new(), None),
+            };
+            let witness_ok = e.trusted
+                && !summary_coord_full_verify_expired(
+                    &key,
+                    e.full_verified_at_unix_secs,
+                    self.now,
+                )
+                && commit_active == 0
+                && commit_seq == e.commit_seq
+                && e.ledger_epoch == epoch
+                && e.csv_stamp == csv
+                && e.wal_stamp == wal_stamp;
+            if witness_ok && page_sha == e.bucket_page_sha256 {
+                let payload_same = match &e.payload_ref {
+                    Some(pr) => {
+                        FileStamp::read(&payload_path(&self.root, pr))? == e.payload_stamp
+                    }
+                    None => true,
+                };
+                if payload_same && e.checked_buckets.contains(&wanted) {
+                    return Ok(Some(e.present_buckets.contains(&wanted)));
+                }
+            }
+        }
+        lookup.present(&self.root, o)
+    }
+}
+
+fn is_transient_list_error(error: &anyhow::Error) -> bool {
+    is_transient_canonical_contention(error)
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<SharedSnapshotError>()
+                .is_some_and(SharedSnapshotError::is_transient)
+        })
+}
+
+/// HTTP-only list: fail-closed preconditions, short-TTL cache, single-pass
+/// pagination (never collects all 32k matches), witness-backed canonical_present,
+/// and last-confirmed list fallback on transient canonical contention.
+pub(crate) fn list_for_http_cached(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
+    validate_filter(f)?;
+    let owner = registered_http_summary_owner(root)?;
+    if let Some(owner) = &owner {
+        owner.check_startup_write()?;
+    }
+    let state_stamp = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
+    ensure!(
+        matches!(state_stamp, FileStamp::Present { .. }),
+        "badrow_state_unavailable"
+    );
+    let migration_stamp = FileStamp::read(&marker(root))?;
+    let size = f.page_size.unwrap_or(50);
+    let page = f.page.unwrap_or(1);
+    let canonical_root = canonical_root_string(root);
+    let cache_key: ListCacheKey = (SummaryCacheKey::new(root, f), page, size);
+    let epoch = http_summary_epoch(&canonical_root);
+    if let Some(value) =
+        http_list_cache_lookup(&cache_key, epoch, &state_stamp, &migration_stamp)
+    {
+        return Ok(value);
+    }
+    let result = (|| -> Result<Value> {
+        let doc = load_snapshot_for_http_read(root)?;
+        let witness = HttpListWitness::new(root, &canonical_root, now)?;
+        let offset = (page - 1).saturating_mul(size);
+        let mut total = 0usize;
+        let mut page_items: Vec<&Item> = Vec::with_capacity(size);
+        for item in doc.items.values() {
+            if !matches(item, f) {
+                continue;
+            }
+            if total >= offset && page_items.len() < size {
+                page_items.push(item);
+            }
+            total += 1;
+        }
+        let mut lookup = CanonicalLookup::default();
+        let mut view = Vec::with_capacity(page_items.len());
+        for item in page_items {
+            let present = witness.present(&item.observation, &mut lookup)?;
+            view.push(public_item_value(item, present)?);
+        }
+        Ok(json!({
+            "schema_version": 2,
+            "revision": doc.revision,
+            "approval_revision": doc.approval_revision,
+            "total": total,
+            "page": page,
+            "page_size": size,
+            "items": view
+        }))
+    })();
+    match result {
+        Ok(value) => {
+            if http_summary_epoch(&canonical_root) == epoch {
+                store_last_confirmed_list(cache_key.clone(), value.clone());
+                store_http_list_cache(
+                    cache_key,
+                    value.clone(),
+                    epoch,
+                    state_stamp,
+                    migration_stamp,
+                );
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            if is_transient_list_error(&error) {
+                if let Some(confirmed) = LAST_CONFIRMED_LIST
+                    .lock()
+                    .ok()
+                    .and_then(|cache| cache.get(&cache_key).cloned())
+                {
+                    tracing::warn!(
+                        error = %error,
+                        "provider-bad-rows list transient contention; returning last confirmed list"
+                    );
+                    return Ok(confirmed);
+                }
+            }
+            evict_root_summary_caches(&canonical_root);
+            Err(error)
+        }
+    }
+}
+
 /// Fills the canonical/receipt caches once so the first operator request is warm.
 /// Failures only warn; a corrupt coordinate is never stored as a confirmed summary.
 pub(crate) fn warmup_summaries(root: &str, now: DateTime<Utc>) -> usize {
@@ -3041,6 +3675,7 @@ fn load_snapshot_witnessed(
         Ok(state) => state,
         Err(error) => {
             evict_snapshot_witness(&key);
+            evict_last_confirmed_snapshot(&key);
             return Err(anyhow::Error::new(error).context("badrow_state_unavailable"));
         }
     };
@@ -3048,27 +3683,40 @@ fn load_snapshot_witnessed(
         Ok(migration) => migration,
         Err(error) => {
             evict_snapshot_witness(&key);
+            evict_last_confirmed_snapshot(&key);
             return Err(error.into());
         }
     };
-    if let Some(w) = SNAPSHOT_WITNESS
-        .lock()
-        .map_err(|_| anyhow!("badrow_lock_unavailable"))?
-        .get(&key)
-    {
-        if !force
-            && w.trusted
-            && w.state == state
-            && w.migration == migration
-            && !full_verify_expired(w.full_verified_at_unix_secs, now)
-        {
-            return Ok((w.doc.clone(), w.full_verified_at_unix_secs, w.full_verified_at.clone()));
-        }
+    let witness_hit = {
+        let witness = SNAPSHOT_WITNESS
+            .lock()
+            .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+        witness.get(&key).and_then(|w| {
+            (!force
+                && w.trusted
+                && w.state == state
+                && w.migration == migration
+                && !full_verify_expired(w.full_verified_at_unix_secs, now))
+                .then(|| {
+                    (
+                        Arc::clone(&w.doc),
+                        w.full_verified_at_unix_secs,
+                        w.full_verified_at.clone(),
+                    )
+                })
+        })
+    };
+    if let Some((doc, verified_at, full_verified_at)) = witness_hit {
+        store_last_confirmed_snapshot(&key, &doc);
+        return Ok((doc, verified_at, full_verified_at));
     }
     let doc = match load_cached(root) {
         Ok(doc) => doc,
         Err(error) => {
             evict_snapshot_witness(&key);
+            if !is_transient_canonical_contention(&error) {
+                evict_last_confirmed_snapshot(&key);
+            }
             return Err(error);
         }
     };
@@ -3079,16 +3727,19 @@ fn load_snapshot_witnessed(
         (state_now, migration_now) => {
             if let Err(error) = state_now {
                 evict_snapshot_witness(&key);
+                evict_last_confirmed_snapshot(&key);
                 return Err(anyhow::Error::new(error).context("badrow_state_unavailable"));
             }
             if let Err(error) = migration_now {
                 evict_snapshot_witness(&key);
+                evict_last_confirmed_snapshot(&key);
                 return Err(error.into());
             }
             false
         }
     };
     let full_verified_at = time(now);
+    store_last_confirmed_snapshot(&key, &doc);
     if stable {
         let trusted = !state.racy(verified_at) && !migration.racy(verified_at);
         let retired_witness = SNAPSHOT_WITNESS

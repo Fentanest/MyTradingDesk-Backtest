@@ -38,15 +38,48 @@ fn pins(doc: &Snapshot) -> Vec<Pin> {
         })
         .collect()
 }
-pub(crate) fn current(root: &str) -> Result<Policy> {
-    let doc = load(root)?;
-    let bytes = serde_json::to_string(&pins(&doc))?;
+fn policy_from_doc(doc: &Snapshot) -> Result<Policy> {
+    let bytes = serde_json::to_string(&pins(doc))?;
     Ok(Policy {
         version: 1,
         approval_revision: doc.approval_revision,
         approval_snapshot_sha256: crate::candle_csv::sha(bytes.as_bytes()),
         approval_snapshot_json: bytes,
     })
+}
+pub(crate) fn current(root: &str) -> Result<Policy> {
+    let doc = load_cached_witnessed(root)?;
+    policy_from_doc(&doc)
+}
+const STATUS_POLICY_CACHE_CAPACITY: usize = 32;
+static STATUS_POLICY_CACHE: LazyLock<Mutex<HashMap<(String, u64, u64), Policy>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+pub(super) fn evict_status_cache(canonical_root: &str) {
+    if let Ok(mut cache) = STATUS_POLICY_CACHE.lock() {
+        cache.retain(|(root, _, _), _| root != canonical_root);
+    }
+}
+/// HTTP status path: use the fast witnessed snapshot reader and reuse the
+/// computed policy for the same `(canonical_root, revision, approval_revision)`
+/// so repeated `reimport/status` polls do not re-scan every snapshot item.
+pub(crate) fn current_for_status(root: &str) -> Result<Policy> {
+    let doc = load_snapshot_for_http_read(root)?;
+    let key = (canonical_root_string(root), doc.revision, doc.approval_revision);
+    if let Some(policy) = STATUS_POLICY_CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).cloned())
+    {
+        return Ok(policy);
+    }
+    let policy = policy_from_doc(&doc)?;
+    if let Ok(mut cache) = STATUS_POLICY_CACHE.lock() {
+        if cache.len() >= STATUS_POLICY_CACHE_CAPACITY && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, policy.clone());
+    }
+    Ok(policy)
 }
 impl Policy {
     pub fn lock_coordinate(

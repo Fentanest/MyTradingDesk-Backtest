@@ -1540,7 +1540,14 @@ fn l9_summary_returns_last_confirmed_on_transient_busy_and_never_masks_real_faul
     let confirmed = summary(&root, &filter, now).unwrap();
     assert_eq!(confirmed["unhandled_count"], 1);
     assert_eq!(confirmed["unhandled_gap_count"], 1);
-    crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| assert_eq!(c.get(), 1));
+    // `commit_new` seeds the exact verified receipt for its own committed
+    // coordinate, so the first summary either reuses that seeded receipt (hit)
+    // or verifies it once (miss); either way exactly one receipt check occurs.
+    assert_eq!(
+        crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| c.get())
+            + crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| c.get()),
+        1
+    );
 
     // Warm summary hits VERIFIED_COORDINATE_RECEIPTS without reparsing the coordinate JSON.
     crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| c.set(0));
@@ -3670,4 +3677,160 @@ fn bt147_mem_async_snapshot_cache_keeps_one_entry_per_root_across_repeated_saves
         .filter(|key| *key == &current || generated.contains(key))
         .count();
     assert_eq!(tracked, 1, "exactly one cache entry for this root's saves");
+}
+
+// ---- BT D571 ING-P1-4 ③: HTTP list / status fast path ----
+
+struct BtD571ListHooks {
+    roots: Vec<String>,
+}
+impl BtD571ListHooks {
+    fn new() -> Self {
+        Self { roots: Vec::new() }
+    }
+    fn stale_wait(&mut self, root: &str, ms: u64) {
+        set_http_list_stale_wait_for_test(root, ms);
+        let key = canonical_root_string(root);
+        if !self.roots.contains(&key) {
+            self.roots.push(key);
+        }
+    }
+    fn worker_delay(&mut self, root: &str, ms: u64) {
+        set_http_list_worker_delay_for_test(root, ms);
+        let key = canonical_root_string(root);
+        if !self.roots.contains(&key) {
+            self.roots.push(key);
+        }
+    }
+}
+impl Drop for BtD571ListHooks {
+    fn drop(&mut self) {
+        for root in self.roots.drain(..) {
+            if let Ok(mut map) = HTTP_LIST_STALE_WAIT_MS.lock() {
+                map.remove(&root);
+            }
+            if let Ok(mut map) = HTTP_LIST_WORKER_DELAY_MS.lock() {
+                map.remove(&root);
+            }
+        }
+    }
+}
+
+#[test]
+fn d571_http_list_cache_hits_and_paginates_without_snapshot_revalidation() {
+    let f = Fixture::new();
+    let filter = Filter {
+        page_size: Some(5),
+        page: Some(2),
+        ..Default::default()
+    };
+    let first = list_for_http_cached(&f.root, &filter, f.now).unwrap();
+    assert_eq!(first["total"], json!(18));
+    assert_eq!(first["page"], json!(2));
+    assert_eq!(first["page_size"], json!(5));
+    assert_eq!(first["items"].as_array().unwrap().len(), 5);
+    let expected = list(&f.root, &filter).unwrap();
+    assert_eq!(first, expected);
+
+    SNAPSHOT_VALIDATIONS.with(|count| count.set(0));
+    SNAPSHOT_LOAD_CACHED_CALLS.with(|count| count.set(0));
+    CANONICAL_HASHES.with(|count| count.set(0));
+    let second = list_for_http_cached(&f.root, &filter, f.now).unwrap();
+    assert_eq!(second, first);
+    assert_eq!(SNAPSHOT_VALIDATIONS.with(|count| count.get()), 0);
+    assert_eq!(SNAPSHOT_LOAD_CACHED_CALLS.with(|count| count.get()), 0);
+    assert_eq!(CANONICAL_HASHES.with(|count| count.get()), 0);
+}
+
+#[test]
+fn d571_http_list_stale_returns_confirmed_and_corruption_evicts_and_fails_closed() {
+    let mut hooks = BtD571ListHooks::new();
+    let env = bt129_env(2, 5);
+    let filter = env.filter.clone();
+    let confirmed = list_for_http_cached(&env.root, &filter, env.now).unwrap();
+    assert_eq!(confirmed["total"], json!(2));
+    let key = (SummaryCacheKey::new(&env.root, &filter), 1usize, 50usize);
+    assert!(LAST_CONFIRMED_SNAPSHOT
+        .lock()
+        .unwrap()
+        .contains_key(&canonical_root_string(&env.root)));
+    assert!(LAST_CONFIRMED_LIST.lock().unwrap().contains_key(&key));
+    hooks.stale_wait(&env.root, 20);
+    hooks.worker_delay(&env.root, 150);
+    // Change the state stamp with still-valid JSON so a refresh must run.
+    let mut original = std::fs::read(path(&env.root)).unwrap();
+    original.push(b'\n');
+    std::fs::write(path(&env.root), &original).unwrap();
+    let started = Instant::now();
+    let stale = list_for_http_cached(&env.root, &filter, env.now).unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_millis(130), "{elapsed:?}");
+    assert_eq!(stale, confirmed);
+
+    let corrupted = bt129_env(2, 5);
+    let canonical = canonical_root_string(&corrupted.root);
+    let warm = list_for_http_cached(&corrupted.root, &filter, corrupted.now).unwrap();
+    assert!(LAST_CONFIRMED_SNAPSHOT.lock().unwrap().contains_key(&canonical));
+    hooks.stale_wait(&corrupted.root, 10);
+    hooks.worker_delay(&corrupted.root, 150);
+    std::fs::write(path(&corrupted.root), b"{broken").unwrap();
+    let started = Instant::now();
+    let stale = list_for_http_cached(&corrupted.root, &filter, corrupted.now).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_millis(130));
+    assert_eq!(stale, warm);
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let cleared = !LAST_CONFIRMED_SNAPSHOT.lock().unwrap().contains_key(&canonical)
+            && !LAST_CONFIRMED_LIST
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|entry| entry.0.canonical_root == canonical)
+            && !HTTP_LIST_CACHE
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|entry| entry.0.canonical_root == canonical)
+            && !SNAPSHOT_WITNESS.lock().unwrap().contains_key(&canonical);
+        if cleared || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!LAST_CONFIRMED_SNAPSHOT.lock().unwrap().contains_key(&canonical));
+    assert!(!SNAPSHOT_WITNESS.lock().unwrap().contains_key(&canonical));
+    hooks.worker_delay(&corrupted.root, 0);
+    hooks.stale_wait(&corrupted.root, 1500);
+    let started = Instant::now();
+    let error = list_for_http_cached(&corrupted.root, &filter, corrupted.now).unwrap_err();
+    assert!(format!("{error:#}").contains("badrow_state_malformed"), "{error:#}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn d571_policy_current_reuses_cached_snapshot_without_repeated_decode() {
+    let f = Fixture::new();
+    let canonical = canonical_root_string(&f.root);
+    TEST_STAMP_NOW_OFFSETS
+        .lock()
+        .unwrap()
+        .insert(canonical.clone(), 100);
+    let before = policy::current_for_status(&f.root).unwrap();
+    assert!(before.count().unwrap() > 0);
+    let key = bt168_snapshot_key(&f.root);
+    let calls_before = bt168_decode_calls(&key);
+    for _ in 0..3 {
+        let again = policy::current_for_status(&f.root).unwrap();
+        assert_eq!(again, before);
+    }
+    let via_current = policy::current(&f.root).unwrap();
+    assert_eq!(
+        via_current.approval_snapshot_sha256,
+        before.approval_snapshot_sha256
+    );
+    assert_eq!(
+        bt168_decode_calls(&key),
+        calls_before,
+        "warm witness/policy paths must not re-decode the snapshot"
+    );
 }

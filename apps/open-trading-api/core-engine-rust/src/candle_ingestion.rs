@@ -2555,18 +2555,23 @@ fn read_csv(path: &Path) -> Result<Vec<Candle>> {
 pub async fn status_handler(State(state): State<Arc<EngineState>>) -> Json<Value> {
     let observability = crate::ingestion_observability::summary_handler(State(state.clone())).await;
     let service = state.candle_ingestion.clone();
-    let requests = match tokio::task::spawn_blocking(move || service.snapshot()).await {
-        Ok(requests) => requests,
+    let data_root = state.data_root.clone();
+    let filtered = tokio::task::spawn_blocking(move || -> Result<Vec<_>, ()> {
+        let requests = service.snapshot();
+        let mut visibility = crate::candle_trash::ObservationFilter::new(&data_root);
+        let mut visible = Vec::new();
+        for request in requests {
+            match visibility.visible(&json!({"key":request.key})) {
+                Ok(true)=>visible.push(request), Ok(false)=>{}, Err(_)=>return Err(())
+            }
+        }
+        Ok(visible)
+    }).await;
+    let requests = match filtered {
+        Ok(Ok(requests)) => requests,
+        Ok(Err(())) => return Json(json!({"status":"unavailable","reason":"collection visibility unavailable","total":null})),
         Err(error) => return Json(json!({"error":error.to_string()})),
     };
-    let mut visibility = crate::candle_trash::ObservationFilter::new(&state.data_root);
-    let mut visible = Vec::new();
-    for request in requests {
-        match visibility.visible(&json!({"key":request.key})) {
-            Ok(true)=>visible.push(request), Ok(false)=>{}, Err(_)=>return Json(json!({"status":"unavailable","reason":"collection visibility unavailable","total":null}))
-        }
-    }
-    let requests=visible;
     let mut coverage_by_request = BTreeMap::new();
     let mut coverage_rows_by_request = BTreeMap::new();
     let mut coverage_audit_errors: BTreeMap<String, String> = BTreeMap::new();

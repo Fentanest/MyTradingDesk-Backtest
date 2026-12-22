@@ -257,12 +257,17 @@ func getManualRunsStatus(d *Deps) fiber.Handler {
 		ctx, cancel := context.WithTimeout(c.Context(), 15*time.Second)
 		defer cancel()
 		out := map[string]map[string]json.RawMessage{}
-		for _, name := range []string{"backfill", "update"} {
-			summary, err := fetchManualRunStatusSummary(ctx, base+"/"+name+"/status")
+		for _, target := range []struct{ name, url string }{
+			{"backfill", base + "/backfill/status"},
+			// The KR/US update checkpoint can hold a >100 MiB coordinates map;
+			// ask the engine for the scalar-only summary projection instead.
+			{"update", base + "/update/status?summary=1"},
+		} {
+			summary, err := fetchManualRunStatusSummary(ctx, target.url)
 			if err != nil {
 				return unavailable()
 			}
-			out[name] = summary
+			out[target.name] = summary
 		}
 		return c.JSON(fiber.Map{"market": market, "backfill": out["backfill"], "update": out["update"], "observed_at": time.Now().UTC().Format(time.RFC3339Nano)})
 	}

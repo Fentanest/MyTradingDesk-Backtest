@@ -107,7 +107,7 @@ async fn list_handler(
     State(s): State<Arc<crate::state::EngineState>>,
     Query(f): Query<Filter>,
 ) -> Reply {
-    blocking(move || list(&s.data_root, &f)).await
+    blocking(move || list_for_http_cached(&s.data_root, &f, Utc::now())).await
 }
 pub(super) async fn summary_handler(
     State(s): State<Arc<crate::state::EngineState>>,
@@ -117,7 +117,11 @@ pub(super) async fn summary_handler(
 }
 fn item(root: &str, id: &str) -> Result<Item> {
     ensure!(digest(id), "item_not_found");
-    load(root)?.items.get(id).cloned().context("item_not_found")
+    load_cached_witnessed(root)?
+        .items
+        .get(id)
+        .cloned()
+        .context("item_not_found")
 }
 async fn detail_handler(
     State(s): State<Arc<crate::state::EngineState>>,
@@ -132,7 +136,7 @@ async fn history_handler(
     State(s): State<Arc<crate::state::EngineState>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply {
-    blocking(move||{item(&s.data_root,&id)?;Ok(json!({"id":id,"events":load(&s.data_root)?.events.into_iter().filter(|e|e.item_id==id).collect::<Vec<_>>()}))}).await
+    blocking(move||{item(&s.data_root,&id)?;Ok(json!({"id":id,"events":load_cached_witnessed(&s.data_root)?.events.iter().filter(|e|e.item_id==id).cloned().collect::<Vec<_>>()}))}).await
 }
 async fn neighbors_handler(
     State(s): State<Arc<crate::state::EngineState>>,
