@@ -464,7 +464,7 @@ export function StrategyEditor() {
           </label>
           <p className="ds-hint">한 번 진입할 때 투입할 금액·수량 기준</p>
           {sizingEnabled && (
-            <div className="se-risk-controls">
+            <div className="se-risk-controls se-risk-controls--wrap">
               <select className="ds-select" aria-label="진입 비중 기준" value={sizingBasis} disabled={hasFixedCash} onChange={e => setSizing({ basis: e.target.value as NonNullable<typeof sizing>["basis"] })}>
                 <option value="equity_pct">계좌 평가금액+현금 비중 (%)</option>
                 <option value="cash_pct">보유 현금 비중 (%)</option>
