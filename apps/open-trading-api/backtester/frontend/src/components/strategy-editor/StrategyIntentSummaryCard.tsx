@@ -101,9 +101,17 @@ export function StrategyIntentSummaryCard({
           <span className="se-intent-strip-prefix">요약: </span>
           {strip.text}
         </p>
-        <span className={`ds-badge se-intent-wts-badge ${TONE_BADGE[compatibility.tone]}`} data-testid="strategy-intent-wts-badge" title={compatibility.badge}>
+        <button
+          type="button"
+          className={`ds-badge se-intent-wts-badge ${TONE_BADGE[compatibility.tone]}`}
+          data-testid="strategy-intent-wts-badge"
+          aria-expanded={expanded}
+          aria-label={`실매매 호환성 ${compatibility.badge} 상세 ${expanded ? "접기" : "보기"}`}
+          title={`${compatibility.badge} · 클릭하여 검증 및 실매매 호환성 상세 보기`}
+          onClick={() => setExpanded((open) => !open)}
+        >
           {compatibility.badge}
-        </span>
+        </button>
         {checking && <span className="ds-caption se-intent-checking" role="status">검증 중</span>}
         {issueCount > 0 ? (
           <button
