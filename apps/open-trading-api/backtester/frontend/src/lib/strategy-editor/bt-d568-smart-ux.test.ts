@@ -673,3 +673,33 @@ test("D568: 새 스마트 UX 문구와 수정 파일에 금지어가 없다", ()
   assert.match(css, /\.se-smart-chip-btn\s*\{/);
   assert.ok(!css.includes("--ds-warning-soft"));
 });
+
+test("D568 polish: 스마트 칩 모서리·리스크 카드 줄바꿈 폭·기울기 줄 구조 회귀를 막는다", () => {
+  const css = read("../../app/globals.css");
+  const smartChipBlock = css.match(/\.se-smart-chip\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(smartChipBlock, /padding:\s*4px 10px;/);
+  assert.match(smartChipBlock, /border-radius:\s*var\(--ds-radius-md\);/);
+  const smartChipBtnBlock = css.match(/\.se-smart-chip-btn\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(smartChipBtnBlock, /border-radius:\s*var\(--ds-radius-full\);/);
+
+  const riskSelectBlock = css.match(/\.se-risk-controls--wrap \.ds-select\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(riskSelectBlock, /flex:\s*1 1 140px;/);
+  const riskInputBlock = css.match(/\.se-risk-controls--wrap \.ds-input\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(riskInputBlock, /flex:\s*1 1 72px;/);
+
+  const strategyEditor = read("../../components/strategy-editor/StrategyEditor.tsx");
+  assert.match(
+    strategyEditor,
+    /<span className="ds-prose-sm">진입 비중<\/span>[\s\S]*?className="se-risk-controls se-risk-controls--wrap"/,
+  );
+
+  const conditionBuilder = read("../../components/strategy-editor/editors/ConditionBuilder.tsx");
+  assert.match(
+    conditionBuilder,
+    /<div className="mt-2 flex flex-wrap items-center gap-2">\s*<span>기울기 기간\(봉\)<\/span>/,
+  );
+  assert.ok(
+    !conditionBuilder.includes('<label className="mt-2 flex flex-wrap items-center gap-2">'),
+    "기울기 기간 줄은 label로 감싸지 않는다",
+  );
+});

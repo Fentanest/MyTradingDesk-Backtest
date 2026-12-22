@@ -1313,6 +1313,8 @@ body {
 }
 
 .se-risk-controls--wrap { flex-wrap: wrap; }
+.se-risk-controls--wrap .ds-select { flex: 1 1 140px; }
+.se-risk-controls--wrap .ds-input { flex: 1 1 72px; }
 .ds-backtest-yaml-import:has(.ds-backtest-drop-icon.is-error) { height: auto; min-height: 48px; }
 .ds-backtest-yaml-import:has(.ds-backtest-drop-icon.is-error) .ds-backtest-file-drop--compact { position: static; width: auto; max-width: 100%; min-width: 0; height: auto; min-height: 46px; }
 .ds-backtest-yaml-import:has(.ds-backtest-drop-icon.is-error) .ds-backtest-file-drop--compact .ds-backtest-drop-content { position: static; opacity: 1; padding: 6px 10px; }
@@ -1733,9 +1735,9 @@ body {
   gap: 6px;
   flex-wrap: wrap;
   margin: 0;
-  padding: 2px 8px;
+  padding: 4px 10px;
   border: 1px solid var(--ds-hairline);
-  border-radius: var(--ds-radius-full);
+  border-radius: var(--ds-radius-md);
   background: var(--ds-surface-sunken);
   color: var(--ds-ink-secondary);
   font-size: 11px;

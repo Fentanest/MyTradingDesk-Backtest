@@ -1401,8 +1401,8 @@ function ConditionCard({
       {!isTrend ? (
         <details open={condition.slopeBars !== undefined} className="mt-3 text-[11px] font-medium text-slate-500">
           <summary className="cursor-pointer">고급 옵션</summary>
-          <label className="mt-2 flex flex-wrap items-center gap-2">
-            기울기 기간(봉)
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <span>기울기 기간(봉)</span>
             <BarsInput
               value={condition.slopeBars}
               min={2}
@@ -1411,7 +1411,7 @@ function ConditionCard({
               onChange={(slopeBars) => onUpdate({ slopeBars })}
             />
             <span>봉당 변화량</span>
-          </label>
+          </div>
           {slopePreview ? (
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <span data-testid="slope-live-preview" className="se-smart-chip se-smart-chip--info">
