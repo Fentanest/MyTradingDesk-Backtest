@@ -3485,7 +3485,7 @@ impl ProofFinalityCache {
         at: chrono::DateTime<chrono::Utc>,
         period: &str,
     ) -> Option<bool> {
-        use crate::candle_due::{BoundaryPlan, Decision};
+        use crate::candle_due::Decision;
         let key = (
             session.to_owned(),
             venue.to_owned(),
@@ -3496,11 +3496,25 @@ impl ProofFinalityCache {
         if let Some(cached) = self.boundary_decisions.get(&key) {
             return *cached;
         }
-        let plan = BoundaryPlan::load(root, session, venue, date, at);
-        let verdict = match plan.decisions.get(period) {
-            Some(Decision::Due { .. }) => Some(true),
-            Some(Decision::Forming { .. }) => Some(false),
-            _ => None,
+        let verdict = match krx_finality::cached_expectation_engine(root) {
+            Ok(engine) => match engine.expected_periods(
+                session,
+                venue,
+                period,
+                crate::candle_expectations::DateRange {
+                    start: date,
+                    end: date,
+                    as_of: at,
+                },
+            ) {
+                Ok(outcome) => match Decision::from_outcome(outcome) {
+                    Decision::Due { .. } => Some(true),
+                    Decision::Forming { .. } => Some(false),
+                    _ => None,
+                },
+                Err(_) => None,
+            },
+            Err(_) => None,
         };
         self.boundary_decisions.insert(key, verdict);
         verdict
