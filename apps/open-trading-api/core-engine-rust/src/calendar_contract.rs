@@ -7,10 +7,80 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Result<Self> {
+        let metadata = fs::metadata(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                len: metadata.len(),
+                modified: metadata.modified()?,
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+                mtime: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+                mode: metadata.mode(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                len: metadata.len(),
+                modified: metadata.modified()?,
+            })
+        }
+    }
+}
+
+struct CachedContract {
+    stamps: Vec<(PathBuf, FileStamp)>,
+    contract: Arc<Contract>,
+}
+
+static CONTRACT_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedContract>>> =
+    LazyLock::new(Default::default);
+
+#[cfg(test)]
+std::thread_local! {
+    static CONTRACT_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn reset_contract_parse_count() {
+    CONTRACT_PARSE_COUNT.with(|count| count.set(0));
+}
+#[cfg(test)]
+pub(crate) fn contract_parse_count() -> usize {
+    CONTRACT_PARSE_COUNT.with(std::cell::Cell::get)
+}
 
 pub const MARKET_LEDGER_READ_VERSIONS: &[u32] = &[1, 2, 3];
 pub const MARKET_LEDGER_WRITE_VERSION: u32 = 3;
@@ -76,10 +146,70 @@ impl Contract {
     pub fn load() -> Result<Self> {
         Self::from_dir(&contract_dir())
     }
+    pub fn load_shared() -> Result<Arc<Self>> {
+        Self::from_dir_shared(&contract_dir())
+    }
     pub fn from_dir(dir: &Path) -> Result<Self> {
-        let raw = crate::data_integrity_ledger::replay_cache::read(
-            dir.join("candle-slot-contract.json"),
-        )?;
+        Ok((*Self::from_dir_shared(dir)?).clone())
+    }
+    pub fn from_dir_shared(dir: &Path) -> Result<Arc<Self>> {
+        let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        {
+            let mut cache = CONTRACT_CACHE.lock().unwrap();
+            if let Some(entry) = cache.get(&canonical_dir) {
+                let unchanged = entry.stamps.iter().all(|(path, previous)| {
+                    FileStamp::read(path).is_ok_and(|current| current == *previous)
+                });
+                if unchanged {
+                    return Ok(entry.contract.clone());
+                }
+                cache.remove(&canonical_dir);
+            }
+        }
+        let (contract, pre_stamps) = match Self::load_from_disk(dir) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                CONTRACT_CACHE.lock().unwrap().remove(&canonical_dir);
+                return Err(error);
+            }
+        };
+        let contract = Arc::new(contract);
+        if let Some(pre_stamps) = pre_stamps {
+            let post_stamps = pre_stamps
+                .iter()
+                .map(|(path, _)| {
+                    FileStamp::read(path)
+                        .ok()
+                        .map(|stamp| (path.clone(), stamp))
+                })
+                .collect::<Option<Vec<_>>>();
+            if post_stamps.as_ref() == Some(&pre_stamps) {
+                CONTRACT_CACHE.lock().unwrap().insert(
+                    canonical_dir,
+                    CachedContract {
+                        stamps: post_stamps.unwrap_or_default(),
+                        contract: contract.clone(),
+                    },
+                );
+            }
+        }
+        Ok(contract)
+    }
+    fn load_from_disk(dir: &Path) -> Result<(Self, Option<Vec<(PathBuf, FileStamp)>>)> {
+        fn record_pre(stamps: &mut Option<Vec<(PathBuf, FileStamp)>>, path: &Path) {
+            if let Some(list) = stamps.as_mut() {
+                match FileStamp::read(path) {
+                    Ok(stamp) => list.push((path.to_path_buf(), stamp)),
+                    Err(_) => *stamps = None,
+                }
+            }
+        }
+        let contract_path = dir.join("candle-slot-contract.json");
+        let mut pre_stamps = Some(Vec::new());
+        record_pre(&mut pre_stamps, &contract_path);
+        let raw = crate::data_integrity_ledger::replay_cache::read(&contract_path)?;
+        #[cfg(test)]
+        CONTRACT_PARSE_COUNT.with(|count| count.set(count.get() + 1));
         let value: Value = serde_json::from_slice(&raw)?;
         if value["version"] != 1 {
             bail!("unsupported candle slot contract");
@@ -90,7 +220,9 @@ impl Contract {
             if Path::new(name).components().count() != 1 {
                 bail!("invalid source path");
             }
-            let bytes = crate::data_integrity_ledger::replay_cache::read(dir.join(name))?;
+            let source_path = dir.join(name);
+            record_pre(&mut pre_stamps, &source_path);
+            let bytes = crate::data_integrity_ledger::replay_cache::read(&source_path)?;
             if hash(&bytes) != source["sha256"].as_str().unwrap_or("") {
                 bail!("contract_mismatch");
             }
@@ -270,14 +402,17 @@ impl Contract {
         {
             bail!("invalid boundary proof compatibility");
         }
-        Ok(Self {
-            sha256,
-            boundary_proof_write_sha256,
-            boundary_proof_read_sha256,
-            axes,
-            domestic_effective_from,
-            legacy_krx_windows,
-        })
+        Ok((
+            Self {
+                sha256,
+                boundary_proof_write_sha256,
+                boundary_proof_read_sha256,
+                axes,
+                domestic_effective_from,
+                legacy_krx_windows,
+            },
+            pre_stamps,
+        ))
     }
     /// CALIMP's optional windows use the date's effective domestic schedule.
     pub fn date_windows(&self, axis: &str, date: &str) -> Result<Vec<Window>> {
@@ -788,5 +923,98 @@ mod tests {
         assert_eq!(out["status"], "healthy");
         assert_eq!(out["official_calendar"]["status"], "input_unavailable");
         assert!(out["official_calendar"]["reason"].as_str().is_some_and(|r| !r.is_empty()));
+    }
+
+    fn contract_cache_fixture(label: &str) -> (crate::test_temp::TestTempDir, PathBuf) {
+        let temp_dir = crate::test_temp::TestTempDir::new(label);
+        let temp = temp_dir.to_path_buf();
+        fs::create_dir_all(&temp).unwrap();
+        for file in [
+            "candle-slot-contract.json",
+            "domestic-session-contract.json",
+            "us-session-contract.json",
+        ] {
+            fs::copy(contract_dir().join(file), temp.join(file)).unwrap();
+        }
+        (temp_dir, temp)
+    }
+
+    #[test]
+    fn shared_contract_cache_hits_across_repeated_loads() {
+        let (_dir, temp) = contract_cache_fixture("n1-contract-cache-hit");
+        reset_contract_parse_count();
+        let first = Contract::from_dir_shared(&temp).unwrap();
+        assert_eq!(contract_parse_count(), 1);
+        let second = Contract::from_dir_shared(&temp).unwrap();
+        let cloned = Contract::from_dir(&temp).unwrap();
+        assert_eq!(
+            contract_parse_count(),
+            1,
+            "repeated shared/dir loads must not reparse the cached contract"
+        );
+        assert_eq!(first.sha256, second.sha256);
+        assert_eq!(first.sha256, cloned.sha256);
+    }
+
+    #[test]
+    fn shared_contract_cache_invalidates_on_source_tamper_and_delete() {
+        let (_dir, temp) = contract_cache_fixture("n1-contract-cache-source");
+        reset_contract_parse_count();
+        assert!(Contract::from_dir_shared(&temp).is_ok());
+        assert_eq!(contract_parse_count(), 1);
+        let kr = temp.join("domestic-session-contract.json");
+        let mut bytes = fs::read(&kr).unwrap();
+        bytes.push(b' ');
+        fs::write(&kr, bytes).unwrap();
+        assert_eq!(
+            Contract::from_dir_shared(&temp).unwrap_err().to_string(),
+            "contract_mismatch"
+        );
+        assert_eq!(contract_parse_count(), 2, "tampered source must bypass the cache");
+        fs::copy(contract_dir().join("domestic-session-contract.json"), &kr).unwrap();
+        assert!(Contract::from_dir_shared(&temp).is_ok());
+        assert_eq!(contract_parse_count(), 3);
+        assert!(Contract::from_dir_shared(&temp).is_ok());
+        assert_eq!(contract_parse_count(), 3, "restored contract is cached again");
+        let us = temp.join("us-session-contract.json");
+        let mut bytes = fs::read(&us).unwrap();
+        bytes.push(b' ');
+        fs::write(&us, bytes).unwrap();
+        assert_eq!(
+            Contract::from_dir_shared(&temp).unwrap_err().to_string(),
+            "contract_mismatch"
+        );
+        assert_eq!(contract_parse_count(), 4);
+        fs::copy(contract_dir().join("us-session-contract.json"), &us).unwrap();
+        assert!(Contract::from_dir_shared(&temp).is_ok());
+        assert_eq!(contract_parse_count(), 5);
+        fs::remove_file(&us).unwrap();
+        assert!(Contract::from_dir_shared(&temp).is_err());
+        assert_eq!(contract_parse_count(), 6);
+        assert!(
+            Contract::from_dir_shared(&temp).is_err(),
+            "a failed reload must not leave a stale cache entry"
+        );
+        assert_eq!(contract_parse_count(), 7);
+    }
+
+    #[test]
+    fn shared_contract_cache_invalidates_on_contract_tamper() {
+        let (_dir, temp) = contract_cache_fixture("n1-contract-cache-contract");
+        reset_contract_parse_count();
+        assert!(Contract::from_dir_shared(&temp).is_ok());
+        assert_eq!(contract_parse_count(), 1);
+        let contract_path = temp.join("candle-slot-contract.json");
+        let original = fs::read(&contract_path).unwrap();
+        fs::write(&contract_path, b"{").unwrap();
+        assert!(Contract::from_dir_shared(&temp).is_err());
+        assert_eq!(contract_parse_count(), 2);
+        assert!(Contract::from_dir_shared(&temp).is_err());
+        assert_eq!(contract_parse_count(), 3);
+        fs::write(&contract_path, original).unwrap();
+        assert!(Contract::from_dir_shared(&temp).is_ok());
+        assert_eq!(contract_parse_count(), 4);
+        assert!(Contract::from_dir_shared(&temp).is_ok());
+        assert_eq!(contract_parse_count(), 4);
     }
 }

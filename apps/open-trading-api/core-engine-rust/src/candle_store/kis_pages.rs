@@ -398,7 +398,18 @@ fn normalize_minute_storage(rows: &mut Vec<Candle>, venue: &str) -> Result<Vec<i
     if rows.is_empty() {
         return Ok(vec![]);
     }
-    let contract = crate::calendar_contract::Contract::load()?;
+    let contract = crate::calendar_contract::Contract::load_shared()?;
+    normalize_minute_storage_with_contract(rows, venue, &contract)
+}
+
+fn normalize_minute_storage_with_contract(
+    rows: &mut Vec<Candle>,
+    venue: &str,
+    contract: &crate::calendar_contract::Contract,
+) -> Result<Vec<i64>> {
+    if rows.is_empty() {
+        return Ok(vec![]);
+    }
     let windows = &contract.axes["krx"];
     let regular = windows.iter().find(|w| w.code == "regular").context("KRX regular window missing")?;
     let closing = windows.iter().find(|w| w.code == "closing_auction").context("KRX closing print missing")?;
@@ -661,7 +672,12 @@ pub(super) fn prepare_page_inner(
     proof.provider_message = reason.clone();
     proof.end_proof = Some(EndProof::SinglePageContract);
     let document =
-        crate::candle_ingestion::persist_provider_proof(proof_root, "kis-page", &mut proof)?;
+        crate::candle_ingestion::persist_provider_proof_with_existing_raw(
+            proof_root,
+            "kis-page",
+            &mut proof,
+            false,
+        )?;
     Ok(Pending {
         provider: proof,
         page: PageProof {
@@ -675,16 +691,25 @@ pub(super) fn prepare_page_inner(
     })
 }
 
-fn classify_stock_page(root: &str, request_id: &str, task: &UpdateTask, cursor: &Cursor,
+pub(super) fn classify_stock_page(root: &str, request_id: &str, task: &UpdateTask, cursor: &Cursor,
     proof: &mut ProviderProof, replay_page: bool,
     pre_persisted_document_id: Option<&str>) -> Result<crate::provider_bad_rows::ingestion::Page> {
     use crate::provider_bad_rows::ingestion::{classify_with_key_persisted, Coordinate};
+    let minute_contract = if task.period == "1m" {
+        Some(crate::calendar_contract::Contract::load_shared()?)
+    } else {
+        None
+    };
     classify_with_key_persisted(root, request_id, &Coordinate {market:"kr",venue:&task.venue,
         session:kis_market_code(&task.venue),symbol:&task.code,period:&task.period},
         None, proof, Some((cursor.window_start,cursor.inner_end)), |ts| {
             if task.period != "1m" { return Ok(Some(ts)); }
             let mut row = vec![Candle::new(ts,1.,1.,1.,1.,0.)];
-            normalize_minute_storage(&mut row,&task.venue)?;
+            normalize_minute_storage_with_contract(
+                &mut row,
+                &task.venue,
+                minute_contract.as_ref().expect("1m contract loaded"),
+            )?;
             Ok(row.first().map(|r|r.ts))
         }, Utc::now(), replay_page, pre_persisted_document_id)
 }
@@ -952,16 +977,16 @@ const KIS_MERGE_BATCH_PAGES: usize = 16;
 
 /// A fetched page after hash check and classification. `proof` carries the raw
 /// response for the provenance capture.
-struct LoadedPage {
-    rows: Vec<Candle>,
-    labels: Vec<crate::provider_bad_rows::ingestion::Label>,
-    proof: ProviderProof,
+pub(super) struct LoadedPage {
+    pub(super) rows: Vec<Candle>,
+    pub(super) labels: Vec<crate::provider_bad_rows::ingestion::Label>,
+    pub(super) proof: ProviderProof,
 }
 
 /// Verify one durable page against its raw file and classify it. The first
 /// processing of a fetched page and the crash replay of a staged page both run
 /// this exact code. It may add the `label_unverified` mark to `pending`.
-fn load_pending_page(
+pub(super) fn load_pending_page(
     data_root: &str,
     task: &UpdateTask,
     pending: &mut Pending,
@@ -973,10 +998,36 @@ fn load_pending_page(
         crate::candle_csv::sha(raw.as_bytes()) == pending.page.response_hash,
         "KIS pending raw hash mismatch"
     );
-    // The journal keeps only the raw ref; classify's proof persistence verifies the bytes.
+    // The journal keeps only the raw ref; reuse the already-persisted proof
+    // document when present, otherwise classify's proof persistence verifies the bytes.
     pending.provider.raw_response = raw.clone();
-    let classified = classify_stock_page(data_root, "kis-page", task,
-        &pending.page.cursor_before, &mut pending.provider, true, None)?;
+    let pre_persisted_document_id = if pending.page.provider_document_id.is_empty() {
+        None
+    } else {
+        let stage = if pending.provider.rows_written == 0 {
+            "pre"
+        } else {
+            "post"
+        };
+        let proof_path = Path::new(data_root)
+            .join("candle-ingestion/provider-proofs")
+            .join(format!(
+                "kis-page-{}-{}-{}.json",
+                pending.page.response_hash, stage, pending.page.provider_document_id
+            ));
+        proof_path
+            .exists()
+            .then(|| pending.page.provider_document_id.clone())
+    };
+    let classified = classify_stock_page(
+        data_root,
+        "kis-page",
+        task,
+        &pending.page.cursor_before,
+        &mut pending.provider,
+        true,
+        pre_persisted_document_id.as_deref(),
+    )?;
     anyhow::ensure!(!classified.unknown_date, "provider_row_date_unknown: pending range unverified");
     let rows = classified.rows;
     let cursor = &pending.page.cursor_before;
@@ -1258,6 +1309,7 @@ async fn collect_pages_inner(
         if journal.cursor.termination == Some(Termination::NoProgress) {
             anyhow::bail!("no_progress: KIS page cursor");
         }
+        let mut pending_persisted = true;
         if journal.pending.is_none() {
             // Every period (not only 1m) stops sending new pages on SIGTERM;
             // this precedes the 1m admission test so a shutdown never reads as
@@ -1332,7 +1384,14 @@ async fn collect_pages_inner(
                 .as_mut()
                 .unwrap()
                 .pending = Some(pending);
-            save_progress_timed(state, progress).await?;
+            if !batched {
+                save_progress_timed(state, progress).await?;
+            } else {
+                // Batched legs persist the staged cursor advance below in one
+                // write instead of saving the pending state and then immediately
+                // saving again; a load failure still persists the pending page.
+                pending_persisted = false;
+            }
         }
         let mut pending = progress.coordinates[&id]
             .kis_pages
@@ -1341,7 +1400,15 @@ async fn collect_pages_inner(
             .pending
             .clone()
             .unwrap();
-        let page = load_pending_page_async(state, task, target, require_target, &mut pending).await?;
+        let page = match load_pending_page_async(state, task, target, require_target, &mut pending).await {
+            Ok(page) => page,
+            Err(error) => {
+                if !pending_persisted {
+                    save_progress_timed(state, progress).await?;
+                }
+                return Err(error);
+            }
+        };
         if batched {
             // The raw response is already durable and the cursor advance is
             // recorded here, so a crash replays this page from disk without a
