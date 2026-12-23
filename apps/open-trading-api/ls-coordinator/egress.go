@@ -24,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/envx"
 )
 
 const brokerHTTPTimeout = 25 * time.Second
@@ -261,10 +263,7 @@ func (e *Egress) CredentialStatus() map[string]any {
 }
 
 func envDefault(key, fallback string) string {
-	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-		return value
-	}
-	return fallback
+	return envx.TrimmedDefault(key, fallback)
 }
 
 // executeInvalid marks a request that violates the execute contract.

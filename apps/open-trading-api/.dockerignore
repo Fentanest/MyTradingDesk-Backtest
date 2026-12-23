@@ -5,6 +5,11 @@
 !ls-coordinator/
 !ls-coordinator/go.mod
 !ls-coordinator/*.go
+!pkg/
+!pkg/svckit/
+!pkg/svckit/go.mod
+!pkg/svckit/*/
+!pkg/svckit/*/*.go
 !core-engine-rust/
 !core-engine-rust/Cargo.toml
 !core-engine-rust/Cargo.lock

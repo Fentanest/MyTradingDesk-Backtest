@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 )
 
 type Options struct {
@@ -24,16 +26,7 @@ var syncDirFunc = SyncDir
 
 // SyncDir fsyncs a directory so a preceding rename is durable.
 func SyncDir(dir string) error {
-	file, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if syncErr != nil {
-		return syncErr
-	}
-	return closeErr
+	return fsutil.SyncDir(dir)
 }
 
 // WriteFile atomically replaces path with data. The temp file is always
