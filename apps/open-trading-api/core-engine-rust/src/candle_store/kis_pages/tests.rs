@@ -475,6 +475,83 @@ async fn u28b_whole_bucket_pages_pending_resume_and_original_labels() {
 }
 
 #[test]
+fn d573_w_cursor_42_year_walk_stays_within_25_pages_with_bucket_bounds() {
+    let mut cursor = Cursor::new("W", "19850101", "20261227").unwrap();
+    assert_eq!(cursor.window_units, 665);
+    assert_eq!(cursor.page_size, 100);
+    let mut labels = Vec::new();
+    let mut date = DateTime::from_timestamp(cursor.start, 0).unwrap().date_naive();
+    let end = DateTime::from_timestamp(cursor.end, 0).unwrap().date_naive();
+    while date <= end {
+        labels.push(date.format("%Y%m%d").to_string());
+        date = index_next_bucket("W", date);
+    }
+    assert!(labels.len() > 2000);
+    let expected: BTreeSet<_> = labels
+        .iter()
+        .map(|d| {
+            NaiveDate::parse_from_str(d, "%Y%m%d")
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut pages = 0;
+    while !cursor.finished() {
+        cursor.check_period_bounds("W").unwrap();
+        let window_start = cursor.window_start;
+        let inner_end = cursor.inner_end;
+        let rows: Vec<_> = labels
+            .iter()
+            .filter(|d| {
+                let ts = NaiveDate::parse_from_str(d, "%Y%m%d")
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp();
+                ts >= window_start && ts <= inner_end
+            })
+            .map(|d| {
+                NaiveDate::parse_from_str(d, "%Y%m%d")
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp()
+            })
+            .collect::<Vec<_>>();
+        assert!(rows.len() < cursor.page_size, "one W window fits in one page");
+        let raw_count = rows.len();
+        let oldest = rows.iter().copied().min();
+        seen.extend(rows);
+        cursor.advance("W", raw_count, oldest, None);
+        pages += 1;
+        cursor.check_period_bounds("W").unwrap();
+        assert_eq!(cursor.window_start, Cursor::bucket_start("W", cursor.window_start));
+        assert_eq!(cursor.window_end, Cursor::bucket_end("W", cursor.window_end));
+        assert_eq!(cursor.inner_end, Cursor::bucket_end("W", cursor.inner_end));
+        assert!(pages <= 25, "42-year W walk must not regress to 42 pages");
+    }
+    assert!(
+        (20..=25).contains(&pages),
+        "window_units=665 must finish the 42-year W walk within 25 pages: {pages}"
+    );
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn d573_execution_cap_is_131072_and_journal_uses_it() {
+    assert_eq!(EXECUTION_CAP, 131_072);
+    let journal = Journal::new("W", "19850101", "20261227").unwrap();
+    assert_eq!(journal.execution_cap, 131_072);
+    assert_eq!(journal.cursor.window_units, 665);
+}
+
+#[test]
 fn page_failure_evidence_parses_from_standard_error_envelope() {
     let sha = "a".repeat(64);
     let body = json!({"code":"service_unavailable","message":"KIS public page fetch failed",

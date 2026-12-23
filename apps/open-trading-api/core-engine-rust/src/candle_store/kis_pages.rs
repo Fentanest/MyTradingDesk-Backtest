@@ -19,7 +19,7 @@ static PAGE_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
 });
 
 pub(crate) const COORDINATE_CAP: u32 = 512;
-pub(crate) const EXECUTION_CAP: u64 = 65_536;
+pub(crate) const EXECUTION_CAP: u64 = 131_072;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -62,7 +62,7 @@ impl Cursor {
         let window_units = match period {
             "1m" => 1440,
             "D" => 90,
-            "W" => 365,
+            "W" => 665,
             "M" => 1460,
             "Y" => 10000,
             _ => anyhow::bail!("fallback_unsupported"),

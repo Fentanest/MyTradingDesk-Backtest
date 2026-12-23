@@ -1044,13 +1044,17 @@ async fn cal0h_failed_rebase_preserves_values_across_requested_ranges() {
     let next = run_period(&root, &["krx"], "W", &mut replay).await;
     assert_eq!(next.total, 1);
     assert_scale_hold(&root, &next, &before);
-    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        provider.requests.lock().unwrap().len(),
+        1,
+        "carried basis_mismatch hold settles without another KIS request"
+    );
     set_calendar_state(&root, "20260929", "confirmed_open");
     replay.now = instant("2026-10-02T12:00:00Z");
     let reopened = run_period(&root, &["krx"], "W", &mut replay).await;
     assert_eq!(reopened.total, 1);
     assert_scale_hold(&root, &reopened, &before);
-    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
     provider.server.abort();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1200,8 +1204,9 @@ async fn u28b_f1_backfill_1985_stores_older_requested_buckets() {
         .map(|c| DateTime::from_timestamp(c.ts, 0).unwrap().date_naive().to_string()).collect();
     let queries = gateway.queries.lock().unwrap().clone();
     eprintln!("B1 requests={} stored={stored:?}", queries.len());
-    assert_eq!(queries.len(), 42);
-    assert_eq!(p.coordinates[&id].kis_physical_calls, 42);
+    // W window_units=665 (~95 weeks) turns the 42-year walk into 23 pages.
+    assert_eq!(queries.len(), 23);
+    assert_eq!(p.coordinates[&id].kis_physical_calls, 23);
     assert!(queries.iter().any(|q| q["from"].as_str() <= "20250106" && q["to"].as_str() >= "20250106"));
     assert_eq!(stored, ["2025-01-06", "2025-01-13", "2026-09-21"]);
     // Once populated, the observed first bucket remains the floor.
@@ -1506,7 +1511,7 @@ async fn u30_archived_weekly_depth_preserves_raw_buckets_and_terminal_price_guar
         assert_eq!(count, 0, "partial pages must not publish a partial canonical history");
         assert!(request.attempt < 100);
     }
-    assert_eq!(request.attempt, 42);
+    assert_eq!(request.attempt, 23);
     assert_eq!(state.candle_ingestion.snapshot()[0].state, RequestState::Completed);
     assert!(!Path::new(&root).join("candle-ingestion/staging").join(format!("{id}.csv")).exists());
     let mut raw_dates = BTreeSet::new();
@@ -1519,7 +1524,7 @@ async fn u30_archived_weekly_depth_preserves_raw_buckets_and_terminal_price_guar
         raw_dates.extend(raw["output2"].as_array().unwrap().iter().map(|r| r["stck_bsop_date"].as_str().unwrap().to_string()));
         raw_count += 1;
     }
-    assert_eq!(raw_count, 42);
+    assert_eq!(raw_count, 23);
     assert_eq!(raw_dates, dates.into_iter().collect());
     let path = csv_path(&root, "krx", "W", "005930");
     let rows = crate::candle_csv::read(&path).unwrap();
@@ -2039,6 +2044,116 @@ async fn bt150_kr_basis_marker_survives_new_campaign_with_detected_at() {
     assert_eq!(active.len(), 1, "{active:?}");
     assert_eq!(active[0].detected_at, detected);
     assert_eq!(crate::basis_change::warning_text(&active[0]), warning);
+    mock.server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn d573_kr_carried_basis_mismatch_settles_without_kis_until_reset_or_manual() {
+    let root_dir = temp_data_root("d573-kr-basis-skip");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    setup(&root).await;
+    let before = std::fs::read(csv_path(&root, "krx", "W", "000001")).unwrap();
+    let mock = provider(&root, split_rows()).await;
+    let mut replay = Replay {
+        state: &mock.state,
+        now: now(),
+        parallel: false,
+        interrupt_after_merge: None,
+    };
+    let first = run_period(&root, &["krx"], "W", &mut replay).await;
+    assert_scale_hold(&root, &first, &before);
+    let task = task("krx:000001:W");
+    let first_state = &first.coordinates[&coordinate_id(&first, &task)];
+    assert_eq!(first_state.last_error_class, "basis_mismatch");
+    let detected = first_state
+        .basis_change
+        .as_ref()
+        .expect("first basis change")
+        .detected_at
+        .clone();
+    let requests_after_first = mock.requests.lock().unwrap().len();
+    assert_eq!(requests_after_first, 1);
+
+    // New nightly campaign: carried basis mismatch settles with zero KIS calls.
+    replay.now += Duration::hours(2);
+    let second = run_period(&root, &["krx"], "W", &mut replay).await;
+    assert_eq!(second.total, 1);
+    assert_scale_hold(&root, &second, &before);
+    assert_eq!(
+        mock.requests.lock().unwrap().len(),
+        requests_after_first,
+        "carried basis_mismatch hold must not call KIS"
+    );
+    let state = &second.coordinates[&coordinate_id(&second, &task)];
+    assert_eq!(
+        state
+            .basis_change
+            .as_ref()
+            .expect("carried basis detail")
+            .detected_at,
+        detected
+    );
+    assert_eq!(state.last_error_class, "basis_mismatch");
+    assert_eq!(state.execution_state, UpdateExecutionState::Settled);
+    assert_eq!(state.coverage_state, UpdateCoverageState::MissingTerminal);
+    assert_eq!(state.source, "kis");
+    assert!(state.was_isolated);
+    assert!(state.resolved_at.is_none());
+    assert!(!second.basis_markers.contains_key("krx:000001:W"));
+    assert!(second.failures.contains_key("krx:000001:W"));
+    assert!(second
+        .alerts
+        .values()
+        .any(|alert| alert.error_class == "basis_mismatch"));
+    let active = crate::basis_change::load_active_changes(&root);
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(active[0].detected_at, detected);
+    assert!(!active[0].receiving);
+
+    // Manual retry still reaches KIS.
+    let mut manual = fixture_timing();
+    manual.manual = true;
+    replay.now += Duration::hours(2);
+    let manual_result = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["W".into()],
+        0,
+        replay.now,
+        manual,
+        &mut replay,
+    )
+    .await
+    .unwrap();
+    let manual_requests = mock.requests.lock().unwrap().len();
+    assert!(
+        manual_requests > requests_after_first,
+        "manual retry must call KIS: {manual_requests}"
+    );
+    let manual_state = &manual_result.coordinates[&coordinate_id(&manual_result, &task)];
+    assert_eq!(
+        manual_state
+            .basis_change
+            .as_ref()
+            .expect("manual preserves basis detail")
+            .detected_at,
+        detected
+    );
+
+    // period_reset receiving=true forces a full KIS reception again.
+    let coordinate = "candle-store/krx/W/000001.csv";
+    super::super::period_reset::reset(&root, "d573-reset", &[coordinate.into()]).unwrap();
+    assert!(super::super::period_reset::receiving(&root, coordinate).unwrap());
+    replay.now += Duration::hours(2);
+    let reset = run_period(&root, &["krx"], "W", &mut replay).await;
+    assert_eq!(reset.total, 1);
+    let reset_requests = mock.requests.lock().unwrap().len();
+    assert!(
+        reset_requests > manual_requests,
+        "reset receiving must call KIS: {reset_requests}"
+    );
     mock.server.abort();
     let _ = std::fs::remove_dir_all(root);
 }

@@ -1039,15 +1039,24 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             .observation_target()
             .filter(|t| leg.period == "D" && *t != leg.target_date)
         {
-            let error = result.as_ref().err().map(ToString::to_string);
-            upsert_daily_retry(
-                st,
-                &leg.symbol,
-                target,
-                result.as_ref().is_ok_and(|o| o.observed_target_row),
-                error.as_deref(),
-                Utc::now().timestamp(),
-            );
+            if result.as_ref().is_ok_and(|o| o.observed_target_stored) {
+                st.daily_retries
+                    .retain(|entry| entry.symbol != leg.symbol.symbol || entry.trading_date != target);
+                if parallel_update::active() {
+                    st.resolved_daily_retries
+                        .push((leg.symbol.symbol.clone(), target.to_string()));
+                }
+            } else {
+                let error = result.as_ref().err().map(ToString::to_string);
+                upsert_daily_retry(
+                    st,
+                    &leg.symbol,
+                    target,
+                    result.as_ref().is_ok_and(|o| o.observed_target_row),
+                    error.as_deref(),
+                    Utc::now().timestamp(),
+                );
+            }
         }
         match result {
             Ok(outcome) => {
@@ -4678,6 +4687,186 @@ mod tests {
         one(root, st, leg, &mut executor, &mut budget, &policy())
             .await
             .unwrap()
+    }
+
+    struct ObservedProduction<'a> {
+        state: &'a std::sync::Arc<EngineState>,
+        regular_target: String,
+        weekend_now: Option<i64>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+    impl std::clone::Clone for ObservedProduction<'_> {
+        fn clone(&self) -> Self {
+            Self {
+                state: self.state,
+                regular_target: self.regular_target.clone(),
+                weekend_now: self.weekend_now,
+                seen: self.seen.clone(),
+            }
+        }
+    }
+    impl Executor for ObservedProduction<'_> {
+        fn fork(&self) -> Option<Self> {
+            Some(self.clone())
+        }
+        fn observation_target(&self) -> Option<&str> {
+            Some(&self.regular_target)
+        }
+        fn execute<'a>(
+            &'a mut self,
+            leg: &'a UpdateLeg,
+            provider: Provider,
+            budget: &'a mut RunBudget,
+            max_physical_attempts: Option<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<UpdatePeriodOutcome>> + Send + 'a>> {
+            let state = self.state;
+            let regular_target = self.regular_target.clone();
+            let weekend_now = self.weekend_now;
+            let seen = self.seen.clone();
+            Box::pin(async move {
+                let mut inner = Production {
+                    state,
+                    regular_target,
+                    weekend_now,
+                };
+                let result = inner
+                    .execute(leg, provider, budget, max_physical_attempts)
+                    .await;
+                if let Ok(outcome) = &result {
+                    seen.lock().unwrap().push(outcome.observed_target_stored);
+                }
+                result
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn d573_us_daily_settled_observation_commits_and_dedups_retry() {
+        let root_dir = crate::test_temp::TestTempDir::new("d573-us-obs");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::us_ticker_identity::coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+        crate::collection_targets::test_admit(&root, &[], &["C00"]);
+        crate::provider_bad_rows::tests::initialize(&root);
+        let record = crate::us_ticker_identity::coords::register_or_observe_symbol(
+            &root, "C00", "NAS", None, None, None, Utc::now(),
+        )
+        .unwrap();
+        let key_text = record.security_key().as_str().to_owned();
+        let mut l = leg(0);
+        l.security_key = Some(key_text.clone());
+        l.symbol.security_key = Some(key_text.clone());
+        l.target_date = "2026-12-18".into();
+        l.bucket_id = "2026-12-18".into();
+        let rows = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            bt154_row("20261218", 100.0),
+            bt154_row("20261221", 105.0),
+        ]));
+        let (url, seen, server) = bt154_mock_ls(rows).await;
+        let engine = bt154_engine(&root, &url);
+        let by_id =
+            crate::us_ticker_identity::coords::by_id_csv_path(&root, "D", record.security_key())
+                .unwrap();
+        let pre = crate::us_session::local_naive_to_epoch(
+            NaiveDate::from_ymd_opt(2026, 12, 22)
+                .unwrap()
+                .and_hms_opt(5, 54, 0)
+                .unwrap(),
+        );
+        let post = crate::us_session::local_naive_to_epoch(
+            NaiveDate::from_ymd_opt(2026, 12, 22)
+                .unwrap()
+                .and_hms_opt(13, 30, 0)
+                .unwrap(),
+        );
+        let dates = |path: &std::path::Path| -> Vec<String> {
+            crate::candle_csv::read(path)
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    DateTime::from_timestamp(row.candle.ts, 0)
+                        .unwrap()
+                        .date_naive()
+                        .to_string()
+                })
+                .collect()
+        };
+
+        // 05:54 ET before the 09:30 ET settlement boundary: only the frozen
+        // 12-18 target is stored; 12-21 is observed into daily_retries.
+        let mut pre_state = UsUpdateState {
+            campaign_id: "d573-us-obs-pre".into(),
+            target_date: "2026-12-18".into(),
+            ..Default::default()
+        };
+        let pre_flags = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut pre_exec = ObservedProduction {
+            state: &engine,
+            regular_target: "2026-12-21".into(),
+            weekend_now: Some(pre),
+            seen: pre_flags.clone(),
+        };
+        let mut pre_budget = RunBudget::new(50);
+        assert_eq!(
+            one(&root, &mut pre_state, &l, &mut pre_exec, &mut pre_budget, &policy())
+                .await
+                .unwrap(),
+            Disposition::Settled(true)
+        );
+        assert_eq!(*pre_flags.lock().unwrap(), vec![false]);
+        assert_eq!(dates(&by_id), vec!["2026-12-18"]);
+        assert_eq!(pre_state.daily_retries.len(), 1);
+        assert_eq!(
+            (
+                pre_state.daily_retries[0].symbol.as_str(),
+                pre_state.daily_retries[0].trading_date.as_str(),
+            ),
+            ("C00", "2026-12-21")
+        );
+
+        // 13:30 ET after settlement: the observed 12-21 row commits in the same
+        // outcome, no duplicate retry is enqueued, and any existing retry is removed.
+        let mut post_state = UsUpdateState {
+            campaign_id: "d573-us-obs-post".into(),
+            target_date: "2026-12-18".into(),
+            daily_retries: vec![UsDailyRetry {
+                symbol: "C00".into(),
+                exchcd: "82".into(),
+                exchange: "NAS".into(),
+                trading_date: "2026-12-21".into(),
+                retry_at: "2099-01-01T00:00:00Z".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let post_flags = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut post_exec = ObservedProduction {
+            state: &engine,
+            regular_target: "2026-12-21".into(),
+            weekend_now: Some(post),
+            seen: post_flags.clone(),
+        };
+        let mut post_budget = RunBudget::new(50);
+        assert_eq!(
+            one(&root, &mut post_state, &l, &mut post_exec, &mut post_budget, &policy())
+                .await
+                .unwrap(),
+            Disposition::Settled(true)
+        );
+        assert_eq!(*post_flags.lock().unwrap(), vec![true]);
+        assert_eq!(
+            dates(&by_id),
+            vec!["2026-12-18".to_string(), "2026-12-21".to_string()]
+        );
+        assert!(
+            post_state.daily_retries.is_empty(),
+            "stored observed target must remove the duplicate retry: {:?}",
+            post_state.daily_retries
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

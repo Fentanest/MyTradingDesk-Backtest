@@ -100,6 +100,60 @@ async fn mk2_fix1_campaign_write_measurement() {
 }
 
 #[tokio::test]
+async fn d573_execution_cap_doubled_and_worker_guard_still_returns_cap_reached() {
+    assert_eq!(kis_pages::EXECUTION_CAP, 131_072);
+    let root_dir = crate::test_temp::TestTempDir::new("d573-cap-guard");
+    let root = root_dir.to_path_buf();
+    let root = root.to_str().unwrap();
+    let tasks = Arc::new(vec![UpdateTask {
+        venue: "krx".into(),
+        code: "005930".into(),
+        period: "D".into(),
+        key: "krx:005930:D".into(),
+        catch_up: None,
+    }]);
+    let mut p = UpdateProgress {
+        campaign_id: "d573-cap-guard".into(),
+        target_date: "2026-12-22".into(),
+        ..Default::default()
+    };
+    migrate(&mut p, &tasks, 0);
+    let id = coordinate_id(&p, &tasks[0]);
+    let stale = p.clone();
+    p.coordinates.insert(
+        "peer".into(),
+        UpdateCoordinateState {
+            kis_physical_calls: kis_pages::EXECUTION_CAP as u32,
+            ..Default::default()
+        },
+    );
+    let shared = Arc::new(Mutex::new(p));
+    let worker = Worker {
+        task: tasks[0].clone(),
+        tasks: tasks.clone(),
+        shared: shared.clone(),
+        fallback: RefCell::new(Default::default()),
+        scheduler_wait: std::time::Duration::ZERO,
+    };
+    WORKER
+        .scope(worker, async {
+            let mut local = stale;
+            local.coordinates.get_mut(&id).unwrap().kis_physical_calls = 1;
+            assert!(save_worker(root, &local)
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("cap_reached"));
+            assert_eq!(
+                shared.lock().unwrap().coordinates[&id].kis_physical_calls,
+                0
+            );
+        })
+        .await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn kh1_worker_reservations_share_execution_cap() {
     let root_dir = crate::test_temp::TestTempDir::new("kh1-budget");
     let root = root_dir.to_path_buf();

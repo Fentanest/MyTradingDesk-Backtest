@@ -436,6 +436,7 @@ impl incremental::Executor for StoredDailyRequest {
                     &leg.target_date,
                 )?,
                 observed_target_row: false,
+                observed_target_stored: false,
                 verified_target_zero_volume: false,
             })
         })
