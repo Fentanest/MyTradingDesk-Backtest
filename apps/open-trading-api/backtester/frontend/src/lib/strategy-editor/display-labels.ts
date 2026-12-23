@@ -5,7 +5,7 @@
  * 지표 옵션 라벨, 장중 분봉 전용 지표 판별을 한 곳에 둔다.
  */
 import type { BuilderIndicator } from "@/generated/frontend-shared/strategy/builder-types";
-import { getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
+import { CANDLESTICK_PATTERNS, getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
 
 export const PRICE_FIELD_LABELS: Record<string, string> = {
   close: "종가",
@@ -23,6 +23,21 @@ export const PRICE_FIELD_LABELS: Record<string, string> = {
  */
 export function compactIndicatorNameKo(nameKo: string): string {
   return nameKo.replace(/^([A-Z][A-Z0-9]*)\s*\([^)]+\)$/, "$1");
+}
+
+/** 비-`value` 출력의 한국어 표시명. `value`·미지정은 null(별도 표시 없음). */
+export function getIndicatorOutputLabel(
+  indicatorId: string | undefined,
+  outputId: string | undefined,
+): string | null {
+  if (!outputId || outputId === "value") return null;
+  return getIndicatorById(indicatorId ?? "")?.outputs.find((output) => output.id === outputId)?.name ?? outputId;
+}
+
+/** 캔들스틱 별칭(`morning_star_1` 등)에서 숫자 접미사를 떼어 한국어 패턴명을 찾는다. */
+export function candlestickPatternLabel(alias: string): string {
+  const pattern = CANDLESTICK_PATTERNS.find((candidate) => candidate.id === alias.replace(/_\d+$/, ""));
+  return pattern?.nameKo ?? pattern?.name ?? alias;
 }
 
 export function getIndicatorDisplayName(indicator: BuilderIndicator): string {

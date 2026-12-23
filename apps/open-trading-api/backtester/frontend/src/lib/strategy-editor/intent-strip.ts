@@ -21,7 +21,12 @@ import {
   attachSubjectParticle,
   hasBatchim,
 } from "@/generated/frontend-shared/utils/korean-particles";
-import { PRICE_FIELD_LABELS, compactIndicatorNameKo } from "./display-labels";
+import {
+  PRICE_FIELD_LABELS,
+  candlestickPatternLabel,
+  compactIndicatorNameKo,
+  getIndicatorOutputLabel,
+} from "./display-labels";
 
 export { formatConditionScopePrefix } from "./intent-summary";
 
@@ -76,7 +81,9 @@ function operandText(
     const alias = operand.indicatorAlias ?? "";
     const found = indicators.find((indicator) => indicator.alias === alias);
     const base = indicatorText(found, alias || "지표", runtimeParams);
-    return operand.indicatorOutput && operand.indicatorOutput !== "value" ? `${base}.${operand.indicatorOutput}` : base;
+    const indicatorId = found ? String(resolveIntentValue(found.indicatorId, runtimeParams)) : undefined;
+    const outputName = getIndicatorOutputLabel(indicatorId, operand.indicatorOutput);
+    return outputName ? `${base} ${outputName}` : base;
   }
   if (operand.type === "price") return PRICE_FIELD_LABELS[operand.priceField ?? "close"] ?? "가격";
   if (operand.type === "value") {
@@ -103,8 +110,9 @@ function conditionText(
   const scopePrefix = formatConditionScopePrefix(condition.candleScope, runtimeParams);
   if (condition.isCandlestick) {
     const alias = condition.candlestickAlias ?? "캔들 패턴";
+    const label = condition.candlestickAlias ? candlestickPatternLabel(alias) : "캔들 패턴";
     const signal = condition.candlestickSignal === "bullish" ? "강세" : condition.candlestickSignal === "bearish" ? "약세" : "감지";
-    const candlestick = `${scopePrefix}${alias} ${signal}`;
+    const candlestick = `${scopePrefix}${label} ${signal}`;
     return condition.negate ? `NOT (${candlestick})` : candlestick;
   }
   const calendarLeft = condition.left.type === "calendar";

@@ -292,7 +292,7 @@ test("F3: 요약 띠 문장은 실제 받침에 맞는 조사를 쓴다", () => 
       operator: "cross_above",
       right: { type: "indicator", indicatorAlias: "macd_1", indicatorOutput: "signal" },
     }], [macd]),
-    "MACD가 MACD.signal을 위로 넘으면 매수",
+    "MACD가 MACD 시그널선을 위로 넘으면 매수",
   );
   assert.equal(
     entryStripText([{

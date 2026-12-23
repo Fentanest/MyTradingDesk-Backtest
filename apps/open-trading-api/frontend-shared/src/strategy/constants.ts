@@ -1656,57 +1656,57 @@ export const CANDLESTICK_PATTERNS: IndicatorDefinition[] = [
   { id: "inverted_hammer", name: "Inverted Hammer", nameKo: "역망치형", category: "candlestick", description: "상승 반전 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "shooting_star", name: "Shooting Star", nameKo: "유성형", category: "candlestick", description: "하락 반전 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "marubozu", name: "Marubozu", nameKo: "장대봉", category: "candlestick", description: "강한 추세", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "closing_marubozu", name: "Closing Marubozu", nameKo: "종가 장대봉", category: "candlestick", description: "종가 장대봉", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "spinning_top", name: "Spinning Top", nameKo: "팽이형", category: "candlestick", description: "팽이형", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "belt_hold", name: "Belt Hold", nameKo: "띠 잡기", category: "candlestick", description: "띠 잡기", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "high_wave", name: "High Wave Candle", nameKo: "큰 파도", category: "candlestick", description: "큰 파도", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "rickshaw_man", name: "Rickshaw Man", nameKo: "인력거꾼", category: "candlestick", description: "인력거꾼", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "closing_marubozu", name: "Closing Marubozu", nameKo: "종가 장대봉", category: "candlestick", description: "종가 방향에 꼬리 없이 강하게 마감하는 추세 봉", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "spinning_top", name: "Spinning Top", nameKo: "팽이형", category: "candlestick", description: "몸통이 작고 위아래 꼬리가 긴 추세 전환 경고", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "belt_hold", name: "Belt Hold", nameKo: "띠 잡기", category: "candlestick", description: "장대봉으로 방향 전환을 시도하는 띠 잡기 패턴", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "high_wave", name: "High Wave Candle", nameKo: "큰 파도", category: "candlestick", description: "위아래 변동성이 크지만 방향이 정해지지 않은 중립 패턴", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "rickshaw_man", name: "Rickshaw Man", nameKo: "인력거꾼", category: "candlestick", description: "양쪽 꼬리가 길고 몸통이 거의 없는 극단적 중립 패턴", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
 
   // Double candle patterns (20)
   { id: "engulfing", name: "Engulfing", nameKo: "장악형", category: "candlestick", description: "강한 반전 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "harami", name: "Harami", nameKo: "잉태형", category: "candlestick", description: "잉태형", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "harami_cross", name: "Harami Cross", nameKo: "잉태 십자형", category: "candlestick", description: "잉태 십자형", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "harami", name: "Harami", nameKo: "잉태형", category: "candlestick", description: "직전 큰 캔들 안에 작은 캔들이 들어온 추세 반전 경고", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "harami_cross", name: "Harami Cross", nameKo: "잉태 십자형", category: "candlestick", description: "직전 캔들 안에 십자 캔들이 들어온 강한 반전 경고", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "piercing", name: "Piercing", nameKo: "관통형", category: "candlestick", description: "관통형 (상승 반전)", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "dark_cloud_cover", name: "Dark Cloud Cover", nameKo: "먹구름형", category: "candlestick", description: "먹구름형 (하락 반전)", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "counterattack", name: "Counterattack", nameKo: "반격형", category: "candlestick", description: "반격형", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "on_neck", name: "On Neck", nameKo: "목 위", category: "candlestick", description: "목 위", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "in_neck", name: "In Neck", nameKo: "목 안", category: "candlestick", description: "목 안", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "thrusting", name: "Thrusting", nameKo: "밀어붙이기", category: "candlestick", description: "밀어붙이기", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "separating_lines", name: "Separating Lines", nameKo: "분리선", category: "candlestick", description: "분리선", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "counterattack", name: "Counterattack", nameKo: "반격형", category: "candlestick", description: "갭 후 반대 방향으로 전일 종가를 되돌리는 반전 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "on_neck", name: "On Neck", nameKo: "목 위", category: "candlestick", description: "하락 갭 후 전일 저가 부근에서 마감하는 약세 지속", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "in_neck", name: "In Neck", nameKo: "목 안", category: "candlestick", description: "하락 갭 후 전일 종가 안쪽으로 들어오는 약세 지속", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "thrusting", name: "Thrusting", nameKo: "밀어붙이기", category: "candlestick", description: "하락 갭 후 전일 종가 안으로 밀어 올렸지만 약세 지속", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "separating_lines", name: "Separating Lines", nameKo: "분리선", category: "candlestick", description: "전일과 같은 시가에서 반대 방향으로 진행하는 추세 지속", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "kicking", name: "Kicking", nameKo: "킥킹", category: "candlestick", description: "강한 갭", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "matching_low", name: "Matching Low", nameKo: "일치 저가", category: "candlestick", description: "일치 저가", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "gap_side_by_side_white", name: "Gap Side By Side White", nameKo: "갭 나란히", category: "candlestick", description: "갭 나란히", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "homing_pigeon", name: "Homing Pigeon", nameKo: "귀소비둘기", category: "candlestick", description: "귀소비둘기", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "dojistar", name: "Doji Star", nameKo: "도지별", category: "candlestick", description: "도지별", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "matching_low", name: "Matching Low", nameKo: "일치 저가", category: "candlestick", description: "두 음봉의 종가가 같은 수준에서 지지되는 상승 반전 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "gap_side_by_side_white", name: "Gap Side By Side White", nameKo: "갭 나란히", category: "candlestick", description: "갭 상승 후 비슷한 크기의 양봉이 나란히 선 추세 지속", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "homing_pigeon", name: "Homing Pigeon", nameKo: "귀소비둘기", category: "candlestick", description: "하락 중 두 번째 음봉이 첫 음봉 안에 머무는 반전 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "dojistar", name: "Doji Star", nameKo: "도지별", category: "candlestick", description: "갭 후 도지가 나타나 추세 전환을 암시하는 패턴", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
 
   // Triple+ candle patterns (28)
   { id: "morning_star", name: "Morning Star", nameKo: "샛별형", category: "candlestick", description: "강한 상승 반전", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "morning_doji_star", name: "Morning Doji Star", nameKo: "샛별 도지", category: "candlestick", description: "샛별 도지", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "morning_doji_star", name: "Morning Doji Star", nameKo: "샛별 도지", category: "candlestick", description: "하락 후 도지별이 나타난 강한 상승 반전 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "evening_star", name: "Evening Star", nameKo: "저녁별형", category: "candlestick", description: "강한 하락 반전", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "evening_doji_star", name: "Evening Doji Star", nameKo: "저녁별 도지", category: "candlestick", description: "저녁별 도지", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "evening_doji_star", name: "Evening Doji Star", nameKo: "저녁별 도지", category: "candlestick", description: "상승 후 도지별이 나타난 강한 하락 반전 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "three_white_soldiers", name: "Three White Soldiers", nameKo: "적삼병", category: "candlestick", description: "강한 상승 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "three_black_crows", name: "Three Black Crows", nameKo: "흑삼병", category: "candlestick", description: "강한 하락 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "three_inside", name: "Three Inside", nameKo: "삼내형", category: "candlestick", description: "삼내형", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "three_outside", name: "Three Outside", nameKo: "삼외형", category: "candlestick", description: "삼외형", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "abandoned_baby", name: "Abandoned Baby", nameKo: "버려진 아기", category: "candlestick", description: "버려진 아기", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "three_stars_in_south", name: "Three Stars In South", nameKo: "남쪽 삼성", category: "candlestick", description: "남쪽 삼성", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "advance_block", name: "Advance Block", nameKo: "진행 차단", category: "candlestick", description: "진행 차단", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "stalled_pattern", name: "Stalled Pattern", nameKo: "정체", category: "candlestick", description: "정체", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "tasuki_gap", name: "Tasuki Gap", nameKo: "타스키 갭", category: "candlestick", description: "타스키 갭", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "upside_gap_two_crows", name: "Upside Gap Two Crows", nameKo: "갭업 두 까마귀", category: "candlestick", description: "갭업 두 까마귀", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "three_line_strike", name: "Three Line Strike", nameKo: "삼선 타격", category: "candlestick", description: "삼선 타격", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "unique_three_river", name: "Unique Three River", nameKo: "독특한 삼강", category: "candlestick", description: "독특한 삼강", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "three_inside", name: "Three Inside", nameKo: "삼내형", category: "candlestick", description: "잉태형 이후 되돌림 방향으로 진행하는 반전 패턴", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "three_outside", name: "Three Outside", nameKo: "삼외형", category: "candlestick", description: "장악형 이후 되돌림 방향으로 진행하는 반전 패턴", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "abandoned_baby", name: "Abandoned Baby", nameKo: "버려진 아기", category: "candlestick", description: "갭과 도지를 동반한 강력한 반전 패턴", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "three_stars_in_south", name: "Three Stars In South", nameKo: "남쪽 삼성", category: "candlestick", description: "하락 중 세 개의 음봉 뒤 반등이 나오는 상승 반전", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "advance_block", name: "Advance Block", nameKo: "진행 차단", category: "candlestick", description: "상승 중 양봉의 추진력이 약해지는 하락 반전 경고", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "stalled_pattern", name: "Stalled Pattern", nameKo: "정체", category: "candlestick", description: "상승 말미에 몸통이 작아지며 멈춰 서는 반전 경고", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "tasuki_gap", name: "Tasuki Gap", nameKo: "타스키 갭", category: "candlestick", description: "갭 후 반대 캔들이 갭 일부를 메우는 추세 지속", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "upside_gap_two_crows", name: "Upside Gap Two Crows", nameKo: "갭업 두 까마귀", category: "candlestick", description: "상승 갭 후 두 음봉이 이어지는 하락 반전 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "three_line_strike", name: "Three Line Strike", nameKo: "삼선 타격", category: "candlestick", description: "세 개의 추세 봉을 한 봉이 되돌리는 추세 지속", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "unique_three_river", name: "Unique Three River", nameKo: "독특한 삼강", category: "candlestick", description: "장대 음봉과 작은 양봉이 만드는 바닥 반전 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "breakaway", name: "Breakaway", nameKo: "이탈형", category: "candlestick", description: "이탈형 (5일)", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "mat_hold", name: "Mat Hold", nameKo: "매트 홀드", category: "candlestick", description: "매트 홀드 (5일)", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "rising_three_methods", name: "Rising Three Methods", nameKo: "상승 삼법", category: "candlestick", description: "상승 삼법 (5일)", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "falling_three_methods", name: "Falling Three Methods", nameKo: "하락 삼법", category: "candlestick", description: "하락 삼법 (5일)", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "ladder_bottom", name: "Ladder Bottom", nameKo: "사다리 바닥", category: "candlestick", description: "사다리 바닥 (5일)", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "concealing_baby_swallow", name: "Concealing Baby Swallow", nameKo: "숨긴 아기 제비", category: "candlestick", description: "숨긴 아기 제비", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "stick_sandwich", name: "Stick Sandwich", nameKo: "스틱 샌드위치", category: "candlestick", description: "스틱 샌드위치", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "concealing_baby_swallow", name: "Concealing Baby Swallow", nameKo: "숨긴 아기 제비", category: "candlestick", description: "하락 중 마지막 음봉이 이전 음봉을 감싸는 반전 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "stick_sandwich", name: "Stick Sandwich", nameKo: "스틱 샌드위치", category: "candlestick", description: "두 음봉 사이에 양봉이 끼어 지지선을 확인하는 상승 반전 신호", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "tristar", name: "TriStar", nameKo: "삼성", category: "candlestick", description: "삼성 패턴", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "identical_three_crows", name: "Identical Three Crows", nameKo: "동일 흑삼병", category: "candlestick", description: "동일 흑삼병", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "two_crows", name: "Two Crows", nameKo: "두 까마귀", category: "candlestick", description: "두 까마귀", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
-  { id: "up_down_gap_three_methods", name: "Up/Down Gap Three Methods", nameKo: "갭 삼법", category: "candlestick", description: "갭 삼법", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "identical_three_crows", name: "Identical Three Crows", nameKo: "동일 흑삼병", category: "candlestick", description: "전일 종가 부근에서 연속 하락 출발하는 강한 하락 반전", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "two_crows", name: "Two Crows", nameKo: "두 까마귀", category: "candlestick", description: "강한 양봉 뒤 두 음봉이 연이어 나오는 하락 반전", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
+  { id: "up_down_gap_three_methods", name: "Up/Down Gap Three Methods", nameKo: "갭 삼법", category: "candlestick", description: "갭 이후 되돌림 뒤 추세 방향을 재개하는 지속 패턴", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   { id: "kicking_by_length", name: "Kicking By Length", nameKo: "길이 기준 키킹", category: "candlestick", description: "길이 기준 킥킹 패턴", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
   // U38: LEAN aliases and project Equal rules
   { id: "deliberation", name: "Deliberation", nameKo: "숙고", category: "candlestick", description: "상승 후 작은 캔들 - 반전 경고", params: [], outputs: [{ id: "value", name: "신호" }], defaultOutput: "value" },
@@ -1745,13 +1745,13 @@ export function getIndicatorsByCategory(category: IndicatorCategory): IndicatorD
 }
 
 export function searchIndicators(query: string): IndicatorDefinition[] {
-  const lowerQuery = query.toLowerCase();
-  return ALL_INDICATORS.filter(
-    (i) =>
-      i.id.toLowerCase().includes(lowerQuery) ||
-      i.name.toLowerCase().includes(lowerQuery) ||
-      i.nameKo.includes(lowerQuery)
-  );
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return ALL_INDICATORS;
+  const tokens = normalized.split(/\s+/).filter(Boolean);
+  return ALL_INDICATORS.filter((i) => {
+    const haystack = `${i.id} ${i.name} ${i.nameKo}`.toLowerCase();
+    return haystack.includes(normalized) || tokens.every((token) => haystack.includes(token));
+  });
 }
 
 // Price fields for condition operands

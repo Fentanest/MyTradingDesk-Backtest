@@ -4,8 +4,16 @@ import type {
   BuilderRuntimeParam,
 } from "@/generated/frontend-shared/strategy/builder-types";
 import { GRAPH_TRIGGER_DEFINITIONS } from "@/generated/frontend-shared/strategy/runtimeSupport";
-import { getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
-import { PRICE_FIELD_LABELS, compactIndicatorNameKo } from "./display-labels";
+import { ALL_INDICATORS, getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
+import {
+  attachObjectParticle,
+  attachSubjectParticle,
+} from "@/generated/frontend-shared/utils/korean-particles";
+import {
+  PRICE_FIELD_LABELS,
+  compactIndicatorNameKo,
+  getIndicatorOutputLabel,
+} from "./display-labels";
 
 export interface GraphNodeTitleContext {
   nodes?: readonly BuilderAlgorithmNode[];
@@ -57,7 +65,12 @@ function indicatorLabel(
   alias: string | undefined,
   indicators: readonly BuilderIndicator[],
   runtimeParams: readonly BuilderRuntimeParam[],
+  output?: string,
 ): string {
+  const withOutput = (label: string, indicatorId: string | undefined) => {
+    const outputName = getIndicatorOutputLabel(indicatorId, output);
+    return outputName ? `${label} ${outputName}` : label;
+  };
   const found = indicators.find((indicator) => indicator.alias === alias);
   if (!found) {
     const nodeMatch = (() => {
@@ -65,11 +78,17 @@ function indicatorLabel(
       if (!periodMatch) return null;
       return periodMatch[1];
     })();
-    if (nodeMatch) {
-      if ((alias ?? "").startsWith("sma") || (alias ?? "").startsWith("ema")) return `${nodeMatch}일선`;
-      if ((alias ?? "").startsWith("rsi")) return `RSI ${nodeMatch}`;
+    const direct = getIndicatorById(alias ?? "");
+    if (direct) {
+      return withOutput(compactIndicatorNameKo(direct.nameKo), direct.id);
     }
-    return alias || "지표";
+    if (nodeMatch) {
+      if ((alias ?? "").startsWith("sma") || (alias ?? "").startsWith("ema")) {
+        return withOutput(`${nodeMatch}일선`, alias?.startsWith("sma") ? "sma" : "ema");
+      }
+      if ((alias ?? "").startsWith("rsi")) return withOutput(`RSI ${nodeMatch}`, "rsi");
+    }
+    return withOutput(alias || "지표", undefined);
   }
   const runtimeValue = (value: unknown) => {
     if (typeof value === "string" && value.startsWith("$")) {
@@ -83,11 +102,37 @@ function indicatorLabel(
   const definition = getIndicatorById(indicatorId);
   const period = runtimeValue(found.params?.period);
   const periodText = period !== undefined && period !== "" ? String(period) : "";
-  if (found.displayName) return found.displayName;
-  if (["sma", "ema", "wma", "dema", "tema"].includes(indicatorId) && periodText) return `${periodText}일선`;
-  if (indicatorId === "rsi" && periodText) return `RSI ${periodText}`;
+  if (found.displayName) return withOutput(found.displayName, indicatorId);
+  if (["sma", "ema", "wma", "dema", "tema"].includes(indicatorId) && periodText) {
+    return withOutput(`${periodText}일선`, indicatorId);
+  }
+  if (indicatorId === "rsi" && periodText) return withOutput(`RSI ${periodText}`, indicatorId);
   const baseName = definition?.nameKo ? compactIndicatorNameKo(definition.nameKo) : alias ?? "지표";
-  return periodText ? `${baseName} ${periodText}` : baseName;
+  return withOutput(periodText ? `${baseName} ${periodText}` : baseName, indicatorId);
+}
+
+function conditionOperandLabel(
+  type: string,
+  data: Record<string, unknown>,
+  side: "left" | "right",
+  indicators: readonly BuilderIndicator[],
+  runtimeParams: readonly BuilderRuntimeParam[],
+  output: string,
+): string {
+  if (type === "indicator") {
+    const alias = String(data[`${side}_indicator_alias`] ?? "");
+    return indicatorLabel(alias, indicators, runtimeParams, output);
+  }
+  if (type === "price") {
+    return PRICE_FIELD_LABELS[String(data[`${side}_price_field`] ?? "close")] ?? "가격";
+  }
+  if (type === "value") return String(data[`${side}_value`] ?? "");
+  return String(
+    data[`${side}_fundamental_field`] ??
+    data[`${side}_session_field`] ??
+    data[`${side}_event_field`] ??
+    "값",
+  );
 }
 
 function parseExpressionCondition(
@@ -97,9 +142,13 @@ function parseExpressionCondition(
 ): string | null {
   const cleaned = expression.trim();
   if (!cleaned) return null;
-  const cross = /^([A-Za-z0-9_$.]+)\s*(?:cross_above|crossAbove)\s*([A-Za-z0-9_$.]+)$/.exec(cleaned);
-  if (cross) {
-    return `${expressionOperand(cross[1], indicators, runtimeParams)}이 ${expressionOperand(cross[2], indicators, runtimeParams)}을 위로 돌파`;
+  const crossAbove = /^([A-Za-z0-9_$.]+)\s*(?:cross_above|crossAbove)\s*([A-Za-z0-9_$.]+)$/.exec(cleaned);
+  if (crossAbove) {
+    return `${attachSubjectParticle(expressionOperand(crossAbove[1], indicators, runtimeParams))} ${attachObjectParticle(expressionOperand(crossAbove[2], indicators, runtimeParams))} 위로 돌파`;
+  }
+  const crossBelow = /^([A-Za-z0-9_$.]+)\s*(?:cross_below|crossBelow)\s*([A-Za-z0-9_$.]+)$/.exec(cleaned);
+  if (crossBelow) {
+    return `${attachSubjectParticle(expressionOperand(crossBelow[1], indicators, runtimeParams))} ${attachObjectParticle(expressionOperand(crossBelow[2], indicators, runtimeParams))} 아래로 돌파`;
   }
   const compare = /^([A-Za-z0-9_$.]+)\s*(>=|<=|>|<|==|!=)\s*([A-Za-z0-9_$.-]+)$/.exec(cleaned);
   if (compare) {
@@ -109,16 +158,31 @@ function parseExpressionCondition(
   return null;
 }
 
+const KNOWN_INDICATOR_OUTPUT_IDS = new Set(
+  ALL_INDICATORS.flatMap((indicator) => (indicator.outputs ?? []).map((output) => output.id)),
+);
+
 function expressionOperand(
   raw: string,
   indicators: readonly BuilderIndicator[],
   runtimeParams: readonly BuilderRuntimeParam[],
 ): string {
   const trimmed = raw.trim();
-  const fieldMatch = /^([A-Za-z0-9_]+)\.(value|signal|histogram|upper|lower|middle)$/.exec(trimmed);
-  const name = fieldMatch ? fieldMatch[1] : trimmed;
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return trimmed;
+  const fieldMatch = /^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z0-9_]+)$/.exec(trimmed);
+  if (fieldMatch) {
+    const [, alias, output] = fieldMatch;
+    if (["close", "open", "high", "low", "volume", "price"].includes(alias)) {
+      return PRICE_FIELD_LABELS[alias] ?? alias;
+    }
+    const found = indicators.find((indicator) => indicator.alias === alias);
+    if (found || ALL_INDICATORS.some((indicator) => indicator.id === alias) || KNOWN_INDICATOR_OUTPUT_IDS.has(output)) {
+      return indicatorLabel(alias, indicators, runtimeParams, output);
+    }
+    return trimmed;
+  }
+  const name = trimmed;
   if (["close", "open", "high", "low", "volume", "price"].includes(name)) return PRICE_FIELD_LABELS[name] ?? name;
-  if (/^-?\d+(?:\.\d+)?$/.test(name)) return name;
   const ind = indicators.find((indicator) => indicator.alias === name);
   if (ind || name.startsWith("sma") || name.startsWith("ema") || name.startsWith("rsi")) {
     return indicatorLabel(name, indicators, runtimeParams);
@@ -149,22 +213,18 @@ function conditionNodeSummary(node: BuilderAlgorithmNode, context: GraphNodeTitl
   }
   const leftType = String(data.left_type ?? "");
   if (leftType) {
-    const left = data.left_type === "indicator"
-      ? indicatorLabel(String(data.left_indicator_alias ?? ""), indicators, runtimeParams)
-      : data.left_type === "price"
-        ? PRICE_FIELD_LABELS[String(data.left_price_field ?? "close")] ?? "가격"
-        : data.left_type === "value"
-          ? String(data.left_value ?? "")
-          : String(data.left_fundamental_field ?? data.left_session_field ?? data.left_event_field ?? "값");
+    const leftOutput = String(data.left_output ?? data.left_indicator_output ?? "");
+    const rightOutput = String(data.right_output ?? data.right_indicator_output ?? "");
+    const left = conditionOperandLabel(leftType, data, "left", indicators, runtimeParams, leftOutput);
     const rightType = String(data.right_type ?? "");
-    const right = rightType === "indicator"
-      ? indicatorLabel(String(data.right_indicator_alias ?? ""), indicators, runtimeParams)
-      : rightType === "price"
-        ? PRICE_FIELD_LABELS[String(data.right_price_field ?? "close")] ?? "가격"
-        : String(data.right_value ?? "");
+    const right = conditionOperandLabel(rightType, data, "right", indicators, runtimeParams, rightOutput);
     const operator = String(data.operator ?? "");
-    if (operator === "cross_above") return `${left}이 ${right}을 위로 돌파`;
-    if (operator === "cross_below") return `${left}이 ${right}을 아래로 돌파`;
+    if (operator === "cross_above") {
+      return `${attachSubjectParticle(left)} ${attachObjectParticle(right)} 위로 돌파`;
+    }
+    if (operator === "cross_below") {
+      return `${attachSubjectParticle(left)} ${attachObjectParticle(right)} 아래로 돌파`;
+    }
     const symbol = OPERATOR_TEXT[operator] ?? operator;
     return `${left} ${symbol} ${right}`.trim();
   }

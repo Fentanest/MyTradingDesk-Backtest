@@ -559,8 +559,8 @@ export function IndicatorSelector({
                                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                                     >
                                       <RefNoteOption location={`strategy.indicators[].params.${param.name}`} value={ind.params[param.name] ?? param.default} known={["up", "down"]} runtimeParams={runtimeParams} />
-                                      <option value="up">up (상승)</option>
-                                      <option value="down">down (하락)</option>
+                                      <option value="up">상승</option>
+                                      <option value="down">하락</option>
                                     </select>
                                   ) : param.name === "anchor_side" ? (
                                     <select
@@ -571,8 +571,8 @@ export function IndicatorSelector({
                                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                                     >
                                       <RefNoteOption location={`strategy.indicators[].params.${param.name}`} value={ind.params[param.name] ?? param.default} known={["high", "low"]} runtimeParams={runtimeParams} />
-                                      <option value="high">high (최근 최고가 기준)</option>
-                                      <option value="low">low (최근 최저가 기준)</option>
+                                      <option value="high">최근 최고가 기준</option>
+                                      <option value="low">최근 최저가 기준</option>
                                     </select>
                                   ) : param.name === "other_side_mode" ? (
                                     <select
@@ -583,8 +583,8 @@ export function IndicatorSelector({
                                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                                     >
                                       <RefNoteOption location={`strategy.indicators[].params.${param.name}`} value={ind.params[param.name] ?? param.default} known={["ratio", "absolute"]} runtimeParams={runtimeParams} />
-                                      <option value="ratio">ratio (기준값 비례)</option>
-                                      <option value="absolute">absolute (절대 퍼센트)</option>
+                                      <option value="ratio">기준값 비례</option>
+                                      <option value="absolute">절대 퍼센트</option>
                                     </select>
                                   ) : (
                                     <input

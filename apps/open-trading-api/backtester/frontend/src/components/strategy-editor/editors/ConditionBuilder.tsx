@@ -335,6 +335,36 @@ function createDefaultOperand(
   };
 }
 
+export function isSelfComparingCondition(condition: BuilderCondition): boolean {
+  const isBetween = condition.operator === "between";
+  const isTrend = condition.operator === "rising" || condition.operator === "falling";
+  if (isBetween || isTrend) return false;
+  if (condition.left.type !== "indicator" || condition.right.type !== "indicator") return false;
+  if (!condition.left.indicatorAlias || condition.left.indicatorAlias !== condition.right.indicatorAlias) {
+    return false;
+  }
+  if ((condition.left.indicatorOutput ?? "value") !== (condition.right.indicatorOutput ?? "value")) {
+    return false;
+  }
+  if ((condition.left.seriesTarget?.trim() || "self") !== (condition.right.seriesTarget?.trim() || "self")) {
+    return false;
+  }
+  if ((condition.left.seriesTimeframe?.trim() || "context") !== (condition.right.seriesTimeframe?.trim() || "context")) {
+    return false;
+  }
+  if (condition.compareOperation || (condition.compareScalar !== undefined && condition.compareScalar !== 1)) {
+    return false;
+  }
+  if (
+    condition.slopeBars !== undefined &&
+    condition.slopeBars !== null &&
+    String(condition.slopeBars).trim() !== ""
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function ConditionBuilder({
   title,
   stage = "entry",
@@ -1392,17 +1422,12 @@ function ConditionCard({
       </div>
 
       {/* 자기 자신과 비교 경고 */}
-      {!isBetween && !isTrend &&
-        condition.left.type === "indicator" &&
-        condition.right.type === "indicator" &&
-        condition.left.indicatorAlias &&
-        condition.left.indicatorAlias === condition.right.indicatorAlias &&
-        (condition.left.indicatorOutput ?? "value") === (condition.right.indicatorOutput ?? "value") && (
-          <div className="flex items-center gap-1.5 px-3 py-1.5 mb-2 text-xs text-[var(--ds-ink-secondary)] bg-[color-mix(in_srgb,var(--ds-danger)_10%,var(--ds-surface))] border border-[color-mix(in_srgb,var(--ds-danger)_45%,var(--ds-hairline))] rounded-lg">
-            <AlertCircle className="w-3.5 h-3.5 flex-shrink-0 text-[var(--ds-danger)]" />
-            <span>양쪽이 같은 지표입니다 — 조건이 절대 충족되지 않습니다. 오른쪽을 다른 지표로 변경하세요.</span>
-          </div>
-        )}
+      {isSelfComparingCondition(condition) && (
+        <div className="flex items-center gap-1.5 px-3 py-1.5 mb-2 text-xs text-[var(--ds-ink-secondary)] bg-[color-mix(in_srgb,var(--ds-danger)_10%,var(--ds-surface))] border border-[color-mix(in_srgb,var(--ds-danger)_45%,var(--ds-hairline))] rounded-lg">
+          <AlertCircle className="w-3.5 h-3.5 flex-shrink-0 text-[var(--ds-danger)]" />
+          <span>양쪽이 같은 지표입니다 — 조건이 절대 충족되지 않습니다. 오른쪽을 다른 지표로 변경하세요.</span>
+        </div>
+      )}
 
       {intradayOnlyHint ? (
         <p data-testid="intraday-only-indicator-hint" className="se-smart-chip se-smart-chip--warn">

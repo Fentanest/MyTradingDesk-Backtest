@@ -144,7 +144,7 @@ test("구조도 노드 제목은 타입명 대신 실제 조건 요약을 쓰고
       right_value: 30,
     },
   }, { indicators });
-  assert.equal(rsi, "RSI 14이 30을 위로 돌파");
+  assert.equal(rsi, "RSI 14가 30을 위로 돌파");
 
   const risk = summarizeGraphNodeTitle({
     id: "risk_rules",
@@ -163,7 +163,7 @@ test("구조도 노드 제목은 타입명 대신 실제 조건 요약을 쓰고
   ];
   const edges = [{ source: "c1", target: "g" }, { source: "c2", target: "g" }];
   const group = summarizeGraphNodeTitle(nodes[2], { nodes, edges, indicators });
-  assert.equal(group, "종가이 10을 위로 돌파 그리고 시가이 5을 아래로 돌파");
+  assert.equal(group, "종가가 10을 위로 돌파 그리고 시가가 5를 아래로 돌파");
 
   assert.deepEqual(GRAPH_LEGEND_GROUPS.map((groupItem) => groupItem.label), ["언제", "조건", "행동"]);
   const canvas = read("../../components/strategy-editor/GraphCanvas.tsx");

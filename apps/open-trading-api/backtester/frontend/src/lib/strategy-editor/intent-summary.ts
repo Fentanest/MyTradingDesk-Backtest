@@ -19,7 +19,6 @@ import type {
 } from "@/generated/frontend-shared/strategy/builder-types";
 import { CANDLESTICK_SIGNAL_LABELS, OPERATOR_LABELS } from "@/generated/frontend-shared/strategy/builder-types";
 import {
-  CANDLESTICK_PATTERNS,
   SERIES_TARGET_OPTIONS,
   getIndicatorById,
   seriesTargetLabel,
@@ -32,7 +31,12 @@ import {
   normalizeGraphEntrypoints,
 } from "@/generated/frontend-shared/strategy/runtimeSupport";
 import type { StrategyCheckResult } from "@/types/file";
-import { PRICE_FIELD_LABELS, compactIndicatorNameKo } from "./display-labels";
+import {
+  PRICE_FIELD_LABELS,
+  candlestickPatternLabel,
+  compactIndicatorNameKo,
+  getIndicatorOutputLabel,
+} from "./display-labels";
 
 export type IntentStage = "entry" | "exit" | "trading" | "risk" | "timing" | "graph" | "params" | "metadata";
 
@@ -250,13 +254,15 @@ function operandLabel(
     const alias = operand.indicatorAlias || "지표";
     const found = indicators.find((indicator) => indicator.alias === alias);
     const name = found ? indicatorDisplay(found, runtimeParams).nameKo : alias;
-    const output = operand.indicatorOutput && operand.indicatorOutput !== "value"
-      ? `.${operand.indicatorOutput}`
-      : "";
+    const indicatorId = found
+      ? String(resolveIntentValue(found.indicatorId, runtimeParams))
+      : undefined;
+    const outputName = getIndicatorOutputLabel(indicatorId, operand.indicatorOutput);
     const scope = operand.seriesTarget && operand.seriesTarget !== "self"
       ? `[${operand.seriesTarget}] `
       : "";
-    return `${scope}${name}(${alias}${output})`;
+    if (outputName) return `${scope}${name} ${outputName}(${alias})`;
+    return `${scope}${name}(${alias})`;
   }
   if (operand.type === "price") {
     const field = operand.priceField || "close";
@@ -288,11 +294,6 @@ function operandLabel(
     return operand.calendarField === "weekday" ? "거래 요일" : String(operand.calendarField ?? "달력");
   }
   return String(operand.value ?? "");
-}
-
-function candlestickPatternLabel(alias: string): string {
-  const pattern = CANDLESTICK_PATTERNS.find((candidate) => candidate.id === alias.replace(/_\d+$/, ""));
-  return pattern?.nameKo ?? pattern?.name ?? alias;
 }
 
 export function formatIntentCondition(
@@ -583,6 +584,7 @@ function comparisonFromExpression(
   conditionId: string,
   nodeId: string,
   stage: "entry" | "exit",
+  indicators: readonly BuilderIndicator[] = [],
 ): ComparisonRow | null {
   const trimmed = expression.trim();
   const match = trimmed.match(/^([A-Za-z_][\w.]*)\s*(<=|>=|==|<|>)\s*(\$?[\w.]+|-?\d+(?:\.\d+)?)$/);
@@ -600,9 +602,29 @@ function comparisonFromExpression(
       : op === "<" ? "less_than"
         : op === ">" ? "greater_than"
           : "equals";
+  const label = isPrice
+    ? PRICE_FIELD_LABELS[alias] ?? alias
+    : (() => {
+        const found = indicators.find((indicator) => indicator.alias === alias);
+        if (found) {
+          const display = indicatorDisplay(found, runtimeParams);
+          const outputName = getIndicatorOutputLabel(
+            String(resolveIntentValue(found.indicatorId, runtimeParams)),
+            output,
+          );
+          return `${display.nameKo}${outputName ? ` ${outputName}` : ""}(${alias})`;
+        }
+        const direct = getIndicatorById(alias);
+        if (direct) {
+          const outputName = getIndicatorOutputLabel(direct.id, output);
+          return `${compactIndicatorNameKo(direct.nameKo)}${outputName ? ` ${outputName}` : ""}(${alias})`;
+        }
+        const outputName = getIndicatorOutputLabel(undefined, output);
+        return `${alias}${outputName ? ` ${outputName}` : ""}`;
+      })();
   return {
     key,
-    label: isPrice ? PRICE_FIELD_LABELS[alias] ?? alias : `${alias}${output && output !== "value" ? `.${output}` : ""}`,
+    label,
     operator,
     value: resolved,
     conditionId,
@@ -650,7 +672,7 @@ function conditionFromStructuredNode(id: string, data: Record<string, unknown>):
     const operand: ConditionOperand = { type: type as ConditionOperand["type"] };
     const alias = data[`${prefix}_indicator_alias`];
     if (typeof alias === "string") operand.indicatorAlias = alias;
-    const output = data[`${prefix}_output`];
+    const output = data[`${prefix}_output`] ?? data[`${prefix}_indicator_output`];
     if (typeof output === "string") operand.indicatorOutput = output;
     const priceField = data[`${prefix}_price_field`];
     if (typeof priceField === "string") operand.priceField = priceField as ConditionOperand["priceField"];
@@ -728,11 +750,18 @@ function humanizeGraphExpression(
     }
     const [base, output] = token.split(".");
     if (PRICE_FIELD_LABELS[base] && !output) return PRICE_FIELD_LABELS[base];
-    if (PRICE_FIELD_LABELS[base] && output) return `${PRICE_FIELD_LABELS[base]}.${output}`;
+    if (PRICE_FIELD_LABELS[base] && output) return `${PRICE_FIELD_LABELS[base]} ${getIndicatorOutputLabel(undefined, output) ?? ""}`.trim();
     const indicator = indicators.find((candidate) => candidate.alias === base);
     if (indicator) {
       const display = indicatorDisplay(indicator, runtimeParams);
-      return `${display.nameKo}(${base}${output && output !== "value" ? `.${output}` : ""})`;
+      const indicatorId = String(resolveIntentValue(indicator.indicatorId, runtimeParams));
+      const outputName = getIndicatorOutputLabel(indicatorId, output);
+      return `${display.nameKo}${outputName ? ` ${outputName}` : ""}(${base})`;
+    }
+    const direct = getIndicatorById(base);
+    if (direct) {
+      const outputName = getIndicatorOutputLabel(direct.id, output);
+      return `${compactIndicatorNameKo(direct.nameKo)}${outputName ? ` ${outputName}` : ""}(${base})`;
     }
     return token;
   };
@@ -917,7 +946,7 @@ function summarizeGraph(
         for (const condition of described.conditions) targetConditions.push(condition);
         if (typeof data.expression === "string") {
           if (stage === "entry") entryExpressions.push(data.expression);
-          const comparison = comparisonFromExpression(data.expression, runtimeParams, `node_${pathNode.id}`, pathNode.id, stage === "trading" ? "entry" : stage);
+          const comparison = comparisonFromExpression(data.expression, runtimeParams, `node_${pathNode.id}`, pathNode.id, stage === "trading" ? "entry" : stage, indicators);
           if (comparison && targetComparisons) targetComparisons.push(comparison);
         } else if (pathNode.kind === "condition") {
           for (const condition of described.conditions) {
@@ -1375,9 +1404,15 @@ export function summarizeStrategyIntent(
   const withIndicatorLabels = (rows: ComparisonRow[]): ComparisonRow[] =>
     rows.map((row) => {
       if (!row.key.startsWith("indicator:") || !row.label.includes("(")) return row;
-      const alias = row.key.slice("indicator:".length).split(".")[0];
+      const [alias, output] = row.key.slice("indicator:".length).split(".");
       const found = indicators.find((indicator) => indicator.alias === alias);
-      return found ? { ...row, label: indicatorDisplay(found, runtimeParams).label } : row;
+      if (!found) return row;
+      const base = indicatorDisplay(found, runtimeParams).label;
+      const outputName = getIndicatorOutputLabel(
+        String(resolveIntentValue(found.indicatorId, runtimeParams)),
+        output,
+      );
+      return { ...row, label: outputName ? `${base} ${outputName}` : base };
     });
   entryComparisons = withIndicatorLabels(entryComparisons);
   exitComparisons = withIndicatorLabels(exitComparisons);
