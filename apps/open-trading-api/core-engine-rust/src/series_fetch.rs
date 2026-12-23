@@ -4382,7 +4382,7 @@ async fn build_runtime_series_context_for_symbol_at(
     Ok(context)
 }
 
-pub(crate) fn graph_plan_requires_external_series(
+pub(crate) fn graph_plan_requires_external_market_series(
     plan: &graph_runtime::model::RuntimeGraphPlan,
     base_timeframe: &str,
 ) -> bool {
@@ -4391,6 +4391,13 @@ pub(crate) fn graph_plan_requires_external_series(
         .into_iter()
         .any(|series_ref| !(series_ref.target == "self" && series_ref.timeframe == normalized_base))
         || !collect_runtime_benchmark_requests(plan, &normalized_base).is_empty()
+}
+
+pub(crate) fn graph_plan_requires_external_series(
+    plan: &graph_runtime::model::RuntimeGraphPlan,
+    base_timeframe: &str,
+) -> bool {
+    graph_plan_requires_external_market_series(plan, base_timeframe)
         || graph_runtime::model::plan_uses_investor_flow(plan)
 }
 

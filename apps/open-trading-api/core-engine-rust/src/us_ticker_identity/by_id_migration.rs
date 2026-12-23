@@ -14,7 +14,7 @@ use super::coords::{self, ParsedUsCoordinate, RowAttribution};
 use super::identity_map::{
     AttributionGrade, ConflictState, IdentityMap, IdentityMapStore, IdentityRecord,
 };
-use super::security_key::UsSecurityKey;
+use super::security_key::{valid_exchange, UsSecurityKey};
 use crate::candle_csv::{sha, Row};
 use crate::candle_provenance::{self, Proof};
 use crate::series_ledger_store::{Caps, StoreHandle};
@@ -305,10 +305,6 @@ fn resolve_target(source: &str, requested: Option<&str>) -> Result<String> {
         "target generation must differ from the source generation"
     );
     Ok(target)
-}
-
-fn valid_exchange(token: &str) -> bool {
-    matches!(token, "NAS" | "NYS" | "AMS")
 }
 
 /// Legacy-store symbols that are not in the confirmed registry seed but whose

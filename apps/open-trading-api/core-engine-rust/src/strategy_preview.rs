@@ -134,7 +134,7 @@ pub(crate) fn build_preview(
             crate::backtest_api::SESSION_CONTEXT_REQUIRED,
         ));
     }
-    if crate::series_fetch::graph_plan_requires_external_series(&plan, &req.timeframe) {
+    if crate::series_fetch::graph_plan_requires_external_market_series(&plan, &req.timeframe) {
         return Err(unprocessable(
             "EXTERNAL_SERIES_UNSUPPORTED",
             "지수·다른 종목·벤치마크를 참조하는 전략은 차트 미리보기를 지원하지 않습니다.",
@@ -249,12 +249,73 @@ fn window_bound(market: &str, intraday: bool, date: &str, end: bool) -> Result<i
     })
 }
 
-fn is_overlay_indicator(indicator_id: &str) -> bool {
-    let id = indicator_id.to_ascii_lowercase();
-    ["sma", "ema", "wma", "dema", "tema", "hma", "ma", "vwap", "bollinger", "keltner",
-     "donchian", "supertrend", "sar", "price_source", "highest", "lowest", "envelope"]
-        .iter()
-        .any(|prefix| id == *prefix || id.starts_with(&format!("{prefix}_")) || id.starts_with(prefix) && prefix.len() > 3)
+fn is_overlay_series(indicator_id: &str, output: &str) -> bool {
+    let id = indicator_id.trim().to_ascii_lowercase();
+    let raw_output = output.trim().to_ascii_lowercase();
+    let out = if raw_output.is_empty() { "value" } else { raw_output.as_str() };
+    if matches!(
+        id.as_str(),
+        "sma"
+            | "ma"
+            | "ema"
+            | "wma"
+            | "dema"
+            | "tema"
+            | "hma"
+            | "kama"
+            | "alma"
+            | "lwma"
+            | "trima"
+            | "t3"
+            | "zlema"
+            | "frama"
+            | "vidya"
+            | "higher_tf_ema"
+            | "vwap"
+            | "session_vwap"
+            | "vwma"
+            | "ichimoku"
+            | "sar"
+            | "keltner"
+            | "donchian"
+            | "accbands"
+            | "envelope"
+            | "atr_trailing_stop"
+            | "maximum"
+            | "max"
+            | "highest"
+            | "highest_high"
+            | "minimum"
+            | "min"
+            | "lowest"
+            | "lowest_low"
+            | "high_pullback_level"
+            | "low_rebound_level"
+            | "high_breakout_level"
+            | "recent_extrema_band"
+            | "midpoint"
+            | "midprice"
+            | "pivot"
+            | "bb_upper"
+            | "bb_middle"
+            | "bb_lower"
+            | "opening_range_high"
+            | "opening_range_low"
+            | "opening_range_mid"
+            | "adaptive_exit_trail_level"
+            | "regression_intercept"
+    ) {
+        return true;
+    }
+    match id.as_str() {
+        "bollinger" => matches!(out, "upper" | "middle" | "lower" | "value"),
+        "supertrend" => out == "value",
+        "price_source" => matches!(out, "close" | "price" | "open" | "high" | "low" | "value"),
+        "adaptive_exit" => matches!(out, "trail_level" | "value"),
+        "opening_range" => matches!(out, "high" | "low" | "mid" | "value"),
+        "regression" => matches!(out, "value" | "intercept"),
+        _ => false,
+    }
 }
 
 fn local_label(ts: i64, market: &str, intraday: bool) -> (String, String) {
@@ -374,7 +435,8 @@ pub(crate) fn assemble_with_context(
             continue;
         }
         let indicator_id = node.data.get("indicator_id").and_then(Value::as_str).unwrap_or("");
-        let pane = if is_overlay_indicator(indicator_id) { "price" } else { "separate" };
+        let output = node.data.get("output").and_then(Value::as_str).unwrap_or("value");
+        let pane = if is_overlay_series(indicator_id, output) { "price" } else { "separate" };
         let points: Vec<Value> = visible
             .iter()
             .map(|&i| json!({"ts": candles[i].ts, "value": finite(series[i])}))
@@ -684,7 +746,7 @@ strategy:
                 .unwrap()
                 .and_utc()
                 .timestamp()
-                - 9 * 3600
+                - crate::util::KST_OFFSET_SECS
         };
         let candles = vec![
             Candle::new(kst(2, 9, 0), 10.0, 10.0, 10.0, 10.0, 100.0),
@@ -909,5 +971,339 @@ strategy:
         let mut run = run_request("1d");
         run.session = Some("no_such_session".into());
         assert!(preview_eval_state(&run, false).is_err());
+    }
+
+    #[test]
+    fn overlay_series_classification_matrix_is_output_aware() {
+        let always_overlay = [
+            "sma", "ma", "ema", "wma", "dema", "tema", "hma", "kama", "alma", "lwma",
+            "trima", "t3", "zlema", "frama", "vidya", "higher_tf_ema", "vwap",
+            "session_vwap", "vwma", "ichimoku", "sar", "keltner", "donchian",
+            "accbands", "envelope", "atr_trailing_stop", "maximum", "max", "highest",
+            "highest_high", "minimum", "min", "lowest", "lowest_low",
+            "high_pullback_level", "low_rebound_level", "high_breakout_level",
+            "recent_extrema_band", "midpoint", "midprice", "pivot", "bb_upper",
+            "bb_middle", "bb_lower", "opening_range_high", "opening_range_low",
+            "opening_range_mid", "adaptive_exit_trail_level", "regression_intercept",
+        ];
+        for id in always_overlay {
+            assert!(is_overlay_series(id, "value"), "{id}.value must overlay price");
+            assert!(is_overlay_series(id, "any_output"), "{id} always overlays price");
+        }
+
+        let fixed_overlay_outputs = [
+            ("kama", "value"),
+            ("alma", "value"),
+            ("lwma", "value"),
+            ("trima", "value"),
+            ("t3", "value"),
+            ("zlema", "value"),
+            ("frama", "value"),
+            ("vidya", "value"),
+            ("ichimoku", "tenkan"),
+            ("ichimoku", "kijun"),
+            ("ichimoku", "senkou_a"),
+            ("ichimoku", "senkou_b"),
+            ("ichimoku", "chikou"),
+            ("session_vwap", "value"),
+            ("vwma", "value"),
+            ("atr_trailing_stop", "value"),
+            ("adaptive_exit", "trail_level"),
+            ("accbands", "upper"),
+            ("accbands", "middle"),
+            ("accbands", "lower"),
+            ("maximum", "value"),
+            ("minimum", "value"),
+            ("high_pullback_level", "value"),
+            ("low_rebound_level", "value"),
+            ("high_breakout_level", "value"),
+            ("recent_extrema_band", "high_ref"),
+            ("recent_extrema_band", "low_ref"),
+            ("recent_extrema_band", "high_trigger"),
+            ("recent_extrema_band", "low_trigger"),
+            ("opening_range", "high"),
+            ("opening_range", "low"),
+            ("opening_range", "mid"),
+            ("midpoint", "value"),
+            ("midprice", "value"),
+            ("regression", "value"),
+            ("regression", "intercept"),
+            ("pivot", "high"),
+            ("pivot", "low"),
+            ("higher_tf_ema", "value"),
+        ];
+        for (id, output) in fixed_overlay_outputs {
+            assert!(is_overlay_series(id, output), "{id}.{output} must overlay price");
+        }
+
+        let price_overlay_cases = [
+            ("bollinger", "upper"),
+            ("bollinger", "middle"),
+            ("bollinger", "lower"),
+            ("bollinger", "value"),
+            ("bollinger", ""),
+            ("supertrend", "value"),
+            ("price_source", "close"),
+            ("price_source", "price"),
+            ("price_source", "open"),
+            ("price_source", "high"),
+            ("price_source", "low"),
+            ("price_source", "value"),
+            ("adaptive_exit", "trail_level"),
+            ("adaptive_exit", "value"),
+            ("opening_range", "high"),
+            ("opening_range", "low"),
+            ("opening_range", "mid"),
+            ("opening_range", "value"),
+            ("regression", "value"),
+            ("regression", "intercept"),
+        ];
+        for (id, output) in price_overlay_cases {
+            assert!(is_overlay_series(id, output), "{id}.{output} must overlay price");
+        }
+
+        let separate_cases = [
+            ("supertrend", "direction"),
+            ("ema_distance_pct", "value"),
+            ("ma_gap_pct", "gap_pct"),
+            ("ma_gap_pct", "change_pct"),
+            ("ma_gap_change_pct", "value"),
+            ("supertrend_direction", "value"),
+            ("bollinger", "percent_b"),
+            ("bollinger", "bandwidth"),
+            ("bb_percent_b", "value"),
+            ("bb_bandwidth", "value"),
+            ("opening_range", "range_pct"),
+            ("opening_range_range_pct", "value"),
+            ("regression", "slope"),
+            ("regression_slope", "value"),
+            ("price_source", "volume"),
+            ("price_source", "change"),
+            ("adaptive_exit", "inhibit_exit"),
+            ("adaptive_exit", "allow_exit"),
+            ("adaptive_exit", "overheat_exit"),
+            ("adaptive_exit", "bull_mode"),
+            ("adaptive_exit", "trail_pct"),
+            ("higher_tf_rsi_regime", "bull"),
+            ("higher_tf_rsi_regime", "bear"),
+            ("higher_tf_rsi_regime", "value"),
+            ("time_window_guard", "allow_entry"),
+            ("time_window_guard", "value"),
+            ("atr", "value"),
+            ("natr", "value"),
+            ("std", "value"),
+            ("variance", "value"),
+            ("rsi", "value"),
+            ("macd", "value"),
+            ("foreign_net_buy", "value"),
+            ("foreign_net_buy", "qty"),
+            ("foreign_net_buy", "consecutive_days"),
+            ("inst_net_buy", "value"),
+            ("inst_net_buy", "qty"),
+            ("inst_net_buy", "consecutive_days"),
+            ("retail_net_buy", "value"),
+            ("retail_net_buy", "qty"),
+            ("retail_net_buy", "consecutive_days"),
+        ];
+        for (id, output) in separate_cases {
+            assert!(!is_overlay_series(id, output), "{id}.{output} must use separate pane");
+        }
+    }
+
+    #[test]
+    fn assemble_reports_pane_by_indicator_and_output() {
+        let yaml = r#"
+metadata:
+  name: "pane classification"
+strategy:
+  id: pane_classification
+  indicators:
+    - id: bollinger
+      alias: band_upper
+      output: upper
+      params:
+        period: 2
+        std: 2.0
+    - id: bollinger
+      alias: band_percent_b
+      output: percent_b
+      params:
+        period: 2
+        std: 2.0
+    - id: ichimoku
+      alias: cloud_tenkan
+      output: tenkan
+    - id: ema_distance_pct
+      alias: ed_pct
+      params:
+        period: 2
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: greater_than
+        value: 0
+"#;
+        let plan = plan_for(yaml);
+        let candles = sample_candles();
+        let run = run_request("1d");
+        let mut warnings = Vec::new();
+        let body = assemble(&plan, &run, &candles, 0, i64::MAX, 100, &mut warnings).unwrap();
+        let indicators = body["indicators"].as_array().unwrap();
+        let pane_of = |alias: &str| -> String {
+            indicators
+                .iter()
+                .find(|ind| ind["alias"] == alias)
+                .and_then(|ind| ind["pane"].as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        assert_eq!(pane_of("band_upper"), "price");
+        assert_eq!(pane_of("band_percent_b"), "separate");
+        assert_eq!(pane_of("cloud_tenkan"), "price");
+        assert_eq!(pane_of("ed_pct"), "separate");
+    }
+
+    fn preview_request_for(yaml: &str) -> PreviewRequest {
+        PreviewRequest {
+            strategy_yaml: yaml.to_string(),
+            market: "kr".into(),
+            symbol: "005930".into(),
+            timeframe: "1d".into(),
+            start_date: "2026-01-01".into(),
+            end_date: "2026-02-01".into(),
+            max_bars: None,
+            session: None,
+            venue: None,
+        }
+    }
+
+    fn investor_flow_yaml(indicator_id: &str, output: &str) -> String {
+        format!(
+            r#"metadata:
+  name: "flow preview gate"
+strategy:
+  id: flow_preview_gate
+  indicators:
+    - id: {indicator_id}
+      alias: flow
+      output: {output}
+      params:
+        period: 1
+  entry:
+    logic: AND
+    conditions:
+      - indicator: flow
+        operator: greater_than
+        value: 0
+  exit:
+    logic: AND
+    conditions:
+      - indicator: flow
+        operator: less_than
+        value: 0
+"#
+        )
+    }
+
+    #[test]
+    fn investor_flow_outputs_reach_candle_loader_in_preview() {
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        for indicator_id in ["foreign_net_buy", "inst_net_buy", "retail_net_buy"] {
+            for output in ["value", "qty", "consecutive_days"] {
+                let yaml = investor_flow_yaml(indicator_id, output);
+                let plan = plan_for(&yaml);
+                assert!(graph_runtime::model::plan_uses_investor_flow(&plan));
+                assert!(
+                    !crate::series_fetch::graph_plan_requires_external_market_series(&plan, "1d"),
+                    "{indicator_id}.{output} uses no external market series"
+                );
+                assert!(
+                    crate::series_fetch::graph_plan_requires_external_series(&plan, "1d"),
+                    "{indicator_id}.{output} still keeps historical external-series routing"
+                );
+                let err = build_preview(
+                    "/nonexistent-root",
+                    &cache,
+                    &preview_request_for(&yaml),
+                )
+                .unwrap_err();
+                assert_ne!(
+                    err.code, "EXTERNAL_SERIES_UNSUPPORTED",
+                    "{indicator_id}.{output} must not be blocked as external series"
+                );
+                assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+                assert_eq!(
+                    err.code, "CANDLES_UNAVAILABLE",
+                    "{indicator_id}.{output}: {}",
+                    err.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn external_series_and_benchmarks_remain_rejected_in_preview() {
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let kospi_yaml = r#"
+metadata:
+  name: "kospi reference preview"
+strategy:
+  id: kospi_reference_preview
+  indicators:
+    - id: sma
+      alias: kospi_ma
+      params:
+        period: 2
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: greater_than
+        compare_to: kospi_ma
+        series_target: kospi
+        series_timeframe: 1d
+"#;
+        let kospi_plan = plan_for_market(kospi_yaml, "1d", "kr");
+        assert!(crate::series_fetch::graph_plan_requires_external_market_series(&kospi_plan, "1d"));
+        assert!(crate::series_fetch::graph_plan_requires_external_series(&kospi_plan, "1d"));
+        let err = build_preview("/nonexistent-root", &cache, &preview_request_for(kospi_yaml))
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code, "EXTERNAL_SERIES_UNSUPPORTED");
+
+        for indicator_id in ["beta", "alpha"] {
+            let yaml = format!(
+                r#"metadata:
+  name: "benchmark preview"
+strategy:
+  id: benchmark_preview
+  indicators:
+    - id: {indicator_id}
+      alias: probe
+      params:
+        period: 252
+  entry:
+    logic: AND
+    conditions:
+      - indicator: probe
+        operator: less_than
+        value: 30
+"#
+            );
+            let plan = plan_for_market(&yaml, "1d", "kr");
+            assert!(
+                crate::series_fetch::graph_plan_requires_external_market_series(&plan, "1d"),
+                "{indicator_id} requires benchmark series"
+            );
+            assert!(
+                crate::series_fetch::graph_plan_requires_external_series(&plan, "1d"),
+                "{indicator_id} keeps external-series routing"
+            );
+            let err = build_preview("/nonexistent-root", &cache, &preview_request_for(&yaml))
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY, "{indicator_id}");
+            assert_eq!(err.code, "EXTERNAL_SERIES_UNSUPPORTED", "{indicator_id}");
+        }
     }
 }

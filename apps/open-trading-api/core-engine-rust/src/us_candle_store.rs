@@ -1830,7 +1830,7 @@ const US_UPDATE_AT_ET_DEFAULT_HM: (u32, u32) = (16, 0);
 /// KST 는 DST 가 없다 — 이 오프셋은 "고정 오프셋 하드코딩"(CLAUDE.md 12)이 아니라
 /// 한국 표준시의 정의다. 금지된 것은 **ET↔KST 차이**(+13/+14)를 상수로 박는 것이고,
 /// 그 차이는 아래에서 [`us_session::local_naive_to_epoch`] 의 DST 구현으로 계산한다.
-const KST_OFFSET_SECONDS: i64 = 9 * 3600;
+const KST_OFFSET_SECONDS: i64 = crate::util::KST_OFFSET_SECS;
 
 /// `date`(ET 달력일)의 ET `hh:mm` 이 **KST 로 몇 분**인가(0..1440).
 ///

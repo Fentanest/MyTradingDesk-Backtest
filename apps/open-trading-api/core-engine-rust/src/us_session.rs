@@ -693,7 +693,7 @@ pub fn broker_daytime_start_utc(provider: &str, trading_date: NaiveDate) -> Opti
             .and_hms_opt((kst_min / 60) as u32, (kst_min % 60) as u32, 0)?
             .and_utc()
             .timestamp()
-            - 9 * 3600;
+            - crate::util::KST_OFFSET_SECS;
         start = start.max(kst_start);
     }
     Some(start)
@@ -810,7 +810,7 @@ pub fn broker_order_window_at(provider: &str, utc_ts: i64) -> BrokerOrderWindow 
                 return window;
             }
             if let Some(end) = policy.after_end_kst_min {
-                let kst_minute = ((utc_ts + 9 * 3600).rem_euclid(86_400) / 60) as i32;
+                let kst_minute = ((utc_ts + crate::util::KST_OFFSET_SECS).rem_euclid(86_400) / 60) as i32;
                 if kst_minute >= end {
                     return window;
                 }

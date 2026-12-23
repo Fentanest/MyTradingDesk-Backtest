@@ -53,7 +53,7 @@ impl Cursor {
         let date = |s: &str| -> Result<i64> {
             let d = NaiveDate::parse_from_str(s, "%Y%m%d")?;
             Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
-                - if minute { 9 * 3600 } else { 0 })
+                - if minute { crate::util::KST_OFFSET_SECS } else { 0 })
         };
         let mut start = date(start)?;
         let mut end = date(end)? + if minute { 24 * 3600 - 60 } else { 0 };
@@ -204,7 +204,7 @@ impl Cursor {
         "window_complete: short page; older windows remain unverified"
     }
     pub(super) fn date(&self, ts: i64) -> String {
-        DateTime::from_timestamp(ts + if self.unit == 60 { 9 * 3600 } else { 0 }, 0)
+        DateTime::from_timestamp(ts + if self.unit == 60 { crate::util::KST_OFFSET_SECS } else { 0 }, 0)
             .unwrap()
             .format("%Y%m%d")
             .to_string()
@@ -219,7 +219,7 @@ impl Cursor {
         if self.unit == 60 {
             q.push((
                 "time".into(),
-                DateTime::from_timestamp(self.inner_end + 9 * 3600, 0)
+                DateTime::from_timestamp(self.inner_end + crate::util::KST_OFFSET_SECS, 0)
                     .unwrap()
                     .format("%H%M%S")
                     .to_string(),
@@ -366,7 +366,7 @@ pub(super) fn parse_rows(payload: &Value, cursor: &Cursor) -> Result<Vec<Candle>
                 .context("KIS minute time missing")?;
             let local =
                 chrono::NaiveDateTime::parse_from_str(&format!("{date}{time}"), "%Y%m%d%H%M%S")?;
-            let ts = local.and_utc().timestamp() - 9 * 3600;
+            let ts = local.and_utc().timestamp() - crate::util::KST_OFFSET_SECS;
             if ts < cursor.window_start || ts > cursor.inner_end {
                 continue;
             }
@@ -424,7 +424,7 @@ fn normalize_minute_storage_with_contract(
     let mut unverified = Vec::new();
     let mut verified = Vec::with_capacity(rows.len());
     for mut row in rows.drain(..) {
-        let clock = (row.ts + 9 * 3600).rem_euclid(86400);
+        let clock = (row.ts + crate::util::KST_OFFSET_SECS).rem_euclid(86400);
         if normalize_venue(venue) == "krx" && clock % 60 == 0
             && (regular.start..regular.end).contains(&clock)
         {
