@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/atomicfile"
 )
 
 type issuanceRecord struct {
@@ -24,27 +26,11 @@ func writeIssuance(path string, record issuanceRecord) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".issuance-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	if _, err = f.Write(b); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if err = os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	d, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return atomicfile.WriteFile(path, b, atomicfile.Options{
+		Mode:        0o600,
+		TempPattern: ".issuance-*",
+		SyncDir:     true,
+	})
 }
 
 // reserveIssuance returns a completion callback. A competing caller receives a
