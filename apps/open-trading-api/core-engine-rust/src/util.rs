@@ -13,9 +13,12 @@
 
 use chrono::{Duration, FixedOffset, NaiveDate, Utc};
 
+/// KST fixed offset (+09:00) in seconds.
+pub const KST_OFFSET_SECS: i64 = 9 * 3600;
+
 /// KST fixed offset (+09:00).
 pub fn kst_offset() -> FixedOffset {
-    FixedOffset::east_opt(9 * 3600).expect("KST fixed offset must be valid")
+    FixedOffset::east_opt(KST_OFFSET_SECS as i32).expect("KST fixed offset must be valid")
 }
 
 /// Today's calendar date in KST (fixed +09:00).

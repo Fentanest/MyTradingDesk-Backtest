@@ -505,9 +505,7 @@ pub fn investor_flow_indicator_series(
         ("retail_net_buy", _) => r.retail_amount,
         _ => NAN,
     };
-    let Some(kst) = chrono::FixedOffset::east_opt(KST_OFFSET_SECONDS as i32) else {
-        return vec![NAN; candles.len()];
-    };
+    let kst = crate::util::kst_offset();
     // Daily/period bars are labeled by UTC date: the daily store's 00:00 UTC and
     // the 16:00 UTC visibility shift used under an intraday base both fall on the
     // bar's own date D. Reading the KST date turned the shifted bar into D+1 and
@@ -2391,6 +2389,19 @@ pub fn supercycle_regime_score(
     .1
 }
 
+/// Daily-or-higher bars are at least ~23h apart (daily UTC-midnight bars are
+/// exactly 24h; weekly/monthly bars are further). Intraday series have adjacent
+/// same-session bars closer than 20h, so a >=20h minimum gap cleanly separates
+/// daily+ from intraday without depending on absolute timestamps.
+const DAILY_OR_HIGHER_MIN_GAP_SECS: i64 = 20 * 3600;
+
+fn is_daily_or_higher_series(candles: &[Candle]) -> bool {
+    candles.len() >= 2
+        && candles
+            .windows(2)
+            .all(|w| w[1].ts.saturating_sub(w[0].ts) >= DAILY_OR_HIGHER_MIN_GAP_SECS)
+}
+
 fn higher_tf_grouped_closes(
     candles: &[Candle],
     group_bars: usize,
@@ -2402,15 +2413,21 @@ fn higher_tf_grouped_closes(
         return (higher_closes, mapping);
     }
 
+    // Daily-and-higher bars roll continuously every `group_bars` bars; resetting
+    // by calendar date would clear every single daily bar before a 5-bar bucket
+    // could complete. Intraday bars keep the session-reset definition.
+    let reset_by_session = !is_daily_or_higher_series(candles);
     let mut current_session: Option<(i32, u32)> = None;
     let mut bucket_count = 0usize;
     let mut last_completed: Option<usize> = None;
     for (i, candle) in candles.iter().enumerate() {
-        let session_key =
-            DateTime::from_timestamp(candle.ts, 0).map(|dt| (dt.year(), dt.ordinal()));
-        if session_key != current_session {
-            current_session = session_key;
-            bucket_count = 0;
+        if reset_by_session {
+            let session_key =
+                DateTime::from_timestamp(candle.ts, 0).map(|dt| (dt.year(), dt.ordinal()));
+            if session_key != current_session {
+                current_session = session_key;
+                bucket_count = 0;
+            }
         }
         bucket_count += 1;
         if bucket_count == group_bars {
@@ -2940,4 +2957,109 @@ pub fn compute_on_finite_tail(name: &str, params: &[f64], values: &[f64]) -> Opt
     let mut out = vec![f64::NAN; values.len()];
     out[start..].copy_from_slice(&tail);
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::indicator_context::{IndicatorEvalContext, MarketTimezone};
+
+    const DAY_SECS: i64 = 86_400;
+    const BASE_TS: i64 = 1_767_225_600; // 2026-01-01 00:00:00 UTC
+
+    fn daily_candles(count: usize) -> Vec<Candle> {
+        (0..count)
+            .map(|i| {
+                let close = 100.0 + ((i as f64) * 0.7).sin() * 10.0 + i as f64 * 0.05;
+                Candle::new(
+                    BASE_TS + i as i64 * DAY_SECS,
+                    close,
+                    close + 1.0,
+                    close - 1.0,
+                    close,
+                    1_000.0,
+                )
+            })
+            .collect()
+    }
+
+    fn intraday_day(day_offset: i64, bars_per_day: usize) -> Vec<Candle> {
+        let day_base = BASE_TS + day_offset * DAY_SECS;
+        (0..bars_per_day)
+            .map(|i| {
+                let ts = day_base + i as i64 * 300;
+                let close = 100.0 + day_offset as f64 * 10.0 + i as f64;
+                Candle::new(ts, close, close + 0.5, close - 0.5, close, 10.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn higher_tf_ema_and_rsi_regime_compute_on_daily_series() {
+        let candles = daily_candles(125);
+        let ema_series = higher_tf_ema_with(&candles, 5, 5, None);
+        assert_eq!(ema_series.len(), candles.len());
+        assert!(ema_series[..24].iter().all(|value| value.is_nan()));
+        let finite: Vec<f64> = ema_series[24..].to_vec();
+        assert_eq!(finite.len(), 101);
+        assert!(finite.iter().all(|value| value.is_finite()));
+        let min_close = candles.iter().map(|c| c.close).fold(f64::INFINITY, f64::min);
+        let max_close = candles.iter().map(|c| c.close).fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            finite.iter().all(|value| (min_close..=max_close).contains(value)),
+            "higher_tf_ema must stay within the close range"
+        );
+
+        let ctx = IndicatorEvalContext::new(MarketTimezone::Kr, "1d");
+        let ema_with_ctx = higher_tf_ema_with(&candles, 5, 5, Some(&ctx));
+        assert_eq!(
+            ema_with_ctx.iter().filter(|value| value.is_finite()).count(),
+            101
+        );
+        assert!(ema_with_ctx[24..].iter().all(|value| value.is_finite()));
+
+        for bull in [true, false] {
+            let series = higher_tf_rsi_regime_with(&candles, 5, 5, 3, 55.0, bull, None);
+            let values: Vec<f64> =
+                series.iter().copied().filter(|value| value.is_finite()).collect();
+            assert!(!values.is_empty(), "bull={bull} must produce finite regime values");
+            assert!(values.iter().all(|value| *value == 0.0 || *value == 1.0));
+            let with_ctx =
+                higher_tf_rsi_regime_with(&candles, 5, 5, 3, 55.0, bull, Some(&ctx));
+            let ctx_values: Vec<f64> = with_ctx
+                .iter()
+                .copied()
+                .filter(|value| value.is_finite())
+                .collect();
+            assert!(!ctx_values.is_empty());
+            assert!(ctx_values.iter().all(|value| *value == 0.0 || *value == 1.0));
+        }
+    }
+
+    #[test]
+    fn higher_tf_grouped_closes_keeps_session_reset_for_intraday_series() {
+        let mut four_bars_per_day = intraday_day(0, 4);
+        four_bars_per_day.extend(intraday_day(1, 4));
+        let (higher, mapping) = higher_tf_grouped_closes(&four_bars_per_day, 5);
+        assert!(
+            higher.is_empty(),
+            "4 intraday bars per session must never complete a 5-bar bucket"
+        );
+        assert!(mapping.iter().all(Option::is_none));
+        let ema = higher_tf_ema_with(&four_bars_per_day, 5, 2, None);
+        assert!(ema.iter().all(|value| value.is_nan()));
+
+        let mut six_bars_per_day = intraday_day(0, 6);
+        six_bars_per_day.extend(intraday_day(1, 6));
+        let (higher, mapping) = higher_tf_grouped_closes(&six_bars_per_day, 5);
+        assert_eq!(higher.len(), 2);
+        assert_eq!(higher[0], six_bars_per_day[4].close, "first bucket closes on day 1 bar 5");
+        assert_eq!(
+            higher[1], six_bars_per_day[10].close,
+            "second bucket starts fresh at day 2 first bar and closes on day 2 bar 5"
+        );
+        assert!(mapping[..4].iter().all(Option::is_none));
+        assert!(mapping[4..10].iter().all(|mapped| *mapped == Some(0)));
+        assert!(mapping[10..12].iter().all(|mapped| *mapped == Some(1)));
+    }
 }

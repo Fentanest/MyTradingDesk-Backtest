@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use super::metrics::round4;
 use super::report::TradeInfo;
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,10 +71,6 @@ fn pct(start: f64, end: f64) -> f64 {
         return 0.0;
     }
     ((end - start) / start) * 100.0
-}
-
-fn round4(value: f64) -> f64 {
-    (value * 10_000.0).round() / 10_000.0
 }
 
 pub fn rolling_oos(

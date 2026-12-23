@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 국장 표준시(KST, UTC+9) 오프셋.
-pub const KST_OFFSET_SECONDS: i64 = 9 * 3600;
+pub const KST_OFFSET_SECONDS: i64 = crate::util::KST_OFFSET_SECS;
 
 /// KST 벽시계(연·월·일·시·분·초)를 **진짜 UTC epoch** 로 바꾼다.
 ///
