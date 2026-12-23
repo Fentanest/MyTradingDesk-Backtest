@@ -1,5 +1,7 @@
 /** 표시 전용 포맷 도구. 저장 데이터·용량·한국어 조사를 사람이 읽는 형태로만 바꾼다. */
 
+import { attachObjectParticle, hasBatchim } from "@/generated/frontend-shared/utils/korean-particles";
+
 export function formatStorageSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0MB";
   const mb = bytes / (1024 * 1024);
@@ -13,9 +15,8 @@ export function formatStorageSize(bytes: number): string {
 export function withObjectParticle(label: string, consonant = "을", vowel = "를"): string {
   const trimmed = label.trim();
   if (!trimmed) return label;
-  const last = trimmed.charCodeAt(trimmed.length - 1);
-  if (last >= 0xac00 && last <= 0xd7a3) return `${trimmed}${((last - 0xac00) % 28) !== 0 ? consonant : vowel}`;
-  return `${trimmed}${vowel}`;
+  if (consonant === "을" && vowel === "를") return attachObjectParticle(trimmed);
+  return `${trimmed}${hasBatchim(trimmed) ? consonant : vowel}`;
 }
 
 export function parseCodeList(value: string): string[] {

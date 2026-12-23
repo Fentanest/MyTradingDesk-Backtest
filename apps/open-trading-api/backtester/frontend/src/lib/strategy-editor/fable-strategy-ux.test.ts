@@ -101,7 +101,7 @@ test("손절 −5% 원클릭 추가는 기존 위험 관리·YAML 키 구조를 
   assert.deepEqual(Object.keys(reopened.risk.stop_loss).sort(), ["enabled", "percent"]);
 
   const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
-  assert.match(editor, /builder\.setRisk\(\{ stopLoss: \{ \.\.\.state\.risk\.stopLoss, enabled: true, basis: "entry_pct", percent: 5 \} \}\)/);
+  assert.match(editor, /const quickStopLoss = \(\) => builder\.setRisk\(\{ stopLoss: applyDefaultStopLoss\(state\.risk\)\.stopLoss \}\);/);
   assert.match(editor, /손절 −5% 추가/);
 });
 

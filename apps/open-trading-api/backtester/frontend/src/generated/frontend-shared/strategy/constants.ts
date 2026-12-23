@@ -234,7 +234,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "vidya",
     name: "VIDYA",
-    nameKo: "VIDYA",
+    nameKo: "VIDYA (변동지수 적응형 이동평균)",
     category: "moving_average",
     description: "변동 지수 동적 평균",
     params: [
@@ -268,7 +268,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "rsi",
     name: "RSI",
-    nameKo: "RSI",
+    nameKo: "RSI (상대강도지수)",
     category: "oscillator",
     description: "상대강도지수 (0-100)",
     params: [
@@ -316,7 +316,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "macd",
     name: "MACD",
-    nameKo: "MACD",
+    nameKo: "MACD (이동평균 수렴·발산)",
     category: "oscillator",
     description: "이동평균 수렴/발산 지표",
     params: [
@@ -325,16 +325,16 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
       { name: "signal", type: "number", default: 9, min: 1, max: 100 },
     ],
     outputs: [
-      { id: "value", name: "MACD" },
-      { id: "signal", name: "시그널" },
-      { id: "histogram", name: "히스토그램" },
+      { id: "value", name: "MACD 주선" },
+      { id: "signal", name: "시그널선" },
+      { id: "histogram", name: "히스토그램 (주선-시그널)" },
     ],
     defaultOutput: "value",
   },
   {
     id: "cci",
     name: "CCI",
-    nameKo: "CCI",
+    nameKo: "CCI (상품채널지수)",
     category: "oscillator",
     description: "상품채널지수",
     params: [{ name: "period", type: "number", default: 20, min: 1, max: 100 }],
@@ -380,7 +380,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "apo",
     name: "APO",
-    nameKo: "APO",
+    nameKo: "APO (절대 가격 오실레이터)",
     category: "oscillator",
     description: "절대 가격 오실레이터",
     params: [
@@ -393,7 +393,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "ppo",
     name: "PPO",
-    nameKo: "PPO",
+    nameKo: "PPO (백분율 가격 오실레이터)",
     category: "oscillator",
     description: "백분율 가격 오실레이터",
     params: [
@@ -427,7 +427,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "cmo",
     name: "CMO",
-    nameKo: "CMO",
+    nameKo: "CMO (챈드 모멘텀 오실레이터)",
     category: "oscillator",
     description: "챈드 모멘텀 오실레이터",
     params: [{ name: "period", type: "number", default: 14, min: 1, max: 100 }],
@@ -437,7 +437,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "ao",
     name: "Awesome Oscillator",
-    nameKo: "AO",
+    nameKo: "AO (오썸 오실레이터)",
     category: "oscillator",
     description: "오썸 오실레이터",
     params: [
@@ -452,7 +452,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Chaikin Oscillator",
     nameKo: "채킨 오실레이터",
     category: "oscillator",
-    description: "채킨 오실레이터",
+    description: "채킨 오실레이터 — 채킨 누적/분산 흐름의 단기·장기 EMA 차이 (0 중심)",
     params: [
       { name: "fast", type: "number", default: 3, min: 1, max: 100 },
       { name: "slow", type: "number", default: 10, min: 1, max: 200 },
@@ -465,7 +465,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Ultimate Oscillator",
     nameKo: "궁극 오실레이터",
     category: "oscillator",
-    description: "궁극 오실레이터",
+    description: "궁극 오실레이터 — 3개 기간(7/14/28) 가중 매수 압력 (0~100)",
     params: [
       { name: "period1", type: "number", default: 7, min: 1, max: 100 },
       { name: "period2", type: "number", default: 14, min: 1, max: 100 },
@@ -477,7 +477,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "trix",
     name: "TRIX",
-    nameKo: "TRIX",
+    nameKo: "TRIX (추세 변화율)",
     category: "oscillator",
     description: "TRIX 오실레이터",
     params: [{ name: "period", type: "number", default: 15, min: 1, max: 100 }],
@@ -487,7 +487,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "tsi",
     name: "TSI",
-    nameKo: "TSI",
+    nameKo: "TSI (참 강도 지수)",
     category: "oscillator",
     description: "참 강도 지수",
     params: [
@@ -504,7 +504,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "rvi",
     name: "RVI",
-    nameKo: "RVI",
+    nameKo: "RVI (상대 활력 지수)",
     category: "oscillator",
     description: "상대 활력 지수",
     params: [{ name: "period", type: "number", default: 10, min: 1, max: 100 }],
@@ -514,7 +514,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "dpo",
     name: "DPO",
-    nameKo: "DPO",
+    nameKo: "DPO (추세 제거 가격 오실레이터)",
     category: "oscillator",
     description: "추세 제거 가격 오실레이터",
     params: [{ name: "period", type: "number", default: 20, min: 1, max: 100 }],
@@ -545,7 +545,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "adx",
     name: "ADX",
-    nameKo: "ADX",
+    nameKo: "ADX (평균방향지수)",
     category: "trend",
     description: "평균방향지수 (추세 강도)",
     params: [{ name: "period", type: "number", default: 14, min: 1, max: 100 }],
@@ -559,7 +559,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "adxr",
     name: "ADXR",
-    nameKo: "ADXR",
+    nameKo: "ADXR (평균방향지수 등급)",
     category: "trend",
     description: "평균방향운동등급",
     params: [{ name: "period", type: "number", default: 14, min: 1, max: 100 }],
@@ -626,9 +626,9 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "kst",
     name: "KST",
-    nameKo: "KST",
+    nameKo: "KST (장단기 추세 확인)",
     category: "trend",
-    description: "Know Sure Thing",
+    description: "장단기 ROC 가중 합으로 추세 전환을 확인하는 지표 (0 중심)",
     params: [
       { name: "roc1", type: "number", default: 10, min: 1, max: 100 },
       { name: "roc2", type: "number", default: 15, min: 1, max: 100 },
@@ -646,7 +646,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Coppock Curve",
     nameKo: "코폭 곡선",
     category: "trend",
-    description: "코폭 곡선",
+    description: "코폭 곡선 — 장단기 ROC를 WMA로 평활한 추세 전환 지표 (0 중심)",
     params: [
       { name: "short_roc", type: "number", default: 11, min: 1, max: 100 },
       { name: "long_roc", type: "number", default: 14, min: 1, max: 100 },
@@ -676,7 +676,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Mass Index",
     nameKo: "매스 인덱스",
     category: "trend",
-    description: "매스 인덱스",
+    description: "매스 인덱스 — 고가·저가 범위의 EMA 비율 합 (14.2↑/27↓ 반전 신호)",
     params: [
       { name: "ema_period", type: "number", default: 9, min: 1, max: 100 },
       { name: "sum_period", type: "number", default: 25, min: 1, max: 100 },
@@ -689,7 +689,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Schaff Trend Cycle",
     nameKo: "샤프 추세 사이클",
     category: "trend",
-    description: "샤프 추세 사이클",
+    description: "샤프 추세 사이클 — MACD를 0~100으로 정규화한 추세 순환 (0~100)",
     params: [
       { name: "cycle", type: "number", default: 10, min: 1, max: 100 },
       { name: "fast", type: "number", default: 23, min: 1, max: 100 },
@@ -703,7 +703,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Fisher Transform",
     nameKo: "피셔 변환",
     category: "trend",
-    description: "피셔 변환",
+    description: "피셔 변환 — 가격을 정규분포화한 추세 전환 오실레이터 (0 중심)",
     params: [{ name: "period", type: "number", default: 10, min: 1, max: 100 }],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
@@ -715,7 +715,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "obv",
     name: "OBV",
-    nameKo: "OBV",
+    nameKo: "OBV (거래량 균형)",
     category: "volume",
     description: "거래량 균형 지표",
     params: [],
@@ -737,7 +737,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "A/D Line",
     nameKo: "누적/분산 라인",
     category: "volume",
-    description: "누적/분산 라인",
+    description: "누적/분산 라인 — 종가 위치에 따라 거래량을 누적한 자금 흐름 (0 중심)",
     params: [],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
@@ -755,7 +755,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "mfi",
     name: "MFI",
-    nameKo: "MFI",
+    nameKo: "MFI (자금흐름지수)",
     category: "volume",
     description: "자금흐름지수 (0-100)",
     params: [{ name: "period", type: "number", default: 14, min: 1, max: 100 }],
@@ -767,7 +767,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Force Index",
     nameKo: "포스 인덱스",
     category: "volume",
-    description: "포스 인덱스",
+    description: "포스 인덱스 — 가격 변화량 × 거래량으로 매수·매도 압력 측정 (0 중심)",
     params: [{ name: "period", type: "number", default: 13, min: 1, max: 100 }],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
@@ -775,7 +775,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "vwap",
     name: "VWAP",
-    nameKo: "VWAP",
+    nameKo: "VWAP (거래량 가중 평균가)",
     category: "volume",
     description: "거래량 가중 평균가",
     params: [{ name: "period", type: "number", default: 14, min: 1, max: 500 }],
@@ -787,7 +787,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Session VWAP",
     nameKo: "세션 VWAP",
     category: "volume",
-    description: "시장 거래일 시작 기준 누적 VWAP (KR KST / US ET 세션 리셋)",
+    description: "분봉(장중) 전용 — 시장 거래일 시작 기준 누적 VWAP (KR KST / US ET 세션 리셋). 일봉에서는 HLC3와 같습니다",
     params: [],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
@@ -827,6 +827,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Foreign Net Buy",
     nameKo: "외국인 순매수 (국장)",
     category: "volume",
+    leanUnsupported: true,
     description: "국내(KR) KIS 일별 외국인 순매수 금액(백만원)·수량(주)·연속 순매수 일수 (미국 미지원)",
     params: [{ name: "period", type: "number", default: 1, min: 1, max: 60 }],
     outputs: [
@@ -841,6 +842,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Institution Net Buy",
     nameKo: "기관 순매수 (국장)",
     category: "volume",
+    leanUnsupported: true,
     description: "국내(KR) KIS 일별 기관 순매수 금액(백만원)·수량(주)·연속 순매수 일수 (미국 미지원)",
     params: [{ name: "period", type: "number", default: 1, min: 1, max: 60 }],
     outputs: [
@@ -855,6 +857,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Retail Net Buy",
     nameKo: "개인 순매수 (국장)",
     category: "volume",
+    leanUnsupported: true,
     description: "국내(KR) KIS 일별 개인 순매수 금액(백만원)·수량(주)·연속 순매수 일수 (미국 미지원)",
     params: [{ name: "period", type: "number", default: 1, min: 1, max: 60 }],
     outputs: [
@@ -882,7 +885,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Volume Spike",
     nameKo: "거래량 스파이크",
     category: "volume",
-    description: "현재 봉 거래량이 직전 평균 거래량 대비 일정 배수 이상인지 bool-like 값으로 계산",
+    description: "현재 거래량이 직전 평균 대비 기준 배수 이상이면 1, 아니면 0",
     params: [
       { name: "period", type: "number", default: 5, min: 1, max: 500 },
       { name: "threshold_ratio", type: "number", default: 2, min: 0.1, max: 20, step: 0.05 },
@@ -962,7 +965,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "RSI Regime",
     nameKo: "RSI 레짐",
     category: "trend",
-    description: "최근 N봉 RSI 구간이 bull floor 위를 유지하는지, bear ceiling 아래로 눌렸는지 판정",
+    description: "최근 N봉 RSI가 강세 하한 위를 유지하는지, 약세 상한 아래로 눌렸는지 판정 (0/1)",
     params: [
       { name: "period", type: "number", default: 14, min: 1, max: 100 },
       { name: "lookback_bars", type: "number", default: 10, min: 1, max: 200 },
@@ -980,7 +983,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "MACD Divergence",
     nameKo: "MACD 다이버전스",
     category: "oscillator",
-    description: "최근 가격 pivot과 MACD line pivot의 방향 차이를 이용해 bullish/bearish divergence를 판정",
+    description: "최근 가격 고저점과 MACD선 고저점의 방향 차이로 상승·하락 다이버전스 판정 (0/1)",
     params: [
       { name: "fast", type: "number", default: 12, min: 1, max: 100 },
       { name: "slow", type: "number", default: 26, min: 2, max: 200 },
@@ -999,7 +1002,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "RSI Divergence",
     nameKo: "RSI 다이버전스",
     category: "oscillator",
-    description: "최근 가격 pivot과 RSI pivot의 방향 차이를 이용해 bullish/bearish divergence를 판정",
+    description: "최근 가격 고저점과 RSI 고저점의 방향 차이로 상승·하락 다이버전스 판정 (0/1)",
     params: [
       { name: "period", type: "number", default: 14, min: 1, max: 100 },
       { name: "pivot_span", type: "number", default: 3, min: 1, max: 12 },
@@ -1016,7 +1019,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Stochastic Divergence",
     nameKo: "스토캐스틱 다이버전스",
     category: "oscillator",
-    description: "최근 가격 pivot과 Stochastic %D pivot의 방향 차이를 이용해 bullish/bearish divergence를 판정",
+    description: "최근 가격 고저점과 스토캐스틱 %D 고저점의 방향 차이로 상승·하락 다이버전스 판정 (0/1)",
     params: [
       { name: "k_period", type: "number", default: 14, min: 1, max: 100 },
       { name: "d_period", type: "number", default: 3, min: 1, max: 50 },
@@ -1034,7 +1037,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Adaptive Exit",
     nameKo: "적응형 청산",
     category: "misc",
-    description: "강한 RSI 추세 구간에서는 일반 과열 청산을 억제하고, 최근 고점 기준 trailing level을 더 넓게 조정하는 적응형 청산 primitive",
+    description: "강한 RSI 추세에서는 과열 청산을 억제하고 최근 고점 기준 트레일 폭을 넓히는 적응형 청산 (가격·0/1 플래그)",
     params: [
       { name: "lookback_bars", type: "number", default: 12, min: 1, max: 200 },
       { name: "offset_bars", type: "number", default: 1, min: 1, max: 50 },
@@ -1061,7 +1064,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Supercycle Regime",
     nameKo: "슈퍼사이클 레짐",
     category: "trend",
-    description: "RSI bull regime, EMA 기울기, ATR 확장, 거래량 확장을 점수화해 강추세 여부를 단일 regime flag로 제공",
+    description: "RSI 강세·EMA 기울기·ATR 확장·거래량 확장을 점수화한 강추세 판정 (0=아님, 1=활성)",
     params: [
       { name: "trend_period", type: "number", default: 20, min: 1, max: 200 },
       { name: "slope_lookback", type: "number", default: 3, min: 1, max: 50 },
@@ -1086,7 +1089,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Higher TF EMA",
     nameKo: "상위 봉 EMA",
     category: "trend",
-    description: "현재 봉보다 큰 bar group으로 묶은 상위 봉 종가에 대해 EMA를 계산해 하위 봉 전략에서 상위 추세를 참조",
+    description: "현재 봉 N개를 묶은 상위 봉 종가의 EMA — 분봉 전략에서 상위 추세 참조용 (분봉 권장)",
     params: [
       { name: "group_bars", type: "number", default: 5, min: 1, max: 30 },
       { name: "period", type: "number", default: 20, min: 1, max: 200 },
@@ -1099,7 +1102,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Higher TF RSI Regime",
     nameKo: "상위 봉 RSI 레짐",
     category: "trend",
-    description: "상위 봉으로 묶은 종가 기준 RSI bull/bear regime을 계산해 하위 봉 전략에서 상위 레짐을 참조",
+    description: "상위 봉으로 묶은 종가의 RSI 강세·약세 레짐 — 분봉 전략에서 상위 레짐 참조용 (분봉 권장)",
     params: [
       { name: "group_bars", type: "number", default: 5, min: 1, max: 30 },
       { name: "period", type: "number", default: 14, min: 1, max: 100 },
@@ -1116,7 +1119,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "vwma",
     name: "VWMA",
-    nameKo: "VWMA",
+    nameKo: "VWMA (거래량 가중 이동평균)",
     category: "volume",
     description: "거래량 가중 이동평균",
     params: [{ name: "period", type: "number", default: 20, min: 1, max: 500 }],
@@ -1128,7 +1131,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Ease of Movement",
     nameKo: "움직임의 용이성",
     category: "volume",
-    description: "움직임의 용이성",
+    description: "움직임의 용이성 — 거래량 대비 가격 이동 난이도 (0 중심, scale로 조정)",
     params: [
       { name: "period", type: "number", default: 14, min: 1, max: 100 },
       { name: "scale", type: "number", default: 10000, min: 1, max: 100000 },
@@ -1143,7 +1146,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "atr",
     name: "ATR",
-    nameKo: "ATR",
+    nameKo: "ATR (평균진폭)",
     category: "volatility",
     description: "평균진폭",
     params: [{ name: "period", type: "number", default: 14, min: 1, max: 100 }],
@@ -1155,7 +1158,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "ATR Trailing Stop",
     nameKo: "ATR 트레일링 스탑",
     category: "volatility",
-    description: "최근 고점과 ATR 배수를 이용한 trailing stop 레벨",
+    description: "최근 고점과 ATR 배수로 계산한 트레일링 스탑 가격선 (가격 단위)",
     params: [
       { name: "atr_period", type: "number", default: 14, min: 1, max: 100 },
       { name: "lookback_bars", type: "number", default: 20, min: 1, max: 200 },
@@ -1168,7 +1171,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "natr",
     name: "NATR",
-    nameKo: "NATR",
+    nameKo: "NATR (정규화 ATR)",
     category: "volatility",
     description: "정규화 ATR",
     params: [{ name: "period", type: "number", default: 14, min: 1, max: 100 }],
@@ -1187,10 +1190,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
       INDICATOR_SOURCE_PARAM,
     ],
     outputs: [
-      { id: "upper", name: "상단" },
-      { id: "middle", name: "중단" },
-      { id: "lower", name: "하단" },
-      { id: "percent_b", name: "%B" },
+      { id: "upper", name: "상단 밴드 (가격)" },
+      { id: "middle", name: "중심선 (이동평균)" },
+      { id: "lower", name: "하단 밴드 (가격)" },
+      { id: "percent_b", name: "%B (밴드 내 위치 0~1)" },
       { id: "bandwidth", name: "밴드폭 (%)" },
     ],
     defaultOutput: "middle",
@@ -1230,7 +1233,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Standard Deviation",
     nameKo: "표준편차",
     category: "volatility",
-    description: "표준편차",
+    description: "표준편차 — 기간 내 가격 분산의 제곱근 (가격 단위)",
     params: [
       { name: "period", type: "number", default: 20, min: 1, max: 100 },
       INDICATOR_SOURCE_PARAM,
@@ -1243,7 +1246,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Variance",
     nameKo: "분산",
     category: "volatility",
-    description: "분산",
+    description: "분산 — 기간 내 가격 편차 제곱의 평균 (가격² 단위)",
     params: [
       { name: "period", type: "number", default: 20, min: 1, max: 100 },
       INDICATOR_SOURCE_PARAM,
@@ -1455,7 +1458,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Opening Range",
     nameKo: "시초 범위",
     category: "misc",
-    description: "각 세션의 첫 N개 봉으로 시초 범위 상단/하단/중앙값과 범위 비율을 계산",
+    description: "분봉(장중) 전용 — 각 세션 첫 N봉으로 시초 범위 상단·하단·중앙값과 범위 비율을 계산합니다. 일봉에서는 당일 고저와 같습니다",
     params: [{ name: "opening_bars", type: "number", default: 1, min: 1, max: 20 }],
     outputs: [
       { id: "high", name: "시초 상단" },
@@ -1470,7 +1473,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Time Window Guard",
     nameKo: "시간 규칙",
     category: "misc",
-    description: "HHMM 신규 진입 창, 강제 청산 시각, 오버나잇 허용 여부를 함께 계산해 intraday 전략의 시간 규칙을 공통 지표처럼 연결",
+    description: "분봉(장중) 전용 — HHMM 신규 진입 창·강제 청산 시각·오버나잇 허용 여부를 계산합니다. 일봉에서는 상수로만 계산됩니다",
     params: [
       { name: "allow_entry_after_hhmm", type: "number", default: 915, min: 0, max: 2359 },
       { name: "allow_entry_before_hhmm", type: "number", default: 1430, min: 0, max: 2359 },
@@ -1489,7 +1492,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Mid Point",
     nameKo: "중간값",
     category: "misc",
-    description: "중간값",
+    description: "중간값 — 기간 내 최고가와 최저가의 평균 (가격 단위)",
     params: [{ name: "period", type: "number", default: 14, min: 1, max: 100 }],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
@@ -1499,7 +1502,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Mid Price",
     nameKo: "중간가격",
     category: "misc",
-    description: "중간가격",
+    description: "중간가격 — 기간 내 (고가+저가)/2 평균 (가격 단위)",
     params: [{ name: "period", type: "number", default: 14, min: 1, max: 100 }],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
@@ -1509,7 +1512,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Log Return",
     nameKo: "로그 수익률",
     category: "misc",
-    description: "로그 수익률",
+    description: "로그 수익률 — ln(현재가/이전가) (소수, 0 중심)",
     params: [{ name: "period", type: "number", default: 1, min: 1, max: 100 }],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
@@ -1517,7 +1520,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
   {
     id: "ibs",
     name: "IBS",
-    nameKo: "IBS",
+    nameKo: "IBS (내부 바 강도)",
     category: "misc",
     description: "내부 바 강도",
     params: [],
@@ -1529,7 +1532,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Balance of Power",
     nameKo: "힘의 균형",
     category: "misc",
-    description: "힘의 균형",
+    description: "힘의 균형 — (종가-시가)/(고가-저가) 매수·매도 힘 비율 (-1~+1)",
     params: [],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
@@ -1539,7 +1542,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Linear Regression",
     nameKo: "선형 회귀",
     category: "misc",
-    description: "선형 회귀",
+    description: "선형 회귀 — 기간 종가의 회귀선 값·기울기·절편 (가격 단위)",
     params: [{ name: "period", type: "number", default: 14, min: 1, max: 100 }],
     outputs: [
       { id: "value", name: "값" },
@@ -1553,7 +1556,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     name: "Pivot Points",
     nameKo: "피봇 포인트",
     category: "misc",
-    description: "피봇 포인트",
+    description: "피봇 포인트 — 좌우 N봉 기준 스윙 고점·저점 (가격 단위)",
     params: [
       { name: "left_bars", type: "number", default: 5, min: 1, max: 100 },
       { name: "right_bars", type: "number", default: 5, min: 1, max: 100 },

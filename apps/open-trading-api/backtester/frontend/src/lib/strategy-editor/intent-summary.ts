@@ -32,6 +32,7 @@ import {
   normalizeGraphEntrypoints,
 } from "@/generated/frontend-shared/strategy/runtimeSupport";
 import type { StrategyCheckResult } from "@/types/file";
+import { PRICE_FIELD_LABELS, compactIndicatorNameKo } from "./display-labels";
 
 export type IntentStage = "entry" | "exit" | "trading" | "risk" | "timing" | "graph" | "params" | "metadata";
 
@@ -81,15 +82,6 @@ export interface StrategyIntentSummary {
   hasEntryRule: boolean;
   hasExitRule: boolean;
 }
-
-const PRICE_LABELS: Record<string, string> = {
-  close: "종가",
-  open: "시가",
-  high: "고가",
-  low: "저가",
-  price: "현재가",
-  volume: "거래량",
-};
 
 const FUNDAMENTAL_LABELS: Record<string, string> = {
   per: "PER",
@@ -200,7 +192,7 @@ function indicatorDisplay(indicator: BuilderIndicator, runtimeParams: readonly B
   const params = Object.fromEntries(
     Object.entries(indicator.params ?? {}).map(([key, value]) => [key, resolveIntentValue(value, runtimeParams)]),
   );
-  const base = indicator.displayName || def?.nameKo || indicator.alias || indicatorId;
+  const base = indicator.displayName || (def?.nameKo ? compactIndicatorNameKo(def.nameKo) : "") || indicator.alias || indicatorId;
   const period = params.period;
   const label = indicator.displayName
     ? indicator.displayName
@@ -208,7 +200,7 @@ function indicatorDisplay(indicator: BuilderIndicator, runtimeParams: readonly B
   return {
     alias: indicator.alias,
     indicatorId,
-    nameKo: def?.nameKo ?? indicator.alias ?? indicatorId,
+    nameKo: def?.nameKo ? compactIndicatorNameKo(def.nameKo) : indicator.alias ?? indicatorId,
     label,
     params,
   };
@@ -268,7 +260,7 @@ function operandLabel(
   }
   if (operand.type === "price") {
     const field = operand.priceField || "close";
-    const base = PRICE_LABELS[field] ?? field;
+    const base = PRICE_FIELD_LABELS[field] ?? field;
     const scope = operand.seriesTarget && operand.seriesTarget !== "self"
       ? `[${operand.seriesTarget}${operand.seriesTimeframe ? `.${operand.seriesTimeframe}` : ""}] `
       : operand.seriesTimeframe && operand.seriesTimeframe !== "context"
@@ -610,7 +602,7 @@ function comparisonFromExpression(
           : "equals";
   return {
     key,
-    label: isPrice ? PRICE_LABELS[alias] ?? alias : `${alias}${output && output !== "value" ? `.${output}` : ""}`,
+    label: isPrice ? PRICE_FIELD_LABELS[alias] ?? alias : `${alias}${output && output !== "value" ? `.${output}` : ""}`,
     operator,
     value: resolved,
     conditionId,
@@ -735,8 +727,8 @@ function humanizeGraphExpression(
       return `NOT ${tokenLabel(token.slice(1))}`;
     }
     const [base, output] = token.split(".");
-    if (PRICE_LABELS[base] && !output) return PRICE_LABELS[base];
-    if (PRICE_LABELS[base] && output) return `${PRICE_LABELS[base]}.${output}`;
+    if (PRICE_FIELD_LABELS[base] && !output) return PRICE_FIELD_LABELS[base];
+    if (PRICE_FIELD_LABELS[base] && output) return `${PRICE_FIELD_LABELS[base]}.${output}`;
     const indicator = indicators.find((candidate) => candidate.alias === base);
     if (indicator) {
       const display = indicatorDisplay(indicator, runtimeParams);
@@ -1000,7 +992,7 @@ function summarizeGraph(
     const period = resolvedParams.period;
     const label = node.title && node.title !== node.id && node.title !== alias
       ? node.title
-      : `${def?.nameKo ?? alias}${period !== undefined ? ` ${period}` : ""}`;
+      : `${def?.nameKo ? compactIndicatorNameKo(def.nameKo) : alias}${period !== undefined ? ` ${period}` : ""}`;
     indicatorChips.push({
       id: node.id,
       label,
