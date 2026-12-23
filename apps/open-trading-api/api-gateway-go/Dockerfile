@@ -9,6 +9,7 @@ ENV GOSUMDB=sum.golang.org
 
 # go.mod 와 go.sum 만 먼저 복사해 의존성 레이어를 고정
 COPY api-gateway-go/go.mod api-gateway-go/go.sum* ./
+COPY pkg/svckit/ /src/pkg/svckit/
 RUN go mod download
 
 # 소스 복사

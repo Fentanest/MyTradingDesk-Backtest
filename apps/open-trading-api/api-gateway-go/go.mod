@@ -22,3 +22,7 @@ require (
 )
 
 require github.com/google/uuid v1.5.0
+
+require github.com/fentanest/mytradingdesk/pkg/svckit v0.0.0
+
+replace github.com/fentanest/mytradingdesk/pkg/svckit => ../pkg/svckit

@@ -23,6 +23,8 @@ import (
 	"github.com/gofiber/fiber/v2/middleware/logger"
 	"github.com/gofiber/fiber/v2/middleware/recover"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/envx"
+
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/config"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/credentialstatus"
@@ -146,11 +148,7 @@ func gatewayCORS() fiber.Handler {
 }
 
 func envDefault(key, def string) string {
-	v := os.Getenv(key)
-	if v == "" {
-		return def
-	}
-	return v
+	return envx.Default(key, def)
 }
 
 func defaultDataRoot() string {
