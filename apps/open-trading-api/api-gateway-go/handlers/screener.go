@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/atomicfile"
 )
 
 // BT #82-A: screener proxy and shared universe snapshot store.
@@ -223,32 +224,12 @@ func writeUniverseAtomic(d *Deps, id string, raw []byte) error {
 	}
 	// CreateTemp uses O_CREATE|O_EXCL with a unique name, so concurrent saves of one id
 	// never share a temporary file and a planted symlink is never followed.
-	tmp, err := os.CreateTemp(dir, "."+id+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if err = tmp.Chmod(0o644); err == nil {
-		_, err = tmp.Write(raw)
-	}
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(tmpName, target)
-	}
-	if err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if dirFile, derr := os.Open(dir); derr == nil {
-		_ = dirFile.Sync()
-		_ = dirFile.Close()
-	}
-	return nil
+	return atomicfile.WriteFile(target, raw, atomicfile.Options{
+		Mode:              0o644,
+		TempPattern:       "." + id + ".*.tmp",
+		SyncDir:           true,
+		SyncDirBestEffort: true,
+	})
 }
 
 func deleteUniverse(d *Deps) fiber.Handler {

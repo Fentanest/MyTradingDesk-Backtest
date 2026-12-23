@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/config"
+	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/atomicfile"
+	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/kst"
 )
 
 // TokenResponse mirrors the KIS /oauth2/tokenP response.
@@ -416,35 +418,12 @@ func (m *Manager) persistDiskToken(mode string, token TokenResponse) error {
 		return err
 	}
 	_ = os.Chmod(filepath.Dir(path), 0o700)
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".api-gateway-token-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(payload); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	if dir, err := os.Open(filepath.Dir(path)); err == nil {
-		_ = dir.Sync()
-		_ = dir.Close()
-	}
-	return nil
+	return atomicfile.WriteFile(path, payload, atomicfile.Options{
+		Mode:              0o600,
+		TempPattern:       ".api-gateway-token-*.tmp",
+		SyncDir:           true,
+		SyncDirBestEffort: true,
+	})
 }
 
 func (m *Manager) removeDiskToken(mode string) {
@@ -508,7 +487,7 @@ func (m *Manager) SetActiveMode(user, mode string) {
 
 // 국장 벽시계 존. KIS 응답의 날짜·시각 문자열은 오프셋을 달고 오지 않으므로
 // 파싱할 때 존을 **우리가** 지정해야 한다.
-var kstZone = time.FixedZone("KST", 9*3600)
+var kstZone = kst.Location()
 
 // tokenStillFresh 는 캐시된 KIS 토큰을 그대로 더 쓸 수 있는지 본다.
 //

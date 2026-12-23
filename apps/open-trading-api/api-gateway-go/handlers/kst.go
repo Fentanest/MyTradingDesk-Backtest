@@ -1,7 +1,7 @@
 package handlers
 
 import (
-	"time"
+	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/kst"
 )
 
 // 국장 벽시계 존과 그 위에서 만드는 거래일.
@@ -27,8 +27,6 @@ import (
 // 판정은 `scripts/tz-matrix-test.sh` 로 옮겼다. 여러 `TZ` 에서 같은 결과가 나오는지
 // 기계가 검사한다.
 //
-// Track 2에서는 handlers 안의 잔존 인라인 생성을 이 값으로 수렴했다. auth와
-// marketdata는 handlers의 하위 의존이라 여기로 역-import하면 순환 의존이 생기므로
-// 각 Go 패키지 경계의 1벌은 유지한다. 별도 공용 패키지를 새로 만드는 것도 기존
-// 표준 모듈 채택 완성이라는 범위를 벗어나 기각했다.
-var kstZone = time.FixedZone("KST", 9*3600)
+// KST 존은 internal/kst 공용 패키지에서 한 번만 정의하고, handlers는 기존
+// kstZone 이름을 그대로 유지해 호출부 호환성을 보존한다.
+var kstZone = kst.Location()

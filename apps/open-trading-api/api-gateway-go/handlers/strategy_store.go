@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/atomicfile"
 )
 
 // PUT, import and generated build artifacts are the only strategy writers.
@@ -111,26 +112,10 @@ func strategyWriteDir(d *Deps) (string, error) {
 }
 
 func atomicStrategyWrite(path, source string) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".strategy-*")
-	if err != nil {
-		return err
-	}
-	name := file.Name()
-	defer os.Remove(name)
-	if err = file.Chmod(0644); err == nil {
-		_, err = file.WriteString(source)
-	}
-	if err == nil {
-		err = file.Sync()
-	}
-	closeErr := file.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(name, path)
+	return atomicfile.WriteFile(path, []byte(source), atomicfile.Options{
+		Mode:        0o644,
+		TempPattern: ".strategy-*",
+	})
 }
 
 func saveStrategy(d *Deps, id, source string, expected *string) (savedStrategy, error) {

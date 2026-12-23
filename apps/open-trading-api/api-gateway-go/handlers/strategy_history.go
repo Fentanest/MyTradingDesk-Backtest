@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/atomicfile"
 )
 
 // Version snapshots live outside shared/strategies so the strategy scanner can
@@ -115,12 +116,7 @@ func readHistoryFile(path string) ([]byte, error) {
 }
 
 func syncDir(dir string) error {
-	f, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return f.Sync()
+	return atomicfile.SyncDir(dir)
 }
 
 // snapshotStrategyLocked stores the given bytes as a history version, then

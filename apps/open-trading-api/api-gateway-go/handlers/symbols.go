@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/atomicfile"
 )
 
 // RegisterSymbols wires /api/symbols/* endpoints.
@@ -804,34 +805,10 @@ func (s *lsOverseasSymbolStore) storeDisk(natcode string, exgubun string, items 
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(s.rootDir(), ".ls_overseas_symbols_*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, s.cachePath(natcode, exgubun)); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return atomicfile.WriteFile(s.cachePath(natcode, exgubun), raw, atomicfile.Options{
+		Mode:        0o644,
+		TempPattern: ".ls_overseas_symbols_*.tmp",
+	})
 }
 
 func parseLSOverseasSymbol(row map[string]any) lsOverseasSymbol {
