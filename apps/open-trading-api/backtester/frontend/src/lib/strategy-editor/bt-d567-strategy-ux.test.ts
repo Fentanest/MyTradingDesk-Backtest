@@ -201,7 +201,7 @@ test("UX-P1-4: 전략 실행 봉 주기 바·유령 문구 제거·인라인 지
     operator: "greater_than",
     right: { type: "value", value: 0 },
   });
-  for (const text of ["inline-indicator-quick-add", "이평선 5", "이평선 20", "이평선 60", "RSI 14", "MACD", "볼린저밴드", "전체 지표 검색·편집 (80종)…"]) {
+  for (const text of ["inline-indicator-quick-add", "이평선 5", "이평선 20", "이평선 60", "RSI 14", "MACD", "볼린저밴드", "전체 지표 검색·편집 (178종)…"]) {
     assert.ok(html.includes(text), `missing inline indicator affordance: ${text}`);
   }
 });

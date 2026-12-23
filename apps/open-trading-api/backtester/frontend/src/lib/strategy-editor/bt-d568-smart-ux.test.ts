@@ -476,10 +476,10 @@ test("S7: StrategyEditor 핵심 리스크 카드가 고정 금액 우선 칩·di
   assert.match(editor, /data-testid="core-risk-pct-needs-stoploss"[\s\S]*?onClick=\{quickStopLoss\}[\s\S]*?손절 5% 켜기/);
   assert.match(editor, /takeProfitNeedsStopLoss = risk\.takeProfit\.enabled && risk\.takeProfit\.basis === "r_multiple" && !risk\.stopLoss\.enabled/);
   assert.match(editor, /takeProfitNeedsStopLoss[\s\S]*?onClick=\{quickStopLoss\}[\s\S]*?손절 5% 켜기/);
-  assert.match(editor, /const quickStopLoss = \(\) => builder\.setRisk\(\{ stopLoss: \{ \.\.\.state\.risk\.stopLoss, enabled: true, basis: "entry_pct", percent: 5 \} \}\);/);
+  assert.match(editor, /const quickStopLoss = \(\) => builder\.setRisk\(\{ stopLoss: applyDefaultStopLoss\(state\.risk\)\.stopLoss \}\);/);
 
   const riskManager = read("../../components/strategy-editor/editors/RiskManager.tsx");
-  assert.match(riskManager, /const quickStopLoss = \(\) =>\s*onChange\(\{ stopLoss: \{ \.\.\.risk\.stopLoss, enabled: true, basis: "entry_pct", percent: 5 \} \}\);/);
+  assert.match(riskManager, /const quickStopLoss = \(\) =>\s*onChange\(\{ stopLoss: applyDefaultStopLoss\(risk\)\.stopLoss \}\);/);
   assert.match(riskManager, /needsStopLoss[\s\S]*?onClick=\{quickStopLoss\}[\s\S]*?손절 5% 켜기/);
   assert.match(riskManager, /rNeedsStop[\s\S]*?onClick=\{quickStopLoss\}[\s\S]*?손절 5% 켜기/);
 });

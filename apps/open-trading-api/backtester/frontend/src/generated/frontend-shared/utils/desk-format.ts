@@ -259,6 +259,28 @@ export function formatKstYmd(at: Date = new Date()): string {
   return kstYmdFormatter.format(at).replace(/-/g, "");
 }
 
+/** KST 벽시계 날짜를 YYYY-MM-DD로. */
+export function formatKstIsoDate(at: Date = new Date()): string {
+  const parts = readKstDateTimeParts(at);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${String(parts.year).padStart(4, "0")}-${pad(parts.month)}-${pad(parts.day)}`;
+}
+
+/** YYYYMMDD 또는 YYYY-MM-DD 를 YYYY-MM-DD 로 정규화한다. 빈 값은 fallback. */
+export function formatYmdDash(
+  raw: string | null | undefined,
+  fallback = "—",
+): string {
+  if (raw == null) return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (/^\d{8}$/.test(trimmed)) {
+    return `${trimmed.slice(0, 4)}-${trimmed.slice(4, 6)}-${trimmed.slice(6, 8)}`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  return raw;
+}
+
 /** 분봉의 진짜 UTC epoch 초를 KST HH:MM 라벨로 표시한다. */
 export function formatKstMinuteEpochSeconds(epochSeconds: number): string {
   return kstMinuteFormatter.format(new Date(epochSeconds * 1000));

@@ -82,6 +82,11 @@ export function isMinuteStrategyTimeframe(value?: string | null): boolean {
   return normalizeStrategyTimeframe(value).endsWith("m");
 }
 
+/** 분봉 여부 판별 — `isMinuteStrategyTimeframe` 과 동일 규약의 별칭. */
+export function isMinuteTimeframe(value?: string | null): boolean {
+  return isMinuteStrategyTimeframe(value);
+}
+
 export function strategyTimeframeLabel(value?: string | null): string {
   const normalized = normalizeStrategyTimeframe(value);
   return (

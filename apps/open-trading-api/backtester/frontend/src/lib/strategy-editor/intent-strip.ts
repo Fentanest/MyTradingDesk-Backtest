@@ -16,6 +16,12 @@ import {
   type StrategyIntentSummary,
 } from "./intent-summary";
 import { WEEKDAY_FULL_LABELS } from "./conditionGroupHelpers";
+import {
+  attachObjectParticle,
+  attachSubjectParticle,
+  hasBatchim,
+} from "@/generated/frontend-shared/utils/korean-particles";
+import { PRICE_FIELD_LABELS, compactIndicatorNameKo } from "./display-labels";
 
 export { formatConditionScopePrefix } from "./intent-summary";
 
@@ -31,36 +37,7 @@ export interface StrategyIntentStrip {
   needsStopLoss: boolean;
 }
 
-const PRICE_TEXT: Record<string, string> = {
-  close: "종가",
-  open: "시가",
-  high: "고가",
-  low: "저가",
-  price: "현재가",
-  volume: "거래량",
-};
-
-const TRAILING_PUNCTUATION = /[\s()\[\]{}]+$/;
-
-/** 한국어 받침 여부. 끝부분 공백·괄호는 제외한 마지막 유효 문자 기준. */
-export function hasBatchim(text: string): boolean {
-  const trimmed = text.replace(TRAILING_PUNCTUATION, "");
-  if (!trimmed) return false;
-  const code = trimmed.charCodeAt(trimmed.length - 1);
-  if (code >= 0xac00 && code <= 0xd7a3) return (code - 0xac00) % 28 !== 0;
-  if (code >= 0x30 && code <= 0x39) return "013678".includes(String.fromCharCode(code));
-  const lower = String.fromCharCode(code).toLowerCase();
-  if (lower >= "a" && lower <= "z") return "lmnr".includes(lower);
-  return false;
-}
-
-export function attachSubjectParticle(text: string): string {
-  return `${text}${hasBatchim(text) ? "이" : "가"}`;
-}
-
-export function attachObjectParticle(text: string): string {
-  return `${text}${hasBatchim(text) ? "을" : "를"}`;
-}
+export { attachObjectParticle, attachSubjectParticle, hasBatchim };
 
 function indicatorText(
   indicator: BuilderIndicator | undefined,
@@ -77,7 +54,7 @@ function indicatorText(
     if (periodText) return `${periodText}일선`;
   }
   if (indicatorId === "rsi") return `RSI ${periodText}`.trim();
-  const name = definition?.nameKo ?? alias;
+  const name = definition?.nameKo ? compactIndicatorNameKo(definition.nameKo) : alias;
   return periodText ? `${name} ${periodText}` : name;
 }
 
@@ -101,7 +78,7 @@ function operandText(
     const base = indicatorText(found, alias || "지표", runtimeParams);
     return operand.indicatorOutput && operand.indicatorOutput !== "value" ? `${base}.${operand.indicatorOutput}` : base;
   }
-  if (operand.type === "price") return PRICE_TEXT[operand.priceField ?? "close"] ?? "가격";
+  if (operand.type === "price") return PRICE_FIELD_LABELS[operand.priceField ?? "close"] ?? "가격";
   if (operand.type === "value") {
     if (calendarPeer) {
       const weekday = weekdayText(operand.value, runtimeParams);

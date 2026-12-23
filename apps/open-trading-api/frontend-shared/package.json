@@ -14,9 +14,33 @@
       "types": "./dist/api/client-core.d.ts",
       "default": "./dist/api/client-core.js"
     },
+    "./cache/session-cache": {
+      "types": "./dist/cache/session-cache.d.ts",
+      "default": "./dist/cache/session-cache.js"
+    },
     "./utils/desk-format": {
       "types": "./dist/utils/desk-format.d.ts",
       "default": "./dist/utils/desk-format.js"
+    },
+    "./utils/korean-particles": {
+      "types": "./dist/utils/korean-particles.d.ts",
+      "default": "./dist/utils/korean-particles.js"
+    },
+    "./utils/safe-crypto": {
+      "types": "./dist/utils/safe-crypto.d.ts",
+      "default": "./dist/utils/safe-crypto.js"
+    },
+    "./utils/service-links": {
+      "types": "./dist/utils/service-links.d.ts",
+      "default": "./dist/utils/service-links.js"
+    },
+    "./utils/technical-indicators": {
+      "types": "./dist/utils/technical-indicators.d.ts",
+      "default": "./dist/utils/technical-indicators.js"
+    },
+    "./strategy/paramLabels": {
+      "types": "./dist/strategy/paramLabels.d.ts",
+      "default": "./dist/strategy/paramLabels.js"
     }
   },
   "dependencies": {

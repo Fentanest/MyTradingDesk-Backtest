@@ -377,6 +377,13 @@ button.ds-global-rail-link {
 }
 .ds-global-rail-scroll-hint { display: none; }
 
+/* 768px 높이의 좁은 데스크톱에서도 13개 메뉴(실전 포함)와 로그아웃이 겹치지 않게 조인다. */
+@media (min-width: 901px) and (max-height: 820px) {
+  .ds-global-rail-home { height: 42px; }
+  .ds-global-rail-items { gap: 1px; padding: 2px var(--ds-space-xxs); }
+  .ds-global-rail-link { min-height: 38px; gap: 1px; }
+}
+
 @media (max-width: 900px) {
   .ds-global-frame {
     height: 100dvh;

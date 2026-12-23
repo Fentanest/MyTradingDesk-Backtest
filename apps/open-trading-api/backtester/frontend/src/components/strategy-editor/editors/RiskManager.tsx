@@ -41,6 +41,7 @@ import {
   toggleVolatilityTarget,
 } from "@/lib/strategy-editor/portfolio-risk-edit";
 import type { KisStrategyFile } from "@/generated/frontend-shared/strategy/file-types";
+import { applyDefaultStopLoss } from "@/lib/strategy-editor/intent-strip";
 
 type WatchBotConfig = NonNullable<KisStrategyFile["watch_bot"]>;
 
@@ -247,8 +248,7 @@ export function RiskManager({
   const hasFixedCash = typeof sizing.fixedCash === "number" && sizing.fixedCash > 0;
   const needsStopLoss =
     sizing.enabled && !hasFixedCash && sizing.basis === "risk_pct" && !risk.stopLoss.enabled;
-  const quickStopLoss = () =>
-    onChange({ stopLoss: { ...risk.stopLoss, enabled: true, basis: "entry_pct", percent: 5 } });
+  const quickStopLoss = () => onChange({ stopLoss: applyDefaultStopLoss(risk).stopLoss });
 
   const handleSizingChange = useCallback(
     (updates: Partial<PositionSizing>) => {

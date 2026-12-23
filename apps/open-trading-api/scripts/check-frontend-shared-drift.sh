@@ -20,9 +20,7 @@ fs_rel="apps/open-trading-api/frontend-shared"
 wts_only_allowed=(
   cache/session-cache.ts
   nav/GlobalNavRail.tsx
-  nav/ServiceSwitcher.tsx
   nav/services.ts
-  types/builder-shared.ts
   utils/technical-indicators.ts
 )
 

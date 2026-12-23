@@ -37,9 +37,11 @@ const MA_OVERLAY = new Set([
   "sma", "ema", "dema", "tema", "hma", "kama", "wma", "vidya",
   "alma", "lwma", "trima", "t3", "zlema", "frama",
 ]);
+/** close 와 같은 가격 단위로 비교해도 되는 가격 오버레이(출력 `value`). */
 const PRICE_OVERLAY = new Set([
-  "sar", "supertrend", "vwap", "vwma",
+  "sar", "supertrend", "vwap", "session_vwap", "vwma", "higher_tf_ema", "atr_trailing_stop",
   "maximum", "minimum", "midpoint", "midprice", "regression",
+  "highest_high", "lowest_low", "high_pullback_level", "low_rebound_level", "high_breakout_level",
 ]);
 const RANGE_0_100 = new Set([
   "rsi", "mfi", "ultosc", "schaff",
@@ -57,10 +59,15 @@ const ZERO_CROSS = new Set([
   "change", "logr", "cmf", "force", "returns", "alpha",
 ]);
 const FILTER_THRESHOLD = new Set([
-  "natr", "std", "variance", "volatility_ind", "beta",
+  "natr", "volatility_ind", "beta",
 ]);
 const RANGE_0_1 = new Set(["ibs"]);
 const DISPARITY = new Set(["disparity"]);
+const VOLUME_TREND = new Set(["obv", "ad", "adl", "volume_sma", "volume_ema", "turnover"]);
+const INVESTOR_FLOW = new Set(["foreign_net_buy", "inst_net_buy", "retail_net_buy"]);
+const REGIME_BULL_BEAR = new Set(["rsi_regime", "macd_divergence", "rsi_divergence", "stochastic_divergence", "higher_tf_rsi_regime"]);
+/** 표준편차·분산은 가격 스케일과 무관하게 추세 방향(rising/falling)으로만 잡는다. */
+const SCALE_FREE_TREND = new Set(["std", "variance"]);
 /** ATR은 가격 수준에 비례하므로 고정 임계값 조건이 무의미 — 자동 생성 skip */
 const SKIP_AUTO = new Set(["atr"]);
 
@@ -99,8 +106,10 @@ function normalizeTradingGroup(group?: BuilderState["trading"] | null) {
 
 /**
  * 지표 추가 시 지능적인 기본 진입/청산 조건을 자동 생성합니다.
+ * 모든 출력은 해당 지표 정의의 outputs 에 존재하는 id 만 사용하며, 가격 단위가 아닌
+ * 지표는 종가(close)와 직접 비교하지 않습니다.
  */
-function generateAutoConditions(
+export function generateAutoConditions(
   indicators: BuilderIndicator[]
 ): { entry: BuilderCondition[]; exit: BuilderCondition[] } {
   const entry: BuilderCondition[] = [];
@@ -169,204 +178,292 @@ function generateAutoConditions(
     if (id === "ichimoku") return;
     if (SKIP_AUTO.has(id)) return; // 자동 조건 생성 불가 지표 (사용자가 직접 설정)
 
+    const indicatorOperand = (output = "value"): BuilderCondition["left"] => ({
+      type: "indicator",
+      indicatorAlias: ind.alias,
+      indicatorOutput: output,
+    });
+    const valueOperand = (value: number): BuilderCondition["left"] => ({ type: "value", value });
+    const pushLevel = (
+      entryOp: BuilderCondition["operator"],
+      entryValue: number,
+      exitOp: BuilderCondition["operator"],
+      exitValue: number,
+      output = "value",
+    ) => {
+      entry.push({
+        id: `auto_entry_${ts}_level`,
+        left: indicatorOperand(output),
+        operator: entryOp,
+        right: valueOperand(entryValue),
+      });
+      exit.push({
+        id: `auto_exit_${ts}_level`,
+        left: indicatorOperand(output),
+        operator: exitOp,
+        right: valueOperand(exitValue),
+      });
+    };
+    const pushTrend = (output = "value") => {
+      entry.push({
+        id: `auto_entry_${ts}_trend`,
+        left: indicatorOperand(output),
+        operator: "rising",
+        right: valueOperand(0),
+        lookbackBars: 3,
+      });
+      exit.push({
+        id: `auto_exit_${ts}_trend`,
+        left: indicatorOperand(output),
+        operator: "falling",
+        right: valueOperand(0),
+        lookbackBars: 3,
+      });
+    };
+    const pushCloseCross = (entryOutput: string, exitOutput: string) => {
+      entry.push({
+        id: `auto_entry_${ts}_price`,
+        left: { type: "price", priceField: "close" },
+        operator: "cross_above",
+        right: indicatorOperand(entryOutput),
+      });
+      exit.push({
+        id: `auto_exit_${ts}_price`,
+        left: { type: "price", priceField: "close" },
+        operator: "cross_below",
+        right: indicatorOperand(exitOutput),
+      });
+    };
+
     // ── 1) 이동평균 / 오버레이 → 가격 교차 ──
     if (MA_OVERLAY.has(id)) {
       const sameType = maIndicators[id] || [];
-      if (sameType.length <= 1) {
-        entry.push({
-          id: `auto_entry_${ts}_ma`,
-          left: { type: "price", priceField: "close" },
-          operator: "cross_above",
-          right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        });
-        exit.push({
-          id: `auto_exit_${ts}_ma`,
-          left: { type: "price", priceField: "close" },
-          operator: "cross_below",
-          right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        });
-      }
+      if (sameType.length <= 1) pushCloseCross("value", "value");
       return;
     }
 
-    // ── 2) 가격 오버레이 → 가격 교차 ──
+    // ── 2) 가격 오버레이 → 가격 교차 (close 와 같은 가격 단위) ──
     if (PRICE_OVERLAY.has(id)) {
-      const out = "value";
+      pushCloseCross("value", "value");
+      return;
+    }
+
+    // ── 3) 밴드 → 가격 vs 상하단 ──
+    if (BAND.has(id)) {
+      pushCloseCross("lower", "upper");
+      return;
+    }
+
+    // ── 4) 봉 가격 → 시가(open) 교차 ──
+    if (id === "price_source") {
+      pushCloseCross("open", "open");
+      return;
+    }
+
+    // ── 5) 최근 고저점 기준 밴드 → close vs 트리거 ──
+    if (id === "recent_extrema_band") {
+      pushCloseCross("high_trigger", "low_trigger");
+      return;
+    }
+
+    // ── 6) 시초 범위 → close vs 상/하단 ──
+    if (id === "opening_range") {
+      pushCloseCross("high", "low");
+      return;
+    }
+
+    // ── 7) 피봇 포인트 → high/low 출력 사용 ──
+    if (id === "pivot") {
+      pushCloseCross("high", "low");
+      return;
+    }
+
+    // ── 8) 거래량 추세 → 일봉 단위라도 가격 비교 대신 추세 ──
+    if (VOLUME_TREND.has(id)) {
+      pushTrend("value");
+      return;
+    }
+
+    // ── 9) 수급(순매수) → 0 기준 초과/하회 ──
+    if (INVESTOR_FLOW.has(id)) {
+      pushLevel("greater_than", 0, "less_than", 0);
+      return;
+    }
+
+    // ── 10) 거래량 비율/스파이크 ──
+    if (id === "volume_ratio") {
+      pushLevel("greater_than", 1.5, "less_than", 0.8);
+      return;
+    }
+    if (id === "volume_spike") {
+      pushLevel("greater_equal", 1, "less_equal", 0);
+      return;
+    }
+
+    // ── 11) 이격·수렴도 ──
+    if (id === "ema_distance_pct") {
+      pushLevel("cross_above", 0, "cross_below", 0);
+      return;
+    }
+    if (id === "ma_gap_pct") {
+      pushLevel("greater_than", 2, "less_than", 0.5, "gap_pct");
+      return;
+    }
+    if (id === "range_compression") {
+      pushLevel("less_than", 0.7, "greater_than", 1.2);
+      return;
+    }
+    if (id === "higher_low_count") {
+      pushLevel("greater_equal", 2, "less_equal", 0);
+      return;
+    }
+    if (id === "lower_high_count") {
+      pushLevel("less_equal", 0, "greater_equal", 2);
+      return;
+    }
+
+    // ── 12) 레짐·다이버전스 ──
+    if (REGIME_BULL_BEAR.has(id)) {
       entry.push({
-        id: `auto_entry_${ts}_overlay`,
-        left: { type: "price", priceField: "close" },
-        operator: "cross_above",
-        right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: out },
+        id: `auto_entry_${ts}_regime`,
+        left: indicatorOperand("bull"),
+        operator: "greater_equal",
+        right: valueOperand(1),
       });
       exit.push({
-        id: `auto_exit_${ts}_overlay`,
-        left: { type: "price", priceField: "close" },
-        operator: "cross_below",
-        right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: out },
+        id: `auto_exit_${ts}_regime`,
+        left: indicatorOperand("bear"),
+        operator: "greater_equal",
+        right: valueOperand(1),
+      });
+      return;
+    }
+    if (id === "supercycle_regime") {
+      pushLevel("greater_equal", 1, "less_equal", 0, "active");
+      return;
+    }
+    if (id === "adaptive_exit") {
+      entry.push({
+        id: `auto_entry_${ts}_exit`,
+        left: indicatorOperand("bull_mode"),
+        operator: "greater_equal",
+        right: valueOperand(1),
+      });
+      exit.push({
+        id: `auto_exit_${ts}_exit`,
+        left: indicatorOperand("allow_exit"),
+        operator: "greater_equal",
+        right: valueOperand(1),
+      });
+      return;
+    }
+    if (id === "time_window_guard") {
+      entry.push({
+        id: `auto_entry_${ts}_window`,
+        left: indicatorOperand("allow_entry"),
+        operator: "greater_equal",
+        right: valueOperand(1),
+      });
+      exit.push({
+        id: `auto_exit_${ts}_window`,
+        left: indicatorOperand("force_exit"),
+        operator: "greater_equal",
+        right: valueOperand(1),
       });
       return;
     }
 
-    // ── 3) 0~100 범위 오실레이터 → 과매도/과매수 ──
+    // ── 13) 연속 일수 → 3 이상 / 0 이하 ──
+    if (id === "consecutive") {
+      pushLevel("greater_equal", 3, "less_equal", 0);
+      return;
+    }
+
+    // ── 14) 표준편차·분산 → 가격 스케일 독립 추세 ──
+    if (SCALE_FREE_TREND.has(id)) {
+      pushTrend("value");
+      return;
+    }
+
+    // ── 15) 0~100 범위 오실레이터 → 과매도/과매수 ──
     if (RANGE_0_100.has(id)) {
-      entry.push({
-        id: `auto_entry_${ts}_rng100`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "cross_above",
-        right: { type: "value", value: 30 },
-      });
-      exit.push({
-        id: `auto_exit_${ts}_rng100`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "cross_below",
-        right: { type: "value", value: 70 },
-      });
+      pushLevel("cross_above", 30, "cross_below", 70);
       return;
     }
 
-    // ── 4) 스토캐스틱류 → %K 기준 과매도/과매수 ──
+    // ── 16) 스토캐스틱류 → %K 기준 과매도/과매수 ──
     if (STOCH_LIKE.has(id)) {
-      entry.push({
-        id: `auto_entry_${ts}_stoch`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "k" },
-        operator: "cross_above",
-        right: { type: "value", value: 20 },
-      });
-      exit.push({
-        id: `auto_exit_${ts}_stoch`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "k" },
-        operator: "cross_below",
-        right: { type: "value", value: 80 },
-      });
+      pushLevel("cross_above", 20, "cross_below", 80, "k");
       return;
     }
 
-    // ── 5) 시그널라인 교차 (MACD류) → value↔signal ──
+    // ── 17) 시그널라인 교차 (MACD류) → value↔signal ──
     if (SIGNAL_CROSS.has(id)) {
       entry.push({
         id: `auto_entry_${ts}_sigx`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
+        left: indicatorOperand("value"),
         operator: "cross_above",
-        right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "signal" },
+        right: indicatorOperand("signal"),
       });
       exit.push({
         id: `auto_exit_${ts}_sigx`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
+        left: indicatorOperand("value"),
         operator: "cross_below",
-        right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "signal" },
+        right: indicatorOperand("signal"),
       });
       return;
     }
 
-    // ── 6) 밴드 → 가격 vs 상하단 ──
-    if (BAND.has(id)) {
-      entry.push({
-        id: `auto_entry_${ts}_band`,
-        left: { type: "price", priceField: "close" },
-        operator: "cross_above",
-        right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "lower" },
-      });
-      exit.push({
-        id: `auto_exit_${ts}_band`,
-        left: { type: "price", priceField: "close" },
-        operator: "cross_below",
-        right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "upper" },
-      });
-      return;
-    }
-
-    // ── 7) ±100 범위 (CCI, CMO) → -100/+100 교차 ──
+    // ── 18) ±100 범위 (CCI, CMO) → -100/+100 교차 ──
     if (RANGE_WIDE.has(id)) {
-      entry.push({
-        id: `auto_entry_${ts}_wide`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "cross_above",
-        right: { type: "value", value: -100 },
-      });
-      exit.push({
-        id: `auto_exit_${ts}_wide`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "cross_below",
-        right: { type: "value", value: 100 },
-      });
+      pushLevel("cross_above", -100, "cross_below", 100);
       return;
     }
 
-    // ── 8) Williams %R → -80/-20 교차 ──
+    // ── 19) Williams %R → -80/-20 교차 ──
     if (RANGE_NEG.has(id)) {
-      entry.push({
-        id: `auto_entry_${ts}_neg`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "cross_above",
-        right: { type: "value", value: -80 },
-      });
-      exit.push({
-        id: `auto_exit_${ts}_neg`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "cross_below",
-        right: { type: "value", value: -20 },
-      });
+      pushLevel("cross_above", -80, "cross_below", -20);
       return;
     }
 
-    // ── 9) 방향성 (Aroon, Vortex) → plus↔minus 교차 ──
+    // ── 20) 방향성 (Aroon, Vortex) → plus↔minus 교차 ──
     if (DIRECTIONAL.has(id)) {
       const plus = id === "aroon" ? "aroon_up" : "plus_vi";
       const minus = id === "aroon" ? "aroon_down" : "minus_vi";
       entry.push({
         id: `auto_entry_${ts}_dir`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: plus },
+        left: indicatorOperand(plus),
         operator: "cross_above",
-        right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: minus },
+        right: indicatorOperand(minus),
       });
       exit.push({
         id: `auto_exit_${ts}_dir`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: plus },
+        left: indicatorOperand(plus),
         operator: "cross_below",
-        right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: minus },
+        right: indicatorOperand(minus),
       });
       return;
     }
 
-    // ── 10) 추세 강도 → 임계값 초과/하회 ──
+    // ── 21) 추세 강도 → 임계값 초과/하회 ──
     if (TREND_STRENGTH.has(id)) {
       const entryVal = id === "chop" ? 38.2 : (id === "mass_index" ? 27 : 25);
       const exitVal = id === "chop" ? 61.8 : (id === "mass_index" ? 26.5 : 20);
-      const entryOp = id === "chop" ? "cross_below" as const : "cross_above" as const;
-      const exitOp = id === "chop" ? "cross_above" as const : "cross_below" as const;
-      entry.push({
-        id: `auto_entry_${ts}_trend`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: entryOp,
-        right: { type: "value", value: entryVal },
-      });
-      exit.push({
-        id: `auto_exit_${ts}_trend`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: exitOp,
-        right: { type: "value", value: exitVal },
-      });
+      if (id === "chop") {
+        pushLevel("cross_below", entryVal, "cross_above", exitVal);
+      } else {
+        pushLevel("cross_above", entryVal, "cross_below", exitVal);
+      }
       return;
     }
 
-    // ── 11) 제로라인 교차 → 0 상향/하향 돌파 ──
+    // ── 22) 제로라인 교차 → 0 상향/하향 돌파 ──
     if (ZERO_CROSS.has(id)) {
-      entry.push({
-        id: `auto_entry_${ts}_zero`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "cross_above",
-        right: { type: "value", value: 0 },
-      });
-      exit.push({
-        id: `auto_exit_${ts}_zero`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "cross_below",
-        right: { type: "value", value: 0 },
-      });
+      pushLevel("cross_above", 0, "cross_below", 0);
       return;
     }
 
-    // ── 12) 필터/통계 → 임계값 기반 ──
+    // ── 23) 필터/통계 → 임계값 기반 ──
     if (FILTER_THRESHOLD.has(id)) {
       let entryVal = 0;
       let exitVal = 0;
@@ -374,106 +471,27 @@ function generateAutoConditions(
         case "natr": entryVal = 2.0; exitVal = 1.0; break;
         case "beta": entryVal = 1.0; exitVal = 0.8; break;
         case "volatility_ind": entryVal = 2; exitVal = 1; break;
-        case "std": entryVal = 1.0; exitVal = 0.5; break;
-        case "variance": entryVal = 1.0; exitVal = 0.5; break;
       }
-      entry.push({
-        id: `auto_entry_${ts}_filter`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "greater_than",
-        right: { type: "value", value: entryVal },
-      });
-      exit.push({
-        id: `auto_exit_${ts}_filter`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "less_than",
-        right: { type: "value", value: exitVal },
-      });
+      pushLevel("greater_than", entryVal, "less_than", exitVal);
       return;
     }
 
-    // ── 13) IBS (0~1 범위) → 과매도/과매수 ──
+    // ── 24) IBS (0~1 범위) → 과매도/과매수 ──
     if (RANGE_0_1.has(id)) {
-      entry.push({
-        id: `auto_entry_${ts}_r01`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "cross_above",
-        right: { type: "value", value: 0.2 },
-      });
-      exit.push({
-        id: `auto_exit_${ts}_r01`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "cross_below",
-        right: { type: "value", value: 0.8 },
-      });
+      pushLevel("cross_above", 0.2, "cross_below", 0.8);
       return;
     }
 
-    // ── 14) 이격도 → (현재가/N일이평)×100. 낮을수록 저평가 → 매수 신호 ──
+    // ── 25) 이격도 → (현재가/N일이평)×100. 낮을수록 저평가 → 매수 신호 ──
     if (DISPARITY.has(id)) {
-      entry.push({
-        id: `auto_entry_${ts}_disp`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "cross_below",
-        right: { type: "value", value: 95 },
-      });
-      exit.push({
-        id: `auto_exit_${ts}_disp`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "cross_above",
-        right: { type: "value", value: 105 },
-      });
+      pushLevel("cross_below", 95, "cross_above", 105);
       return;
     }
 
-    // ── 15) 피봇 포인트 → high/low 출력 사용 ──
-    if (id === "pivot") {
-      entry.push({
-        id: `auto_entry_${ts}_pivot`,
-        left: { type: "price", priceField: "close" },
-        operator: "cross_above",
-        right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "high" },
-      });
-      exit.push({
-        id: `auto_exit_${ts}_pivot`,
-        left: { type: "price", priceField: "close" },
-        operator: "cross_below",
-        right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "low" },
-      });
-      return;
-    }
-
-    // ── 16) 연속 일수 → 임계값 ──
-    if (id === "consecutive") {
-      entry.push({
-        id: `auto_entry_${ts}_cons`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "greater_than",
-        right: { type: "value", value: 3 },
-      });
-      exit.push({
-        id: `auto_exit_${ts}_cons`,
-        left: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-        operator: "less_than",
-        right: { type: "value", value: -3 },
-      });
-      return;
-    }
-
-    // ── 17) 나머지 → 가격 교차 기본값 ──
-    // obv, ad, adl
-    entry.push({
-      id: `auto_entry_${ts}_generic`,
-      left: { type: "price", priceField: "close" },
-      operator: "cross_above",
-      right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-    });
-    exit.push({
-      id: `auto_exit_${ts}_generic`,
-      left: { type: "price", priceField: "close" },
-      operator: "cross_below",
-      right: { type: "indicator", indicatorAlias: ind.alias, indicatorOutput: "value" },
-    });
+    // ── 26) 미분류 지표 → 정의된 기본 출력의 0 기준 초과/하회 (close 비교 금지) ──
+    const definition = getIndicatorById(id);
+    const out = definition?.defaultOutput || definition?.outputs[0]?.id || "value";
+    pushLevel("greater_than", 0, "less_than", 0, out);
   });
 
   // 캔들스틱 조건 생성

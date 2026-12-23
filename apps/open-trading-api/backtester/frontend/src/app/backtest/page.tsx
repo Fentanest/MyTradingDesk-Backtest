@@ -19,6 +19,9 @@
 import { consumeHandoff, sourceHash } from "@/lib/strategy-editor/handoff";
 import { parseYamlToBuilderState } from "@/lib/strategy-editor/document";
 import { normalizeStrategyTimeframe } from "@/generated/frontend-shared/strategy/strategy-timeframes";
+import { formatKstIsoDate } from "@/generated/frontend-shared/utils/desk-format";
+import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
+import { buildWtsStrategyHandoffUrl } from "@/lib/strategy-editor/wts-handoff";
 import { StrategyCheckDetails, strategyCheckErrorSummary } from "@/components/backtest/StrategyCheckDetails";
 import { RuntimeParamInputs, runtimeParamLabel } from "@/components/strategy-editor/RuntimeParamInputs";
 import { getStrategyYaml } from "@/lib/api/strategies";
@@ -422,6 +425,7 @@ const BROKER_OPTIONS = [
   { id: "kis_bankis", label: "한국투자증권 뱅키스" },
   { id: "kis_branch", label: "한국투자증권 영업점 관리 계좌" },
 ] as const;
+const DEFAULT_BACKTEST_BROKER = "kis_bankis";
 
 /** 결과에 적용된 비용: 증권사 · 수수료 · 매도세(또는 SEC·TAF) · 슬리피지 · 요율 기준일. */
 function formatAppliedCosts(assumptions: NonNullable<BacktestResult["assumptions"]>): string {
@@ -455,6 +459,7 @@ function formatAppliedCosts(assumptions: NonNullable<BacktestResult["assumptions
 }
 
 export default function BacktestPage() {
+  const [theme] = useDsTheme();
   // 데이터 (templates + strategies 합쳐서 중복 제거)
   const [allStrategies, setAllStrategies] = useState<Strategy[]>([]);
   const strategiesRef = useRef<Strategy[]>([]);
@@ -516,7 +521,7 @@ export default function BacktestPage() {
 
   // 거래 비용. 증권사는 필수 — 빈 수수료 칸은 그 증권사의 공식 기본 요율, 매도세는
   // 체결일 법정 세율(서버 비용 기본표). 숫자(0 포함)는 직접 입력. 슬리피지는 입력할 때만.
-  const [broker, setBroker] = useState("");
+  const [broker, setBroker] = useState<string>(DEFAULT_BACKTEST_BROKER);
   const [commissionRate, setCommissionRate] = useState("");
   const [taxRate, setTaxRate] = useState("");
   const [slippage, setSlippage] = useState("");
@@ -525,7 +530,7 @@ export default function BacktestPage() {
     try {
       const saved = window.localStorage.getItem("mtd:last-broker");
       if (saved && BROKER_OPTIONS.some((option) => option.id === saved)) {
-        setBroker((previous) => previous || saved);
+        setBroker(saved);
       }
     } catch {
       // 저장소 접근이 막힌 환경은 증권사 선택을 직접 받는다.
@@ -726,11 +731,12 @@ export default function BacktestPage() {
     }
     if (endDateEdited.current) return;
     const controller = new AbortController();
-    setEndDate("");
     if (!isDailyBacktestInterval(interval)) {
+      setEndDate((previous) => previous || formatKstIsoDate());
       setEndDateHint("선택한 시장·주기의 종료일을 직접 선택하세요.");
       return;
     }
+    setEndDate("");
     setEndDateHint("마지막 확정 봉 날짜를 확인하고 있습니다.");
     void fetchConfirmedEndDateChunked(selectedStocks, chunk =>
       apiGet<{ data: { end_date: string | null } }>(
@@ -883,7 +889,7 @@ export default function BacktestPage() {
     setSelectedStocks(input?.symbols ?? a?.symbols ?? [...new Set(saved.trades?.map(t => t.symbol) ?? [])]);
     setStartDate(saved.start_date); setEndDate(saved.end_date);
     setSelectedInterval(saved.interval); setInitialCapital(saved.initial_capital);
-    setBroker(input?.broker ?? a?.broker ?? "");
+    setBroker(input?.broker ?? a?.broker ?? DEFAULT_BACKTEST_BROKER);
     const pct = (v: number | null | undefined) => v == null ? "" : String(v * 100);
     setCommissionRate(pct(input ? input.commission_rate : a?.commission_rate));
     setTaxRate(pct(input ? input.tax_rate : a?.tax_rate));
@@ -2213,6 +2219,19 @@ export default function BacktestPage() {
                   <button type="button" className="ds-btn ds-btn--sm ds-btn--secondary" onClick={() => void handleFactsheetDownload()}>
                     <Download className="ds-icon ds-icon--sm" /> PDF
                   </button>
+                  {activeYaml ? (
+                    <button
+                      type="button"
+                      data-testid="backtest-send-to-wts"
+                      className="ds-btn ds-btn--sm ds-btn--secondary"
+                      onClick={() => {
+                        const url = buildWtsStrategyHandoffUrl(activeYaml, theme, window.location);
+                        window.open(url, "_blank", "noopener,noreferrer");
+                      }}
+                    >
+                      실매매로 ↗
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="ds-btn ds-btn--sm ds-btn--secondary se-bt-more-btn"

@@ -13,12 +13,9 @@ import { formatCollectionDateLabel as dateLabel } from "@/lib/backtest-time";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { formatStorageSize, formatYears } from "./markets-format";
+import { isMinuteTimeframe } from "@/generated/frontend-shared/strategy/strategy-timeframes";
 import { TrashHistoryView } from "./TrashHistoryView";
 import type { TrashPage } from "@/lib/api/collection-targets";
-
-function isMinuteTimeframe(timeframe: string): boolean {
-  return /^\d+m$/i.test(timeframe);
-}
 
 export function storedSymbolSummary(item: StoredSymbol) {
   const coordinates = item.coordinates.map(value => {

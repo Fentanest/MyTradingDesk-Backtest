@@ -3,6 +3,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { writeHandoff } from "@/lib/strategy-editor/handoff";
 import { useRouter } from "next/navigation";
 import { useStrategyBuilder, INITIAL_STATE } from "@/hooks/useStrategyBuilder";
+import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
+import { applyDefaultStopLoss } from "@/lib/strategy-editor/intent-strip";
+import { buildWtsStrategyHandoffUrl } from "@/lib/strategy-editor/wts-handoff";
 import { listStrategies, getStrategyYaml, saveStrategyYaml, type StrategyYamlArtifact } from "@/lib/api/strategies";
 import { getTemplate, listTemplates, createStrategyValidationSession, downloadBlob } from "@/lib/api/files";
 import { editDocument, openDocument } from "@/lib/strategy-editor/edit-document";
@@ -116,6 +119,7 @@ export function StrategyEditor() {
     metadata: { ...INITIAL_STATE.metadata, id: generateStrategySlug(INITIAL_STATE.metadata.name) },
   }), []);
   const builder = useStrategyBuilder(initialState), state = builder.state;
+  const [theme] = useDsTheme();
   const allConditionGroups = useMemo(
     () => [state.entry, state.exit, ...(state.trading ? [state.trading] : [])],
     [state.entry, state.exit, state.trading],
@@ -469,7 +473,16 @@ export function StrategyEditor() {
           <p className="ds-hint">한 번 진입할 때 투입할 금액·수량 기준</p>
           {sizingEnabled && (
             <div className="se-risk-controls se-risk-controls--wrap">
-              <select className="ds-select" aria-label="진입 비중 기준" value={sizingBasis} disabled={hasFixedCash} onChange={e => setSizing({ basis: e.target.value as NonNullable<typeof sizing>["basis"] })}>
+              <select
+                className="ds-select"
+                aria-label="진입 비중 기준"
+                value={sizingBasis}
+                disabled={hasFixedCash}
+                onChange={e => {
+                  const basis = e.target.value as NonNullable<typeof sizing>["basis"];
+                  setSizing(basis === "atr_risk" ? { basis, fixedCash: null } : { basis });
+                }}
+              >
                 <option value="equity_pct">계좌 평가금액+현금 비중 (%)</option>
                 <option value="cash_pct">보유 현금 비중 (%)</option>
                 <option value="fixed_qty">고정 주수</option>
@@ -477,7 +490,42 @@ export function StrategyEditor() {
                 <option value="atr_risk">ATR 위험 비율 (%)</option>
               </select>
               <input className="ds-input ds-num" type="number" min={0} aria-label="진입 비중 값" value={sizingValue} disabled={hasFixedCash} onChange={e => setSizing({ value: Number(e.target.value) })} />
-              <input className="ds-input ds-num" type="number" min={0} aria-label="고정 금액(선택)" placeholder="고정 금액(선택)" value={sizing?.fixedCash ?? ""} onChange={e => setSizing({ fixedCash: e.target.value === "" ? null : Number(e.target.value) })} />
+              <span className="ds-caption">{sizingBasis === "fixed_qty" ? "주" : "%"}</span>
+              {sizingBasis === "atr_risk" ? (
+                <>
+                  <span className="inline-flex items-center gap-1 min-w-0">
+                    <span className="ds-caption">ATR 기간</span>
+                    <input
+                      className="ds-input ds-num"
+                      type="number"
+                      min={1}
+                      step={1}
+                      aria-label="진입 비중 ATR 기간"
+                      value={sizing?.atrPeriod ?? 14}
+                      onChange={e => setSizing({ atrPeriod: Math.max(1, Math.trunc(Number(e.target.value) || 14)) })}
+                    />
+                    <span className="ds-caption">봉</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 min-w-0">
+                    <span className="ds-caption">ATR 배수</span>
+                    <input
+                      className="ds-input ds-num"
+                      type="number"
+                      min={0.1}
+                      step={0.1}
+                      aria-label="진입 비중 ATR 배수"
+                      value={sizing?.atrMultiplier ?? 2}
+                      onChange={e => setSizing({ atrMultiplier: Number(e.target.value) })}
+                    />
+                    <span className="ds-caption">배</span>
+                  </span>
+                </>
+              ) : (
+                <>
+                  <input className="ds-input ds-num" type="number" min={0} aria-label="고정 금액(선택)" placeholder="고정 금액(선택)" value={sizing?.fixedCash ?? ""} onChange={e => setSizing({ fixedCash: e.target.value === "" ? null : Number(e.target.value) })} />
+                  <span className="ds-caption">원</span>
+                </>
+              )}
               {hasFixedCash && (
                 <span data-testid="core-sizing-fixed-cash-chip" className="se-smart-chip se-smart-chip--info">
                   고정 금액 우선 적용
@@ -512,8 +560,16 @@ export function StrategyEditor() {
               </select>
               {risk.stopLoss.basis === "atr" ? (
                 <>
-                  <input className="ds-input ds-num" type="number" min={1} aria-label="손절 ATR 기간" value={risk.stopLoss.atrPeriod ?? 14} onChange={e => builder.setRisk({ stopLoss: setAtrField(risk.stopLoss, "atrPeriod", Number(e.target.value)) })} />
-                  <input className="ds-input ds-num" type="number" min={0.1} step={0.1} aria-label="손절 ATR 배수" value={risk.stopLoss.atrMultiplier ?? 2} onChange={e => builder.setRisk({ stopLoss: setAtrField(risk.stopLoss, "atrMultiplier", Number(e.target.value)) })} />
+                  <span className="inline-flex items-center gap-1 min-w-0">
+                    <span className="ds-caption">기간</span>
+                    <input className="ds-input ds-num" type="number" min={1} aria-label="손절 ATR 기간" value={risk.stopLoss.atrPeriod ?? 14} onChange={e => builder.setRisk({ stopLoss: setAtrField(risk.stopLoss, "atrPeriod", Number(e.target.value)) })} />
+                    <span className="ds-caption">봉</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 min-w-0">
+                    <span className="ds-caption">배수</span>
+                    <input className="ds-input ds-num" type="number" min={0.1} step={0.1} aria-label="손절 ATR 배수" value={risk.stopLoss.atrMultiplier ?? 2} onChange={e => builder.setRisk({ stopLoss: setAtrField(risk.stopLoss, "atrMultiplier", Number(e.target.value)) })} />
+                    <span className="ds-caption">배</span>
+                  </span>
                 </>
               ) : (
                 <>
@@ -544,8 +600,16 @@ export function StrategyEditor() {
               </select>
               {risk.takeProfit.basis === "atr" ? (
                 <>
-                  <input className="ds-input ds-num" type="number" min={1} aria-label="익절 ATR 기간" value={risk.takeProfit.atrPeriod ?? 14} onChange={e => builder.setRisk({ takeProfit: setAtrField(risk.takeProfit, "atrPeriod", Number(e.target.value)) })} />
-                  <input className="ds-input ds-num" type="number" min={0.1} step={0.1} aria-label="익절 ATR 배수" value={risk.takeProfit.atrMultiplier ?? 2} onChange={e => builder.setRisk({ takeProfit: setAtrField(risk.takeProfit, "atrMultiplier", Number(e.target.value)) })} />
+                  <span className="inline-flex items-center gap-1 min-w-0">
+                    <span className="ds-caption">기간</span>
+                    <input className="ds-input ds-num" type="number" min={1} aria-label="익절 ATR 기간" value={risk.takeProfit.atrPeriod ?? 14} onChange={e => builder.setRisk({ takeProfit: setAtrField(risk.takeProfit, "atrPeriod", Number(e.target.value)) })} />
+                    <span className="ds-caption">봉</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 min-w-0">
+                    <span className="ds-caption">배수</span>
+                    <input className="ds-input ds-num" type="number" min={0.1} step={0.1} aria-label="익절 ATR 배수" value={risk.takeProfit.atrMultiplier ?? 2} onChange={e => builder.setRisk({ takeProfit: setAtrField(risk.takeProfit, "atrMultiplier", Number(e.target.value)) })} />
+                    <span className="ds-caption">배</span>
+                  </span>
                 </>
               ) : risk.takeProfit.basis === "r_multiple" ? (
                 <>
@@ -586,8 +650,16 @@ export function StrategyEditor() {
               </select>
               {risk.trailingStop.basis === "atr" ? (
                 <>
-                  <input className="ds-input ds-num" type="number" min={1} aria-label="트레일링 ATR 기간" value={risk.trailingStop.atrPeriod ?? 14} onChange={e => builder.setRisk({ trailingStop: setAtrField(risk.trailingStop, "atrPeriod", Number(e.target.value)) })} />
-                  <input className="ds-input ds-num" type="number" min={0.1} step={0.1} aria-label="트레일링 ATR 배수" value={risk.trailingStop.atrMultiplier ?? 2} onChange={e => builder.setRisk({ trailingStop: setAtrField(risk.trailingStop, "atrMultiplier", Number(e.target.value)) })} />
+                  <span className="inline-flex items-center gap-1 min-w-0">
+                    <span className="ds-caption">기간</span>
+                    <input className="ds-input ds-num" type="number" min={1} aria-label="트레일링 ATR 기간" value={risk.trailingStop.atrPeriod ?? 14} onChange={e => builder.setRisk({ trailingStop: setAtrField(risk.trailingStop, "atrPeriod", Number(e.target.value)) })} />
+                    <span className="ds-caption">봉</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 min-w-0">
+                    <span className="ds-caption">배수</span>
+                    <input className="ds-input ds-num" type="number" min={0.1} step={0.1} aria-label="트레일링 ATR 배수" value={risk.trailingStop.atrMultiplier ?? 2} onChange={e => builder.setRisk({ trailingStop: setAtrField(risk.trailingStop, "atrMultiplier", Number(e.target.value)) })} />
+                    <span className="ds-caption">배</span>
+                  </span>
                 </>
               ) : (
                 <>
@@ -595,6 +667,34 @@ export function StrategyEditor() {
                   <span className="ds-caption">%</span>
                 </>
               )}
+              <span className="inline-flex items-center gap-1 min-w-0">
+                <span className="ds-caption">강세장 폭 (선택, %)</span>
+                <input
+                  className="ds-input ds-num"
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={0.1}
+                  aria-label="트레일링 강세장 폭"
+                  value={risk.trailingStop.bullPercent ?? ""}
+                  onChange={e => builder.setRisk({ trailingStop: { ...risk.trailingStop, bullPercent: e.target.value === "" ? null : Number(e.target.value) } })}
+                />
+                <span className="ds-caption">%</span>
+              </span>
+              <span className="inline-flex items-center gap-1 min-w-0">
+                <span className="ds-caption">작동 수익률 (선택, %)</span>
+                <input
+                  className="ds-input ds-num"
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={0.1}
+                  aria-label="트레일링 작동 수익률"
+                  value={risk.trailingStop.activationProfitPct ?? ""}
+                  onChange={e => builder.setRisk({ trailingStop: { ...risk.trailingStop, activationProfitPct: e.target.value === "" ? null : Number(e.target.value) } })}
+                />
+                <span className="ds-caption">%</span>
+              </span>
             </div>
           )}
         </div>
@@ -602,7 +702,7 @@ export function StrategyEditor() {
     );
   };
   const activeRiskCount = advancedRiskCount(state);
-  const quickStopLoss = () => builder.setRisk({ stopLoss: { ...state.risk.stopLoss, enabled: true, basis: "entry_pct", percent: 5 } });
+  const quickStopLoss = () => builder.setRisk({ stopLoss: applyDefaultStopLoss(state.risk).stopLoss });
   const quickReentryCooldown = () => builder.setRisk({ reentryCooldown: { enabled: true, bars: 3, after: "loss_exit" } });
   const runBacktest = async () => {
     if (formError) return report(formError);
@@ -693,6 +793,16 @@ export function StrategyEditor() {
       <div className="se-topbar-actions">
         <button type="button" className={`ds-btn ds-btn--sm ${dirty ? "ds-btn--primary" : "ds-btn--secondary"}`} disabled={busy || draft !== null} onClick={() => void save()}>{busy ? "처리 중…" : "저장"}</button>
         <button type="button" className={`ds-btn ds-btn--sm ${!dirty ? "ds-btn--primary" : "ds-btn--secondary"}`} disabled={busy || draft !== null} onClick={() => void runBacktest()}>백테스트 →</button>
+        <button
+          type="button"
+          data-testid="strategy-send-to-wts"
+          className="ds-btn ds-btn--secondary ds-btn--sm"
+          disabled={busy || draft !== null}
+          onClick={() => {
+            const url = buildWtsStrategyHandoffUrl(yaml, theme, window.location);
+            window.open(url, "_blank", "noopener,noreferrer");
+          }}
+        >실매매로 ↗</button>
         <button
           ref={overflowButtonRef}
           type="button"
@@ -830,6 +940,7 @@ export function StrategyEditor() {
                   onRemoveIndicator={builder.removeIndicator}
                   allConditionGroups={allConditionGroups}
                   eventFieldsEnabled
+                  signalTimeframe={effectiveTimeframe}
                 />
               </section>
               <section className="se-card se-stack se-stage-card" id="strategy-stage-exit">
@@ -852,6 +963,7 @@ export function StrategyEditor() {
                   onRemoveIndicator={builder.removeIndicator}
                   allConditionGroups={allConditionGroups}
                   eventFieldsEnabled
+                  signalTimeframe={effectiveTimeframe}
                 />
               </section>
               <section className="se-card se-stack se-stage-card" id="strategy-stage-risk" aria-label="③ 위험 관리">
@@ -916,7 +1028,7 @@ export function StrategyEditor() {
                       {renderIndicatorBar()}
                       <div id="strategy-indicators">
                         <IndicatorSelector
-                          signalTimeframe={state.signalTimeframe}
+                          signalTimeframe={effectiveTimeframe}
                           selectedIndicators={state.indicators}
                           onAddIndicator={builder.addIndicatorWithAutoConditions}
                           onUpdateIndicator={builder.updateIndicator}
@@ -955,6 +1067,7 @@ export function StrategyEditor() {
                         onRemoveIndicator={builder.removeIndicator}
                         allConditionGroups={allConditionGroups}
                         eventFieldsEnabled
+                        signalTimeframe={effectiveTimeframe}
                       />
                     )}
                   </div>

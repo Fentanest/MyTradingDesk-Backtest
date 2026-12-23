@@ -58,7 +58,7 @@ import {
   setGroupNegate,
   updateConditionAt,
 } from "@/lib/strategy-editor/conditionGroupHelpers";
-import { numericInputDisplay, operandForDisplay, refDisplay, refOptionLabel, resolveParamRef } from "../builder-workspace-model";
+import { numericInputDisplay, operandForDisplay, refDisplay, refOptionLabel, resolveParamForDisplay, resolveParamRef } from "../builder-workspace-model";
 import {
   buildConditionForIndicator,
   countIndicatorUsageAcrossGroups,
@@ -82,6 +82,7 @@ import {
 } from "@/lib/strategy-editor/condition-smart-hints";
 import type { ParamValue } from "@/generated/frontend-shared/strategy/file-types";
 import {
+  ALL_INDICATORS,
   CANDLE_REFERENCE_OPTIONS,
   PRICE_FIELDS,
   SERIES_TARGET_OPTIONS,
@@ -91,6 +92,13 @@ import {
   seriesTargetLabel,
   seriesTimeframeLabel,
 } from "@/generated/frontend-shared/strategy/constants";
+import { isMinuteTimeframe } from "@/generated/frontend-shared/strategy/strategy-timeframes";
+import {
+  buildIndicatorNameCounts,
+  getIndicatorDisplayName,
+  getIndicatorOptionLabel,
+  isIntradayOnlyIndicator,
+} from "@/lib/strategy-editor/display-labels";
 
 interface ConditionBuilderProps {
   title: string;
@@ -115,6 +123,8 @@ interface ConditionBuilderProps {
   onRemoveIndicator?: (indicatorId: string) => void;
   /** 다른 단계(진입·청산·보유 중)까지 포함한 조건 묶음. 지표 사용 횟수 표시용. */
   allConditionGroups?: BuilderConditionGroup[];
+  /** 전략 실행 봉 주기. 일봉에서 장중 분봉 전용 지표 안내용. */
+  signalTimeframe?: string;
 }
 
 export { CALENDAR_OPERATORS };
@@ -289,32 +299,6 @@ const OPERATOR_HELP_TEXT: Record<ConditionOperator, string> = {
   falling: "지정한 봉 수 동안 매 봉 값이 이전 봉보다 작아지면 참입니다.",
 };
 
-function getIndicatorDisplayName(indicator: BuilderIndicator): string {
-  if (indicator.displayName) return indicator.displayName;
-
-  const def = getIndicatorById(indicator.indicatorId);
-  if (!def) return indicator.alias;
-
-  const baseName = def.nameKo;
-  const mainParam = Object.values(indicator.params)[0];
-  const paramStr = mainParam !== undefined ? `(${mainParam})` : "";
-  return `${baseName}${paramStr}`;
-}
-
-function buildIndicatorNameCounts(indicators: BuilderIndicator[]): Map<string, number> {
-  const counts = new Map<string, number>();
-  indicators.forEach((indicator) => {
-    const name = getIndicatorDisplayName(indicator);
-    counts.set(name, (counts.get(name) ?? 0) + 1);
-  });
-  return counts;
-}
-
-function getIndicatorOptionLabel(indicator: BuilderIndicator, counts: Map<string, number>): string {
-  const displayName = getIndicatorDisplayName(indicator);
-  return (counts.get(displayName) ?? 0) > 1 ? `${displayName} · ${indicator.alias}` : displayName;
-}
-
 function createDefaultOperand(
   type: ConditionOperandType,
   indicators: BuilderIndicator[],
@@ -369,6 +353,7 @@ export function ConditionBuilder({
   onOpenIndicatorCatalog,
   onRemoveIndicator,
   allConditionGroups,
+  signalTimeframe = "1d",
 }: ConditionBuilderProps) {
   const [templateTab, setTemplateTab] = useState<"indicator" | "index" | "candlestick" | null>(null);
   const [indexQuery, setIndexQuery] = useState("");
@@ -697,6 +682,7 @@ export function ConditionBuilder({
                   canMoveDown={index < group.conditions.length - 1}
                   eventFieldsEnabled={eventFieldsEnabled}
                   runtimeParams={runtimeParams}
+                  signalTimeframe={signalTimeframe}
                 />
               )}
             </div>
@@ -946,7 +932,7 @@ export function ConditionBuilder({
           })}
           {onOpenIndicatorCatalog && (
             <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={onOpenIndicatorCatalog}>
-              전체 지표 검색·편집 (80종)…
+              {`전체 지표 검색·편집 (${ALL_INDICATORS.length}종)…`}
             </button>
           )}
         </div>
@@ -1220,6 +1206,7 @@ interface ConditionCardProps {
   canMoveDown: boolean;
   eventFieldsEnabled: boolean;
   runtimeParams: BuilderRuntimeParam[];
+  signalTimeframe: string;
 }
 
 function NegateToggle({ negate, label, onChange }: { negate?: boolean; label: string; onChange: (negate: boolean) => void }) {
@@ -1317,6 +1304,7 @@ function ConditionCard({
   canMoveDown,
   eventFieldsEnabled,
   runtimeParams,
+  signalTimeframe,
 }: ConditionCardProps) {
   const leftTypes = eventFieldsEnabled
     ? [...LEFT_OPERAND_TYPES, "event" as const]
@@ -1344,6 +1332,14 @@ function ConditionCard({
   const updateRight = (operand: ConditionOperand) => {
     onUpdate(buildRightOperandUpdate(condition, operand));
   };
+  const intradayOnlyHint = !isMinuteTimeframe(signalTimeframe) &&
+    [condition.left, condition.right].some((operand) => {
+      if (operand.type !== "indicator" || !operand.indicatorAlias) return false;
+      const found = indicators.find((indicator) => indicator.alias === operand.indicatorAlias);
+      if (!found) return isIntradayOnlyIndicator(operand.indicatorAlias);
+      const resolvedId = String(resolveParamForDisplay(found.indicatorId, runtimeParams, "strategy.indicators[].id"));
+      return isIntradayOnlyIndicator(resolvedId);
+    });
   return (
     <div
       draggable
@@ -1400,12 +1396,19 @@ function ConditionCard({
         condition.left.type === "indicator" &&
         condition.right.type === "indicator" &&
         condition.left.indicatorAlias &&
-        condition.left.indicatorAlias === condition.right.indicatorAlias && (
+        condition.left.indicatorAlias === condition.right.indicatorAlias &&
+        (condition.left.indicatorOutput ?? "value") === (condition.right.indicatorOutput ?? "value") && (
           <div className="flex items-center gap-1.5 px-3 py-1.5 mb-2 text-xs text-[var(--ds-ink-secondary)] bg-[color-mix(in_srgb,var(--ds-danger)_10%,var(--ds-surface))] border border-[color-mix(in_srgb,var(--ds-danger)_45%,var(--ds-hairline))] rounded-lg">
             <AlertCircle className="w-3.5 h-3.5 flex-shrink-0 text-[var(--ds-danger)]" />
             <span>양쪽이 같은 지표입니다 — 조건이 절대 충족되지 않습니다. 오른쪽을 다른 지표로 변경하세요.</span>
           </div>
         )}
+
+      {intradayOnlyHint ? (
+        <p data-testid="intraday-only-indicator-hint" className="se-smart-chip se-smart-chip--warn">
+          일봉에서는 작동하지 않아요 · 분봉으로 바꾸면 활성화됩니다
+        </p>
+      ) : null}
 
       {/* 3-column layout: Left | Operator | Right */}
       <div className="se-cond-operands-grid">
@@ -1948,6 +1951,56 @@ function OperandEditor({
   const metadata = resolveParamRef(location.replace(/[^.]+$/, location.endsWith(".indicator") ? "output" : "compare_output"), operand.indicatorOutput, runtimeParams);
   const operandNote = shown.result.label ?? (displayOperand.type !== "indicator" ? metadata.label : undefined);
   const selectedWeekday = isWeekdayNumber(displayOperand.value) ? displayOperand.value : 1;
+  const paramBindingMode =
+    runtimeParams.length > 0 &&
+    !weekdayMode &&
+    textEventField !== "side" &&
+    textEventField !== "order_id";
+  const linkedParamRef =
+    typeof operand.value === "string" && operand.value.startsWith("$") ? operand.value : null;
+  const isLinkedParam = paramBindingMode && linkedParamRef !== null;
+  const linkedParamOptionValue = linkedParamRef
+    ? (() => {
+        const name = linkedParamRef.startsWith("$params.")
+          ? linkedParamRef.slice("$params.".length)
+          : linkedParamRef.slice(1);
+        return runtimeParams.some((param) => param.name === name) ? `$${name}` : linkedParamRef;
+      })()
+    : "";
+  const resolvedLinkedNumber =
+    typeof displayOperand.value === "number" && Number.isFinite(displayOperand.value)
+      ? displayOperand.value
+      : typeof operand.value === "number" && Number.isFinite(operand.value)
+        ? operand.value
+        : 0;
+  const paramRefToggle = (
+    <button
+      type="button"
+      data-testid="operand-param-ref-toggle"
+      aria-label={`${label} 매개변수 연결`}
+      aria-pressed={isLinkedParam}
+      className={cn("ds-btn ds-btn--secondary ds-btn--sm", isLinkedParam && "is-active")}
+      onClick={() => {
+        if (!paramBindingMode) return;
+        if (isLinkedParam) {
+          onChange({ type: "value", value: resolvedLinkedNumber });
+        } else {
+          onChange({ type: "value", value: `$${runtimeParams[0].name}` });
+        }
+      }}
+    >
+      $
+    </button>
+  );
+  const withParamToggle = (input: React.ReactNode) =>
+    paramBindingMode ? (
+      <div className="flex items-center gap-1 min-w-0">
+        {input}
+        {paramRefToggle}
+      </div>
+    ) : (
+      input
+    );
 
   const handleTypeChange = (type: ConditionOperandType) => {
     onChange(createDefaultOperand(type, indicators, avoidAlias));
@@ -1986,7 +2039,25 @@ function OperandEditor({
           <p className="text-[11px] text-[var(--ds-ink-secondary)]">{operandNote}</p>
         </div>
       ) : displayOperand.type === "value" ? (
-        weekdayMode && !shown.result.ref ? (
+        isLinkedParam ? (
+          <div className="flex items-center gap-1 min-w-0">
+            <select
+              data-testid="operand-param-ref-select"
+              aria-label={`${label} 런타임 매개변수`}
+              value={linkedParamOptionValue}
+              onChange={(event) => onChange({ type: "value", value: event.target.value })}
+              className="min-w-0 flex-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-2 text-xs font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
+            >
+              {runtimeParams.map((param) => (
+                <option key={param.id ?? param.name} value={`$${param.name}`}>{`$${param.name}`}</option>
+              ))}
+              {runtimeParams.every((param) => `$${param.name}` !== linkedParamOptionValue) ? (
+                <option value={linkedParamOptionValue}>{linkedParamRef}</option>
+              ) : null}
+            </select>
+            {paramRefToggle}
+          </div>
+        ) : weekdayMode && !shown.result.ref ? (
           <select
             value={selectedWeekday}
             onChange={(event) => onChange({ type: "value", value: Number(event.target.value) })}
@@ -2014,31 +2085,35 @@ function OperandEditor({
         ) : textEventField !== "order_id" &&
           (typeof displayOperand.value === "boolean" || typeof displayOperand.value === "string") ? (
           // F8: 숫자가 아닌 값(문자·불리언, 또는 그런 값으로 풀린 참조)은 0 으로 바꾸지 않고 그대로 보인다.
-          <input
-            type="text"
-            value={String(displayOperand.value)}
-            onChange={(event) => onChange({ type: "value", value: event.target.value })}
-            className="w-full min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
-            aria-label={`${label} 값`}
-          />
+          withParamToggle(
+            <input
+              type="text"
+              value={String(displayOperand.value)}
+              onChange={(event) => onChange({ type: "value", value: event.target.value })}
+              className="w-full min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
+              aria-label={`${label} 값`}
+            />,
+          )
         ) : (
-          <input
-            type={textEventField === "order_id" ? "text" : "number"}
-            // F6~F8: 참조는 그 전략 기본값으로 보이고, 못 풀면 0 대신 「참조: $이름(해석 불가)」를 칸에 적는다.
-            value={textEventField === "order_id" ? String(displayOperand.value ?? "") : valueNumber.value}
-            placeholder={textEventField === "order_id" ? undefined : valueNumber.placeholder}
-            onChange={(event) =>
-              onChange({
-                type: "value",
-                value:
-                  textEventField === "order_id"
-                    ? event.target.value
-                    : parseFloat(event.target.value) || 0,
-              })
-            }
-            className="w-full min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
-            aria-label={`${label} ${textEventField === "order_id" ? "주문번호" : "숫자 값"}`}
-          />
+          withParamToggle(
+            <input
+              type={textEventField === "order_id" ? "text" : "number"}
+              // F6~F8: 참조는 그 전략 기본값으로 보이고, 못 풀면 0 대신 「참조: $이름(해석 불가)」를 칸에 적는다.
+              value={textEventField === "order_id" ? String(displayOperand.value ?? "") : valueNumber.value}
+              placeholder={textEventField === "order_id" ? undefined : valueNumber.placeholder}
+              onChange={(event) =>
+                onChange({
+                  type: "value",
+                  value:
+                    textEventField === "order_id"
+                      ? event.target.value
+                      : parseFloat(event.target.value) || 0,
+                })
+              }
+              className="w-full min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
+              aria-label={`${label} ${textEventField === "order_id" ? "주문번호" : "숫자 값"}`}
+            />,
+          )
         )
       ) : (
         <OperandSelect

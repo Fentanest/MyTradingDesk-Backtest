@@ -24,7 +24,7 @@ import {
 } from "@/generated/frontend-shared/strategy/constants";
 import { movingAveragePeriodMax } from "@/generated/frontend-shared/strategy/movingAverageValidation";
 import { analyzePrimitiveStructure } from "@/lib/strategy-editor/primitiveRecommendations";
-import { paramLabelKo } from "@/lib/strategy-editor/paramLabels";
+import { paramLabelKo } from "@/generated/frontend-shared/strategy/paramLabels";
 import { numericInputDisplay, refDisplay, refOptionLabel, resolveParamForDisplay, resolveParamRef } from "../builder-workspace-model";
 import type { ParamValue } from "@/generated/frontend-shared/strategy/file-types";
 
@@ -49,6 +49,8 @@ interface IndicatorSelectorProps {
   onOpenStage: (stage: "timing" | "entry" | "trading" | "exit") => void;
   /** `$period` 같은 매개변수 참조를 기본값으로 보이기 위한 전략 매개변수(표시 전용). */
   runtimeParams?: BuilderRuntimeParam[];
+  /** 첫 렌더에서 펼칠 지표 id(미리보기·검증용). */
+  initialExpandedIndicator?: string;
 }
 
 // 카테고리 아이콘
@@ -77,9 +79,10 @@ export function IndicatorSelector({
   graph,
   onOpenStage,
   runtimeParams = [],
+  initialExpandedIndicator = undefined,
 }: IndicatorSelectorProps) {
   const [searchQuery, setSearchQuery] = useState("");
-  const [expandedIndicator, setExpandedIndicator] = useState<string | null>(null);
+  const [expandedIndicator, setExpandedIndicator] = useState<string | null>(initialExpandedIndicator ?? null);
   const [showAddPanel, setShowAddPanel] = useState(false);
   const [expandedCategories, setExpandedCategories] = useState<Set<IndicatorCategory>>(new Set(["moving_average"]));
   const [recentlyAdded, setRecentlyAdded] = useState<string | null>(null);
@@ -115,16 +118,16 @@ export function IndicatorSelector({
     );
     const goalIds = [
       /(변동|손절|리스크|volatility|stop)/.test(normalizedGoal) ? "atr" : null,
-      /(거래량|수급|volume|liquidity)/.test(normalizedGoal) ? "volume" : null,
+      /(거래량|수급|volume|liquidity)/.test(normalizedGoal) ? "volume_ratio" : null,
       /(모멘텀|과매수|과매도|momentum|reversal)/.test(normalizedGoal) ? "rsi" : null,
       /(추세|trend|돌파|breakout)/.test(normalizedGoal) ? "ema" : null,
     ];
     const ids = [...goalIds, ...(selectedIndicators.length === 0
-      ? ["sma", "rsi", "volume"]
+      ? ["sma", "rsi", "volume_ratio"]
       : [
           !categories.has("moving_average") && !categories.has("trend") ? "ema" : null,
           !categories.has("oscillator") ? "rsi" : null,
-          !categories.has("volume") ? "volume" : null,
+          !categories.has("volume") ? "volume_ratio" : null,
           !categories.has("volatility") ? "atr" : null,
         ])];
     return ids
@@ -468,10 +471,56 @@ export function IndicatorSelector({
                             파라미터
                           </label>
                           <div className="grid grid-cols-2 gap-2">
-                            {def.params.map((param) => (
+                            {def.params.map((param) => {
+                              const paramRefMode = param.type !== "string" && runtimeParams.length > 0;
+                              const rawParamValue = ind.params[param.name];
+                              const isLinkedParam = typeof rawParamValue === "string" && rawParamValue.startsWith("$");
+                              const linkedOptionValue = isLinkedParam
+                                ? (() => {
+                                    const name = String(rawParamValue).startsWith("$params.")
+                                      ? String(rawParamValue).slice("$params.".length)
+                                      : String(rawParamValue).slice(1);
+                                    return runtimeParams.some((runtimeParam) => runtimeParam.name === name)
+                                      ? `$${name}`
+                                      : String(rawParamValue);
+                                  })()
+                                : "";
+                              const linkedRestoreNumber = (() => {
+                                const shown = numericInputDisplay(
+                                  rawParamValue,
+                                  param.default as number,
+                                  runtimeParams,
+                                  `strategy.indicators[].params.${param.name}`,
+                                );
+                                return typeof shown.value === "number" && Number.isFinite(shown.value)
+                                  ? shown.value
+                                  : Number(param.default ?? 0);
+                              })();
+                              const paramRefToggle = (
+                                <button
+                                  type="button"
+                                  data-testid={`indicator-param-ref-toggle-${param.name}`}
+                                  aria-label={`${paramLabelKo(param.name).label} 매개변수 연결`}
+                                  aria-pressed={isLinkedParam}
+                                  className={cn("ds-btn ds-btn--secondary ds-btn--sm", isLinkedParam && "is-active")}
+                                  onClick={() =>
+                                    handleParamChange(
+                                      ind.id,
+                                      param.name,
+                                      isLinkedParam ? linkedRestoreNumber : `$${runtimeParams[0].name}`,
+                                    )
+                                  }
+                                >
+                                  $
+                                </button>
+                              );
+                              return (
                               <div key={param.name}>
-                                <label className="block text-xs text-slate-500 mb-1">
-                                  {param.name}
+                                <label
+                                  className="block text-xs text-slate-500 mb-1"
+                                  title={param.description || paramLabelKo(param.name).hint}
+                                >
+                                  {paramLabelKo(param.name).label}
                                 </label>
                                 {param.type === "string" ? (
                                   // String 타입: select 또는 text input
@@ -548,6 +597,46 @@ export function IndicatorSelector({
                                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                                     />
                                   )
+                                ) : paramRefMode && isLinkedParam ? (
+                                  <div className="flex items-center gap-1 min-w-0">
+                                    <select
+                                      data-testid={`indicator-param-ref-select-${param.name}`}
+                                      aria-label={`${paramLabelKo(param.name).label} 런타임 매개변수`}
+                                      value={linkedOptionValue}
+                                      onChange={(e) => handleParamChange(ind.id, param.name, e.target.value)}
+                                      className="w-full min-w-0 px-2 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                                    >
+                                      {runtimeParams.map((runtimeParam) => (
+                                        <option key={runtimeParam.id ?? runtimeParam.name} value={`$${runtimeParam.name}`}>
+                                          {`$${runtimeParam.name}`}
+                                        </option>
+                                      ))}
+                                      {runtimeParams.every((runtimeParam) => `$${runtimeParam.name}` !== linkedOptionValue) ? (
+                                        <option value={linkedOptionValue}>{String(rawParamValue)}</option>
+                                      ) : null}
+                                    </select>
+                                    {paramRefToggle}
+                                  </div>
+                                ) : paramRefMode ? (
+                                  <div className="flex items-center gap-1 min-w-0">
+                                    <input
+                                      type="number"
+                                      // F6: `$atr_period` 같은 참조는 지표 기본값(14)이 아니라 그 전략 매개변수 기본값(10)으로 보인다.
+                                      // F8: 참조가 숫자로 풀리면 그 값, 못 풀거나 숫자가 아니면 지표 기본값으로 덮지 않고 사실 문구.
+                                      value={numericInputDisplay(ind.params[param.name], param.default as number, runtimeParams, `strategy.indicators[].params.${param.name}`).value}
+                                      placeholder={numericInputDisplay(ind.params[param.name], param.default as number, runtimeParams, `strategy.indicators[].params.${param.name}`).placeholder}
+                                      onChange={(e) => {
+                                        const v = parseFloat(e.target.value);
+                                        if (!isNaN(v)) handleParamChange(ind.id, param.name, v);
+                                      }}
+                                      min={param.min}
+                                      max={param.name === "period" ? periodMax : param.max}
+                                      aria-invalid={param.name === "period" && dailyLimited && periodMax !== undefined && Number(ind.params.period) > periodMax}
+                                      step={param.step ?? 1}
+                                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                                    />
+                                    {paramRefToggle}
+                                  </div>
                                 ) : (
                                   // Number 타입
                                   <input
@@ -571,7 +660,8 @@ export function IndicatorSelector({
                                   <p className="mt-1 text-xs text-slate-500">{periodMax !== undefined ? `상한 ${periodMax}봉` : DAILY_MOVING_AVERAGE_LIMIT_REASON}</p>
                                 )}
                               </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
                       )}

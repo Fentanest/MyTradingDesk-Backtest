@@ -5,6 +5,7 @@ import type {
 } from "@/generated/frontend-shared/strategy/builder-types";
 import { GRAPH_TRIGGER_DEFINITIONS } from "@/generated/frontend-shared/strategy/runtimeSupport";
 import { getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
+import { PRICE_FIELD_LABELS, compactIndicatorNameKo } from "./display-labels";
 
 export interface GraphNodeTitleContext {
   nodes?: readonly BuilderAlgorithmNode[];
@@ -52,15 +53,6 @@ const FLOW_TEXT: Record<string, string> = {
   loop: "반복",
 };
 
-const PRICE_TEXT: Record<string, string> = {
-  close: "종가",
-  open: "시가",
-  high: "고가",
-  low: "저가",
-  price: "현재가",
-  volume: "거래량",
-};
-
 function indicatorLabel(
   alias: string | undefined,
   indicators: readonly BuilderIndicator[],
@@ -94,7 +86,8 @@ function indicatorLabel(
   if (found.displayName) return found.displayName;
   if (["sma", "ema", "wma", "dema", "tema"].includes(indicatorId) && periodText) return `${periodText}일선`;
   if (indicatorId === "rsi" && periodText) return `RSI ${periodText}`;
-  return periodText ? `${definition?.nameKo ?? alias ?? "지표"} ${periodText}` : definition?.nameKo ?? alias ?? "지표";
+  const baseName = definition?.nameKo ? compactIndicatorNameKo(definition.nameKo) : alias ?? "지표";
+  return periodText ? `${baseName} ${periodText}` : baseName;
 }
 
 function parseExpressionCondition(
@@ -124,7 +117,7 @@ function expressionOperand(
   const trimmed = raw.trim();
   const fieldMatch = /^([A-Za-z0-9_]+)\.(value|signal|histogram|upper|lower|middle)$/.exec(trimmed);
   const name = fieldMatch ? fieldMatch[1] : trimmed;
-  if (["close", "open", "high", "low", "volume", "price"].includes(name)) return PRICE_TEXT[name] ?? name;
+  if (["close", "open", "high", "low", "volume", "price"].includes(name)) return PRICE_FIELD_LABELS[name] ?? name;
   if (/^-?\d+(?:\.\d+)?$/.test(name)) return name;
   const ind = indicators.find((indicator) => indicator.alias === name);
   if (ind || name.startsWith("sma") || name.startsWith("ema") || name.startsWith("rsi")) {
@@ -159,7 +152,7 @@ function conditionNodeSummary(node: BuilderAlgorithmNode, context: GraphNodeTitl
     const left = data.left_type === "indicator"
       ? indicatorLabel(String(data.left_indicator_alias ?? ""), indicators, runtimeParams)
       : data.left_type === "price"
-        ? PRICE_TEXT[String(data.left_price_field ?? "close")] ?? "가격"
+        ? PRICE_FIELD_LABELS[String(data.left_price_field ?? "close")] ?? "가격"
         : data.left_type === "value"
           ? String(data.left_value ?? "")
           : String(data.left_fundamental_field ?? data.left_session_field ?? data.left_event_field ?? "값");
@@ -167,7 +160,7 @@ function conditionNodeSummary(node: BuilderAlgorithmNode, context: GraphNodeTitl
     const right = rightType === "indicator"
       ? indicatorLabel(String(data.right_indicator_alias ?? ""), indicators, runtimeParams)
       : rightType === "price"
-        ? PRICE_TEXT[String(data.right_price_field ?? "close")] ?? "가격"
+        ? PRICE_FIELD_LABELS[String(data.right_price_field ?? "close")] ?? "가격"
         : String(data.right_value ?? "");
     const operator = String(data.operator ?? "");
     if (operator === "cross_above") return `${left}이 ${right}을 위로 돌파`;

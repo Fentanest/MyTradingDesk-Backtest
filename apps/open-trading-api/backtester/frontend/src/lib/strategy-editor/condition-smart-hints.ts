@@ -16,6 +16,7 @@ import type {
 import { OPERATOR_OPTIONS, OPERATOR_SENTENCE_LABELS } from "@/generated/frontend-shared/strategy/builder-types";
 import { getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
 import { barsProblem } from "./conditionGroupHelpers";
+import { PRICE_FIELD_LABELS, compactIndicatorNameKo } from "./display-labels";
 
 export const LEGACY_BREAKS_LABEL = "초과 (이전 호환 · >와 동일)";
 
@@ -31,15 +32,6 @@ export function getVisibleOperators(operator: ConditionOperator): { value: Condi
     .filter((option) => option.value !== "breaks")
     .map((option) => ({ value: option.value, label: OPERATOR_SENTENCE_LABELS[option.value] }));
 }
-
-const PRICE_LABELS: Record<string, string> = {
-  close: "종가",
-  open: "시가",
-  high: "고가",
-  low: "저가",
-  price: "현재가",
-  volume: "거래량",
-};
 
 const OPERATOR_SYMBOLS: Record<ConditionOperator, string> = {
   greater_than: ">",
@@ -71,7 +63,7 @@ export function conditionOperandLabel(
 ): string {
   if (!operand) return "비교값";
   if (operand.type === "price") {
-    return PRICE_LABELS[operand.priceField ?? "close"] ?? "종가";
+    return PRICE_FIELD_LABELS[operand.priceField ?? "close"] ?? "종가";
   }
   if (operand.type === "indicator") {
     const alias = operand.indicatorAlias ?? "";
@@ -80,12 +72,12 @@ export function conditionOperandLabel(
       const displayName = found.displayName?.trim();
       if (displayName) return displayName;
       const definition = getIndicatorById(String(resolveRuntimeValue(found.indicatorId, runtimeParams))) ?? getIndicatorById(found.indicatorId);
-      const base = definition?.nameKo ?? (found.alias || alias || "지표");
+      const base = definition?.nameKo ? compactIndicatorNameKo(definition.nameKo) : (found.alias || alias || "지표");
       const period = resolveRuntimeValue(found.params?.period, runtimeParams);
       return period !== undefined && period !== "" ? `${base} ${period}` : base;
     }
     const definition = getIndicatorById(alias);
-    return definition?.nameKo ?? (alias || "지표");
+    return definition?.nameKo ? compactIndicatorNameKo(definition.nameKo) : (alias || "지표");
   }
   if (operand.type === "value") {
     const value = resolveRuntimeValue(operand.value, runtimeParams);

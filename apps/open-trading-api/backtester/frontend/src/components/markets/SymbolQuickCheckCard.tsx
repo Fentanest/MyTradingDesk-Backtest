@@ -18,6 +18,7 @@ import { formatOperatorError, operatorErrorDetail } from "@/lib/api/system-statu
 import { formatCollectionDateLabel as dateLabel } from "@/lib/backtest-time";
 import { ErrorNotice } from "./ErrorNotice";
 import { formatYears } from "./markets-format";
+import { isMinuteTimeframe } from "@/generated/frontend-shared/strategy/strategy-timeframes";
 
 export type QuickCheckVerdict = "ok" | "recheck" | "empty";
 export const QUICK_CHECK_LABELS: Record<QuickCheckVerdict, string> = {
@@ -54,10 +55,6 @@ type AnalysisResult = {
   badRowsCount: number | null;
   hasBasisChange: boolean;
 };
-
-function isMinuteTimeframe(timeframe: string): boolean {
-  return /^\d+m$/i.test(timeframe);
-}
 
 function storedLinesFor(item: StoredSymbol, market: Market) {
   const rows = item.coordinates.map(value => {

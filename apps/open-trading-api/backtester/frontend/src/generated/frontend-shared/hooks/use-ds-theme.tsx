@@ -12,6 +12,7 @@
 
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { ThemeName } from "../design/tokens";
+import { applyThemeFromUrlQuery } from "../utils/service-links";
 
 export const DS_THEME_STORAGE_KEY = "ds-theme";
 
@@ -27,6 +28,11 @@ export function themeFromStoredValue(value: string | null): ThemeName {
 function initializeTheme(): ThemeName {
   if (initialized || typeof window === "undefined") return memoryTheme;
   initialized = true;
+  const fromUrl = applyThemeFromUrlQuery();
+  if (fromUrl) {
+    memoryTheme = fromUrl;
+    return memoryTheme;
+  }
   try {
     memoryTheme = themeFromStoredValue(window.localStorage.getItem(DS_THEME_STORAGE_KEY));
   } catch {

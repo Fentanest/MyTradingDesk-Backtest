@@ -24,6 +24,7 @@ import { getBadRowSummary } from "@/lib/api/provider-bad-rows";
 import { ensureOpsSession, registerOpsPasswordPrompt, submitOpsPassword } from "@/lib/api/ops-session";
 import { formatMobileBadgeCount } from "@/lib/mobile-nav-badge";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
+import { resolvePeerServiceUrl, type PeerLocationLike } from "@/generated/frontend-shared/utils/service-links";
 import "./shell-redesign.css";
 
 const SIDEBAR_GROUPS = [
@@ -53,9 +54,34 @@ const MOBILE_NAV_ITEMS = [
 ] as const;
 
 const subscribeNever = () => () => {};
-function getWtsUrl() {
-  return process.env.NEXT_PUBLIC_WTS_URL || `${window.location.protocol}//${window.location.hostname}:8080`;
+
+/** 현재 문서 호스트 기준으로 WTS 실매매 화면 URL을 해석한다(SSR은 env만 사용). */
+export function resolveBacktesterWtsUrl(
+  theme: "dark" | "light",
+  currentLocation?: PeerLocationLike | null,
+  envOverride: string | undefined = process.env.NEXT_PUBLIC_WTS_URL,
+): string {
+  return resolvePeerServiceUrl({
+    target: "wts",
+    envOverride,
+    currentLocation,
+    query: { theme },
+  });
 }
+
+let cachedClientLocation: PeerLocationLike | null = null;
+let cachedClientLocationKey = "";
+function getClientLocationSnapshot(): PeerLocationLike | null {
+  if (typeof window === "undefined") return null;
+  const location = window.location;
+  const key = `${location.protocol}//${location.hostname}:${location.port}`;
+  if (cachedClientLocationKey !== key) {
+    cachedClientLocationKey = key;
+    cachedClientLocation = { protocol: location.protocol, hostname: location.hostname, port: location.port };
+  }
+  return cachedClientLocation;
+}
+const getServerLocationSnapshot = () => null;
 
 export function BacktesterShell({ children }: { children: ReactNode }) {
   const [theme, toggleTheme] = useDsTheme();
@@ -65,8 +91,9 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   const candlePage = pathname.endsWith("/markets/candle-store");
   const targetsPage = pathname.endsWith("/collection-targets");
   const badRowsPage = pathname.endsWith("/provider-bad-rows");
-  // 빌드 값(NEXT_PUBLIC_WTS_URL)이 없으면 현재 접속 호스트의 WTS 게이트웨이(8080)로 유도한다.
-  const wtsUrl = useSyncExternalStore(subscribeNever, getWtsUrl, () => process.env.NEXT_PUBLIC_WTS_URL || "");
+  // 빌드 값(NEXT_PUBLIC_WTS_URL)이 없거나 죽은 :8443 이어도 현재 접속 호스트의 WTS 게이트웨이(8080)로 유도한다.
+  const clientLocation = useSyncExternalStore(subscribeNever, getClientLocationSnapshot, getServerLocationSnapshot);
+  const wtsUrl = resolveBacktesterWtsUrl(theme, clientLocation);
   const [unhandled, setUnhandled] = useState<number | undefined>();
   const activeItemRef = useRef<HTMLAnchorElement | null>(null);
   const [passwordOpen, setPasswordOpen] = useState(false);
