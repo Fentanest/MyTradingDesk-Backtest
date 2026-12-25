@@ -139,3 +139,123 @@ func TestDurationMS(t *testing.T) {
 		t.Fatalf("invalid = %v, want %v", got, fallback)
 	}
 }
+
+func TestTrimHelpers(t *testing.T) {
+	const key = "SVCKIT_TEST_TRIM"
+	t.Setenv(key, "  MixedCase  ")
+	if got := Trimmed(key); got != "MixedCase" {
+		t.Fatalf("Trimmed = %q, want MixedCase", got)
+	}
+	if got := TrimmedLower(key); got != "mixedcase" {
+		t.Fatalf("TrimmedLower = %q, want mixedcase", got)
+	}
+}
+
+func TestIntPositive(t *testing.T) {
+	const key = "SVCKIT_TEST_INT_POSITIVE"
+	for _, tc := range []struct {
+		val  string
+		want int
+	}{
+		{"", 180}, {"   ", 180}, {"0", 180}, {"-5", 180}, {"abc", 180},
+		{"1.5", 180}, {"42", 42}, {"  30  ", 30},
+	} {
+		t.Setenv(key, tc.val)
+		if got := IntPositive(key, 180); got != tc.want {
+			t.Fatalf("IntPositive(%q) = %d, want %d", tc.val, got, tc.want)
+		}
+	}
+}
+
+func TestIntBounded(t *testing.T) {
+	const key = "SVCKIT_TEST_INT_BOUNDED"
+	for _, tc := range []struct {
+		val   string
+		want  int
+		valid bool
+	}{
+		{"", 5, true}, {"   ", 5, true}, {"5", 5, true}, {"  7  ", 7, true},
+		{"1", 1, true}, {"10", 10, true}, {"0", 0, false}, {"11", 0, false},
+		{"abc", 0, false},
+	} {
+		t.Setenv(key, tc.val)
+		got, ok := IntBounded(key, 5, 1, 10)
+		if ok != tc.valid || got != tc.want {
+			t.Fatalf("IntBounded(%q) = (%d, %v), want (%d, %v)", tc.val, got, ok, tc.want, tc.valid)
+		}
+	}
+}
+
+func TestBoolHelperContracts(t *testing.T) {
+	const key = "SVCKIT_TEST_BOOL_HELPER"
+	trueOnly := map[string]bool{
+		"true": true, " TRUE ": true, "": false, "1": false, "yes": false, "on": false, "false": false,
+	}
+	for val, want := range trueOnly {
+		t.Setenv(key, val)
+		if got := BoolTrueOnly(key); got != want {
+			t.Fatalf("BoolTrueOnly(%q) = %v, want %v", val, got, want)
+		}
+	}
+
+	strict := map[string]bool{
+		"true": true, " true ": false, "TRUE": false, "": false, "1": false,
+	}
+	for val, want := range strict {
+		t.Setenv(key, val)
+		if got := BoolStrictTrue(key); got != want {
+			t.Fatalf("BoolStrictTrue(%q) = %v, want %v", val, got, want)
+		}
+	}
+
+	onDefault := map[string]bool{
+		"": true, "   ": true, "on": true, " ON ": true, "off": false, "1": false, "true": false,
+	}
+	for val, want := range onDefault {
+		t.Setenv(key, val)
+		if got := BoolOnDefaultTrue(key); got != want {
+			t.Fatalf("BoolOnDefaultTrue(%q) = %v, want %v", val, got, want)
+		}
+	}
+
+	defaultTrue := map[string]bool{
+		"": true, "   ": true, "1": true, "true": true, "on": true, "maybe": true,
+		"0": false, "false": false, " FALSE ": false, "no": false, "off": false,
+	}
+	for val, want := range defaultTrue {
+		t.Setenv(key, val)
+		if got := BoolDefaultTrue(key); got != want {
+			t.Fatalf("BoolDefaultTrue(%q) = %v, want %v", val, got, want)
+		}
+	}
+
+	notFalse := map[string]bool{
+		"": true, "  ": true, "true": true, "0": true, "no": true, "off": true,
+		"false": false, " FALSE ": false,
+	}
+	for val, want := range notFalse {
+		t.Setenv(key, val)
+		if got := BoolNotFalse(key); got != want {
+			t.Fatalf("BoolNotFalse(%q) = %v, want %v", val, got, want)
+		}
+	}
+}
+
+func TestFloatBounded(t *testing.T) {
+	const key = "SVCKIT_TEST_FLOAT_BOUNDED"
+	t.Setenv(key, "")
+	if got, err := FloatBounded(key, 10, 20); err != nil || got != 10 {
+		t.Fatalf("empty = (%v, %v), want (10, nil)", got, err)
+	}
+	t.Setenv(key, "12.5")
+	if got, err := FloatBounded(key, 10, 20); err != nil || got != 12.5 {
+		t.Fatalf("valid = (%v, %v), want (12.5, nil)", got, err)
+	}
+	// Parsing preserves the historical no-trim contract.
+	for _, invalid := range []string{" 12 ", "0", "-1", "21", "NaN", "Inf", "abc"} {
+		t.Setenv(key, invalid)
+		if got, err := FloatBounded(key, 10, 20); err == nil || got != 0 {
+			t.Fatalf("FloatBounded(%q) = (%v, %v), want (0, error)", invalid, got, err)
+		}
+	}
+}

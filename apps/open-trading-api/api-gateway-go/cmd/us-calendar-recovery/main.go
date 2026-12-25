@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/handlers"
 	lsbroker "github.com/koreainvestment/open-trading-api/api-gateway-go/ls"
 )
@@ -139,12 +140,10 @@ func (t *traceTransport) record(event map[string]any) error {
 	if f.Sync() != nil {
 		return errors.New("transport receipt sync failed")
 	}
-	directory, err := os.Open(filepath.Dir(path))
-	if err != nil {
+	if _, err := os.Stat(filepath.Dir(path)); err != nil {
 		return errors.New("transport receipt directory unavailable")
 	}
-	defer directory.Close()
-	if directory.Sync() != nil {
+	if fsutil.SyncDir(filepath.Dir(path)) != nil {
 		return errors.New("transport receipt directory sync failed")
 	}
 	return nil

@@ -10,8 +10,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 	"github.com/gofiber/fiber/v2"
-	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/atomicfile"
 )
 
 // Version snapshots live outside shared/strategies so the strategy scanner can
@@ -115,10 +115,6 @@ func readHistoryFile(path string) ([]byte, error) {
 	return readLimited(f, maxStrategyFileBytes)
 }
 
-func syncDir(dir string) error {
-	return atomicfile.SyncDir(dir)
-}
-
 // snapshotStrategyLocked stores the given bytes as a history version, then
 // prunes to the newest maxStrategyHistoryVersions. Caller holds strategyStoreMu.
 func snapshotStrategyLocked(d *Deps, id string, content []byte) error {
@@ -147,7 +143,7 @@ func snapshotStrategyLocked(d *Deps, id string, content []byte) error {
 	if err = atomicStrategyWrite(path, string(content)); err != nil {
 		return err
 	}
-	if err = syncDir(dir); err != nil {
+	if err = fsutil.SyncDir(dir); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(dir)

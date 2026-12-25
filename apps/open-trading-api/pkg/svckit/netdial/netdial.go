@@ -33,6 +33,13 @@ func IPv4Network(network, addr string) string {
 	return network
 }
 
+// DialContext keeps the zero-value net.Dialer semantics and only narrows the
+// network. Callers that need timeout/keep-alive/resolver settings should wrap
+// their own dialer with WrapIPv4Dial instead.
+func DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(ctx, IPv4Network(network, addr), addr)
+}
+
 // WrapIPv4Dial wraps a dialer function so every "tcp" dial uses IPv4Network.
 // A nil base uses a default net.Dialer with a 30s timeout and keep-alive.
 func WrapIPv4Dial(base func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -44,6 +51,17 @@ func WrapIPv4Dial(base func(ctx context.Context, network, addr string) (net.Conn
 	}
 }
 
+// Transport clones base (keeping every timeout, keep-alive and proxy setting)
+// and wraps its existing dialer with IPv4 selection.
+func Transport(base *http.Transport) *http.Transport {
+	if base == nil {
+		base = &http.Transport{}
+	}
+	clone := base.Clone()
+	clone.DialContext = WrapIPv4Dial(clone.DialContext)
+	return clone
+}
+
 // IPv4Transport clones http.DefaultTransport (or falls back to an empty
 // transport) and installs the IPv4-only dialer.
 func IPv4Transport() *http.Transport {
@@ -51,7 +69,5 @@ func IPv4Transport() *http.Transport {
 	if !ok {
 		base = &http.Transport{}
 	}
-	t := base.Clone()
-	t.DialContext = WrapIPv4Dial(t.DialContext)
-	return t
+	return Transport(base)
 }

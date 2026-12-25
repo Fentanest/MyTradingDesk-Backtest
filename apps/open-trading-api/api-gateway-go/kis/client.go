@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
 )
 
@@ -45,12 +46,12 @@ func NewClient(am *auth.Manager) *Client {
 	calendarTransport.ForceAttemptHTTP2 = false
 	return &Client{
 		auth: am,
-		http: &http.Client{Timeout: 15 * time.Second},
+		http: &http.Client{Timeout: 15 * time.Second, Transport: netdial.IPv4Transport()},
 		// CTCA0903R owns a physical-send budget. Redirect following would send a
 		// second request outside its durable counter, so this policy is immutable
 		// and isolated from every other KIS tuple.
 		calendarHTTP: &http.Client{
-			Transport: calendarTransport,
+			Transport: netdial.Transport(calendarTransport),
 			Timeout:   15 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse

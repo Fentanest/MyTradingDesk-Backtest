@@ -90,15 +90,15 @@ func main() {
 		}
 	}
 	kisClient.SetCredentialObserver(recordCredential)
-	operatorTokenFile := envDefault("OPERATOR_TOKEN_FILE", "/run/secrets/api-gateway/operator-token")
+	operatorTokenFile := envx.Default("OPERATOR_TOKEN_FILE", "/run/secrets/api-gateway/operator-token")
 
 	deps := &handlers.Deps{
 		Auth:               authMgr,
 		KIS:                kisClient,
 		LS:                 lsClient,
-		RustEngine:         envDefault("RUST_ENGINE_URL", "http://core-engine:2998"),
-		LeanBacktest:       envDefault("LEAN_BACKTESTER_URL", "http://lean-backtester:8002"),
-		LSCoordinator:      envDefault("LS_COORDINATOR_URL", "http://ls-coordinator:2996"),
+		RustEngine:         envx.Default("RUST_ENGINE_URL", "http://core-engine:2998"),
+		LeanBacktest:       envx.Default("LEAN_BACKTESTER_URL", "http://lean-backtester:8002"),
+		LSCoordinator:      envx.Default("LS_COORDINATOR_URL", "http://ls-coordinator:2996"),
 		DataRoot:           dataRoot,
 		Operator:           handlers.NewOperatorControl(operatorTokenFile, dataRoot),
 		CredentialRecorder: credentialRecorder,
@@ -112,7 +112,7 @@ func main() {
 
 	registerGatewayRoutes(app, deps, kisClient, cfg != nil)
 
-	port := envDefault("PORT", "2997")
+	port := envx.Default("PORT", "2997")
 	log.Printf("Starting Go API Gateway on :%s", port)
 	log.Printf("  RUST_ENGINE_URL=%s", deps.RustEngine)
 	log.Printf("  LEAN_BACKTESTER_URL=%s", deps.LeanBacktest)
@@ -145,10 +145,6 @@ func gatewayCORS() fiber.Handler {
 		AllowHeaders:     "Origin,Content-Type,Accept,Authorization,X-User-Id,X-Trade-Mode,X-Execution-Broker,X-Execution-Profile,Idempotency-Key,X-MTD-CSRF",
 		AllowCredentials: false,
 	})
-}
-
-func envDefault(key, def string) string {
-	return envx.Default(key, def)
 }
 
 func defaultDataRoot() string {

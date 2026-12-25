@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/httperr"
 )
 
 func main() {
@@ -104,7 +106,7 @@ func coordinatorHandler(coordinator *Coordinator, egress *Egress) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, response)
 	})
-	return standardizeHTTPErrors(mux)
+	return httperr.StandardizeHTTPErrors(mux)
 }
 
 func executeErrorHTTPStatus(err error) int {

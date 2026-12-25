@@ -1,11 +1,10 @@
 package handlers
 
 import (
-	"encoding/json"
 	"strings"
 	"unicode"
 
-	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/atomicfile"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/atomicfile"
 )
 
 // isNewYorkDST 는 삭제했다. 유일한 용도가 "KST 로 인코딩된 미장 시간표를 계절마다
@@ -32,16 +31,10 @@ func sanitizeTrendPathSegment(value string) string {
 }
 
 func writeJSONAtomically(path string, payload any) error {
-	raw, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicfile.WriteFile(path, raw, atomicfile.Options{
-		MkdirAll:    true,
-		DirMode:     0o755,
-		Mode:        0o644,
-		TempPattern: ".tmp-*",
-	})
+	opts := atomicfile.PublicJSONOptions()
+	opts.MkdirAll = true
+	opts.DirMode = 0o755
+	return atomicfile.WriteJSONIndent(path, payload, false, opts)
 }
 
 func defaultDataRootValue(root string) string {

@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/envx"
 )
 
 const expectedFirewallPolicyFingerprint = "f063adf857bbe57c56291ba9db1e759f85b12013a72d44af5b215c3c5ba5a438"
@@ -51,16 +53,11 @@ type firewallStateGate struct {
 }
 
 func newFirewallStateGate() *firewallStateGate {
-	required := strings.EqualFold(strings.TrimSpace(os.Getenv("LS_EGRESS_FIREWALL_STATE_REQUIRED")), "true")
-	maxAgeSeconds := 180
-	if raw := strings.TrimSpace(os.Getenv("LS_EGRESS_FIREWALL_STATE_MAX_AGE_SECONDS")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-			maxAgeSeconds = parsed
-		}
-	}
+	required := envx.BoolTrueOnly("LS_EGRESS_FIREWALL_STATE_REQUIRED")
+	maxAgeSeconds := envx.IntPositive("LS_EGRESS_FIREWALL_STATE_MAX_AGE_SECONDS", 180)
 	return &firewallStateGate{
 		required: required,
-		path: envDefault(
+		path: envx.TrimmedDefault(
 			"LS_EGRESS_FIREWALL_STATE_FILE",
 			"/app/data/repair-ledger/mtd-backtest-ls-egress-firewall.state.json",
 		),

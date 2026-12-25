@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"os"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/envx"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
 )
 
@@ -70,15 +70,7 @@ type collectionPool struct {
 }
 
 func collectionSetting(name string, fallback, upper float64) (float64, error) {
-	s := os.Getenv(name)
-	if s == "" {
-		return fallback, nil
-	}
-	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > upper {
-		return 0, fmt.Errorf("invalid %s", name)
-	}
-	return v, nil
+	return envx.FloatBounded(name, fallback, upper)
 }
 
 func newCollectionPool(owner *auth.Manager) *collectionPool {

@@ -1,6 +1,7 @@
-// Package atomicfile provides a shared temp+fsync+rename writer for gateway
-// state files. Callers keep their own path-safety contracts and pass their
-// permissions, temp naming, and directory-sync requirements through Options.
+// Package atomicfile writes files by creating a temp file in the destination
+// directory, applying exact permissions, syncing, closing, renaming over the
+// target, and optionally fsyncing the directory. Failed writes leave no temp
+// files and never replace the existing target.
 package atomicfile
 
 import (
@@ -11,6 +12,8 @@ import (
 	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 )
 
+// Options controls WriteFile behavior. Zero values select the documented
+// defaults: mode 0o640, directory mode 0o750, pattern ".atomic-*.tmp".
 type Options struct {
 	Mode              os.FileMode
 	DirMode           os.FileMode
@@ -20,17 +23,43 @@ type Options struct {
 	SyncDirBestEffort bool
 }
 
-var syncFile = func(f *os.File) error { return f.Sync() }
-var renameFile = os.Rename
-var syncDirFunc = SyncDir
+// PrivateOptions returns the owner-only (0600) preset with a required
+// directory fsync and the given temp pattern.
+func PrivateOptions(tempPattern string) Options {
+	return Options{Mode: 0o600, TempPattern: tempPattern, SyncDir: true}
+}
 
-// SyncDir fsyncs a directory so a preceding rename is durable.
+// ExactFileOptions returns the exact-mode preset that creates parent
+// directories with 0750, uses the given temp pattern, and fsyncs the directory.
+func ExactFileOptions(mode os.FileMode, tempPattern string) Options {
+	return Options{
+		MkdirAll:    true,
+		DirMode:     0o750,
+		Mode:        mode,
+		TempPattern: tempPattern,
+		SyncDir:     true,
+	}
+}
+
+// PublicJSONOptions returns the 0644 JSON preset with the ".tmp-*" temp
+// pattern and no directory creation or directory sync.
+func PublicJSONOptions() Options {
+	return Options{Mode: 0o644, TempPattern: ".tmp-*"}
+}
+
+// Test hooks; defaults call stdlib operations.
+var (
+	syncFile    = func(f *os.File) error { return f.Sync() }
+	renameFile  = os.Rename
+	syncDirFunc = SyncDir
+)
+
+// SyncDir fsyncs a directory so a rename into it is durable.
 func SyncDir(dir string) error {
 	return fsutil.SyncDir(dir)
 }
 
-// WriteFile atomically replaces path with data. The temp file is always
-// removed on failure and never left behind after a successful rename.
+// WriteFile atomically replaces path with data.
 func WriteFile(path string, data []byte, opts Options) error {
 	mode := opts.Mode
 	if mode == 0 {
@@ -90,7 +119,7 @@ func WriteFile(path string, data []byte, opts Options) error {
 	return nil
 }
 
-// WriteJSON writes value as compact JSON.
+// WriteJSON writes compact JSON atomically.
 func WriteJSON(path string, value any, opts Options) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -99,7 +128,7 @@ func WriteJSON(path string, value any, opts Options) error {
 	return WriteFile(path, raw, opts)
 }
 
-// WriteJSONIndent writes value as two-space indented JSON, optionally ending
+// WriteJSONIndent writes two-space indented JSON atomically, optionally ending
 // with a trailing newline.
 func WriteJSONIndent(path string, value any, trailingNewline bool, opts Options) error {
 	raw, err := json.MarshalIndent(value, "", "  ")

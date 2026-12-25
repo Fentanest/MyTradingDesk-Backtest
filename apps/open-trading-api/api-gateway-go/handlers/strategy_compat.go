@@ -156,8 +156,10 @@ type strategyGraphSummary struct {
 type strategyRiskDefaults struct {
 	// LegacyKeyRemoved is set (alone) when the document still carries a risk key
 	// removed in contract 1.2; the other defaults are not projected from it.
-	LegacyKeyRemoved                string                             `json:"legacy_key_removed,omitempty"`
-	StopLossPct                     *float64                           `json:"stop_loss_pct,omitempty"`
+	LegacyKeyRemoved string   `json:"legacy_key_removed,omitempty"`
+	StopLossPct      *float64 `json:"stop_loss_pct,omitempty"`
+	// StopLossBasis is risk.stop_loss.basis (entry_pct | equity_pct); empty = entry_pct.
+	StopLossBasis                   string                             `json:"stop_loss_basis,omitempty"`
 	TakeProfitPct                   *float64                           `json:"take_profit_pct,omitempty"`
 	TrailingStopPct                 *float64                           `json:"trailing_stop_pct,omitempty"`
 	TrailingStopBullPct             *float64                           `json:"trailing_stop_bull_pct,omitempty"`
@@ -443,6 +445,9 @@ func normalizeStrategyRiskDefaults(raw any) *strategyRiskDefaults {
 		ProfitProtect:         extractRiskProfitProtect(root["profit_protect"]),
 		RegimeGuard:           extractRiskRegimeGuard(root["regime_guard"]),
 		MaxDailyBuysPerSymbol: extractIntValue(root["max_daily_buys_per_symbol"]),
+	}
+	if block := extractRiskBlock(root["stop_loss"]); block != nil {
+		out.StopLossBasis = extractStringValue(block["basis"])
 	}
 	if trailing != nil {
 		out.TrailingStopBullPct = extractFloatValue(trailing["bull_percent"])
