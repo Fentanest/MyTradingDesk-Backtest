@@ -4,11 +4,9 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 from typing import Any
-
 
 BACKTESTER_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKTESTER_ROOT) not in sys.path:
@@ -17,6 +15,7 @@ if str(BACKTESTER_ROOT) not in sys.path:
 import validation.check_intraday_validation_against_baseline as baseline_check  # type: ignore
 import validation.index_intraday_validation_baselines as baseline_index  # type: ignore
 import validation.promote_intraday_validation_baseline as baseline_promoter  # type: ignore
+from validation._common import write_json, write_json_cli  # type: ignore
 
 
 def canonical_report_name(report_path: Path) -> str:
@@ -43,11 +42,6 @@ def resolve_existing_baseline(baselines_dir: Path, explicit_baseline: Path | Non
     if latest and latest.get("baseline_path"):
         return Path(str(latest["baseline_path"]))
     return None
-
-
-def write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def publish_artifacts(
@@ -111,11 +105,7 @@ def main() -> int:
         baseline=Path(args.baseline) if args.baseline else None,
         promote_baseline=args.promote_baseline,
     )
-    text = json.dumps(payload, ensure_ascii=False, indent=2 if args.pretty else None)
-    if args.output == "-":
-        print(text)
-    else:
-        Path(args.output).write_text(text + ("\n" if not text.endswith("\n") else ""), encoding="utf-8")
+    write_json_cli(payload, output=args.output, pretty=args.pretty)
     return 0
 
 

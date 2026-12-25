@@ -8,9 +8,8 @@ Example:
     condition = (SMA(5) > SMA(20)) & (RSI(14) < 70)
 """
 
-from kis_backtest.core.indicator import Indicator, BollingerBands, Price
 from kis_backtest.core.candlestick import CandlestickPattern
-
+from kis_backtest.core.indicator import BollingerBands, Indicator, Price, _band_property
 
 # ============================================================
 # 이동평균 계열 (Moving Averages) - 14개
@@ -320,6 +319,22 @@ def STOCHRSI(
     )
 
 
+def _signal_oscillator(
+    indicator_id: str,
+    fast: int,
+    slow: int,
+    signal: int,
+    output: str,
+    alias: str | None,
+) -> Indicator:
+    return Indicator(
+        indicator_id,
+        {"fast": fast, "slow": slow, "signal": signal},
+        output=output,
+        alias=alias,
+    )
+
+
 def MACD(
     fast: int = 12,
     slow: int = 26,
@@ -341,12 +356,7 @@ def MACD(
         macd_signal = MACD(output="signal")
         condition = macd.crosses_above(macd_signal)
     """
-    return Indicator(
-        "macd",
-        {"fast": fast, "slow": slow, "signal": signal},
-        output=output,
-        alias=alias
-    )
+    return _signal_oscillator("macd", fast, slow, signal, output, alias)
 
 
 def CCI(period: int = 20, alias: str = None) -> Indicator:
@@ -442,12 +452,7 @@ def PPO(
         ppo_signal = PPO(output="signal")
         condition = ppo.crosses_above(ppo_signal)
     """
-    return Indicator(
-        "ppo",
-        {"fast": fast, "slow": slow, "signal": signal},
-        output=output,
-        alias=alias
-    )
+    return _signal_oscillator("ppo", fast, slow, signal, output, alias)
 
 
 def AROON(
@@ -1308,75 +1313,12 @@ class IchimokuCloud:
         """공통 alias (멀티 아웃풋 지표는 같은 alias 사용)"""
         return f"ichimoku_{self.tenkan_period}_{self.kijun_period}"
 
-    @property
-    def tenkan(self) -> Indicator:
-        """전환선 (Tenkan-sen) - 단기 추세"""
-        return Indicator(
-            "ichimoku",
-            {
-                "tenkan": self.tenkan_period,
-                "kijun": self.kijun_period,
-                "senkou_b": self.senkou_b_period,
-            },
-            alias=self._base_alias,
-            output="tenkan"
-        )
-
-    @property
-    def kijun(self) -> Indicator:
-        """기준선 (Kijun-sen) - 중기 추세"""
-        return Indicator(
-            "ichimoku",
-            {
-                "tenkan": self.tenkan_period,
-                "kijun": self.kijun_period,
-                "senkou_b": self.senkou_b_period,
-            },
-            alias=self._base_alias,
-            output="kijun"
-        )
-
-    @property
-    def senkou_a(self) -> Indicator:
-        """선행스팬 A (Senkou Span A) - 구름 상단"""
-        return Indicator(
-            "ichimoku",
-            {
-                "tenkan": self.tenkan_period,
-                "kijun": self.kijun_period,
-                "senkou_b": self.senkou_b_period,
-            },
-            alias=self._base_alias,
-            output="senkou_a"
-        )
-
-    @property
-    def senkou_b(self) -> Indicator:
-        """선행스팬 B (Senkou Span B) - 구름 하단"""
-        return Indicator(
-            "ichimoku",
-            {
-                "tenkan": self.tenkan_period,
-                "kijun": self.kijun_period,
-                "senkou_b": self.senkou_b_period,
-            },
-            alias=self._base_alias,
-            output="senkou_b"
-        )
-
-    @property
-    def chikou(self) -> Indicator:
-        """후행스팬 (Chikou Span) - 26일 전 종가"""
-        return Indicator(
-            "ichimoku",
-            {
-                "tenkan": self.tenkan_period,
-                "kijun": self.kijun_period,
-                "senkou_b": self.senkou_b_period,
-            },
-            alias=self._base_alias,
-            output="chikou"
-        )
+    _FIELDS = {"tenkan": "tenkan_period", "kijun": "kijun_period", "senkou_b": "senkou_b_period"}
+    tenkan = _band_property("ichimoku", "tenkan", "전환선 (Tenkan-sen) - 단기 추세", _FIELDS)
+    kijun = _band_property("ichimoku", "kijun", "기준선 (Kijun-sen) - 중기 추세", _FIELDS)
+    senkou_a = _band_property("ichimoku", "senkou_a", "선행스팬 A (Senkou Span A) - 구름 상단", _FIELDS)
+    senkou_b = _band_property("ichimoku", "senkou_b", "선행스팬 B (Senkou Span B) - 구름 하단", _FIELDS)
+    chikou = _band_property("ichimoku", "chikou", "후행스팬 (Chikou Span) - 26일 전 종가", _FIELDS)
 
 
 class KeltnerChannels:
@@ -1397,35 +1339,10 @@ class KeltnerChannels:
         """공통 alias"""
         return f"keltner_{self.period}"
 
-    @property
-    def upper(self) -> Indicator:
-        """상단 밴드"""
-        return Indicator(
-            "keltner",
-            {"period": self.period, "multiplier": self.multiplier},
-            alias=self._base_alias,
-            output="upper"
-        )
-
-    @property
-    def middle(self) -> Indicator:
-        """중간 밴드 (EMA)"""
-        return Indicator(
-            "keltner",
-            {"period": self.period, "multiplier": self.multiplier},
-            alias=self._base_alias,
-            output="middle"
-        )
-
-    @property
-    def lower(self) -> Indicator:
-        """하단 밴드"""
-        return Indicator(
-            "keltner",
-            {"period": self.period, "multiplier": self.multiplier},
-            alias=self._base_alias,
-            output="lower"
-        )
+    _FIELDS = {"period": "period", "multiplier": "multiplier"}
+    upper = _band_property("keltner", "upper", "상단 밴드", _FIELDS)
+    middle = _band_property("keltner", "middle", "중간 밴드 (EMA)", _FIELDS)
+    lower = _band_property("keltner", "lower", "하단 밴드", _FIELDS)
 
 
 class DonchianChannel:
@@ -1445,25 +1362,9 @@ class DonchianChannel:
         """공통 alias"""
         return f"donchian_{self.period}"
 
-    @property
-    def upper(self) -> Indicator:
-        """상단 (기간 내 최고가)"""
-        return Indicator(
-            "donchian",
-            {"period": self.period},
-            alias=self._base_alias,
-            output="upper"
-        )
-
-    @property
-    def lower(self) -> Indicator:
-        """하단 (기간 내 최저가)"""
-        return Indicator(
-            "donchian",
-            {"period": self.period},
-            alias=self._base_alias,
-            output="lower"
-        )
+    _FIELDS = {"period": "period"}
+    upper = _band_property("donchian", "upper", "상단 (기간 내 최고가)", _FIELDS)
+    lower = _band_property("donchian", "lower", "하단 (기간 내 최저가)", _FIELDS)
 
 
 class AccelerationBands:
@@ -1484,35 +1385,10 @@ class AccelerationBands:
         """공통 alias"""
         return f"accbands_{self.period}"
 
-    @property
-    def upper(self) -> Indicator:
-        """상단 밴드"""
-        return Indicator(
-            "accbands",
-            {"period": self.period, "width": self.width},
-            alias=self._base_alias,
-            output="upper"
-        )
-
-    @property
-    def middle(self) -> Indicator:
-        """중간 밴드 (SMA)"""
-        return Indicator(
-            "accbands",
-            {"period": self.period, "width": self.width},
-            alias=self._base_alias,
-            output="middle"
-        )
-
-    @property
-    def lower(self) -> Indicator:
-        """하단 밴드"""
-        return Indicator(
-            "accbands",
-            {"period": self.period, "width": self.width},
-            alias=self._base_alias,
-            output="lower"
-        )
+    _FIELDS = {"period": "period", "width": "width"}
+    upper = _band_property("accbands", "upper", "상단 밴드", _FIELDS)
+    middle = _band_property("accbands", "middle", "중간 밴드 (SMA)", _FIELDS)
+    lower = _band_property("accbands", "lower", "하단 밴드", _FIELDS)
 
 
 # ============================================================

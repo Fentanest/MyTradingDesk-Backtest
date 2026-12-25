@@ -1557,6 +1557,28 @@ class Price:
 # Bollinger Bands 클래스 (다중 출력)
 # ============================================================
 
+def _band_property(
+    indicator_id: str,
+    output: str,
+    doc: str,
+    fields: dict[str, str],
+) -> property:
+    """멀티 아웃풋 밴드/채널 프로퍼티 팩토리.
+
+    ``fields`` maps each Indicator param name to the instance attribute that
+    supplies its value. All outputs share ``self._base_alias``.
+    """
+    def getter(self) -> Indicator:
+        return Indicator(
+            indicator_id,
+            {key: getattr(self, attr) for key, attr in fields.items()},
+            alias=self._base_alias,
+            output=output,
+        )
+
+    return property(getter, doc=doc)
+
+
 class BollingerBands:
     """볼린저 밴드 (다중 출력)
     
@@ -1577,53 +1599,12 @@ class BollingerBands:
         if float(self.std) == 2.0:
             return f"bb_{self.period}"
         return f"bb_{self.period}_{str(self.std).replace('.', '_')}"
-    
-    @property
-    def upper(self) -> Indicator:
-        """상단 밴드"""
-        return Indicator(
-            "bollinger",
-            {"period": self.period, "std": self.std},
-            alias=self._base_alias,
-            output="upper"
-        )
-    
-    @property
-    def middle(self) -> Indicator:
-        """중간 밴드 (SMA)"""
-        return Indicator(
-            "bollinger",
-            {"period": self.period, "std": self.std},
-            alias=self._base_alias,
-            output="middle"
-        )
-    
-    @property
-    def lower(self) -> Indicator:
-        """하단 밴드"""
-        return Indicator(
-            "bollinger",
-            {"period": self.period, "std": self.std},
-            alias=self._base_alias,
-            output="lower"
-        )
 
-    @property
-    def percent_b(self) -> Indicator:
-        """%B = (종가 - 하단) / (상단 - 하단)"""
-        return Indicator(
-            "bollinger",
-            {"period": self.period, "std": self.std},
-            alias=self._base_alias,
-            output="percent_b"
-        )
-
-    @property
-    def bandwidth(self) -> Indicator:
-        """밴드폭 (%) = (상단 - 하단) / 중단 * 100"""
-        return Indicator(
-            "bollinger",
-            {"period": self.period, "std": self.std},
-            alias=self._base_alias,
-            output="bandwidth"
-        )
+    _FIELDS = {"period": "period", "std": "std"}
+    upper = _band_property("bollinger", "upper", "상단 밴드", _FIELDS)
+    middle = _band_property("bollinger", "middle", "중간 밴드 (SMA)", _FIELDS)
+    lower = _band_property("bollinger", "lower", "하단 밴드", _FIELDS)
+    percent_b = _band_property("bollinger", "percent_b", "%B = (종가 - 하단) / (상단 - 하단)", _FIELDS)
+    bandwidth = _band_property(
+        "bollinger", "bandwidth", "밴드폭 (%) = (상단 - 하단) / 중단 * 100", _FIELDS
+    )

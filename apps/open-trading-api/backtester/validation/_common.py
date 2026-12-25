@@ -1,0 +1,126 @@
+"""Shared JSON, summary-path, strategy-id, status and CLI helpers for validation scripts."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_matrix(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def write_json_cli(
+    payload: dict[str, Any],
+    *,
+    output: str = "-",
+    pretty: bool = False,
+) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=2 if pretty else None)
+    if output == "-":
+        print(text)
+    else:
+        path = Path(output)
+        path.write_text(text + ("\n" if not text.endswith("\n") else ""), encoding="utf-8")
+
+
+def resolve_summary_path(path: Path, *, report_dir_only: bool = False) -> Path:
+    if report_dir_only or path.is_dir():
+        return path / "summary.json"
+    return path
+
+
+def resolve_summary_argument(
+    *,
+    summary_path: str | None,
+    report_dir: str | None,
+) -> Path:
+    if summary_path:
+        return Path(summary_path)
+    if report_dir:
+        return resolve_summary_path(Path(report_dir), report_dir_only=True)
+    raise ValueError("summary_path or report_dir is required")
+
+
+def collect_strategy_ids(manifest: dict[str, Any]) -> list[str]:
+    ids: list[str] = []
+    seen: set[str] = set()
+    for key in ("backtest_smoke_runs", "watchbot_invariant_runs"):
+        for run in manifest.get(key, []):
+            strategy_id = str(run.get("strategy_id") or "").strip()
+            if strategy_id and strategy_id not in seen:
+                seen.add(strategy_id)
+                ids.append(strategy_id)
+    return ids
+
+
+_STATUS_LABELS = {
+    "passed": "PASS",
+    "failed": "FAIL",
+    "partial": "PARTIAL",
+    "planned": "PLANNED",
+}
+
+
+def render_status(value: Any) -> str:
+    normalized = str(value or "").strip().lower()
+    if normalized in _STATUS_LABELS:
+        return _STATUS_LABELS[normalized]
+    if normalized in {"", "missing"}:
+        return "-"
+    return str(value)
+
+
+def render_status_emoji(value: Any) -> str:
+    # Preserve a failed boolean gate; ``False or ""`` would otherwise render it
+    # as UNKNOWN in the human-readable report.
+    if value is True:
+        return "PASS"
+    if value is False:
+        return "FAIL"
+    normalized = str(value or "").strip().lower()
+    if normalized in {"passed", "true"}:
+        return "PASS"
+    if normalized in {"failed", "false"}:
+        return "FAIL"
+    if normalized in _STATUS_LABELS:
+        return _STATUS_LABELS[normalized]
+    return "UNKNOWN"
+
+
+def render_report_status(value: Any) -> str:
+    # ``False or ""`` collapses to the empty string, so handle booleans before
+    # normalizing string-valued statuses.
+    if value is True:
+        return "PASS"
+    if value is False:
+        return "FAIL"
+    normalized = str(value or "").strip().lower()
+    if normalized in {"passed", "true"}:
+        return "PASS"
+    if normalized in {"failed", "false"}:
+        return "FAIL"
+    if normalized in _STATUS_LABELS:
+        return _STATUS_LABELS[normalized]
+    if normalized in {"", "none", "null"}:
+        return "-"
+    return str(value)
+
+
+def count_statuses(entries: list[dict[str, Any]], key: str = "overall_status") -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for entry in entries:
+        status = entry[key]
+        counts[status] = counts.get(status, 0) + 1
+    return counts

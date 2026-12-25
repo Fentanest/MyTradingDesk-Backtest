@@ -13,11 +13,9 @@ so planning-only runs do not fail just because they are not executed evidence.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 from typing import Any
-
 
 BACKTESTER_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKTESTER_ROOT) not in sys.path:
@@ -33,15 +31,10 @@ import validation.render_intraday_validation_overview_markdown as overview_markd
 import validation.render_intraday_validation_report_markdown as markdown_runner  # type: ignore
 import validation.render_intraday_validation_reports_root_markdown as reports_root_markdown_runner  # type: ignore
 import validation.run_intraday_validation_suite as suite_runner  # type: ignore
-
+from validation._common import write_json, write_json_cli  # type: ignore
 
 DEFAULT_BASELINES_DIR = BACKTESTER_ROOT / "validation" / "baselines"
 DEFAULT_COMPARISONS_DIR = BACKTESTER_ROOT / "validation" / "comparisons"
-
-
-def write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def build_quick_commands(
@@ -381,11 +374,7 @@ def main() -> int:
         enforce_baseline=args.enforce_baseline,
     )
 
-    output = json.dumps(payload, ensure_ascii=False, indent=2 if args.pretty else None)
-    if args.output == "-":
-        print(output)
-    else:
-        Path(args.output).write_text(output + ("\n" if not output.endswith("\n") else ""), encoding="utf-8")
+    write_json_cli(payload, output=args.output, pretty=args.pretty)
     return 0 if payload["passed"] else 1
 
 

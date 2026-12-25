@@ -4,25 +4,15 @@
 from __future__ import annotations
 
 import argparse
-import json
+import sys
 from pathlib import Path
 from typing import Any
 
+_VALIDATION_DIR = Path(__file__).resolve().parent
+if str(_VALIDATION_DIR) not in sys.path:
+    sys.path.insert(0, str(_VALIDATION_DIR))
 
-def load_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def collect_strategy_ids(manifest: dict[str, Any]) -> list[str]:
-    ids: list[str] = []
-    seen: set[str] = set()
-    for key in ("backtest_smoke_runs", "watchbot_invariant_runs"):
-        for run in manifest.get(key, []):
-            strategy_id = str(run.get("strategy_id") or "").strip()
-            if strategy_id and strategy_id not in seen:
-                seen.add(strategy_id)
-                ids.append(strategy_id)
-    return ids
+from _common import collect_strategy_ids, count_statuses, load_json, write_json_cli
 
 
 def summarize_report_dir(report_dir: Path) -> dict[str, Any] | None:
@@ -67,11 +57,6 @@ def build_index(reports_dir: Path) -> dict[str, Any]:
         if (entry := summarize_report_dir(report_dir)) is not None
     ] if reports_dir.exists() else []
 
-    status_counts: dict[str, int] = {}
-    for entry in entries:
-        status = entry["overall_status"]
-        status_counts[status] = status_counts.get(status, 0) + 1
-
     latest_report = entries[-1] if entries else None
     latest_executed_report = next(
         (
@@ -85,7 +70,7 @@ def build_index(reports_dir: Path) -> dict[str, Any]:
     return {
         "reports_dir": str(reports_dir.resolve()),
         "total_reports": len(entries),
-        "status_counts": status_counts,
+        "status_counts": count_statuses(entries),
         "latest_report": latest_report,
         "latest_executed_report": latest_executed_report,
         "reports": entries,
@@ -99,15 +84,11 @@ def main() -> int:
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
     args = parser.parse_args()
 
-    payload = json.dumps(
+    write_json_cli(
         build_index(Path(args.reports_dir)),
-        ensure_ascii=False,
-        indent=2 if args.pretty else None,
+        output=args.output,
+        pretty=args.pretty,
     )
-    if args.output == "-":
-        print(payload)
-    else:
-        Path(args.output).write_text(payload + ("\n" if not payload.endswith("\n") else ""), encoding="utf-8")
     return 0
 
 

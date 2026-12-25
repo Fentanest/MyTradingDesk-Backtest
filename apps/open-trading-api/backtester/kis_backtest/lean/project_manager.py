@@ -429,24 +429,26 @@ class LeanProjectManager:
         return summary
     
     @classmethod
-    def _parse_percent(cls, value: str) -> float:
-        """퍼센트 문자열 파싱 (예: "16.985%" → 16.985)"""
+    def _parse_number(cls, value: object, symbols: tuple[str, ...]) -> float:
         if isinstance(value, (int, float)):
             return float(value)
+        text = str(value)
+        for symbol in symbols:
+            text = text.replace(symbol, "")
         try:
-            return float(str(value).replace("%", "").replace(",", "").strip())
+            return float(text.replace(",", "").strip())
         except ValueError:
             return 0.0
-    
+
+    @classmethod
+    def _parse_percent(cls, value: str) -> float:
+        """퍼센트 문자열 파싱 (예: "16.985%" → 16.985)"""
+        return cls._parse_number(value, ("%",))
+
     @classmethod
     def _parse_float(cls, value) -> float:
         """숫자 문자열 파싱"""
-        if isinstance(value, (int, float)):
-            return float(value)
-        try:
-            return float(str(value).replace("$", "").replace(",", "").strip())
-        except ValueError:
-            return 0.0
+        return cls._parse_number(value, ("$",))
     
     @classmethod
     def update_project_name(cls, run_id: str, display_name: str) -> bool:

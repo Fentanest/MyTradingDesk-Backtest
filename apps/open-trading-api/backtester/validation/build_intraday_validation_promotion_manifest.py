@@ -9,13 +9,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
 BACKTESTER_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKTESTER_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKTESTER_ROOT))
 
 import validation.promote_intraday_validation_baseline as baseline_promoter  # type: ignore
 import validation.publish_intraday_validation_artifacts as publisher  # type: ignore
+from validation._common import write_json_cli  # type: ignore
 
 
 def shell_join(parts: list[str]) -> str:
@@ -163,11 +163,7 @@ def main() -> int:
         comparisons_dir=Path(args.comparisons_dir),
         baseline=Path(args.baseline) if args.baseline else None,
     )
-    text = json.dumps(payload, ensure_ascii=False, indent=2 if args.pretty else None)
-    if args.output == "-":
-        print(text)
-    else:
-        Path(args.output).write_text(text + ("\n" if not text.endswith("\n") else ""), encoding="utf-8")
+    write_json_cli(payload, output=args.output, pretty=args.pretty)
     return 0
 
 

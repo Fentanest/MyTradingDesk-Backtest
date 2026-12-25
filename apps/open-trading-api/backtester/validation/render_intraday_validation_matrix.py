@@ -9,17 +9,17 @@ stable across presets, watch-bot invariants, and future smoke runs.
 from __future__ import annotations
 
 import argparse
-import json
+import sys
 from pathlib import Path
 from typing import Any
 
+_VALIDATION_DIR = Path(__file__).resolve().parent
+if str(_VALIDATION_DIR) not in sys.path:
+    sys.path.insert(0, str(_VALIDATION_DIR))
+
+from _common import load_matrix
 
 DEFAULT_MATRIX_PATH = Path(__file__).with_name("intraday_preset_matrix.json")
-
-
-def load_matrix(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
 
 
 def render_section(title: str, cases: list[dict[str, Any]]) -> str:

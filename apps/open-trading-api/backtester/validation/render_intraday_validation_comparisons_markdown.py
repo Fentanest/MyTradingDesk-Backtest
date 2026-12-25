@@ -4,13 +4,15 @@
 from __future__ import annotations
 
 import argparse
-import json
+import sys
 from pathlib import Path
 from typing import Any
 
+_VALIDATION_DIR = Path(__file__).resolve().parent
+if str(_VALIDATION_DIR) not in sys.path:
+    sys.path.insert(0, str(_VALIDATION_DIR))
 
-def load_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+from _common import load_json
 
 
 def summarize_comparison(path: Path) -> dict[str, Any] | None:

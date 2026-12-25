@@ -4,13 +4,15 @@
 from __future__ import annotations
 
 import argparse
-import json
+import sys
 from pathlib import Path
 from typing import Any
 
+_VALIDATION_DIR = Path(__file__).resolve().parent
+if str(_VALIDATION_DIR) not in sys.path:
+    sys.path.insert(0, str(_VALIDATION_DIR))
 
-def load_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+from _common import count_statuses, load_json, write_json_cli
 
 
 def summarize_baseline(path: Path) -> dict[str, Any] | None:
@@ -37,10 +39,7 @@ def build_index(baselines_dir: Path) -> dict[str, Any]:
 
     entries.sort(key=lambda entry: (entry["promoted_at"], entry["baseline_name"]))
 
-    status_counts: dict[str, int] = {}
-    for entry in entries:
-        status = entry["overall_status"]
-        status_counts[status] = status_counts.get(status, 0) + 1
+    status_counts = count_statuses(entries)
 
     latest_baseline = entries[-1] if entries else None
     return {
@@ -59,15 +58,11 @@ def main() -> int:
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
     args = parser.parse_args()
 
-    payload = json.dumps(
+    write_json_cli(
         build_index(Path(args.baselines_dir)),
-        ensure_ascii=False,
-        indent=2 if args.pretty else None,
+        output=args.output,
+        pretty=args.pretty,
     )
-    if args.output == "-":
-        print(payload)
-    else:
-        Path(args.output).write_text(payload + ("\n" if not payload.endswith("\n") else ""), encoding="utf-8")
     return 0
 
 
