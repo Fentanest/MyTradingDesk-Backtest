@@ -82,9 +82,12 @@ def render_status(value: Any) -> str:
     return str(value)
 
 
-def render_status_emoji(value: Any) -> str:
-    # Preserve a failed boolean gate; ``False or ""`` would otherwise render it
-    # as UNKNOWN in the human-readable report.
+def _render_status_core(
+    value: Any,
+    *,
+    empty_value: str | None,
+    fallback_unknown: bool,
+) -> str:
     if value is True:
         return "PASS"
     if value is False:
@@ -96,26 +99,21 @@ def render_status_emoji(value: Any) -> str:
         return "FAIL"
     if normalized in _STATUS_LABELS:
         return _STATUS_LABELS[normalized]
-    return "UNKNOWN"
+    if empty_value is not None and normalized in {"", "none", "null"}:
+        return empty_value
+    return "UNKNOWN" if fallback_unknown else str(value)
+
+
+def render_status_emoji(value: Any) -> str:
+    # Preserve a failed boolean gate; ``False or ""`` would otherwise render it
+    # as UNKNOWN in the human-readable report.
+    return _render_status_core(value, empty_value=None, fallback_unknown=True)
 
 
 def render_report_status(value: Any) -> str:
     # ``False or ""`` collapses to the empty string, so handle booleans before
     # normalizing string-valued statuses.
-    if value is True:
-        return "PASS"
-    if value is False:
-        return "FAIL"
-    normalized = str(value or "").strip().lower()
-    if normalized in {"passed", "true"}:
-        return "PASS"
-    if normalized in {"failed", "false"}:
-        return "FAIL"
-    if normalized in _STATUS_LABELS:
-        return _STATUS_LABELS[normalized]
-    if normalized in {"", "none", "null"}:
-        return "-"
-    return str(value)
+    return _render_status_core(value, empty_value="-", fallback_unknown=False)
 
 
 def count_statuses(entries: list[dict[str, Any]], key: str = "overall_status") -> dict[str, int]:

@@ -1561,17 +1561,20 @@ def _band_property(
     indicator_id: str,
     output: str,
     doc: str,
-    fields: dict[str, str],
+    fields: dict[str, str] | tuple[tuple[str, str], ...],
 ) -> property:
     """멀티 아웃풋 밴드/채널 프로퍼티 팩토리.
 
     ``fields`` maps each Indicator param name to the instance attribute that
-    supplies its value. All outputs share ``self._base_alias``.
+    supplies its value (dict or immutable tuple of pairs). All outputs share
+    ``self._base_alias``.
     """
+    items = tuple(fields.items()) if isinstance(fields, dict) else tuple(fields)
+
     def getter(self) -> Indicator:
         return Indicator(
             indicator_id,
-            {key: getattr(self, attr) for key, attr in fields.items()},
+            {key: getattr(self, attr) for key, attr in items},
             alias=self._base_alias,
             output=output,
         )
@@ -1600,7 +1603,7 @@ class BollingerBands:
             return f"bb_{self.period}"
         return f"bb_{self.period}_{str(self.std).replace('.', '_')}"
 
-    _FIELDS = {"period": "period", "std": "std"}
+    _FIELDS = (("period", "period"), ("std", "std"))
     upper = _band_property("bollinger", "upper", "상단 밴드", _FIELDS)
     middle = _band_property("bollinger", "middle", "중간 밴드 (SMA)", _FIELDS)
     lower = _band_property("bollinger", "lower", "하단 밴드", _FIELDS)

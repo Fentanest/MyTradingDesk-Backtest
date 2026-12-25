@@ -565,7 +565,7 @@ def write_index_csv(index_bars: list[IndexBar], destination: Path) -> None:
 
 def _read_cached_series(
     path: Path,
-    bar_type: type[Bar] | type[IndexBar],
+    bar_type: type[Bar | IndexBar],
     time_format: str,
     *,
     spaced_time_format: str | None = None,

@@ -1313,7 +1313,7 @@ class IchimokuCloud:
         """공통 alias (멀티 아웃풋 지표는 같은 alias 사용)"""
         return f"ichimoku_{self.tenkan_period}_{self.kijun_period}"
 
-    _FIELDS = {"tenkan": "tenkan_period", "kijun": "kijun_period", "senkou_b": "senkou_b_period"}
+    _FIELDS = (("tenkan", "tenkan_period"), ("kijun", "kijun_period"), ("senkou_b", "senkou_b_period"))
     tenkan = _band_property("ichimoku", "tenkan", "전환선 (Tenkan-sen) - 단기 추세", _FIELDS)
     kijun = _band_property("ichimoku", "kijun", "기준선 (Kijun-sen) - 중기 추세", _FIELDS)
     senkou_a = _band_property("ichimoku", "senkou_a", "선행스팬 A (Senkou Span A) - 구름 상단", _FIELDS)
@@ -1339,7 +1339,7 @@ class KeltnerChannels:
         """공통 alias"""
         return f"keltner_{self.period}"
 
-    _FIELDS = {"period": "period", "multiplier": "multiplier"}
+    _FIELDS = (("period", "period"), ("multiplier", "multiplier"))
     upper = _band_property("keltner", "upper", "상단 밴드", _FIELDS)
     middle = _band_property("keltner", "middle", "중간 밴드 (EMA)", _FIELDS)
     lower = _band_property("keltner", "lower", "하단 밴드", _FIELDS)
@@ -1362,7 +1362,7 @@ class DonchianChannel:
         """공통 alias"""
         return f"donchian_{self.period}"
 
-    _FIELDS = {"period": "period"}
+    _FIELDS = (("period", "period"),)
     upper = _band_property("donchian", "upper", "상단 (기간 내 최고가)", _FIELDS)
     lower = _band_property("donchian", "lower", "하단 (기간 내 최저가)", _FIELDS)
 
@@ -1385,7 +1385,7 @@ class AccelerationBands:
         """공통 alias"""
         return f"accbands_{self.period}"
 
-    _FIELDS = {"period": "period", "width": "width"}
+    _FIELDS = (("period", "period"), ("width", "width"))
     upper = _band_property("accbands", "upper", "상단 밴드", _FIELDS)
     middle = _band_property("accbands", "middle", "중간 밴드 (SMA)", _FIELDS)
     lower = _band_property("accbands", "lower", "하단 밴드", _FIELDS)
