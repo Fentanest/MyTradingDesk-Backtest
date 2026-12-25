@@ -2,6 +2,7 @@ package netdial
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -161,6 +162,50 @@ func TestIPv4TransportHasDialContext(t *testing.T) {
 		t.Fatal("IPv4Transport did not clone DefaultTransport")
 	}
 }
+
+func TestSingleUseHTTPClient(t *testing.T) {
+	base := &http.Transport{MaxIdleConns: 5, DisableKeepAlives: false, ForceAttemptHTTP2: true}
+	base.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{"h2": nil}
+	client := &http.Client{Transport: base, Timeout: 3 * time.Second}
+	got := SingleUseHTTPClient(client)
+	if got == client {
+		t.Fatal("SingleUseHTTPClient returned the input pointer")
+	}
+	if got.Timeout != 3*time.Second {
+		t.Fatalf("timeout not preserved: %v", got.Timeout)
+	}
+	tr, ok := got.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T", got.Transport)
+	}
+	if tr == base || !tr.DisableKeepAlives || tr.ForceAttemptHTTP2 || tr.DialContext == nil || len(tr.TLSNextProto) != 0 || tr.TLSNextProto == nil {
+		t.Fatalf("hardened transport invalid: %#v", tr)
+	}
+	if tr.MaxIdleConns != 5 {
+		t.Fatalf("clone config lost: MaxIdleConns=%d", tr.MaxIdleConns)
+	}
+	if base.DisableKeepAlives || !base.ForceAttemptHTTP2 || len(base.TLSNextProto) != 1 {
+		t.Fatal("base transport was mutated")
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://example.invalid", nil)
+	if err := got.CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect err = %v, want ErrUseLastResponse", err)
+	}
+	mock := roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, nil })
+	withMock := SingleUseHTTPClient(&http.Client{Transport: mock})
+	if _, ok := withMock.Transport.(roundTripFunc); !ok {
+		t.Fatalf("mock transport replaced: %T", withMock.Transport)
+	}
+	if nilClient := SingleUseHTTPClient(&http.Client{}); nilClient.Transport == nil {
+		t.Fatal("nil transport not hardened")
+	} else if tr, ok := nilClient.Transport.(*http.Transport); !ok || !tr.DisableKeepAlives || tr.ForceAttemptHTTP2 {
+		t.Fatalf("default transport not hardened: %#v", nilClient.Transport)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // The deployed containers reach DNS through a path that never answers AAAA.
 // This reproduces the stall with a loopback UDP resolver: A is answered at

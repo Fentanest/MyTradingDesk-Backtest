@@ -22,6 +22,24 @@ func TestNormalize(t *testing.T) {
 	}
 }
 
+func TestHasLegacyTradeMode(t *testing.T) {
+	for _, tc := range []struct {
+		in   []string
+		want bool
+	}{
+		{nil, false},
+		{[]string{"", "  "}, false},
+		{[]string{"prod", " PROD "}, false},
+		{[]string{"prod", "paper"}, true},
+		{[]string{"", "vps"}, true},
+		{[]string{"mock"}, true},
+	} {
+		if got := HasLegacyTradeMode(tc.in...); got != tc.want {
+			t.Fatalf("HasLegacyTradeMode(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestExecutionProfile(t *testing.T) {
 	for _, tc := range []struct {
 		in, want string

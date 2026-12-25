@@ -274,3 +274,35 @@ func ParseFloat64Any(value any) float64 {
 	n, _ := strconv.ParseFloat(s, 64)
 	return n
 }
+
+// AsInt mirrors the gateway handlers' loose integer conversion. Numeric
+// scalars truncate toward zero; strings tolerate commas and a decimal
+// fraction; anything else becomes 0.
+func AsInt(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	case float32:
+		return int(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return int(n)
+	case string:
+		s := strings.TrimSpace(strings.ReplaceAll(x, ",", ""))
+		if s == "" {
+			return 0
+		}
+		if strings.Contains(s, ".") {
+			f, _ := strconv.ParseFloat(s, 64)
+			return int(f)
+		}
+		n, _ := strconv.Atoi(s)
+		return n
+	default:
+		return 0
+	}
+}

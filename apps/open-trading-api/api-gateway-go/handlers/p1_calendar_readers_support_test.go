@@ -1,14 +1,14 @@
 package handlers
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/convutil"
 )
 
 // P1 test support (2026-10-22): these readers served the removed WTS consumers
@@ -136,31 +136,4 @@ func krProviderEntries(root, ref string, r calendarProviderRecord) ([]marketCale
 	return krProviderEntriesWithRead(root, ref, r, os.ReadFile)
 }
 
-func asInt(v any) int {
-	switch x := v.(type) {
-	case int:
-		return x
-	case int64:
-		return int(x)
-	case float64:
-		return int(x)
-	case float32:
-		return int(x)
-	case json.Number:
-		n, _ := x.Int64()
-		return int(n)
-	case string:
-		s := strings.TrimSpace(strings.ReplaceAll(x, ",", ""))
-		if s == "" {
-			return 0
-		}
-		if strings.Contains(s, ".") {
-			f, _ := strconv.ParseFloat(s, 64)
-			return int(f)
-		}
-		n, _ := strconv.Atoi(s)
-		return n
-	default:
-		return 0
-	}
-}
+func asInt(v any) int { return convutil.AsInt(v) }

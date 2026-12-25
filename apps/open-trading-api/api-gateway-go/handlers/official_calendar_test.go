@@ -117,7 +117,7 @@ func TestOfficialCalendarC1Parity(t *testing.T) {
 	}
 	for _, v := range oa(p["cases"]) {
 		v := oo(v)
-		r := c.entries[[2]string{osText(v["venue"]), osText(v["date"])}]
+		r := c.Entries[[2]string{osText(v["venue"]), osText(v["date"])}]
 		for key, want := range oo(v["expected"]) {
 			if !oe(r[key], want) {
 				t.Fatalf("%v %s: %v != %v", v["date"], key, r[key], want)
@@ -195,7 +195,7 @@ func TestOfficialCalendarGenerationAheadOfLedger(t *testing.T) {
 	wire["generation_sha256"] = oh(wire)
 	write(filepath.Join(root, "nxt-archiver/official-calendar.json"), wire)
 	current := load()
-	if oe(old.Entries[0].Proof.Official.Entry, current.entries[[2]string{"krx", "20261013"}]) || !oe(old.Entries[1].Proof.Official.Entry, current.entries[[2]string{"nxt", "20261013"}]) {
+	if oe(old.Entries[0].Proof.Official.Entry, current.Entries[[2]string{"krx", "20261013"}]) || !oe(old.Entries[1].Proof.Official.Entry, current.Entries[[2]string{"nxt", "20261013"}]) {
 		t.Fatal("fixture must change KRX proof and preserve NXT entry")
 	}
 	projected := marketCalendarLedger{SchemaVersion: 3}

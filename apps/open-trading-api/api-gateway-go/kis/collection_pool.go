@@ -2,7 +2,6 @@ package kis
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"math"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/fentanest/mytradingdesk/pkg/svckit/envx"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/retryutil"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
 )
@@ -165,20 +165,5 @@ func waitCollection(ctx context.Context, delay time.Duration) error {
 // Use the caller's mock transport, but harden real transports against Go's
 // reused-connection GET retry and redirects. One logical attempt is one send.
 func collectionHTTP(client *http.Client) *http.Client {
-	copy := *client
-	transport := client.Transport
-	if transport == nil {
-		transport = http.DefaultTransport
-	}
-	if t, ok := transport.(*http.Transport); ok {
-		t = t.Clone()
-		t.DisableKeepAlives = true
-		t.ForceAttemptHTTP2 = false
-		// A clone of an already-used default transport may retain its h2 map.
-		// Explicitly disable it so HTTP/2 GOAWAY retries cannot add a send.
-		t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
-		copy.Transport = t
-	}
-	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &copy
+	return netdial.SingleUseHTTPClient(client)
 }

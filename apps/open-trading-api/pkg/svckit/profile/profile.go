@@ -29,3 +29,15 @@ func ExecutionProfile(value string) string {
 	}
 	return "prod"
 }
+
+// HasLegacyTradeMode reports whether any non-empty candidate asks for a
+// retired trade mode other than "prod".
+func HasLegacyTradeMode(candidates ...string) bool {
+	for _, candidate := range candidates {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed != "" && !strings.EqualFold(trimmed, "prod") {
+			return true
+		}
+	}
+	return false
+}

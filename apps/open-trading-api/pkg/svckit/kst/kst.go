@@ -42,6 +42,18 @@ func Parse(layout, value string) (time.Time, error) {
 	return time.ParseInLocation(layout, value, location)
 }
 
+// ValidYYYYMMDD reports whether value is an exact, real calendar date in
+// YYYYMMDD form.
+func ValidYYYYMMDD(value string) bool {
+	if len(value) != 8 {
+		return false
+	}
+	if _, err := time.Parse("20060102", value); err != nil {
+		return false
+	}
+	return true
+}
+
 // ParseHHMM parses a "HH:MM" string into hour/minute, reporting validity.
 func ParseHHMM(s string) (int, int, bool) {
 	parts := strings.SplitN(strings.TrimSpace(s), ":", 2)

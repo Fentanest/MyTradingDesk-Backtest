@@ -51,6 +51,29 @@ func TestLooseNumbers(t *testing.T) {
 	}
 }
 
+func TestAsInt(t *testing.T) {
+	for _, tc := range []struct {
+		in   any
+		want int
+	}{
+		{7, 7},
+		{int64(-3), -3},
+		{12.9, 12},
+		{float32(4.2), 4},
+		{json.Number("42"), 42},
+		{" 1,234 ", 1234},
+		{"12.9", 12},
+		{"", 0},
+		{"bad", 0},
+		{nil, 0},
+		{true, 0},
+	} {
+		if got := AsInt(tc.in); got != tc.want {
+			t.Fatalf("AsInt(%#v) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestStringHelpers(t *testing.T) {
 	if got := StringValue(json.Number("42")); got != "42" {
 		t.Fatalf("StringValue json.Number = %q", got)
