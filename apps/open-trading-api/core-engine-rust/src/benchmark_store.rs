@@ -407,7 +407,7 @@ mod tests {
     }
 
     fn kst(day: u32, h: u32, m: u32) -> i64 {
-        crate::candle::kst_naive_to_epoch(
+        crate::candle_time::kst_naive_to_epoch(
             chrono::NaiveDate::from_ymd_opt(2026, 1, day).unwrap().and_hms_opt(h, m, 0).unwrap(),
         )
     }
@@ -521,6 +521,7 @@ mod tests {
             state: CalendarState::ConfirmedOpen,
             source: "fixture:boundary".into(),
             proof: CalendarProof {
+                import: None,
                 official: None,
                 proof_id: String::new(),
                 kind: "fixture_boundary".into(),
@@ -576,7 +577,7 @@ mod tests {
         );
 
         // KR 2026-11-19 delayed session (10:00..16:30 KST): 09:00 and 16:31 dropped, 16:30 closing bar stays at 16:30.
-        let kst_nov = |h: u32, m: u32| crate::candle::kst_naive_to_epoch(
+        let kst_nov = |h: u32, m: u32| crate::candle_time::kst_naive_to_epoch(
             chrono::NaiveDate::from_ymd_opt(2026, 11, 19).unwrap().and_hms_opt(h, m, 0).unwrap(),
         );
         let mut kr_close = bar(kst_nov(16, 30));

@@ -149,8 +149,6 @@
 //!
 //! 야간 딥닝은 KST 05:30에 시작하고 정기 갱신에 레그 경계마다 양보한다.
 
-#[path = "session_display_candle.rs"]
-pub mod session_display_candle;
 
 use crate::candle_store::collection_gate as shutdown_gate;
 #[path = "us_candle_store/collection_gate.rs"]
@@ -179,6 +177,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::backfill_util::{timed_fetch, FETCH_TIMEOUT_DEEP, FETCH_TIMEOUT_RANGED};
 use crate::candle::Candle;
+use crate::session_display_candle::bar_labeling_for;
+#[cfg(test)]
+use crate::session_display_candle::bar_labeling_note_for;
+pub(crate) use crate::us_session::{full_session_settled_date, last_weekday_on_or_before};
+pub(crate) use crate::us_ticker_identity::normalize_symbol;
 use crate::ls_rest::{
     EndSignal, OverseasCandle, OverseasChartFetch, OverseasThrottleExhausted, OverseasWalkGuard,
 };
@@ -430,70 +433,9 @@ pub fn manifest_path(data_root: &str) -> PathBuf {
     Path::new(data_root).join("shared/catalog/us/symbols.json")
 }
 
-/// 티커 정규화 — 대문자 + `A-Z0-9.-` 만 허용, 1~16자.
-///
-/// 파일명이 되는 값이라 **경로 조작 방어선**이기도 하다(`..`, `/` 가 섞이면 스토어
-/// 밖으로 쓸 수 있다). 허용 문자가 아니면 `None` 이고, 호출부는 그것을 "이 종목은
-/// 스토어 대상이 아니다"로 다룬다 — 추측해서 고치지 않는다.
-pub fn normalize_symbol(raw: &str) -> Option<String> {
-    let s = raw.trim().to_ascii_uppercase();
-    if s.is_empty() || s.len() > 16 {
-        return None;
-    }
-    if s.bytes()
-        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-        && !s.contains("..")
-    {
-        Some(s)
-    } else {
-        None
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 라벨 규약 마커
 // ---------------------------------------------------------------------------
-
-/// 이 주기의 봉 `ts` 가 **무엇을 가리키는가.** 마커 파일과 차트 응답
-/// (`ls_overseas_chart::render` 의 `bar_labeling`)이 **같은 함수**를 쓴다 — 규약을
-/// 두 곳에서 따로 주장하면 그중 하나는 반드시 거짓이 된다.
-///
-/// # 왜 하나가 아닌가 (종전 고지가 거짓이었던 지점)
-/// 종전에는 `us_session::BAR_LABELING`(= `interval_start`) 하나를 스토어 전체와
-/// 모든 응답에 붙였다. 그 상수의 정의부는 **분봉 한정**인데(us_session.rs 문서
-/// "이 경로가 내보내는 분봉의…") 사용부가 스코프를 벗겨 버린 것이다. 실측은 이렇다:
-/// `us/W/AAPL.csv` 첫 ts 1294358400 = 2011-01-07(금, 그 주의 **마지막** 거래일),
-/// `us/M/` 1296432000 = 2011-01-31(1월 **말일**), `us/Y/` 1325203200 = 2011-12-30.
-/// `interval_start` 라면 각각 2011-01-03 / 01-01 / 01-01 이어야 한다.
-///
-/// 값 자체를 바꾸는 것(W/M/Y 를 구간 시작으로 재라벨)은 스토어 전량 마이그레이션이라
-/// 하지 않는다 — **고지를 사실에 맞춘다.** 마커 파일의 존재 이유가 "다음 사람이
-/// 규약을 추측하지 않게"이므로, 거짓 고지는 마커가 없는 것보다 나쁘다.
-pub fn bar_labeling_for(period: &str) -> &'static str {
-    if crate::candle_store::minute_ncnt(period).is_some() {
-        // 분봉만 진짜 `interval_start` 다 — 보정 지점은 `finish_minute` 한 곳이다.
-        us_session::BAR_LABELING
-    } else if period.trim().eq_ignore_ascii_case("D") {
-        // 그 거래일의 UTC 자정. "구간 시작"(직전 ET 20:00)이 아니라 날짜 스탬프다.
-        "utc_midnight_of_local_trading_date"
-    } else {
-        // W/M/Y — LS g3204 가 버킷의 마지막 거래일로 스탬프한다(위 실측).
-        "bucket_last_trading_day"
-    }
-}
-
-/// [`bar_labeling_for`] 를 화면이 그대로 고지할 수 있는 한 문장.
-pub fn bar_labeling_note_for(period: &str) -> &'static str {
-    if crate::candle_store::minute_ncnt(period).is_some() {
-        us_session::BAR_LABELING_NOTE
-    } else if period.trim().eq_ignore_ascii_case("D") {
-        "일봉 ts 는 그 **거래일(ET)** 의 UTC 자정이다 — 절대 구간 시작이 아니다\
-         (거래일은 전날 ET 20:00 에 열린다). 되돌림 보정을 하면 안 된다."
-    } else {
-        "주/월/년봉 ts 는 그 버킷의 **마지막 거래일**(진행 중이면 그 시점까지의 마지막 \
-         거래일)이다. 구간 시작이 아니므로 한 주기 되돌리면 안 된다."
-    }
-}
 
 /// 스토어가 자기 라벨 규약을 스스로 고지하게 한다. 멱등이며 실패는 무해하다
 /// (마커가 없어도 데이터는 정상이고, 다음 사람이 규약을 추측하게 될 뿐이다).
@@ -1642,29 +1584,6 @@ pub fn from_store_candle(c: &Candle, minute: bool) -> OverseasCandle {
 // 거래일 / 스케줄 (ET 기준 — KST 헬퍼를 절대 쓰지 않는다)
 // ---------------------------------------------------------------------------
 
-/// 이 순간 기준으로 **방금 닫힌(= 확정된) 거래일**(YYYY-MM-DD).
-///
-/// 거래일 `D` 는 `(D-1) ET 20:00` ~ `D ET 20:00` 이다. 그러므로
-/// - ET 20:00 이후 → 오늘 ET 달력 날짜가 방금 닫힌 거래일
-/// - ET 20:00 이전 → 전날
-/// - 그 결과가 **토/일이면 마지막 평일(금)로 소급한다** — "마지막으로 닫힌
-///   거래일"에 주말은 존재하지 않으므로 이 소급이 곧 함수 이름의 참뜻이다.
-///
-/// 소급 전에는 월요일 ET 16:00 정기 런의 대상이 일요일이라 통째로 스킵됐고
-/// (실측 2026-08-17 05:00 KST 런: 대상 08-16(일) → 0콜 종료), 화요일에야 첫
-/// 실행 = 주말+월요일 내내 스토어가 낡았다. 소급 자체는 항상 안전하다 — 실제로
-/// 받을 게 있는지는 심볼별 `store_to` 기반 [`catch_up_back_days`] 창이 판정한다.
-///
-/// [`us_session::at`] 의 `trading_date` 는 **진행 중** 거래일이라 20:05 배치가 그걸
-/// 쓰면 아직 5분밖에 안 지난 다음 거래일을 적재 대상으로 삼는다. 두 값은 다르고,
-/// 적재기가 원하는 것은 이쪽이다.
-fn last_weekday_on_or_before(mut date: NaiveDate) -> NaiveDate {
-    while matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
-        date -= Duration::days(1);
-    }
-    date
-}
-
 /// 공식 정규장 D가 닫힌 최신 거래일. ET 16:00부터 당일이며 주말은 금요일로 소급한다.
 pub fn regular_daily_date(now_ts: i64) -> String {
     let local = us_session::local_naive_from_epoch(now_ts);
@@ -1674,23 +1593,6 @@ pub fn regular_daily_date(now_ts: i64) -> String {
     } else {
         local.date() - Duration::days(1)
     };
-    last_weekday_on_or_before(date)
-        .format("%Y-%m-%d")
-        .to_string()
-}
-
-pub fn full_session_settled_date(now_ts: i64) -> String {
-    let local = us_session::local_naive_from_epoch(now_ts);
-    let minute_of_day = local.time().hour() as i32 * 60 + local.time().minute() as i32;
-    let date = if minute_of_day >= 20 * 60 {
-        local.date()
-    } else {
-        local.date() - Duration::days(1)
-    };
-    // Sat→Fri, Sun→Fri. 둘째 소비자 [`is_unsettled_daily_bar`] 의 판정은 이 소급으로
-    // 변하지 않는다: 비교 상대인 `bucket_final_trading_day` 가 주말을 반환하지 않아
-    // "버킷 마지막 거래일 > 오늘" 의 참/거짓이 전 케이스 동일하다(회귀 테스트
-    // `weekend_observation_keeps_settlement_judgements` 가 고정).
     last_weekday_on_or_before(date)
         .format("%Y-%m-%d")
         .to_string()

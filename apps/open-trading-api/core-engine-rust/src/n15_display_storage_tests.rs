@@ -3,7 +3,8 @@ use super::*;
 use crate::{
     candle::Candle,
     candle_ingestion::{EndProof, IngestionKey, ProviderProof},
-    us_candle_store::{self, session_display_candle::*},
+    session_display_candle::*,
+    us_candle_store::{self},
 };
 
 const DAY: i64 = 1_788_220_800; // 2026-09-01 UTC midnight label

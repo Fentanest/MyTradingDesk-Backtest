@@ -82,6 +82,14 @@ use serde_json::{json, Map, Value};
 
 use crate::master::unzip_first_entry;
 
+#[derive(serde::Deserialize)]
+pub(crate) struct UsMasterCollectQuery {
+    /// `If-Modified-Since` 를 건너뛰고 무조건 다시 받는다. 파싱 규칙을 바꿨거나
+    /// 카탈로그를 잃었을 때의 탈출구다.
+    pub(crate) force: Option<bool>,
+}
+
+
 /// 마스터 파일이 놓인 KIS 정적 배포 경로. 국장 `.mst.zip` 과 같은 디렉터리다.
 pub const MASTER_BASE_URL: &str = "https://new.real.download.dws.co.kr/common/master/";
 
@@ -337,7 +345,7 @@ pub fn load_catalog(data_root: &str) -> Option<UsMasterCatalog> {
 
 /// 파싱 결과를 카탈로그로 접는다. 필터 두 층을 여기서 적용하되 **거른 줄도 남긴다**.
 ///
-/// - L1 `symbol_charset`: [`crate::us_candle_store::normalize_symbol`] 이 거부
+/// - L1 `symbol_charset`: [`crate::us_ticker_identity::normalize_symbol`] 이 거부
 ///   (`A-Z0-9.-` 만 허용). 파일명이 되는 값이라 경로 조작 방어선이기도 하다.
 /// - L2 `security_type`: [`ELIGIBLE_SECURITY_TYPES`] 밖.
 /// - L3 `duplicate_symbol`: 앞선 소스가 이미 가져간 심볼([`SOURCES`] 순서가 우선순위).
@@ -362,7 +370,7 @@ pub fn build_catalog(
                 .entry(record.security_type.clone())
                 .or_insert(0) += 1;
 
-            let normalized = crate::us_candle_store::normalize_symbol(&record.raw_symbol);
+            let normalized = crate::us_ticker_identity::normalize_symbol(&record.raw_symbol);
             let exchcd =
                 crate::ls_overseas_chart::normalize_exchcd(Some(&record.exchange)).to_string();
 

@@ -16,7 +16,7 @@ use crate::{
         },
     },
     strategy::{self, Action},
-    strategy_runtime_types::WatchBotStockRuntime,
+    strategy_runtime_stock::WatchBotStockRuntime,
 };
 
 /// 슬리피지를 얹은 뒤 **불리한 쪽 유효 틱**으로 맞춘 체결가.

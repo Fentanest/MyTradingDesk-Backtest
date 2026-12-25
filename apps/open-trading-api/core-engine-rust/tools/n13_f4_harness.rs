@@ -6,6 +6,14 @@
 
 #[path = "../src/candle.rs"]
 mod candle;
+#[path = "../src/candle_time.rs"]
+#[allow(dead_code)]
+mod candle_time;
+mod backfill_util {
+    pub fn parse_hhmm_or(s: &str, default: (u32, u32)) -> (u32, u32) {
+        crate::util::parse_hhmm_tuple(s).unwrap_or(default)
+    }
+}
 #[path = "../src/candle_csv.rs"]
 #[allow(dead_code)]
 mod candle_csv;

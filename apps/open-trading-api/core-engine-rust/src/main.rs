@@ -57,11 +57,14 @@ mod index_minute_session;
 mod c1_preparation;
 mod calendar_contract;
 mod official_calendar;
+mod official_calendar_core;
+mod calendar_types;
 mod calendar_rules;
 #[cfg(test)]
 mod calperf_benchmark;
 mod basis_change;
 mod candle;
+mod candle_time;
 mod candlestick;
 mod collection_targets;
 mod screener;
@@ -117,6 +120,7 @@ mod persistence_coverage;
 mod provider_finality;
 mod provider_minute_cache;
 mod series_fetch;
+mod domestic_session_contract;
 mod domestic_session;
 mod session_evaluation;
 mod state;
@@ -133,13 +137,17 @@ mod ingestion_regression_guards_tests;
 mod test_update_gate;
 mod strategy;
 mod strategy_runtime_types;
+mod strategy_runtime_stock;
 mod strategy_build;
 // 미장 캔들 스토어/적재기 — 국장 `candle_store` 의 KST 전제를 격리한 별도 모듈.
+mod session_display_candle;
 mod us_candle_store;
 // 미장 전종목 명단(KIS NAS/NYS/AMS 마스터) — 국장 `master` 의 미장 대응물.
 mod us_master;
 // 미장 세션 시간표 정본(ET 기준) — 국장 전용 `session.rs` 와 분리된다.
 mod us_session;
+mod us_minute_core;
+mod session_authority_core;
 mod us_session_authority;
 // N15-R3-4 freezes the shared F contract before R3-1/2/3/5 wire its consumers.
 mod us_chart_lane;

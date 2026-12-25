@@ -309,7 +309,7 @@ fn validate_exchange_listing(payload: &Value) -> Result<SecListingQuarantine> {
             }
         }
         let Some(symbol) = ticker_text(&row[ticker])
-            .and_then(|text| crate::us_candle_store::normalize_symbol(&text))
+            .and_then(|text| crate::us_ticker_identity::normalize_symbol(&text))
         else {
             quarantine.quarantine(
                 row_index,
@@ -395,7 +395,7 @@ fn classify_fund_row(
         _ => return Err("invalid_symbol_type"),
     }
     let Some(symbol) = ticker_text(&row[symbol_col])
-        .and_then(|text| crate::us_candle_store::normalize_symbol(&text))
+        .and_then(|text| crate::us_ticker_identity::normalize_symbol(&text))
     else {
         return Err("invalid_symbol_format");
     };
@@ -503,7 +503,7 @@ pub(crate) fn sec_observations(
         let Some(ticker) = ticker_text(&row[ticker_column]) else {
             continue;
         };
-        let Some(symbol) = crate::us_candle_store::normalize_symbol(&ticker) else {
+        let Some(symbol) = crate::us_ticker_identity::normalize_symbol(&ticker) else {
             continue;
         };
         let fund_key = (cik.clone(), symbol.clone());

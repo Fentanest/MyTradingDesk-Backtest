@@ -13,7 +13,7 @@ use crate::{
     },
     strategy_runtime_types::Side,
     strategy::Action,
-    strategy_runtime_types::WatchBotStockRuntime,
+    strategy_runtime_stock::WatchBotStockRuntime,
 };
 
 #[derive(Debug, Clone)]

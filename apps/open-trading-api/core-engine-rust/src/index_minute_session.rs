@@ -225,6 +225,7 @@ mod tests {
             state: CalendarState::ConfirmedOpen,
             source: "fixture:boundary".into(),
             proof: CalendarProof {
+                import: None,
                 official: None,
                 proof_id: String::new(),
                 kind: "fixture_boundary".into(),
@@ -284,6 +285,7 @@ mod tests {
         let mut source_refs = seed_refs;
         source_refs.push("finnhub:20260907".into());
         let proof = finalize_proof(CalendarProof {
+            import: None,
             official: None,
             proof_id: String::new(),
             kind: "fixture_early_close_union".into(),

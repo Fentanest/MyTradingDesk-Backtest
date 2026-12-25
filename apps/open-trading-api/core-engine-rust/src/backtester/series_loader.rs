@@ -99,7 +99,7 @@ fn day_bound_ts(ymd: &str, end: bool) -> i64 {
     NaiveDate::parse_from_str(&norm_ymd(ymd), "%Y%m%d")
         .ok()
         .and_then(|d| d.and_hms_opt(h, m, s))
-        .map(crate::candle::kst_naive_to_epoch)
+        .map(crate::candle_time::kst_naive_to_epoch)
         .unwrap_or(0)
 }
 
@@ -961,7 +961,7 @@ mod tests {
         let root_dir = crate::test_temp::TestTempDir::new("p5f4-index");
         let root = root_dir.to_path_buf();
         let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
-        let start = crate::candle::kst_naive_to_epoch(day.and_hms_opt(9, 0, 0).unwrap());
+        let start = crate::candle_time::kst_naive_to_epoch(day.and_hms_opt(9, 0, 0).unwrap());
         for directory in ["shared/market-calendar", "shared/catalog/kr", "candle-store/krx/1m", "candle-store/index/krx/60m"] {
             std::fs::create_dir_all(root.join(directory)).unwrap();
         }
@@ -1014,7 +1014,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let ts = crate::candle::kst_naive_to_epoch(day.and_hms_opt(9, 0, 0).unwrap());
+        let ts = crate::candle_time::kst_naive_to_epoch(day.and_hms_opt(9, 0, 0).unwrap());
         std::fs::write(candle_dir.join("005930.csv"), format!("{},1,1,1,1,1\n", ts + 60)).unwrap();
 
         let refs_index: HashMap<RuntimeSeriesRef, Vec<Candle>> = HashMap::new();

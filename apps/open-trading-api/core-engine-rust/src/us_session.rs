@@ -412,7 +412,7 @@ pub fn local_naive_from_epoch(utc_ts: i64) -> NaiveDateTime {
 
 /// ET 현지 벽시계 → **절대 epoch(초)**.
 ///
-/// 국장용 [`crate::candle::kst_naive_to_epoch`] 를 미장 값에 쓰면 13/14시간
+/// 국장용 [`crate::candle_time::kst_naive_to_epoch`] 를 미장 값에 쓰면 13/14시간
 /// 어긋나고 그 오차가 DST 로 바뀐다 — 프론트 `toKstTimestamp` 버그의 서버 재현이
 /// 되므로 미장 봉은 반드시 이 함수를 쓴다.
 ///
@@ -1114,7 +1114,7 @@ mod tests {
         // KST 고정 오프셋(+9)으로 해석하면 나오는 값과 반드시 달라야 한다.
         assert_ne!(
             local_naive_to_epoch(et(2026, 8, 7, 9, 30, 0)),
-            crate::candle::kst_naive_to_epoch(et(2026, 8, 7, 9, 30, 0))
+            crate::candle_time::kst_naive_to_epoch(et(2026, 8, 7, 9, 30, 0))
         );
     }
 
@@ -1407,4 +1407,24 @@ pub(crate) fn period_start(date: NaiveDate, period: &str) -> Result<NaiveDate> {
         _ => bail!("unsupported_forming_request"),
     })
 
+}
+
+pub fn full_session_settled_date(now_ts: i64) -> String {
+    let local = crate::us_session::local_naive_from_epoch(now_ts);
+    let minute_of_day = local.time().hour() as i32 * 60 + local.time().minute() as i32;
+    let date = if minute_of_day >= 20 * 60 {
+        local.date()
+    } else {
+        local.date() - Duration::days(1)
+    };
+    last_weekday_on_or_before(date)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+pub(crate) fn last_weekday_on_or_before(mut date: NaiveDate) -> NaiveDate {
+    while matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
+        date -= Duration::days(1);
+    }
+    date
 }

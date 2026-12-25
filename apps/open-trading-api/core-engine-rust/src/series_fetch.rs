@@ -49,6 +49,7 @@
 //! as §7.12 requires even within a cycle. Values without a proven source are
 //! never reused from it.
 
+pub(crate) use crate::candle_time::{calendar_bucket_key, normalize_signal_timeframe};
 pub(crate) mod freshness;
 
 pub(crate) mod today_authority;
@@ -300,37 +301,6 @@ pub(crate) fn fetch_us_historical_candles_for_session_proven(
     }
 }
 
-pub(crate) fn normalize_signal_timeframe(value: &str) -> String {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return "1d".to_string();
-    }
-    // Track 4 invariant: eq_ignore_ascii_case already covers both exact cases;
-    // accepted tokens and fallback-to-1d behavior stay unchanged.
-    if trimmed.eq_ignore_ascii_case("d") {
-        return "1d".to_string();
-    }
-    if trimmed.eq_ignore_ascii_case("w") {
-        return "1w".to_string();
-    }
-    if trimmed == "M" {
-        return "1mo".to_string();
-    }
-    if trimmed.eq_ignore_ascii_case("y") {
-        return "1y".to_string();
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "minute" | "intraday" | "min" | "1m" => "1m".to_string(),
-        "3m" | "5m" | "10m" | "15m" | "30m" | "120m" | "240m" => trimmed.to_ascii_lowercase(),
-        "60m" | "1h" => "60m".to_string(),
-        "daily" | "day" | "1d" => "1d".to_string(),
-        "weekly" | "week" | "1w" => "1w".to_string(),
-        "monthly" | "month" | "mo" | "1mo" => "1mo".to_string(),
-        "yearly" | "year" | "1y" => "1y".to_string(),
-        _ => "1d".to_string(),
-    }
-}
-
 pub(crate) fn candle_cache_key(code: &str, signal_timeframe: &str) -> String {
     format!(
         "{}::{}",
@@ -468,20 +438,6 @@ fn aggregate_calendar_candles(
     }
 
     aggregated
-}
-
-pub(crate) fn calendar_bucket_key(ts: i64, signal_timeframe: &str) -> Option<(i32, u32, u32)> {
-    let dt = chrono::DateTime::from_timestamp(ts, 0)?;
-    let date = dt.date_naive();
-    match normalize_signal_timeframe(signal_timeframe).as_str() {
-        "1w" => {
-            let iso = date.iso_week();
-            Some((iso.year(), iso.week(), 0))
-        }
-        "1mo" => Some((date.year(), date.month(), 0)),
-        "1y" => Some((date.year(), 0, 0)),
-        _ => Some((date.year(), date.month(), date.day())),
-    }
 }
 
 pub(crate) enum FetchOutcome {
@@ -894,7 +850,7 @@ mod n14_e_batch_tests {
         let candles = candles_at([settled, forming]);
         let signal = graph_runtime::interpreter::evaluate_graph_plan_with_context(
             &plan,
-            &crate::strategy_runtime_types::WatchBotStockRuntime::default(),
+            &crate::strategy_runtime_stock::WatchBotStockRuntime::default(),
             &candles,
             None,
             &BTreeMap::new(),
@@ -913,7 +869,7 @@ mod n14_e_batch_tests {
         let candles = candles_at([end - 60, end]);
         let signal = graph_runtime::interpreter::evaluate_graph_plan_with_context(
             &plan,
-            &crate::strategy_runtime_types::WatchBotStockRuntime::default(),
+            &crate::strategy_runtime_stock::WatchBotStockRuntime::default(),
             &candles,
             None,
             &BTreeMap::new(),
@@ -936,7 +892,7 @@ mod n14_e_batch_tests {
 
         let signal = graph_runtime::interpreter::evaluate_graph_plan_with_context(
             &plan,
-            &crate::strategy_runtime_types::WatchBotStockRuntime::default(),
+            &crate::strategy_runtime_stock::WatchBotStockRuntime::default(),
             &candles,
             None,
             &BTreeMap::new(),
@@ -960,7 +916,7 @@ mod n14_e_batch_tests {
         context.series.insert(wanted.clone(), auxiliary.clone());
         let signal = graph_runtime::interpreter::evaluate_graph_plan_with_context(
             &plan,
-            &crate::strategy_runtime_types::WatchBotStockRuntime::default(),
+            &crate::strategy_runtime_stock::WatchBotStockRuntime::default(),
             &base,
             Some(&context),
             &BTreeMap::new(),
@@ -2516,7 +2472,7 @@ where
         return empty(LiveLegOutcome::SkippedByGuard, "skipped_by_guard");
     }
     let date = as_of.with_timezone(&chrono_tz::Asia::Seoul).date_naive();
-    let since_ts = crate::candle::kst_naive_to_epoch(date.and_hms_opt(0, 0, 0).unwrap());
+    let since_ts = crate::candle_time::kst_naive_to_epoch(date.and_hms_opt(0, 0, 0).unwrap());
     let selector = today_minute_selector(code, venue, date);
     if let Ok((hit, _)) = TODAY_MINUTE_CACHE.get_current(&selector, today_authority::now()) {
         return hit;
@@ -2977,7 +2933,7 @@ mod u11_cache_tests {
     #[tokio::test]
     async fn n15_e_page_cap_skips_only_same_wide_prefix_until_retry() {
         let test_clock = today_authority::TestClock::at(clock());
-        let wide = crate::candle::kst_naive_to_epoch(
+        let wide = crate::candle_time::kst_naive_to_epoch(
             clock()
                 .with_timezone(&chrono_tz::Asia::Seoul)
                 .date_naive()
@@ -3129,7 +3085,7 @@ mod u11_cache_tests {
         seed_n15_e_krx_calendar(&root);
         let at = clock();
         let test_clock = today_authority::TestClock::at(at);
-        let wide = crate::candle::kst_naive_to_epoch(
+        let wide = crate::candle_time::kst_naive_to_epoch(
             at.with_timezone(&chrono_tz::Asia::Seoul)
                 .date_naive()
                 .and_hms_opt(0, 0, 0)
@@ -3321,7 +3277,7 @@ mod u11_cache_tests {
             fetch_today_minute_cached("999991", "krx", next_day, true, |since, _| async move {
                 assert_eq!(
                     since,
-                    crate::candle::kst_naive_to_epoch(
+                    crate::candle_time::kst_naive_to_epoch(
                         next_day
                             .with_timezone(&chrono_tz::Asia::Seoul)
                             .date_naive()
@@ -3579,7 +3535,7 @@ pub(crate) fn fetch_candles_for_session_tagged(
         let minute_start = (today_kst
             - chrono::Duration::days((interval_minutes as i64).saturating_mul(8).clamp(30, 400)))
         .and_hms_opt(0, 0, 0)
-        .map(crate::candle::kst_naive_to_epoch);
+        .map(crate::candle_time::kst_naive_to_epoch);
         let key = historical_key(
             historical_reader::AssetClass::EquityKr,
             venue,
@@ -5258,7 +5214,7 @@ pub(super) mod tests {
         .expect("fetch와 visibility를 거친 정상 SMA offset 입력은 평가 가능해야 한다");
         let signal = graph_runtime::interpreter::evaluate_graph_plan_with_context(
             &plan,
-            &crate::strategy_runtime_types::WatchBotStockRuntime::default(),
+            &crate::strategy_runtime_stock::WatchBotStockRuntime::default(),
             &base,
             Some(&context),
             &BTreeMap::new(),
@@ -5944,7 +5900,7 @@ pub(super) mod tests {
         assert_eq!(candle_store::venue_settle_hhmm("nxt"), (20, 30));
         assert_eq!(candle_store::venue_settle_hhmm("unified"), (20, 30));
         let today_ts = day_ts(2026, 9, 14);
-        let regular_close = crate::candle::kst_naive_to_epoch(at(15, 30));
+        let regular_close = crate::candle_time::kst_naive_to_epoch(at(15, 30));
         // 16:09·16:11·20:09 — 세 축 모두 형성 중(짧은 TTL, 미확정, 분봉 레그 유지).
         for (h, m) in [(16, 9), (16, 11), (20, 9)] {
             for venue in ["krx", "nxt", "unified"] {

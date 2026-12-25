@@ -27,6 +27,26 @@ pub(crate) use coords::ParsedUsCoordinate;
 pub(crate) use identity_map::{IdentityMapStore, SecReconcileSummary};
 pub(crate) use security_key::UsSecurityKey;
 
+/// 티커 정규화 — 대문자 + `A-Z0-9.-` 만 허용, 1~16자.
+///
+/// 파일명이 되는 값이라 **경로 조작 방어선**이기도 하다(`..`, `/` 가 섞이면 스토어
+/// 밖으로 쓸 수 있다). 허용 문자가 아니면 `None` 이고, 호출부는 그것을 "이 종목은
+/// 스토어 대상이 아니다"로 다룬다 — 추측해서 고치지 않는다.
+pub fn normalize_symbol(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_uppercase();
+    if s.is_empty() || s.len() > 16 {
+        return None;
+    }
+    if s.bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && !s.contains("..")
+    {
+        Some(s)
+    } else {
+        None
+    }
+}
+
 pub(crate) const SOURCE: &str = include_str!("us_ticker_identity/registry.json");
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -86,7 +106,7 @@ pub(crate) fn parse(source: &str) -> Result<Registry> {
     let mut seen = BTreeSet::new();
     for e in &registry.entries {
         ensure!(
-            crate::us_candle_store::normalize_symbol(&e.symbol).as_ref() == Some(&e.symbol)
+            crate::us_ticker_identity::normalize_symbol(&e.symbol).as_ref() == Some(&e.symbol)
                 && seen.insert(&e.symbol),
             "invalid/duplicate identity symbol"
         );

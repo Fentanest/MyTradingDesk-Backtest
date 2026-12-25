@@ -16,7 +16,7 @@ impl TodayLegAuthority {
         let date = acquired_at
             .with_timezone(&chrono_tz::Asia::Seoul)
             .date_naive();
-        let midnight = crate::candle::kst_naive_to_epoch(
+        let midnight = crate::candle_time::kst_naive_to_epoch(
             date.succ_opt()
                 .expect("supported KR date")
                 .and_hms_opt(0, 0, 0)

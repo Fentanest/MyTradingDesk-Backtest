@@ -53,7 +53,7 @@ impl Coordinate {
     }
     fn supported(&self) -> bool {
         (self.is_us() && matches!(self.period.as_str(), "D" | "1m")
-            && crate::us_candle_store::normalize_symbol(&self.code).as_deref() == Some(self.code.as_str()))
+            && crate::us_ticker_identity::normalize_symbol(&self.code).as_deref() == Some(self.code.as_str()))
             || matches!(self.venue.as_str(), "krx" | "nxt" | "unified")
             && matches!(self.period.as_str(), "D" | "W" | "M" | "Y")
             && self.code.len() == 6

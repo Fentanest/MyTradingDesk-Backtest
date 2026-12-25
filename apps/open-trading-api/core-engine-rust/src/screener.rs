@@ -392,7 +392,7 @@ fn count_us_provisional_candidates(
     }
     pool.iter()
         .filter(|raw| {
-            crate::us_candle_store::normalize_symbol(raw)
+            crate::us_ticker_identity::normalize_symbol(raw)
                 .is_some_and(|sym| provisional_symbols.contains(sym.as_str()))
         })
         .count()
@@ -409,7 +409,7 @@ fn count_us_delisted_without_candles(
     use crate::us_ticker_identity::{coords, identity_map::ConflictState};
     let pool_set: std::collections::HashSet<String> = pool
         .iter()
-        .filter_map(|raw| crate::us_candle_store::normalize_symbol(raw))
+        .filter_map(|raw| crate::us_ticker_identity::normalize_symbol(raw))
         .collect();
     let mut missing: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for r in map.records() {

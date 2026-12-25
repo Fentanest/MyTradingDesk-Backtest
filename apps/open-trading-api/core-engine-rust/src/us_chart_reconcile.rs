@@ -416,7 +416,7 @@ pub(crate) fn store_path(
     period: &str,
     symbol: &str,
 ) -> Option<std::path::PathBuf> {
-    let symbol = crate::us_candle_store::normalize_symbol(symbol)?;
+    let symbol = crate::us_ticker_identity::normalize_symbol(symbol)?;
     if matches!(
         crate::us_ticker_identity::coords::detect_layout(data_root),
         Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. })

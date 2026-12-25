@@ -245,7 +245,7 @@ fn window_bound(market: &str, intraday: bool, date: &str, end: bool) -> Result<i
     Ok(match (intraday, market) {
         (false, _) => naive.and_utc().timestamp(),
         (true, "us") => crate::us_session::local_naive_to_epoch(naive),
-        (true, _) => crate::candle::kst_naive_to_epoch(naive),
+        (true, _) => crate::candle_time::kst_naive_to_epoch(naive),
     })
 }
 
@@ -276,6 +276,7 @@ fn is_overlay_series(indicator_id: &str, output: &str) -> bool {
             | "vwma"
             | "ichimoku"
             | "sar"
+            | "psar"
             | "keltner"
             | "donchian"
             | "accbands"
@@ -308,7 +309,7 @@ fn is_overlay_series(indicator_id: &str, output: &str) -> bool {
         return true;
     }
     match id.as_str() {
-        "bollinger" => matches!(out, "upper" | "middle" | "lower" | "value"),
+        "bollinger" | "bb" => matches!(out, "upper" | "middle" | "lower" | "value"),
         "supertrend" => out == "value",
         "price_source" => matches!(out, "close" | "price" | "open" | "high" | "low" | "value"),
         "adaptive_exit" => matches!(out, "trail_level" | "value"),

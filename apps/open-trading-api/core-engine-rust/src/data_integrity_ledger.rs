@@ -97,73 +97,13 @@ pub(crate) const CALENDAR_BEFORE_COVERAGE: &str = "unavailable:before_market_cal
 pub(crate) const US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE: &str =
     "unavailable:us_minute_weekend_outside_weekday_calendar";
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum CalendarState {
-    ConfirmedOpen,
-    ConfirmedClosed,
-    RuleProjectedOpen,
-    RuleProjectedClosed,
-    Unverified,
-}
+pub use crate::calendar_types::{
+    CalendarState, HolidayCoverage, HolidayObservation, HolidayObservationProof,
+};
 
-impl CalendarState {
-    pub fn is_confirmed(self) -> bool {
-        matches!(self, Self::ConfirmedOpen | Self::ConfirmedClosed)
-    }
-    pub fn is_open(self) -> bool {
-        matches!(self, Self::ConfirmedOpen | Self::RuleProjectedOpen)
-    }
-    pub fn basis(self) -> &'static str {
-        match self {
-            Self::ConfirmedOpen | Self::ConfirmedClosed => "confirmed",
-            Self::RuleProjectedOpen | Self::RuleProjectedClosed => "rule_projected",
-            Self::Unverified => "unverified",
-        }
-    }
-}
+pub type CalendarProof = crate::calendar_types::CalendarProof<serde_json::Value>;
+pub type MarketCalendarEntry = crate::calendar_types::MarketCalendarEntry<serde_json::Value>;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct CalendarProof {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub official: Option<crate::official_calendar::OfficialEvidence>,
-    pub proof_id: String,
-    pub kind: String,
-    pub provider_record_refs: Vec<String>,
-    pub raw_response_refs: Vec<String>,
-    pub request_hashes: Vec<String>,
-    pub response_hashes: Vec<String>,
-    pub end_proofs: Vec<String>,
-    pub source_refs: Vec<String>,
-    pub source_row_hashes: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct HolidayCoverage {
-    pub coverage_kind: String,
-    pub observed_years: Vec<i32>,
-    pub coverage_years: Vec<i32>,
-    pub observed_at: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct HolidayObservationProof {
-    pub proof_id: String,
-    pub raw_response_ref: String,
-    pub raw_response_hash: String,
-    pub semantic_request_hash: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct HolidayObservation {
-    pub kind: String,
-    pub regular_close_local: Option<String>,
-    pub timezone: String,
-    pub after_close_local: Option<String>,
-    pub source: String,
-    pub proof: HolidayObservationProof,
-    pub coverage: HolidayCoverage,
-}
 
 // Field order is the cross-language canonical JSON contract shared with Go.
 #[derive(Serialize)]
@@ -181,22 +121,6 @@ struct HolidayObservationProofMaterial<'a> {
     raw_response_hash: &'a str,
     semantic_request_hash: &'a str,
     coverage: &'a HolidayCoverage,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct MarketCalendarEntry {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub basis: String,
-    pub market: String,
-    pub venue: String,
-    pub date: String,
-    pub state: CalendarState,
-    pub source: String,
-    pub proof: CalendarProof,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub boundary_overrides: Option<BoundaryOverrides>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub holiday_observation: Option<HolidayObservation>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1345,6 +1269,7 @@ fn calendar_proof(
     source_row_hashes: Vec<String>,
 ) -> CalendarProof {
     finalize_calendar_proof(CalendarProof {
+        import: None,
         official: None,
         proof_id: String::new(),
         kind: kind.to_string(),
@@ -1363,6 +1288,7 @@ fn provider_calendar_proof(
     observations: &[(String, ProviderCalendarRecord)],
 ) -> CalendarProof {
     let mut proof = CalendarProof {
+        import: None,
         official: None,
         proof_id: String::new(),
         kind: kind.to_string(),
@@ -1403,6 +1329,7 @@ fn combine_calendar_proofs_kind(
     right: &CalendarProof,
 ) -> CalendarProof {
     let mut proof = CalendarProof {
+        import: None,
         official: None,
         proof_id: String::new(),
         kind: kind.into(),
