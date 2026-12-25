@@ -642,9 +642,7 @@ async fn run_common<E: Executor>(
             entries.flatten().any(|entry| {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                entry.path() != journal_dir
-                    && name.len() == 64
-                    && name.bytes().all(|b| b.is_ascii_hexdigit())
+                entry.path() != journal_dir && crate::util::is_valid_sha256_hex(&name)
             })
         })
     });
@@ -666,10 +664,7 @@ async fn run_common<E: Executor>(
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if entry.path() != journal_dir
-                    && name.len() == 64
-                    && name.bytes().all(|b| b.is_ascii_hexdigit())
-                {
+                if entry.path() != journal_dir && crate::util::is_valid_sha256_hex(&name) {
                     if let Err(error) = std::fs::remove_dir_all(entry.path()) {
                         tracing::warn!(%error, "US obsolete coordinate journal cleanup deferred");
                     }

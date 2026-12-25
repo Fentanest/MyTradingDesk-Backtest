@@ -10,7 +10,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sha2::{Digest, Sha256};
 
 use crate::{dsl, parser};
 
@@ -241,7 +240,7 @@ fn prefer_image_template(
     if disk == image {
         return false;
     }
-    let disk_sha = format!("{:x}", Sha256::digest(&disk));
+    let disk_sha = crate::util::sha256_hex(&disk);
     let pending = managed.with_file_name(".default-templates-pending.sha256");
     if let Some((data, _)) = read_regular_template_file(&pending) {
         if let Some(record) = template_manifest_row(&data, name) {
@@ -313,7 +312,7 @@ fn template_staging_witness_matches(
     read_regular_template_file(&pending.with_file_name(staged_base)).is_some_and(
         |(data, metadata)| {
             template_file_identities(&metadata).0 == identity
-                && format!("{:x}", Sha256::digest(&data)) == sha
+                && crate::util::sha256_hex(&data) == sha
         },
     )
 }
@@ -534,7 +533,7 @@ mod tests {
         let managed = disk_dir.join(".default-templates-managed.sha256");
         let old = b"version: 1";
         let new = b"version: 2";
-        let row = format!("{:x}  {name}\n", Sha256::digest(old));
+        let row = format!("{}  {name}\n", crate::util::sha256_hex(old));
 
         let first_readable = |id| {
             strategy_candidates_with_defaults(root.to_str().unwrap(), id, &image_dir, &legacy)
@@ -563,7 +562,7 @@ mod tests {
         let installed = b"version: B";
         fs::write(&staged, installed).unwrap();
         let (new_id, _) = template_file_identities(&fs::metadata(&staged).unwrap());
-        let installed_sha = format!("{:x}", Sha256::digest(installed));
+        let installed_sha = crate::util::sha256_hex(installed);
         fs::write(
             &pending,
             format!("{installed_sha} {old_id} {new_id} {staged_base}  {name}\n"),
@@ -602,7 +601,7 @@ mod tests {
         let reseeded = b"version: C";
         fs::write(&staged, reseeded).unwrap();
         let (new_id, _) = template_file_identities(&fs::metadata(&staged).unwrap());
-        let reseeded_sha = format!("{:x}", Sha256::digest(reseeded));
+        let reseeded_sha = crate::util::sha256_hex(reseeded);
         fs::write(
             &pending,
             format!("{reseeded_sha} NONE {new_id} {staged_base}  {name}\n"),
@@ -624,13 +623,13 @@ mod tests {
         fs::write(&image, edited).unwrap();
         assert_eq!(first_readable(id), disk);
         fs::write(&managed, format!("USER_MODIFIED  {name}\n")).unwrap();
-        fs::write(&legacy, format!("{:x}  {name}\n", Sha256::digest(edited))).unwrap();
+        fs::write(&legacy, format!("{}  {name}\n", crate::util::sha256_hex(edited))).unwrap();
         fs::write(&image, new).unwrap();
         assert_eq!(first_readable(id), disk);
         assert_eq!(fs::read(&disk).unwrap(), edited);
 
         // The same legacy bytes are a user restoration after C was managed.
-        fs::write(&managed, format!("{:x}  {name}\n", Sha256::digest(new))).unwrap();
+        fs::write(&managed, format!("{}  {name}\n", crate::util::sha256_hex(new))).unwrap();
         fs::write(&legacy, &row).unwrap();
         fs::write(&disk, old).unwrap();
         assert_eq!(first_readable(id), disk);

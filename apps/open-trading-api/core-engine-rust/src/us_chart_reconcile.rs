@@ -75,21 +75,15 @@ const RECOLLECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(78
 
 /// 분봉 재수집 창 상한(거래일). 1m 1거래일 ≈ 3페이지라 5거래일 ≈ 17페이지.
 fn minute_cap_days() -> u32 {
-    env_u32("US_CHART_RECONCILE_MINUTE_TRADING_DAYS", 5).clamp(1, 20)
+    crate::util::env_u32("US_CHART_RECONCILE_MINUTE_TRADING_DAYS", 5).clamp(1, 20)
 }
 /// 일봉 계열 재수집 창 상한(거래일). 1페이지(500행) 안이라 호출 수는 창과 무관하다.
 fn daily_cap_days() -> u32 {
-    env_u32("US_CHART_RECONCILE_DAILY_TRADING_DAYS", 60).clamp(1, 400)
+    crate::util::env_u32("US_CHART_RECONCILE_DAILY_TRADING_DAYS", 60).clamp(1, 400)
 }
 /// 한 intent 가 끝난 뒤(성공·실패 모두) 같은 (종목·주기)를 다시 받기까지의 대기.
 fn cooldown_secs() -> i64 {
-    i64::from(env_u32("US_CHART_RECONCILE_RETRY_SECONDS", 600))
-}
-fn env_u32(name: &str, default: u32) -> u32 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(default)
+    i64::from(crate::util::env_u32("US_CHART_RECONCILE_RETRY_SECONDS", 600))
 }
 
 // --- 입력 -------------------------------------------------------------------
@@ -1162,7 +1156,7 @@ fn memo_put(key: &str, fingerprint: &str, needs_action: bool) {
 }
 
 fn sha(bytes: &[u8]) -> String {
-    crate::candle_csv::sha(bytes)
+    crate::util::sha256_hex(bytes)
 }
 
 // --- journal -----------------------------------------------------------------

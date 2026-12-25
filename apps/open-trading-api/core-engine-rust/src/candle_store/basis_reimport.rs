@@ -511,25 +511,14 @@ pub(crate) fn queue_unreadable(root: &str) -> bool {
     load_queue(root).is_err()
 }
 
-fn env_flag(key: &str, default: bool) -> bool {
-    match std::env::var(key) {
-        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" => false,
-            _ => default,
-        },
-        Err(_) => default,
-    }
-}
-
 /// Follow the same market/provider collection switches as the regular
 /// updaters. US (LS) uses US_CANDLE_UPDATE_ENABLED; KR (KIS) uses
 /// CANDLE_UPDATE_ENABLED and the configured CANDLE_UPDATE_VENUES list.
 pub(crate) fn collection_enabled_for(market: &str, venue: &str) -> bool {
     if market.eq_ignore_ascii_case("us") {
-        return env_flag("US_CANDLE_UPDATE_ENABLED", false);
+        return crate::util::env_bool("US_CANDLE_UPDATE_ENABLED", false);
     }
-    if !env_flag("CANDLE_UPDATE_ENABLED", true) {
+    if !crate::util::env_bool("CANDLE_UPDATE_ENABLED", true) {
         return false;
     }
     if venue == "index/krx" {

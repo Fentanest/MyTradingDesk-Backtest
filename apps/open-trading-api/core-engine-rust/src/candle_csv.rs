@@ -6,10 +6,9 @@
 
 use crate::candle::Candle;
 use anyhow::{bail, Result};
-use sha2::{Digest, Sha256};
 
 pub fn sha(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    crate::util::sha256_hex(bytes)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,9 +91,7 @@ impl Row {
     }
 }
 pub fn is_hash(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::util::is_valid_lowercase_sha256_hex(s)
 }
 /// BT #126 test probe: which thread ran each `read`.
 #[cfg(test)]

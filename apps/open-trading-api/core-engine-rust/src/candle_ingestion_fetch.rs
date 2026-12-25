@@ -32,7 +32,6 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday};
 use chrono_tz::{America::Chicago, America::New_York, Asia::Seoul};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::candle::Candle;
 use crate::candle_ingestion::{
@@ -220,7 +219,7 @@ struct T3518Replacement {
 
 fn canonical_json_sha256(value: &Value) -> Result<String> {
     let encoded = serde_json::to_vec(value).context("serialize raw t3518 evidence")?;
-    Ok(hex::encode(Sha256::digest(encoded)))
+    Ok(crate::util::sha256_hex(&encoded))
 }
 
 fn apply_t3518_classified_repairs(
@@ -321,9 +320,9 @@ fn request_hash(provider: &str, endpoint_tr: &str, body: &Value, cursor_before: 
         "body": body,
         "cursor_before": cursor_before,
     });
-    hex::encode(Sha256::digest(
-        serde_json::to_vec(&canonical).unwrap_or_default(),
-    ))
+    crate::util::sha256_hex(
+        &serde_json::to_vec(&canonical).unwrap_or_default(),
+    )
 }
 
 fn ls_proof(
@@ -370,7 +369,7 @@ fn ls_proof(
         },
         request_hash: request_hash("ls", tr, body, &request.checkpoint.cursor),
         raw_response_ref: String::new(),
-        response_hash: hex::encode(Sha256::digest(page.raw_response.as_bytes())),
+        response_hash: crate::util::sha256_hex(page.raw_response.as_bytes()),
         source_response_hash: String::new(),
         error_sample: String::new(),
         retry_count: page.retries,
@@ -1703,7 +1702,7 @@ fn gateway_proof(
             &request.checkpoint.cursor,
         ),
         raw_response_ref: String::new(),
-        response_hash: hex::encode(Sha256::digest(raw.as_bytes())),
+        response_hash: crate::util::sha256_hex(raw.as_bytes()),
         retry_count: 0,
         rows_written: 0,
         rows_quarantined: 0,

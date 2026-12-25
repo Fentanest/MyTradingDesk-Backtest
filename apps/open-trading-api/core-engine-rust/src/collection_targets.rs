@@ -706,7 +706,7 @@ pub(crate) fn leg_removed(data_root: &str, market: Market, code: &str) -> Option
     removed.then(|| {
         format!(
             "collection_targets:{}",
-            hex::encode(Sha256::digest([bytes, crate::candle_trash::proof_bytes(data_root, market, &code)].concat()))
+            crate::util::sha256_hex(&[bytes, crate::candle_trash::proof_bytes(data_root, market, &code)].concat())
         )
     })
 }

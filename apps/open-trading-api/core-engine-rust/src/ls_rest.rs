@@ -86,16 +86,7 @@ struct MissingBlockContext<'a> {
 
 /// Compare keys/messages without separators or case: `app_key`, `App-Key`, `APPKEY`.
 fn secret_like(text: &str) -> bool {
-    const NEEDLES: [&str; 13] = [
-        "token", "authorization", "appkey", "appsecret", "secret", "acnt", "accno", "account",
-        "password", "apikey", "credential", "bearer", "cookie",
-    ];
-    let normalized: String = text
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    NEEDLES.iter().any(|needle| normalized.contains(needle))
+    crate::util::is_secret_keyword_text(text)
 }
 
 /// A string value naming any secret keyword is dropped whole, whatever its separator.
@@ -160,15 +151,14 @@ fn json_type(value: &Value) -> &'static str {
 /// path. It is an error sample (no end proof, own request id) and is never
 /// captured into the row provenance scope. Failure never changes the returned error.
 fn preserve_missing_block_evidence(data_root: &str, ctx: &MissingBlockContext<'_>) {
-    use sha2::{Digest, Sha256};
     let result = (|| -> Result<()> {
         let request = chart_request_evidence(ctx.request_body);
         let request_text = serde_json::to_string(&request)?;
-        let request_hash = hex::encode(Sha256::digest(request_text.as_bytes()));
+        let request_hash = crate::util::sha256_hex(request_text.as_bytes());
         let mut redacted = ctx.payload.clone();
         redact_secrets(&mut redacted);
         let redacted_text = serde_json::to_string(&redacted)?;
-        let response_hash = hex::encode(Sha256::digest(redacted_text.as_bytes()));
+        let response_hash = crate::util::sha256_hex(redacted_text.as_bytes());
         let request_id = format!("ls-outblock-error-{}", &request_hash[..16]);
         let proofs = std::path::Path::new(data_root).join("candle-ingestion/provider-proofs");
         let prefix = format!("{request_id}-{response_hash}-pre-");
@@ -212,7 +202,7 @@ fn preserve_missing_block_evidence(data_root: &str, ctx: &MissingBlockContext<'_
             response_at: chrono::Utc::now().to_rfc3339(),
             request_hash,
             response_hash,
-            source_response_hash: hex::encode(Sha256::digest(ctx.raw_response.as_bytes())),
+            source_response_hash: crate::util::sha256_hex(ctx.raw_response.as_bytes()),
             error_sample: format!("missing_outblock:{} request={request_text}", ctx.block),
             raw_response: redacted_text,
             ..Default::default()
@@ -2894,7 +2884,7 @@ mod tests {
         assert_ne!(proof["source_response_hash"], proof["response_hash"]);
         assert_eq!(
             proof["source_response_hash"].as_str().unwrap(),
-            { use sha2::Digest; hex::encode(sha2::Sha256::digest(raw.as_bytes())) }
+            crate::util::sha256_hex(raw.as_bytes())
         );
         assert!(proof.get("end_proof").is_none());
         // Spaced message without separator is dropped whole.

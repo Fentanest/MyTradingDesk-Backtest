@@ -634,7 +634,7 @@ fn guard_record_floor(path: &Path, next: usize) -> Result<()> {
         return Ok(()); // 최초 수집이거나 기존 파일이 이미 못 읽는 상태.
     }
     let ratio = sanity_min_ratio();
-    let floor = (prev as f64 * ratio).round() as usize;
+    let floor = (prev as f64 * ratio).ceil() as usize;
     if next < floor {
         anyhow::bail!(
             "마스터가 {next}건으로 직전 {prev}건 대비 {:.0}% 미만이다 — 기존 명단을 유지한다",
@@ -683,7 +683,7 @@ async fn collect_domestic_from(path: &Path, base_url: &str) -> Result<Value> {
         let prev = previous.iter().filter(|row| row.market == market).count();
         // Each official market has well over 1,000 entries. Reject tiny first
         // downloads too, and never let growth in one market hide the other's loss.
-        if next < 1_000 || next < (prev as f64 * sanity_min_ratio()).round() as usize {
+        if next < 1_000 || next < (prev as f64 * sanity_min_ratio()).ceil() as usize {
             anyhow::bail!("{market} 마스터 {next}건(직전 {prev}건) — 비정상 행 수, 기존 명단 유지");
         }
     }
@@ -1372,6 +1372,30 @@ mod tests {
                 market: "KOSPI".to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn guard_record_floor_uses_ceil_boundary() {
+        let fixture_dir = crate::test_temp::TestTempDir::new("kis_master_ceil_floor");
+        let dir = fixture_dir.to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("symbols.json");
+        write_json(&path, &sample(10)).expect("최초 수집");
+
+        let key = "SYMBOL_MASTER_SANITY_MIN_RATIO";
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, "0.74");
+        let rejected = guard_record_floor(&path, 7);
+        let accepted = guard_record_floor(&path, 8);
+        match previous {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+
+        assert!(rejected.is_err(), "prev=10 * 0.74 = 7.4 rounds up to 8");
+        assert!(accepted.is_ok(), "8 meets the ceil floor");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

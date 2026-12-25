@@ -123,14 +123,6 @@
     },
     {
       "file": "tools/../src/candle.rs",
-      "symbol": "KST_OFFSET_SECONDS",
-      "code": "dead_code",
-      "owner": "W-F4",
-      "purpose": "통합 3차 W-F4: release 하네스가 production candle 모듈을 직접 포함할 때 시간 변환 상수가 해당 target에서만 미사용이다.",
-      "release_condition": "하네스가 crate API를 사용해 production candle 모듈을 직접 포함하지 않게 되면 삭제한다."
-    },
-    {
-      "file": "tools/../src/candle.rs",
       "symbol": "kst_naive_to_epoch",
       "code": "dead_code",
       "owner": "W-F4",

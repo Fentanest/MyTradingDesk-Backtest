@@ -237,7 +237,7 @@ fn confirmation<C: crate::candle_expectations::Calendar>(
         match engine.expected_periods("J", "krx", "D", range(next))? {
             PeriodOutcome::KnownClosed { .. } => next = next.succ_opt().context("next date overflow")?,
             PeriodOutcome::Available { .. } => {
-                let deadline = next.and_hms_opt(20, 10, 0).unwrap().and_utc().timestamp() - 9 * 3600;
+                let deadline = next.and_hms_opt(20, 10, 0).unwrap().and_utc().timestamp() - crate::util::KST_OFFSET_SECS;
                 return Ok((at.timestamp() >= deadline).then_some((key.first_trading_date, key.last_trading_date)));
             }
             PeriodOutcome::Unavailable { .. } => return Ok(None),
@@ -305,8 +305,8 @@ pub(crate) fn classify(
     });
     let minutes = match span {
         Some((first, last)) => read_witness_range(&minute_path,
-            first.and_hms_opt(9, 0, 0).unwrap().and_utc().timestamp() - 9 * 3600,
-            last.and_hms_opt(15, 30, 0).unwrap().and_utc().timestamp() - 9 * 3600),
+            first.and_hms_opt(9, 0, 0).unwrap().and_utc().timestamp() - crate::util::KST_OFFSET_SECS,
+            last.and_hms_opt(15, 30, 0).unwrap().and_utc().timestamp() - crate::util::KST_OFFSET_SECS),
         None => Ok(Vec::new()),
     };
     if let Err(error) = &minutes {
@@ -330,8 +330,8 @@ pub(crate) fn classify(
             .is_none_or(|values| values.windows(2).all(|w| w[0] == w[1]));
         let mut confirmed = bounds.is_some() && stable && minutes.is_ok();
         if let (Some((first, last)), Ok(minutes)) = (bounds, &minutes) {
-            let start = first.and_hms_opt(9, 0, 0).unwrap().and_utc().timestamp() - 9 * 3600;
-            let end = last.and_hms_opt(15, 30, 0).unwrap().and_utc().timestamp() - 9 * 3600;
+            let start = first.and_hms_opt(9, 0, 0).unwrap().and_utc().timestamp() - crate::util::KST_OFFSET_SECS;
+            let end = last.and_hms_opt(15, 30, 0).unwrap().and_utc().timestamp() - crate::util::KST_OFFSET_SECS;
             // Observed regular-session prices are contradiction evidence only.
             // No values from these witnesses are ever written into the daily row.
             let left = minutes.partition_point(|m| m.candle.ts < start);

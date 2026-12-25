@@ -13,7 +13,7 @@ use std::f64::NAN;
 
 use chrono::{DateTime, Datelike, TimeZone, Timelike};
 
-use crate::candle::{Candle, KST_OFFSET_SECONDS};
+use crate::candle::Candle;
 
 #[path = "indicators_ma.rs"]
 mod moving_averages;
@@ -1209,7 +1209,7 @@ pub fn consecutive(close: &[f64], up: bool) -> Vec<f64> {
 }
 
 fn candle_session_key(candle: &Candle) -> Option<(i32, u32, u32)> {
-    let ts = DateTime::from_timestamp(candle.ts.checked_add(KST_OFFSET_SECONDS)?, 0)?;
+    let ts = DateTime::from_timestamp(candle.ts.checked_add(crate::util::KST_OFFSET_SECS)?, 0)?;
     Some((ts.year(), ts.month(), ts.day()))
 }
 

@@ -12,6 +12,7 @@ use serde_yaml::Value as YamlValue;
 
 use crate::candle::Candle;
 use crate::dsl::{self, Condition, Logic};
+use crate::graph_runtime::json_string;
 use crate::indicator_map::resolve_indicator;
 use crate::parser::KisStrategy;
 
@@ -41,13 +42,6 @@ pub struct StrategyStageDsl {
     pub entry: String,
     pub trading: String,
     pub exit: String,
-}
-
-fn json_string(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
 }
 
 pub fn unsupported_algorithm_runtime_features_from_builder_state(state: &Value) -> Vec<String> {

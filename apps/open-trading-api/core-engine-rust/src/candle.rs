@@ -3,9 +3,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 국장 표준시(KST, UTC+9) 오프셋.
-pub const KST_OFFSET_SECONDS: i64 = crate::util::KST_OFFSET_SECS;
-
 /// KST 벽시계(연·월·일·시·분·초)를 **진짜 UTC epoch** 로 바꾼다.
 ///
 /// KIS/LS 가 주는 `20260504` / `153000` 은 KST 벽시계다. 이를 `NaiveDateTime`
@@ -15,7 +12,7 @@ pub const KST_OFFSET_SECONDS: i64 = crate::util::KST_OFFSET_SECS;
 ///
 /// 저장·비교·전달에 쓰는 모든 캔들 ts 는 이 함수를 거쳐 절대 시각이 되어야 한다.
 pub fn kst_naive_to_epoch(naive: chrono::NaiveDateTime) -> i64 {
-    naive.and_utc().timestamp() - KST_OFFSET_SECONDS
+    naive.and_utc().timestamp() - crate::util::KST_OFFSET_SECS
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]

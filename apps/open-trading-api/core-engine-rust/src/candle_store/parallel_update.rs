@@ -138,7 +138,7 @@ struct CoordinateRecord {
 fn records_dir(root: &str, campaign: &str) -> PathBuf {
     store_dir(root)
         .join("update-coordinates")
-        .join(hex::encode(Sha256::digest(campaign.as_bytes())))
+        .join(crate::util::sha256_hex(campaign.as_bytes()))
 }
 // Called only after the replacement snapshot and its directory entry are durable,
 // while CHECKPOINT is held. Workers use the same lock, so no live atomic write can
@@ -189,7 +189,7 @@ pub(super) fn cleanup_obsolete(root: &str, campaign: &str) {
                     report(&temp.path(), std::fs::remove_file(temp.path()));
                 }
             }
-        } else if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        } else if crate::util::is_valid_sha256_hex(&name) {
             // remove_dir_all does not follow symlinks. Do not traverse unrelated
             // names or any other candle-store data.
             let result = std::fs::remove_dir_all(&path);
@@ -375,7 +375,7 @@ pub(super) fn load(root: &str) -> Result<UpdateProgress> {
 pub(super) fn revision(root: &str, progress: &UpdateProgress, id: &str) -> Result<u64> {
     let path = records_dir(root, &progress.campaign_id).join(format!(
         "{}.json",
-        hex::encode(Sha256::digest(id.as_bytes()))
+        crate::util::sha256_hex(id.as_bytes())
     ));
     match std::fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice::<CoordinateRecord>(&bytes)?.revision),
@@ -485,7 +485,7 @@ fn save_worker_with(root: &str, local: &UpdateProgress, worker: &Worker) -> Resu
     };
     let path = records_dir(root, &local.campaign_id).join(format!(
         "{}.json",
-        hex::encode(Sha256::digest(record.id.as_bytes()))
+        crate::util::sha256_hex(record.id.as_bytes())
     ));
     let encoded = serde_json::to_string(&record)?;
     crate::backfill_util::write_atomic(&path, &encoded)?;

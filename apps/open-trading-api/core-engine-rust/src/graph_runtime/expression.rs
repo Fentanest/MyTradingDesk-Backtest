@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
+use super::is_price_field;
 use crate::candle::Candle;
 
 pub(crate) mod c1_checked;
@@ -127,7 +128,7 @@ impl<'a> ExpressionContext<'a> {
         }
         let candle = &self.candles[current - offset];
         Some(match field {
-            "close" => candle.close,
+            "close" | "price" => candle.close,
             "open" => candle.open,
             "high" => candle.high,
             "low" => candle.low,
@@ -1022,25 +1023,13 @@ fn truthy(value: &Value) -> bool {
 }
 
 fn number(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.parse::<f64>().ok(),
-        Value::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
-        _ => None,
-    }
+    crate::util::value_as_f64(value)
 }
 
 fn usize_value(value: &Value) -> Option<usize> {
     number(value)
         .filter(|candidate| candidate.is_finite() && *candidate >= 0.0)
         .map(|candidate| candidate.round() as usize)
-}
-
-fn is_price_field(name: &str) -> bool {
-    matches!(
-        name,
-        "close" | "open" | "high" | "low" | "volume" | "change"
-    )
 }
 
 fn window_extreme(
@@ -1626,6 +1615,36 @@ mod tests {
             fundamentals: Box::leak(Box::new(std::collections::BTreeMap::<String, f64>::new())),
             cursor: candles.len().saturating_sub(1),
         }
+    }
+
+    #[test]
+    fn shared_is_price_field_covers_seven_canonical_fields() {
+        for field in [
+            "close", "open", "high", "low", "volume", "change", "price",
+        ] {
+            assert!(crate::graph_runtime::is_price_field(field), "{field}");
+            assert!(
+                crate::graph_runtime::is_price_field(&format!(" {field} ")),
+                "{field}"
+            );
+        }
+        assert!(!crate::graph_runtime::is_price_field("close_pct"));
+        assert!(!crate::graph_runtime::is_price_field(""));
+    }
+
+    #[test]
+    fn price_alias_and_change_use_canonical_candle_fields() {
+        let ctx = sample_context(); // close 12, open 10
+        assert_eq!(eval_to_value("price", &ctx).unwrap(), Value::from(12.0));
+        assert_eq!(
+            eval_to_value("price[0]", &ctx).unwrap(),
+            Value::from(12.0)
+        );
+        assert_eq!(eval_to_value("change", &ctx).unwrap(), Value::from(2.0));
+        assert_eq!(
+            eval_to_value("change[0]", &ctx).unwrap(),
+            Value::from(2.0)
+        );
     }
 
     #[test]

@@ -8,7 +8,6 @@ use super::requirements::{Checked, Unavailable};
 use crate::{candle::Candle, candle_expectations::Slot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceIdentity {
@@ -35,7 +34,7 @@ pub fn canonical(v: &Value) -> Vec<u8> {
     serde_json::to_vec(&sorted(v)).unwrap()
 }
 pub fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    crate::util::sha256_hex(bytes)
 }
 pub fn source_key(s: &SourceIdentity) -> String {
     digest(&canonical(&serde_json::to_value(s).unwrap()))

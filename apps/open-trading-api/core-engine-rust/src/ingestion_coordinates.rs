@@ -82,21 +82,13 @@ impl Write for Sha256Writer<'_> {
 }
 
 fn sha(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    crate::util::sha256_hex(bytes)
 }
 
 fn typed_hash_prefixed<T: serde::Serialize>(prefix: &str, value: &T) -> String {
     let mut hasher = Sha256::new();
     serde_json::to_writer(Sha256Writer(&mut hasher), value).expect("typed coordinate descriptor");
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(prefix.len() + 64);
-    out.push_str(prefix);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for byte in digest {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
+    format!("{prefix}{}", hex::encode(hasher.finalize()))
 }
 
 fn typed_hash<T: serde::Serialize>(value: &T) -> String {
@@ -594,7 +586,7 @@ fn load_members(root: &str, owner: &str) -> Result<Loaded> {
         });
     }
     let reference = required_string(&checkpoint, "frozen_work_ref")?.to_ascii_lowercase();
-    if reference.len() != 64 || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !crate::util::is_valid_sha256_hex(&reference) {
         return Err(Failure("invalid", "invalid_source"));
     }
     let denominator = required(&checkpoint, "denominator")?;
@@ -630,7 +622,7 @@ fn load_members(root: &str, owner: &str) -> Result<Loaded> {
         }
     }
     let coordinates_hash = required_string(denominator, "coordinates_hash")?.to_ascii_lowercase();
-    if coordinates_hash.len() != 64 || !coordinates_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !crate::util::is_valid_sha256_hex(&coordinates_hash) {
         return Err(Failure("invalid", "invalid_source"));
     }
     if kr && coordinates_hash != reference {

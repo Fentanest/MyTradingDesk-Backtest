@@ -1,7 +1,6 @@
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc, Weekday};
 use chrono_tz::America::New_York;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const FIXTURE_SEED: u64 = 20_260_919;
@@ -251,7 +250,7 @@ fn n14_d_dry_measurement_counts_shared_reserve_without_activation() {
         daily_minute_reserve_calls,
         other_reserve_calls,
     );
-    let digest = hex::encode(Sha256::digest(serde_json::to_vec(&raw).unwrap()));
+    let digest = crate::util::sha256_hex(&serde_json::to_vec(&raw).unwrap());
     let total = projected_wmy_calls + daily_minute_reserve_calls + other_reserve_calls;
     let budget_gate_satisfied = total * 10 <= safe_window_calls * 9;
     let measurement = Measurement {

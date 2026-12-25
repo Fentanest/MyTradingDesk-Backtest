@@ -39,10 +39,10 @@ pub(super) fn select(ls_healthy: usize, kis_ready: bool) -> (&'static str, &'sta
 
 fn evidence(root: &str, source: &str, raw: &str, request: Value, headers: Value) -> Result<String> {
     let document = serde_json::json!({"source":source, "collected_at":Utc::now().to_rfc3339(),
-        "response_sha256":hex::encode(Sha256::digest(raw.as_bytes())),
+        "response_sha256":crate::util::sha256_hex(raw.as_bytes()),
         "raw_response":raw, "request":request, "headers":headers});
     let bytes = serde_json::to_string(&document)?;
-    let id = hex::encode(Sha256::digest(bytes.as_bytes()));
+    let id = crate::util::sha256_hex(bytes.as_bytes());
     crate::backfill_util::write_atomic(
         &store_dir(root)
             .join("halt-evidence")
@@ -343,7 +343,7 @@ pub(super) async fn query_kis(state: &EngineState, symbol: &str, target: &str) -
         .as_str()
         .context("missing KIS raw status")?;
     anyhow::ensure!(
-        envelope["response_sha256"] == hex::encode(Sha256::digest(raw.as_bytes())),
+        envelope["response_sha256"] == crate::util::sha256_hex(raw.as_bytes()),
         "KIS status hash mismatch"
     );
     let proof = evidence(

@@ -17,7 +17,7 @@ pub fn tagged(e: &MarketCalendarEntry) -> bool {
             .is_some_and(|p| matches!(text(&p.entry["kind"]), IMPORT | FROZEN))
 }
 fn sha(v: &Value) -> String {
-    hash(&serde_json::to_vec(v).expect("JSON"))
+    crate::util::sha256_hex(&serde_json::to_vec(v).expect("JSON"))
 }
 fn json_file(path: impl AsRef<Path>) -> Result<Value> {
     Ok(serde_json::from_slice(&read(path)?)?)
@@ -51,7 +51,7 @@ fn past_covered(market: &str, day: &str, now: DateTime<Utc>, checked: DateTime<U
         })
 }
 fn is_hash(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    crate::util::is_valid_sha256_hex(s)
 }
 
 pub struct Bundle {

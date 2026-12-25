@@ -17,6 +17,7 @@ use super::{
     Caps, ErrorKind, Result, StoreError,
 };
 use crate::data_integrity_ledger::{ReconcileLimits, SeriesLedgerSeries, SeriesScanStats};
+use crate::util::HashingReader;
 use anyhow::Context;
 use serde::{
     de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
@@ -794,38 +795,6 @@ impl<'de> Visitor<'de> for LegacySeed<'_> {
                 .ok_or_else(|| serde::de::Error::missing_field("stats"))?
                 .into(),
         })
-    }
-}
-
-struct HashingReader<R> {
-    inner: R,
-    hasher: Sha256,
-    bytes: u64,
-}
-
-impl<R> HashingReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            hasher: Sha256::new(),
-            bytes: 0,
-        }
-    }
-
-    fn finish(self) -> (R, u64, String) {
-        (self.inner, self.bytes, hex::encode(self.hasher.finalize()))
-    }
-}
-
-impl<R: Read> Read for HashingReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.inner.read(buffer)?;
-        self.bytes = self
-            .bytes
-            .checked_add(read as u64)
-            .ok_or_else(|| std::io::Error::other("parsed source length overflow"))?;
-        self.hasher.update(&buffer[..read]);
-        Ok(read)
     }
 }
 

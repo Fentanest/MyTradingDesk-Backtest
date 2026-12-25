@@ -10,7 +10,7 @@ impl Drop for Cleanup {
 fn journal(root: &str, campaign: &str) -> PathBuf {
     store_dir(root)
         .join("update-coordinates")
-        .join(hex::encode(Sha256::digest(campaign.as_bytes())))
+        .join(crate::util::sha256_hex(campaign.as_bytes()))
 }
 
 fn seed_history(root: &str) {

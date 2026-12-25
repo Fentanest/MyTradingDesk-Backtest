@@ -582,9 +582,7 @@ fn marker(root: &str) -> PathBuf {
     path(root).with_file_name("migration.json")
 }
 fn digest(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::util::is_valid_lowercase_sha256_hex(s)
 }
 fn safe(s: &str) -> bool {
     !s.is_empty()

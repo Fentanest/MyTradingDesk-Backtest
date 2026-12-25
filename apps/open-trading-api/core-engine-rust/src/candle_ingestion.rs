@@ -95,7 +95,6 @@ use chrono::{Datelike, NaiveDate, Timelike, Utc, Weekday};
 use chrono_tz::{America::Chicago, America::New_York, Asia::Seoul};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::candle::Candle;
@@ -1969,18 +1968,7 @@ fn error_dto(
 }
 
 fn redact_error(message: &str) -> String {
-    let mut text = message.chars().take(500).collect::<String>();
-    for marker in ["Bearer ", "appsecret=", "authorization="] {
-        while let Some(start) = text.to_ascii_lowercase().find(&marker.to_ascii_lowercase()) {
-            let value_start = start + marker.len();
-            let end = text[value_start..]
-                .find(char::is_whitespace)
-                .map(|offset| value_start + offset)
-                .unwrap_or(text.len());
-            text.replace_range(start..end, "[REDACTED]");
-        }
-    }
-    text
+    crate::util::redact_inline_secrets(message, 500)
 }
 
 fn new_request_id() -> String {
@@ -3439,7 +3427,7 @@ pub async fn integrity_recollection_handler(
     Json(body): Json<IntegrityRecollectionBody>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let map_hash = body.missing_map_sha256.trim().to_ascii_lowercase();
-    if map_hash.len() != 64 || !map_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !crate::util::is_valid_sha256_hex(&map_hash) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "invalid missing-map SHA-256"})),
@@ -4921,9 +4909,11 @@ fn spawn_worker_for_requests_with_clock(
         let _ledger_permit = ledger_permit;
         let started = Instant::now();
         let mut dispatched = 0usize;
-        let request_cap = env_usize("CANDLE_INGESTION_RUN_REQUEST_CAP", 8).clamp(1, 100);
+        let request_cap =
+            crate::util::env_usize("CANDLE_INGESTION_RUN_REQUEST_CAP", 8).clamp(1, 100);
         let wall_cap = Duration::from_secs(
-            env_usize("CANDLE_INGESTION_RUN_WALL_SECONDS", 1_800).clamp(60, 7_200) as u64,
+            crate::util::env_usize("CANDLE_INGESTION_RUN_WALL_SECONDS", 1_800).clamp(60, 7_200)
+                as u64,
         );
         let mut request_cap_hit = false;
         while !gate::is_shutting_down(&state.data_root) {
@@ -5619,13 +5609,6 @@ fn committed_represented_row_exists(
         .any(|row| crate::candle_store::normalize_daily_ts(row.candle.ts) == represented_ts))
 }
 
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(default)
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct FetchedSeed {
     pub rows: Vec<Candle>,
@@ -5654,7 +5637,7 @@ pub(crate) fn persist_provider_raw(
     proof: &ProviderProof,
     private: bool,
 ) -> Result<String> {
-    let response_hash = hex::encode(Sha256::digest(proof.raw_response.as_bytes()));
+    let response_hash = crate::util::sha256_hex(proof.raw_response.as_bytes());
     if proof.response_hash != response_hash {
         return Err(anyhow!(
             "provider proof response hash mismatch: expected={} actual={response_hash}",
@@ -11400,7 +11383,7 @@ mod tests {
     fn provider_proof_keeps_exact_content_addressed_response() {
         let (root, _) = service("provider-proof");
         let raw = r#"{"rsp_cd":"00000","t8429OutBlock":{},"t8429OutBlock1":[]}"#;
-        let hash = hex::encode(Sha256::digest(raw.as_bytes()));
+        let hash = crate::util::sha256_hex(raw.as_bytes());
         let mut proof = ProviderProof {
             provider: "ls".into(),
             endpoint_tr: "t8429".into(),

@@ -5,7 +5,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
@@ -91,7 +90,7 @@ pub const MAX_MARKET_BYTES: u64 = 53_149_560;
 pub const MAX_MARKET_ENTRIES: usize = 61_660;
 
 pub fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::util::sha256_hex(bytes)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -398,7 +397,7 @@ impl Contract {
         if !boundary_proof_read_sha256.contains(&boundary_proof_write_sha256)
             || boundary_proof_read_sha256
                 .iter()
-                .any(|hash| hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .any(|hash| !crate::util::is_valid_sha256_hex(hash))
         {
             bail!("invalid boundary proof compatibility");
         }

@@ -140,29 +140,33 @@ pub(crate) fn is_not_found(error: &anyhow::Error) -> bool {
             .is_some_and(StoreError::is_not_found)
 }
 pub(crate) struct HashRead<R> {
-    pub inner: R,
-    hash: Sha256,
-    pub bytes: u64,
+    reader: crate::util::HashingReader<R>,
     source: Source,
 }
 impl<R> HashRead<R> {
     pub fn new(inner: R, source: Source) -> Self {
         Self {
-            inner,
-            hash: Sha256::new(),
-            bytes: 0,
+            reader: crate::util::HashingReader::new(inner),
             source,
         }
     }
     pub fn digest(&self) -> String {
-        hex::encode(self.hash.clone().finalize())
+        self.reader.digest_hex()
+    }
+    pub fn inner(&self) -> &R {
+        &self.reader.inner
+    }
+    pub fn into_inner(self) -> R {
+        self.reader.inner
+    }
+    pub fn bytes_read(&self) -> u64 {
+        self.reader.bytes_read()
     }
 }
 impl<R: Read> Read for HashRead<R> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        let n = crate::candle_audit::read(&mut self.inner, b, self.source)?;
-        self.hash.update(&b[..n]);
-        self.bytes += n as u64;
+        let n = crate::candle_audit::read(&mut self.reader.inner, b, self.source)?;
+        self.reader.record(&b[..n])?;
         metrics::add(self.source, n);
         metrics::progress(false, "evidence_read");
         Ok(n)
@@ -668,7 +672,7 @@ pub(crate) fn hash_observed_stamped(
     let mut b = [0; 64 * 1024];
     while input.read(&mut b)? != 0 {}
     let digest = input.digest();
-    let after_fd = evidence_stamp(&input.inner)?;
+    let after_fd = evidence_stamp(input.inner())?;
     let after_path = path_evidence_stamp(&full).ok().flatten();
     let stable = before.is_some() && after_fd == opened && after_path == Some(opened);
     Ok((digest, stable.then_some(opened)))
@@ -686,14 +690,16 @@ pub(crate) fn hash_observed(
         let mut b = [0; 64 * 1024];
         while input.read(&mut b)? != 0 {}
         let digest = input.digest();
+        let bytes = input.bytes_read();
+        let file = input.into_inner();
         e.borrow_mut().record(
             MeasuredFile {
                 kind: "raw".into(),
                 path: path.into(),
                 sha256: digest.clone(),
-                bytes: input.bytes,
+                bytes,
             },
-            input.inner,
+            file,
             before,
         )?;
         Ok(digest)

@@ -19,7 +19,6 @@ use axum::{
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -39,10 +38,10 @@ const PENDING_CAP: usize = 256;
 const RETENTION_DAYS: i64 = 7;
 
 fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    crate::util::sha256_hex(bytes)
 }
 fn valid_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+    crate::util::is_valid_sha256_hex(value)
 }
 fn valid_typed_digest(value: &str, prefix: &str) -> bool {
     value.strip_prefix(prefix).is_some_and(valid_digest)

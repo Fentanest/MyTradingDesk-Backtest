@@ -316,7 +316,7 @@ fn invalid() -> Failure {
     Failure("invalid", "inconsistent_checkpoint")
 }
 fn hash(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    crate::util::sha256_hex(bytes)
 }
 fn sensitive_json(encoded: &str) -> bool {
     let lower = encoded.to_ascii_lowercase();
@@ -1603,8 +1603,7 @@ fn campaign_with_stamps(
         )?;
         let denominator: crate::candle_due::Denominator =
             serde_json::from_value(raw["denominator"].clone()).map_err(|_| invalid())?;
-        if reference.len() != 64
-            || !reference.bytes().all(|b| b.is_ascii_hexdigit())
+        if !crate::util::is_valid_sha256_hex(reference)
             || denominator.coordinates_count as u64 != total
         {
             return Err(invalid());
@@ -3077,13 +3076,10 @@ static CURSOR_KEY: std::sync::LazyLock<std::result::Result<[u8; 32], ()>> =
         Ok(key)
     });
 fn mac(bytes: &[u8]) -> Result<Vec<u8>> {
-    use hmac::{Hmac, Mac};
     let key = CURSOR_KEY
         .as_ref()
         .map_err(|_| Failure("unavailable", "cursor_unavailable"))?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| invalid())?;
-    mac.update(bytes);
-    Ok(mac.finalize().into_bytes().to_vec())
+    hex::decode(crate::util::hmac_sha256_hex(key, bytes)).map_err(|_| invalid())
 }
 
 /// L uses the same process-local cursor authority and retained-memory account as
@@ -3170,18 +3166,23 @@ impl ProjectionCache {
             block
         };
         if let Some((bytes, signature)) = encoded {
-            use hmac::{Hmac, Mac};
             let key = CURSOR_KEY
                 .as_ref()
                 .map_err(|_| Failure("unavailable", "cursor_unavailable"))?;
-            let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| invalid())?;
-            mac.update(&bytes);
-            mac.verify_slice(
-                &URL_SAFE_NO_PAD
-                    .decode(signature)
-                    .map_err(|_| Failure("invalid", "invalid_query"))?,
-            )
-            .map_err(|_| Failure("invalid", "invalid_query"))?;
+            let expected = hex::decode(crate::util::hmac_sha256_hex(key, &bytes))
+                .map_err(|_| Failure("invalid", "invalid_query"))?;
+            let provided = URL_SAFE_NO_PAD
+                .decode(signature)
+                .map_err(|_| Failure("invalid", "invalid_query"))?;
+            if expected.len() != provided.len()
+                || expected
+                    .iter()
+                    .zip(&provided)
+                    .fold(0u8, |acc, (left, right)| acc | (left ^ right))
+                    != 0
+            {
+                return Err(Failure("invalid", "invalid_query"));
+            }
         }
         if last.as_ref().is_some_and(|last| {
             !block

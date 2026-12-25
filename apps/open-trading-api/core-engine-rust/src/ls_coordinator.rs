@@ -15,10 +15,8 @@
 //! HMAC-covered ET weekend window. Missing window fields fail before transport.
 
 use anyhow::{anyhow, Context, Result};
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
-use sha2::Sha256;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -447,10 +445,7 @@ impl Client {
             body,
         };
         let encoded = serde_json::to_vec(&request).context("LS coordinator execute encode")?;
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret)
-            .map_err(|_| anyhow!("LS coordinator HMAC secret invalid"))?;
-        mac.update(&encoded);
-        let signature = hex::encode(mac.finalize().into_bytes());
+        let signature = crate::util::hmac_sha256_hex(&self.secret, &encoded);
         use crate::us_candle_store::update_metrics as metrics;
         let _rpc_timer = metrics::timer(metrics::Phase::CoordinatorRpc);
         let transport_attempts = max_physical_attempts.unwrap_or(3).clamp(1, 3);

@@ -177,7 +177,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use anyhow::{anyhow, Context, Result};
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Timelike, Utc, Weekday};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::backfill_util::{timed_fetch, FETCH_TIMEOUT_DEEP, FETCH_TIMEOUT_RANGED};
 use crate::candle::Candle;
@@ -299,14 +298,6 @@ static COMPLETION_LEDGER_IO: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new((
 // 환경변수
 // ---------------------------------------------------------------------------
 
-fn env_str(key: &str, default: &str) -> String {
-    std::env::var(key)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| default.to_string())
-}
-
 #[cfg(test)]
 mod deepen_progress_reset_tests {
     use super::*;
@@ -348,13 +339,6 @@ mod deepen_progress_reset_tests {
     }
 }
 
-fn env_u32(key: &str, default: u32) -> u32 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(default)
-}
-
 /// 호출 수를 정상 종료 조건으로 쓰지 않는 기본값. 0은 실제 상한이 아니라
 /// `RunBudget.limited=false`를 뜻하며 명시적 operator `max_calls`만 가드를 켠다.
 pub const NO_CALL_GUARD: u32 = 0;
@@ -371,17 +355,6 @@ fn call_guard_summary(max_calls: u32) -> String {
         )
     } else {
         "없음(flow-controlled)".to_string()
-    }
-}
-
-fn env_bool(key: &str, default: bool) -> bool {
-    match std::env::var(key) {
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" => false,
-            _ => default,
-        },
-        Err(_) => default,
     }
 }
 
@@ -1827,11 +1800,6 @@ pub const US_UPDATE_AT_ET_DEFAULT: &str = "16:00";
 /// `update_default_fire_time_parses_to_the_same_pair` 테스트가 잡는다.
 const US_UPDATE_AT_ET_DEFAULT_HM: (u32, u32) = (16, 0);
 
-/// KST 는 DST 가 없다 — 이 오프셋은 "고정 오프셋 하드코딩"(CLAUDE.md 12)이 아니라
-/// 한국 표준시의 정의다. 금지된 것은 **ET↔KST 차이**(+13/+14)를 상수로 박는 것이고,
-/// 그 차이는 아래에서 [`us_session::local_naive_to_epoch`] 의 DST 구현으로 계산한다.
-const KST_OFFSET_SECONDS: i64 = crate::util::KST_OFFSET_SECS;
-
 /// `date`(ET 달력일)의 ET `hh:mm` 이 **KST 로 몇 분**인가(0..1440).
 ///
 /// ET→KST 차이를 상수로 쓰지 않는 것이 핵심이다: ET 벽시계를 epoch 으로 바꾸는
@@ -1842,7 +1810,7 @@ pub fn kst_minute_of_day_for_et(date: NaiveDate, hh: u32, mm: u32) -> i32 {
         return -1;
     };
     let ts = us_session::local_naive_to_epoch(naive);
-    (((ts + KST_OFFSET_SECONDS).rem_euclid(86_400)) / 60) as i32
+    (((ts + crate::util::KST_OFFSET_SECS).rem_euclid(86_400)) / 60) as i32
 }
 
 /// ET `hh:mm` 의 KST 투영 `(EDT 체제, EST 체제)`(분). DST 전환은 이 **두 값 사이를
@@ -5894,25 +5862,7 @@ fn next_daily_retry_at(trading_date: &str, now: i64, row_seen: bool) -> Option<i
 }
 
 fn retry_error_message(raw: &str) -> String {
-    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = compact.to_ascii_lowercase();
-    let cut = [
-        "authorization",
-        "access_token",
-        "appsecret",
-        "app_secret",
-        "bearer ",
-        "client_secret",
-    ]
-    .iter()
-    .filter_map(|needle| lower.find(needle))
-    .min()
-    .unwrap_or(compact.len());
-    let mut safe: String = compact[..cut].chars().take(240).collect();
-    if cut < compact.len() {
-        safe.push_str("[REDACTED]");
-    }
-    safe
+    crate::util::redact_provider_message(raw)
 }
 
 fn retry_rfc3339(ts: i64) -> String {
@@ -6103,7 +6053,7 @@ fn d_lane_slice_seconds(root: &str) -> Option<u64> {
     }
     #[cfg(not(test))]
     let _ = root;
-    env_bool("US_CANDLE_UPDATE_ENABLED", false).then_some(D_LANE_PERIOD_SLICE_SECONDS)
+    crate::util::env_bool("US_CANDLE_UPDATE_ENABLED", false).then_some(D_LANE_PERIOD_SLICE_SECONDS)
 }
 
 fn daily_pool_open(state: &EngineState) -> bool {
@@ -6957,11 +6907,13 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             save_update_state(&state.data_root, &st);
         }
     }
-    if has_minute_work && env_bool("US_CANDLE_UPDATE_ENABLED", false) {
+    if has_minute_work && crate::util::env_bool("US_CANDLE_UPDATE_ENABLED", false) {
         // Yield the minute lane at the next existing D trigger. A high-volume
         // frozen minute manifest must not hold the updater lock into that run.
         let (hour, minute) = crate::backfill_util::parse_hhmm_or(
-            &env_str("US_CANDLE_UPDATE_AT_ET", US_UPDATE_AT_ET_DEFAULT), US_UPDATE_AT_ET_DEFAULT_HM,
+            &crate::util::env_non_empty("US_CANDLE_UPDATE_AT_ET")
+                .unwrap_or_else(|| US_UPDATE_AT_ET_DEFAULT.to_string()),
+            US_UPDATE_AT_ET_DEFAULT_HM,
         );
         let next_daily = next_et_fire_after(started.timestamp(), hour, minute);
         let seconds = minute_lane_seconds(
@@ -8101,7 +8053,7 @@ pub(crate) async fn manual_retry_one_at(
     };
     let native_ref = format!(
         "native1:{}",
-        hex::encode(Sha256::digest(serde_json::to_vec(&item.state)?))
+        crate::util::sha256_hex(&serde_json::to_vec(&item.state)?)
     );
     Ok(crate::coordinate_retry::NativeRetryOutcome {
         state: state_name.into(),
@@ -8456,8 +8408,8 @@ async fn run_deepen(
     // `DeepenOutcome::Bottomed`(200 + 0행)로 스스로 멈추고 다시 시도하지 않는다 —
     // 목표를 못 채우는 것이 결함이 아니라, 그 지점부터 스토어 깊이가 LS 보관을
     // 넘어서기 시작한다는 뜻이다(그것이 딥닝의 목적이다).
-    let target_days = env_u32("US_CANDLE_DEEPEN_TARGET_DAYS", 252) as i64;
-    let step_days = env_u32("US_CANDLE_DEEPEN_STEP_DAYS", 10) as i64;
+    let target_days = crate::util::env_u32("US_CANDLE_DEEPEN_TARGET_DAYS", 252) as i64;
+    let step_days = crate::util::env_u32("US_CANDLE_DEEPEN_STEP_DAYS", 10) as i64;
     // 딥닝 구성원 = 수집 대상(C3). 진행 중이던 옛 백필 캠페인이 동결 코호트 참조를
     // 쥐고 있으면 그 참조가 끝날 때까지 같은 구성원을 쓴다. 참조를 잃었으면 다른
     // 집합으로 대체하지 않고 호출 전에 멈춘다.
@@ -8796,7 +8748,7 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
             pending_collection_tick(&pending_state);
         }
     });
-    let update_enabled = env_bool("US_CANDLE_UPDATE_ENABLED", false);
+    let update_enabled = crate::util::env_bool("US_CANDLE_UPDATE_ENABLED", false);
     let checkpoint = current_update_state(&state.data_root);
     let resume_daily = checkpoint.running || checkpoint.resume_pending;
     // Publish startup recovery before the immediate D retry can acquire the gate.
@@ -8804,10 +8756,11 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
     if resume_daily {
         DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
     }
-    let update_calls = env_u32("US_CANDLE_UPDATE_RUNAWAY_MAX_CALLS", NO_CALL_GUARD);
+    let update_calls = crate::util::env_u32("US_CANDLE_UPDATE_RUNAWAY_MAX_CALLS", NO_CALL_GUARD);
     if update_enabled {
         let (uh, um) = crate::backfill_util::parse_hhmm_or(
-            &env_str("US_CANDLE_UPDATE_AT_ET", US_UPDATE_AT_ET_DEFAULT),
+            &crate::util::env_non_empty("US_CANDLE_UPDATE_AT_ET")
+                .unwrap_or_else(|| US_UPDATE_AT_ET_DEFAULT.to_string()),
             US_UPDATE_AT_ET_DEFAULT_HM,
         );
         let update_state = state.clone();
@@ -8853,12 +8806,13 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
             }
         });
     }
-    if env_bool("US_CANDLE_DEEPEN_ENABLED", false) {
+    if crate::util::env_bool("US_CANDLE_DEEPEN_ENABLED", false) {
         let (dh, dm) = crate::backfill_util::parse_hhmm_or(
-            &env_str("US_CANDLE_DEEPEN_AT_KST", "05:30"),
+            &crate::util::env_non_empty("US_CANDLE_DEEPEN_AT_KST")
+                .unwrap_or_else(|| "05:30".to_string()),
             (5, 30),
         );
-        let deepen_calls = env_u32("US_CANDLE_DEEPEN_RUNAWAY_MAX_CALLS", NO_CALL_GUARD);
+        let deepen_calls = crate::util::env_u32("US_CANDLE_DEEPEN_RUNAWAY_MAX_CALLS", NO_CALL_GUARD);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(crate::util::wait_until_next_kst_hhmm(dh, dm)).await;
@@ -9885,7 +9839,7 @@ mod tests {
                 (day, uh, um),
                 "{day} 발화 ET 벽시계"
             );
-            let kst = (((fire + KST_OFFSET_SECONDS).rem_euclid(86_400)) / 60) as i32;
+            let kst = (((fire + crate::util::KST_OFFSET_SECS).rem_euclid(86_400)) / 60) as i32;
             match kst {
                 300 => edt_days += 1,
                 360 => est_days += 1,

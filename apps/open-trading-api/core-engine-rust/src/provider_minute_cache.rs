@@ -567,7 +567,6 @@ impl<V> Drop for Reservation<'_, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
     use std::time::Duration;
     fn selector(symbol: &str) -> Selector {
         Selector {
@@ -646,7 +645,7 @@ mod tests {
         const EVIDENCE: &str =
             include_str!("../../contracts/fixtures/n15-supply-nflx-20260806-07.json");
         assert_eq!(
-            format!("{:x}", Sha256::digest(EVIDENCE.as_bytes())),
+            crate::util::sha256_hex(EVIDENCE.as_bytes()),
             supply_evidence_sha256()
         );
         assert_eq!(supply_revision(), "n15-e-supply-v1-nflx-20260806-07");

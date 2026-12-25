@@ -9,7 +9,6 @@ use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::Serialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Serialize)]
@@ -37,10 +36,7 @@ pub struct Codec {
     us: Value,
 }
 fn hash(s: &str) -> String {
-    Sha256::digest(s.as_bytes())
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect()
+    crate::util::sha256_hex(s.as_bytes())
 }
 fn n(v: &Value) -> i64 {
     v.as_f64().unwrap_or(0.0) as i64

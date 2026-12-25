@@ -66,7 +66,7 @@ pub(crate) struct Applied {
     pub approval_ref: String, pub page_evidence: Vec<PageEvidence>,
 }
 
-fn hash_valid(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
+fn hash_valid(s: &str) -> bool { crate::util::is_valid_lowercase_sha256_hex(s) }
 fn kind(v: ViolationKind) -> Option<&'static str> {
     match v { ViolationKind::OhlcOutsideRange => Some("ohlc_outside_range"),
         ViolationKind::NonpositivePrice => Some("nonpositive_price"), _ => None }

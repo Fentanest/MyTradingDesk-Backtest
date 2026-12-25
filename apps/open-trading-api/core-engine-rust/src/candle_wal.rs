@@ -1259,6 +1259,7 @@ fn sync_parent(path: &Path) -> Result<()> {
     crate::backfill_util::sync_parent(path)
 }
 
+#[cfg(test)]
 pub fn write_synced_with(path: &Path, body: &[u8], private: bool) -> Result<()> {
     create_parent(path)?;
     let mut options = OpenOptions::new();
@@ -3770,7 +3771,7 @@ fn merged_rows_inner(
     );
     let bucket = |ts: i64| -> Result<String> {
         let date = chrono::DateTime::from_timestamp(
-            ts + if period.ends_with('m') { 9 * 3600 } else { 0 },
+            ts + if period.ends_with('m') { crate::util::KST_OFFSET_SECS } else { 0 },
             0,
         )
         .context("invalid transition timestamp")?;
