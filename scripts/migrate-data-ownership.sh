@@ -21,6 +21,21 @@ die_usage() { echo "migrate-data-ownership: $*" >&2; exit 2; }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [[ -f "${SCRIPT_DIR}/lib/env-parse.sh" ]]; then
+  # shellcheck source=lib/env-parse.sh
+  source "${SCRIPT_DIR}/lib/env-parse.sh"
+else
+  mtd_parse_env_line() {
+    local line="${1:-}"
+    MTD_ENV_KEY=""; MTD_ENV_VALUE=""
+    line="${line%$'\r'}"; line="${line#"${line%%[![:space:]]*}"}"
+    case "${line}" in *=*) ;; *) return 1 ;; esac
+    local key="${line%%=*}" value="${line#*=}"
+    [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    MTD_ENV_KEY="${key}"; MTD_ENV_VALUE="${value}"
+    return 0
+  }
+fi
 CHOWN_BIN="${MIGRATE_CHOWN:-chown}"
 DRY_RUN=0
 UID_ARG=""
@@ -115,10 +130,9 @@ read_env_file() {
   local f="$1" line key val
   [ -f "$f" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
-    line="${line%$'\r'}"
-    [[ "$line" =~ ^(APP_UID|APP_GID|SEC_EGRESS_DIAGNOSTICS_HOST_DIR|LS_COORDINATOR_SECRETS_DIR|[A-Z_]+_DATA_DIR)=(.*)$ ]] || continue
-    key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
-    val="${val%\"}"; val="${val#\"}"; val="${val%\'}"; val="${val#\'}"
+    mtd_parse_env_line "$line" 0 || continue
+    key="$MTD_ENV_KEY"; val="$MTD_ENV_VALUE"
+    [[ "$key" =~ ^(APP_UID|APP_GID|SEC_EGRESS_DIAGNOSTICS_HOST_DIR|LS_COORDINATOR_SECRETS_DIR|[A-Z_]+_DATA_DIR)$ ]] || continue
     CFG["$key"]="$val"
   done < "$f"
 }

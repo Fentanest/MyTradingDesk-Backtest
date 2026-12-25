@@ -7,8 +7,21 @@
 # 둘로 만들므로 두 방식 모두 사용하지 않는다.
 set -euo pipefail
 
-PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-COMPOSE_CONFIG_JSON="$(mktemp "${TMPDIR:-/tmp}/mtd-backtest-compose.XXXXXX.json")"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/lib/common.sh" ]]; then
+  # shellcheck source=lib/common.sh
+  source "${SCRIPT_DIR}/lib/common.sh"
+  PROJECT_ROOT="$(mtd_repo_root)"
+else
+  PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+fi
+# Resolve the Compose project name from the top-level `name:` when present
+# (BT uses mtd-backtest); WTS keeps the default directory-derived project.
+COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(awk '/^name:/ {print $2; exit}' "${PROJECT_ROOT}/docker-compose.yml" 2>/dev/null || true)}"
+COMPOSE_PROJECT_ARGS=()
+[[ -z "${COMPOSE_PROJECT_NAME}" ]] || COMPOSE_PROJECT_ARGS=(-p "${COMPOSE_PROJECT_NAME}")
+
+COMPOSE_CONFIG_JSON="$(mktemp "${TMPDIR:-/tmp}/mtd-compose.XXXXXX.json")"
 trap 'rm -f -- "${COMPOSE_CONFIG_JSON}"' EXIT
 
 command -v docker >/dev/null 2>&1 || {
@@ -27,7 +40,7 @@ elif [[ ! -f "${PROJECT_ROOT}/.env" ]]; then
   exit 2
 fi
 
-docker compose -p mtd-backtest \
+docker compose "${COMPOSE_PROJECT_ARGS[@]}" \
   --project-directory "${PROJECT_ROOT}" \
   --file "${PROJECT_ROOT}/docker-compose.yml" \
   --profile '*' \
@@ -74,8 +87,3 @@ PY
 )
 
 printf '%s\n' "development environment ready"
-printf '%s\n' \
-  "키를 바꾼 뒤에는 시작 시 읽은 자격증명 풀을 다시 로드해야 합니다." \
-  "이미 실행 중인 스택: docker compose up -d --no-deps --force-recreate ls-coordinator api-gateway" \
-  "확인: docker compose ps ls-coordinator api-gateway (healthy 여부 확인)" \
-  "소스 빌드 환경의 전체 반영은 bash scripts/deploy-compose.sh 를 사용합니다."

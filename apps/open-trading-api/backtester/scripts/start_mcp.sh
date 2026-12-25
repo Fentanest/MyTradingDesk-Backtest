@@ -10,6 +10,8 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 P2_DIR="$(dirname "$SCRIPT_DIR")"
+# shellcheck source=_common.sh
+source "${SCRIPT_DIR}/_common.sh"
 
 PORT="${1:-${MCP_PORT:-3846}}"
 HOST="${MCP_HOST:-127.0.0.1}"
@@ -23,18 +25,34 @@ echo "========================================"
 
 cd "$P2_DIR"
 
-if ! curl -fsS http://127.0.0.1:${API_GATEWAY_PORT:-3097}/health/ready >/dev/null 2>&1; then
-    echo "[Warn] API Gateway가 실행 중이 아닙니다."
-    echo "       먼저 레포 루트에서 'docker compose up -d api-gateway core-engine' 를 실행하세요."
-    echo ""
-fi
+check_api_gateway_ready
 
-# .env 로드 (있으면)
-if [ -f ".env" ]; then
-    set -a
-    # shellcheck disable=SC1091
-    source .env
-    set +a
+# .env 로드 (있으면) — source 하지 않고 안전 파서로 키/값만 읽는다.
+REPO_ROOT="$(cd "$P2_DIR/../../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/env-parse.sh" ]; then
+    # shellcheck source=lib/env-parse.sh
+    source "${REPO_ROOT}/scripts/lib/env-parse.sh"
+    if [ -f ".env" ]; then
+        mtd_load_env_file ".env"
+        echo "[.env] 환경변수 로드 완료"
+    fi
+elif [ -f ".env" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in
+            ""|\#*) continue ;;
+            export[[:space:]]*) line="${line#export}"; line="${line#"${line%%[![:space:]]*}"}" ;;
+        esac
+        case "$line" in *=*) ;; *) continue ;; esac
+        key="${line%%=*}"
+        value="${line#*=}"
+        [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+        if [ "${#value}" -ge 2 ]; then
+            case "$value" in \"*\") value="${value:1:${#value}-2}" ;; \'*\') value="${value:1:${#value}-2}" ;; esac
+        fi
+        export "${key}=${value}"
+    done < ".env"
     echo "[.env] 환경변수 로드 완료"
 fi
 

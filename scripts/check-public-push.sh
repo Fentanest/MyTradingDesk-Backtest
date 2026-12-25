@@ -61,23 +61,39 @@ NON_SECRET_KEYS=" \
 
 is_non_secret() { case " $NON_SECRET_KEYS " in *" $1 "*) return 0 ;; esac; return 1; }
 
-# 한 줄 파싱 → PK(키)·PV(값). 건너뛸 줄이면 1. $2=1 이면 "# KEY=" 주석도 키로 본다.
+# 한 줄 파싱 → MTD_ENV_KEY/MTD_ENV_VALUE (scripts/lib/env-parse.sh 공용, 값 실행 없음).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/lib/env-parse.sh" ]]; then
+  # shellcheck source=lib/env-parse.sh
+  source "${SCRIPT_DIR}/lib/env-parse.sh"
+else
+  # 단일 파일 임시 저장소 시험용 최소 대체 구현(라이브러리가 없을 때만 사용).
+  mtd_parse_env_line() {
+    local line="${1:-}" inc="${2:-0}"
+    MTD_ENV_KEY=""; MTD_ENV_VALUE=""
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    if [ "${line:0:1}" = "#" ]; then
+      [ "${inc}" = "1" ] || return 1
+      line="${line#\#}"; line="${line#"${line%%[![:space:]]*}"}"
+    fi
+    [ -n "${line}" ] || return 1
+    case "${line}" in export[[:space:]]*) line="${line#export}"; line="${line#"${line%%[![:space:]]*}"}" ;; esac
+    case "${line}" in *=*) ;; *) return 1 ;; esac
+    local key="${line%%=*}" value="${line#*=}"
+    [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    if [ "${#value}" -ge 2 ]; then
+      case "${value}" in \"*\") value="${value:1:${#value}-2}" ;; \'*\') value="${value:1:${#value}-2}" ;; esac
+    fi
+    MTD_ENV_KEY="${key}"; MTD_ENV_VALUE="${value}"
+    return 0
+  }
+fi
+
 parse_env_line() {
-  local line="$1" inc="${2:-0}"
-  line="${line%$'\r'}"
-  line="${line#"${line%%[![:space:]]*}"}"
-  if [ "${line:0:1}" = "#" ]; then
-    [ "$inc" = 1 ] || return 1
-    line="${line#\#}"; line="${line#"${line%%[![:space:]]*}"}"
-  fi
-  [ -n "$line" ] || return 1
-  case "$line" in export[[:space:]]*) line="${line#export}"; line="${line#"${line%%[![:space:]]*}"}" ;; esac
-  case "$line" in *=*) ;; *) return 1 ;; esac
-  PK="${line%%=*}"; PV="${line#*=}"
-  [[ "$PK" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
-  if [ "${#PV}" -ge 2 ]; then
-    case "$PV" in \"*\") PV="${PV:1:${#PV}-2}" ;; \'*\') PV="${PV:1:${#PV}-2}" ;; esac
-  fi
+  mtd_parse_env_line "$@" || return 1
+  PK="${MTD_ENV_KEY}"
+  PV="${MTD_ENV_VALUE}"
   return 0
 }
 

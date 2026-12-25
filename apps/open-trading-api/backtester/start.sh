@@ -1,24 +1,29 @@
 #!/bin/bash
 # Backtester UI Start Script
 # Frontend: 3001, API Gateway: 3097
+set -euo pipefail
 
 # Get absolute path of script directory
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=scripts/_common.sh
+source "${SCRIPT_DIR}/scripts/_common.sh"
 
 echo "=== Backtester UI ==="
 echo "Frontend: http://localhost:3001"
 echo "API:      http://localhost:${API_GATEWAY_PORT:-3097}"
 echo ""
 
-# Kill existing frontend process on this port
-lsof -ti:3001 | xargs kill -9 2>/dev/null
+# Kill existing frontend process on this port (only when lsof found one).
+if command -v lsof >/dev/null 2>&1; then
+  pids="$(lsof -ti:3001 2>/dev/null || true)"
+  if [[ -n "${pids}" ]]; then
+    # shellcheck disable=SC2086
+    kill -9 ${pids} 2>/dev/null || true
+  fi
+fi
 
 # Check API gateway availability
-if ! curl -fsS http://127.0.0.1:${API_GATEWAY_PORT:-3097}/health/ready >/dev/null 2>&1; then
-  echo "[Warn] API Gateway가 실행 중이 아닙니다."
-  echo "       먼저 루트에서 'docker compose up -d api-gateway core-engine' 를 실행하세요."
-  echo ""
-fi
+check_api_gateway_ready
 
 # Ensure frontend deps are installed
 if [ ! -d "$SCRIPT_DIR/frontend/node_modules" ]; then

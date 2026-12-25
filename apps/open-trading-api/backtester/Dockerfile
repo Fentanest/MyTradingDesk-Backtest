@@ -8,6 +8,16 @@ RUN apt-get update \
 
 WORKDIR /usr/src/app
 COPY core-engine-rust/Cargo.toml core-engine-rust/Cargo.lock ./
+
+# 1단계: 의존성 캐시용 더미 빌드 (Cargo.toml 변경 시에만 재실행)
+# core-engine-rust/Dockerfile 의 core-builder 캐시 레이어와 동일한 계약이다.
+RUN mkdir -p src \
+    && echo "fn main() {}" > src/main.rs \
+    && for f in ws parser indicators state dsl candle strategy master kis_rest kis_ws kis_auth kis_config; do : > src/$f.rs; done \
+    && cargo build --release --locked --bin core-engine-rust \
+    && rm -rf src target/release/deps/core_engine_rust* target/release/core-engine-rust*
+
+# 2단계: 실제 계약·소스 복사 후 빌드
 COPY contracts/candle-ingestion-seed-manifest.json /usr/src/contracts/candle-ingestion-seed-manifest.json
 COPY contracts/index-us-t3518-repairs.json /usr/src/contracts/index-us-t3518-repairs.json
 COPY contracts/provider-row-exceptions.json /usr/src/contracts/provider-row-exceptions.json
@@ -16,7 +26,8 @@ COPY contracts/us-minute-supply-policy-v1.json /usr/src/contracts/us-minute-supp
 COPY backtester/lean_backend/backtest_cost_defaults.json /usr/src/backtester/lean_backend/backtest_cost_defaults.json
 COPY backtester/lean_backend/backtest_user_errors.json /usr/src/backtester/lean_backend/backtest_user_errors.json
 COPY core-engine-rust/src ./src
-RUN cargo build --release --locked --bin core-engine-rust
+RUN find src -name "*.rs" -exec touch {} + \
+    && cargo build --release --locked --bin core-engine-rust
 
 FROM python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-# 1. 의존성 설치 단계
+# 1. 의존성 설치 단계 (deps)
 FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS deps
 RUN apk add --no-cache libc6-compat
 WORKDIR /app
@@ -10,7 +10,7 @@ RUN \
   else npm install; \
   fi
 
-# 2. 빌드 단계
+# 2. 빌드 단계 (builder)
 FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
@@ -35,7 +35,7 @@ RUN mkdir -p public
 
 RUN npm run build
 
-# 3. 런타임 이미지 (Next.js standalone)
+# 3. 런타임 이미지 (runner, Next.js standalone)
 FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS runner
 ARG VCS_REF="unversioned"
 LABEL org.opencontainers.image.revision="${VCS_REF}"
@@ -47,7 +47,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN addgroup --system --gid 1001 nodejs \
   && adduser --system --uid 1001 nextjs
 
-# standalone 산출물과 정적 자원 복사
+# standalone 산출물과 정적 자원 복사 (nextjs:nodejs 소유)
 COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
