@@ -5,6 +5,8 @@
 #   scripts/package-public.sh --onto <기존 미러 경로>          # 기존 미러의 내용을 교체하고 그 위에 커밋
 # 받은 사람은 미러를 클론·pull 하므로 deploy-compose.sh 의 HEAD/revision 검사가 그대로 성립한다.
 set -euo pipefail
+# 호출 환경의 저장소 지정 변수가 -C/경로 인자를 무시하고 다른 저장소에 쓰는 것을 막는다.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX
 
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE=new

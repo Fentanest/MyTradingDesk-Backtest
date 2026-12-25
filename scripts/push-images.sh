@@ -6,17 +6,19 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 declare -a LIST_ARGS=(--list-images)
 WITH_LATEST=0
-USAGE="사용법: $0 [--namespace NAME] [--tag TAG|--dev] [--with-latest]"
+TAG_GIVEN=""
 
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     --namespace|--tag)
-      [[ "$#" -ge 2 ]] || { echo "${USAGE}" >&2; exit 2; }
+      [[ "$#" -ge 2 ]] || { echo "사용법: $0 [--namespace NAME] [--tag TAG|--dev] [--with-latest]" >&2; exit 2; }
       LIST_ARGS+=("$1" "$2")
+      [[ "$1" != "--tag" ]] || TAG_GIVEN="$2"
       shift 2
       ;;
     --dev)
       LIST_ARGS+=(--dev)
+      TAG_GIVEN="dev"
       shift
       ;;
     --with-latest)
@@ -24,36 +26,54 @@ while [[ "$#" -gt 0 ]]; do
       shift
       ;;
     *)
-      echo "${USAGE}" >&2
+      echo "사용법: $0 [--namespace NAME] [--tag TAG|--dev] [--with-latest]" >&2
       exit 2
       ;;
   esac
 done
 
-EXPECTED_COUNT="$(grep -c . "${ROOT_DIR}/scripts/source-build-images.tsv")"
-EXPECTED_REVISION="$(git -C "${ROOT_DIR}" rev-parse --verify HEAD)"
-mapfile -t images < <("${ROOT_DIR}/scripts/deploy-compose.sh" "${LIST_ARGS[@]}")
-if [[ "${#images[@]}" -ne "${EXPECTED_COUNT}" ]]; then
-  echo "push할 source image 수가 계약(${EXPECTED_COUNT})과 다릅니다: ${#images[@]}" >&2
+if [[ "${WITH_LATEST}" == "1" && ( -z "${TAG_GIVEN}" || "${TAG_GIVEN}" == "latest" || "${TAG_GIVEN}" == "dev" ) ]]; then
+  echo "--with-latest는 버전 --tag(latest·dev 제외)와 함께만 쓸 수 있습니다" >&2
   exit 2
 fi
 
+# 호출 환경의 저장소 지정 변수는 cwd/-C 를 무시한다 — 아래 git 판정이 이 저장소만 보게 한다.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX
+EXPECTED_REVISION="$(git -C "${ROOT_DIR}" rev-parse --verify HEAD)"
+# source-build-images.tsv 의 build 행 수(deploy-compose.sh 의 고유 source image 목록)와 같아야 한다.
+EXPECTED_IMAGE_COUNT="$(awk -F'\t' '$3 == "build" { count++ } END { print count + 0 }' "${ROOT_DIR}/scripts/source-build-images.tsv")"
+# 목록 명령의 실패를 놓치지 않도록 프로세스 치환 대신 명령 치환으로 받는다.
+image_list="$("${ROOT_DIR}/scripts/deploy-compose.sh" "${LIST_ARGS[@]}")"
+mapfile -t images <<<"${image_list}"
+if [[ -z "${image_list}" || "${#images[@]}" -ne "${EXPECTED_IMAGE_COUNT}" ]]; then
+  echo "push할 source image 수가 계약과 다릅니다: ${#images[@]} != ${EXPECTED_IMAGE_COUNT}" >&2
+  exit 2
+fi
+
+# 하나라도 revision이 다르면 아무것도 push하지 않도록 전부 먼저 확인한다.
 for image in "${images[@]}"; do
   label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${image}")"
   if [[ "${label}" != "${EXPECTED_REVISION}" ]]; then
     echo "source image revision 불일치: ${image}: ${label:-<empty>} != ${EXPECTED_REVISION}" >&2
     exit 1
   fi
-  echo "==> ${image}"
-  docker push "${image}"
-  # 버전 태그 게시 때 같은 이미지를 latest로도 올린다(revision 대조는 위에서 끝남).
-  if [[ "${WITH_LATEST}" == "1" ]]; then
-    latest="${image%:*}:latest"
-    if [[ "${latest}" != "${image}" ]]; then
-      docker tag "${image}" "${latest}"
-      docker push "${latest}"
-    fi
-  fi
 done
 
-echo "이미지 푸시 완료: revision=${EXPECTED_REVISION} images=${#images[@]}"
+pushed=0
+for image in "${images[@]}"; do
+  echo "==> ${image}"
+  if ! docker push "${image}"; then
+    echo "이미지 푸시 실패: ${image} (완료 ${pushed}/${#images[@]})" >&2
+    exit 1
+  fi
+  if [[ "${WITH_LATEST}" == "1" ]]; then
+    latest_image="${image%:*}:latest"
+    if ! docker tag "${image}" "${latest_image}" || ! docker push "${latest_image}"; then
+      echo "latest 푸시 실패: ${latest_image} (완료 ${pushed}/${#images[@]})" >&2
+      exit 1
+    fi
+  fi
+  pushed=$((pushed + 1))
+done
+
+echo "이미지 푸시 완료: revision=${EXPECTED_REVISION} images=${pushed}"

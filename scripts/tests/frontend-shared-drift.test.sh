@@ -11,16 +11,32 @@ trap 'rm -rf "$tmp_root"' EXIT
 
 fail() { echo "$*" >&2; exit 1; }
 
-# 시뮬레이션 형제 WTS: BT 공유 파일 + WTS 전용 6개
+# D574 이후 BT 도 WTS 전용 4개를 갖고 있으므로, 허용목록은 로컬 사본에서 그 4개를 뺀
+# 뒤 형제에만 두는 형태로 재현한다.
+local_root="$tmp_root/local"
+mkdir -p "$local_root/apps/open-trading-api/scripts" \
+         "$local_root/apps/open-trading-api/backtester/frontend" \
+         "$local_root/$fs_rel"
+cp -- "$repo_root/apps/open-trading-api/scripts/check-frontend-shared-drift.sh" \
+      "$local_root/apps/open-trading-api/scripts/"
+cp -R -- "$repo_root/$fs_rel/src" "$local_root/$fs_rel/src"
+cp -- "$repo_root/$fs_rel/tsconfig.json" "$local_root/$fs_rel/tsconfig.json"
+for f in cache/session-cache.ts nav/GlobalNavRail.tsx \
+         nav/services.ts utils/technical-indicators.ts; do
+  rm -- "$local_root/$fs_rel/src/$f"
+done
+checker="$local_root/apps/open-trading-api/scripts/check-frontend-shared-drift.sh"
+
+# 시뮬레이션 형제 WTS: BT 공유 파일 + WTS 전용 4개
 make_sibling() {
   local dest="$1"
   mkdir -p "$dest/$fs_rel"
   mkdir -p "$dest/apps/open-trading-api/backtester/templates"
-  cp -R -- "$repo_root/$fs_rel/src" "$dest/$fs_rel/src"
-  cp -- "$repo_root/$fs_rel/tsconfig.json" "$dest/$fs_rel/tsconfig.json"
+  cp -R -- "$local_root/$fs_rel/src" "$dest/$fs_rel/src"
+  cp -- "$local_root/$fs_rel/tsconfig.json" "$dest/$fs_rel/tsconfig.json"
   local f
-  for f in cache/session-cache.ts nav/GlobalNavRail.tsx nav/ServiceSwitcher.tsx \
-           nav/services.ts types/builder-shared.ts utils/technical-indicators.ts; do
+  for f in cache/session-cache.ts nav/GlobalNavRail.tsx \
+           nav/services.ts utils/technical-indicators.ts; do
     mkdir -p "$dest/$fs_rel/src/$(dirname "$f")"
     printf 'wts-only\n' > "$dest/$fs_rel/src/$f"
   done
@@ -31,7 +47,7 @@ run() { set +e; out="$(bash "$checker" "$@" 2>&1)"; rc=$?; set -e; }
 # 1. 동일 + WTS 전용 허용 -> exit 0
 make_sibling "$tmp_root/match"
 run "$tmp_root/match"
-[[ $rc -eq 0 && "$out" == *"byte-for-byte (6 WTS-only allowlisted)"* ]] || fail "match case failed rc=$rc: $out"
+[[ $rc -eq 0 && "$out" == *"byte-for-byte (4 WTS-only allowlisted)"* ]] || fail "match case failed rc=$rc: $out"
 
 # 2. yamlSerializer.test.ts 1바이트 변조 -> exit 1 + drift
 make_sibling "$tmp_root/drift"
