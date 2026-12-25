@@ -325,13 +325,13 @@ func writeOperatorReplay(c *fiber.Ctx, replay *OperatorIdempotencyReplay) error 
 }
 
 func operatorError(c *fiber.Ctx, status int, code, category, message string, resumable bool) error {
-	return c.Status(status).JSON(fiber.Map{"error": operatorUpstreamError{
+	return writeJSONStatus(c, status, fiber.Map{"error": operatorUpstreamError{
 		Code: code, Category: category, Message: message, Resumable: resumable,
 	}})
 }
 
 func operatorErrorWithRequest(c *fiber.Ctx, status int, code, category, message string, resumable bool, requestID string) error {
-	return c.Status(status).JSON(fiber.Map{
+	return writeJSONStatus(c, status, fiber.Map{
 		"error":      operatorUpstreamError{Code: code, Category: category, Message: message, Resumable: resumable},
 		"request_id": requestID,
 	})

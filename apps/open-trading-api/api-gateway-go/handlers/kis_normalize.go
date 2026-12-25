@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/convutil"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -121,10 +122,5 @@ func hasValue(v any) bool {
 }
 
 func mapString(raw map[string]any, keys ...string) string {
-	for _, key := range keys {
-		if raw != nil && hasValue(raw[key]) {
-			return strings.TrimSpace(asString(raw[key]))
-		}
-	}
-	return ""
+	return convutil.MapString(raw, keys...)
 }

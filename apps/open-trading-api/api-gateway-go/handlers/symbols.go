@@ -14,6 +14,7 @@ import (
 
 	"github.com/fentanest/mytradingdesk/pkg/svckit/atomicfile"
 	"github.com/gofiber/fiber/v2"
+	symintern "github.com/koreainvestment/open-trading-api/api-gateway-go/internal/symnorm"
 )
 
 // RegisterSymbols wires /api/symbols/* endpoints.
@@ -738,14 +739,10 @@ func (s *lsOverseasSymbolStore) storeMemory(key string, items []lsOverseasSymbol
 // parseOverseasNatcode normalizes the natcode query. LS g3190 is US-only today;
 // anything else must never reach the cache path, refresh map or LS goroutines.
 func parseOverseasNatcode(raw string) (string, bool) {
-	natcode := strings.ToUpper(strings.TrimSpace(raw))
-	if natcode == "" {
-		natcode = "US"
-	}
-	return natcode, isValidOverseasNatcode(natcode)
+	return symintern.ParseOverseasNatcode(raw)
 }
 
-func isValidOverseasNatcode(natcode string) bool { return natcode == "US" }
+func isValidOverseasNatcode(natcode string) bool { return symintern.IsValidOverseasNatcode(natcode) }
 
 func isValidOverseasExgubun(exgubun string) bool {
 	return exgubun == "0" || exgubun == "1" || exgubun == "2"
@@ -1151,24 +1148,11 @@ type Symbol struct {
 }
 
 func normalizeExchange(market string) string {
-	switch strings.ToLower(strings.TrimSpace(market)) {
-	case "nas", "nasd", "nasdaq":
-		return "nasdaq"
-	case "nys", "nyse":
-		return "nyse"
-	case "ams", "amex":
-		return "amex"
-	case "kosdaq":
-		return "kosdaq"
-	case "kospi":
-		return "kospi"
-	default:
-		return ""
-	}
+	return symintern.NormalizeExchange(market)
 }
 
 func exchangeName(exchange string) string {
-	return strings.ToUpper(exchange)
+	return symintern.ExchangeName(exchange)
 }
 
 func normalizeSymbol(s Symbol) fiber.Map {

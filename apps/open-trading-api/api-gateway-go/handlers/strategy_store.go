@@ -35,7 +35,7 @@ func sendStrategyStoreError(c *fiber.Ctx, err error) error {
 	if !errors.As(err, &problem) {
 		problem = &strategyStoreError{status: 500, code: "STRATEGY_SAVE_FAILED", message: "전략을 저장하지 못했습니다. 다시 시도해 주세요."}
 	}
-	return c.Status(problem.status).JSON(fiber.Map{"success": false, "message": problem.message, "error_code": problem.code, "first_error": problem.detail})
+	return writeJSONStatus(c, problem.status, fiber.Map{"success": false, "message": problem.message, "error_code": problem.code, "first_error": problem.detail})
 }
 
 type strategySaveRequest struct {

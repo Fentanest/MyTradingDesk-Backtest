@@ -28,6 +28,7 @@ import (
 	"github.com/fentanest/mytradingdesk/pkg/svckit/httperr"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
+	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/brokerauth"
 )
 
 type Client struct {
@@ -37,8 +38,7 @@ type Client struct {
 	http         *http.Client
 	calendarHTTP *http.Client
 	metrics      *metricsCollector
-	observerMu   sync.RWMutex
-	observer     func(logicalCredential, operationClass, resultClass string)
+	brokerauth.CredentialObserver
 }
 
 func NewClient(am *auth.Manager) *Client {
@@ -66,23 +66,11 @@ func (c *Client) Metrics() string {
 	return c.metrics.render()
 }
 
-// SetCredentialObserver extends the existing observeCall/observeFailure
-// boundary with the common five-field credential recorder. The observer never
-// receives a path, query, payload, raw error, token, or app key.
-func (c *Client) SetCredentialObserver(observer func(logicalCredential, operationClass, resultClass string)) {
-	c.observerMu.Lock()
-	defer c.observerMu.Unlock()
-	c.observer = observer
-}
-
+// SetCredentialObserver is promoted from the embedded brokerauth.CredentialObserver.
+// observeCredential adds metrics before emitting the shared credential outcome.
 func (c *Client) observeCredential(label, operationClass, resultClass string) {
 	c.metrics.observeCredential(label, operationClass, resultClass)
-	c.observerMu.RLock()
-	observer := c.observer
-	c.observerMu.RUnlock()
-	if observer != nil {
-		observer(label, operationClass, resultClass)
-	}
+	c.CredentialObserver.ObserveCredential(label, operationClass, resultClass)
 }
 
 func (c *Client) ObserveAuthOutbound(observation auth.OutboundObservation) {

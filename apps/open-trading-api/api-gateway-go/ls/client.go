@@ -11,9 +11,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/convutil"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/hmacauth"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/lsproto"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
+	profilex "github.com/fentanest/mytradingdesk/pkg/svckit/profile"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/retryutil"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/config"
 )
@@ -58,10 +60,7 @@ func NewClient(cfg *config.Config) *Client {
 }
 
 func normalizeProfile(profile string) string {
-	if strings.EqualFold(strings.TrimSpace(profile), "prod") {
-		return "prod"
-	}
-	return ""
+	return profilex.Normalize(profile)
 }
 
 // QueryAvailable checks the coordinator transport used for market-data reads.
@@ -183,19 +182,4 @@ func lsResponseCodeOK(code string) bool {
 	return lsproto.SuccessResponseCode(code)
 }
 
-func looseString(value any) string {
-	switch typed := value.(type) {
-	case string:
-		return strings.TrimSpace(typed)
-	case fmt.Stringer:
-		return strings.TrimSpace(typed.String())
-	case float64:
-		return fmt.Sprintf("%.0f", typed)
-	case int:
-		return fmt.Sprintf("%d", typed)
-	case int64:
-		return fmt.Sprintf("%d", typed)
-	default:
-		return ""
-	}
-}
+func looseString(value any) string { return convutil.FixedString(value) }
