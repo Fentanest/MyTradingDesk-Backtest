@@ -2,6 +2,8 @@
 
 import { useState, useCallback, useEffect, useRef } from "react";
 import { X, Search, Loader2, AlertTriangle } from "@/generated/frontend-shared/ui/icons";
+import { useOutsideClick } from "@/generated/frontend-shared/hooks/use-outside-click";
+import type { WorkspaceStockEntry as StockWithName } from "@/generated/frontend-shared/api/workspace-types";
 import {
   searchSymbols,
   getSymbolByCode,
@@ -18,11 +20,6 @@ const validCode = (code: string, market: "kr" | "us") => market === "kr" ? /^[A-
 
 const STORAGE_KEY = "kis_backtester_stocks";
 const LEGACY_STORAGE_KEY = "kis_backtest_stocks";
-
-interface StockWithName {
-  code: string;
-  name: string;
-}
 
 interface StockInputProps {
   market: "kr" | "us";
@@ -250,21 +247,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
   }, [query, market]);
 
   // Close on click outside
-  useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (
-        listRef.current &&
-        !listRef.current.contains(event.target as Node) &&
-        inputRef.current &&
-        !inputRef.current.contains(event.target as Node)
-      ) {
-        setIsOpen(false);
-      }
-    };
-
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+  useOutsideClick([listRef, inputRef], () => setIsOpen(false));
 
   const handleSelect = useCallback(
     (symbol: Symbol) => {

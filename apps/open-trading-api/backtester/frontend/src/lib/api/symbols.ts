@@ -8,11 +8,9 @@ import { apiGet, apiPost } from "./client";
 import { opsAuthHeaders, withOpsSession } from "./ops-session";
 import type { Symbol, SymbolSearchResponse, MasterStatus } from "@/types/symbols";
 
-interface SymbolDetailResponse {
-  status: string;
-  data: Symbol | null;
-  message?: string;
-}
+import type { SymbolDetailResponse as SharedSymbolDetailResponse } from "@/generated/frontend-shared/api/symbol-types";
+
+interface SymbolDetailResponse extends SharedSymbolDetailResponse<Symbol> {}
 
 function normalizeExchange(value?: string): Symbol["exchange"] {
   const key = value?.toLowerCase() ?? "";

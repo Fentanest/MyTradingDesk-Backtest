@@ -16,7 +16,7 @@
  * 모듈 상수로 넘기는 고정 요소(로그아웃 메뉴)라 memo 경계를 깨지 않는다.
  */
 
-import { memo, useSyncExternalStore, type MouseEvent, type ReactNode } from "react";
+import { memo, type MouseEvent, type ReactNode } from "react";
 import {
   Activity,
   BarChart3,
@@ -35,6 +35,7 @@ import {
 } from "../ui/icons";
 import type { MarketId, ThemeName } from "../design/tokens";
 import { getDsThemeSnapshot } from "../hooks/use-ds-theme";
+import { useMounted } from "../hooks/use-mounted";
 import {
   GLOBAL_NAVIGATION,
   backtestUrl,
@@ -59,8 +60,6 @@ const ICONS = {
   shield: ShieldAlert,
 } satisfies Record<GlobalNavigationIcon, typeof BarChart3>;
 
-const subscribeNone = () => () => {};
-
 export const GlobalNavRail = memo(function GlobalNavRail({
   current,
   theme,
@@ -75,7 +74,7 @@ export const GlobalNavRail = memo(function GlobalNavRail({
   /** 레일 끝 고정 영역. 셸이 모듈 상수로 넘긴다. */
   footer?: ReactNode;
 }) {
-  const mounted = useSyncExternalStore(subscribeNone, () => true, () => false);
+  const mounted = useMounted();
   const observeOverflow = (items: HTMLDivElement | null) => {
     if (!items) return;
     const rail = items.parentElement;

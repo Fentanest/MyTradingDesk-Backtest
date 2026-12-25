@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useOutsideClick } from "@/generated/frontend-shared/hooks/use-outside-click";
 import { searchTargetSymbols, type Market, type TargetView } from "@/lib/api/collection-targets";
 import { formatOperatorError, operatorErrorDetail } from "@/lib/api/system-status";
 import { ErrorNotice } from "./ErrorNotice";
@@ -71,15 +72,7 @@ export function SymbolOmnibox({
     if (draftMode) inputRef.current?.focus();
   }, [draftMode]);
 
-  useEffect(() => {
-    function handleOutsideMouseDown(event: MouseEvent) {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setPanelOpen(false);
-      }
-    }
-    document.addEventListener("mousedown", handleOutsideMouseDown);
-    return () => document.removeEventListener("mousedown", handleOutsideMouseDown);
-  }, []);
+  useOutsideClick(containerRef, () => setPanelOpen(false));
 
   useEffect(() => {
     const showPanel = panelOpen && Boolean(trimmed);

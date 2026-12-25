@@ -12,11 +12,12 @@
 
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { ThemeName } from "../design/tokens";
+import { createListenerHub } from "../utils/listener-hub";
 import { applyThemeFromUrlQuery } from "../utils/service-links";
 
 export const DS_THEME_STORAGE_KEY = "ds-theme";
 
-const listeners = new Set<() => void>();
+const listeners = createListenerHub();
 let memoryTheme: ThemeName = "light";
 let initialized = false;
 let storageListenerAttached = false;
@@ -45,7 +46,7 @@ function publishTheme(next: ThemeName): void {
   if (initialized && memoryTheme === next) return;
   initialized = true;
   memoryTheme = next;
-  listeners.forEach((listener) => listener());
+  listeners.notify();
 }
 
 function isLocalStorageEvent(event: StorageEvent): boolean {
@@ -79,11 +80,11 @@ function detachStorageListener(): void {
 }
 
 export function subscribeDsTheme(onChange: () => void): () => void {
-  listeners.add(onChange);
+  const unsubscribe = listeners.subscribe(onChange);
   attachStorageListener();
   return () => {
-    listeners.delete(onChange);
-    if (listeners.size === 0) detachStorageListener();
+    unsubscribe();
+    if (listeners.size() === 0) detachStorageListener();
   };
 }
 
@@ -105,7 +106,7 @@ export function setDsTheme(next: ThemeName): void {
   } catch {
     // 저장 실패 시 새 문서 영속성만 포기한다. 현재 문서의 토글은 유지한다.
   }
-  if (changed) listeners.forEach((listener) => listener());
+  if (changed) listeners.notify();
 }
 
 export function useDsTheme(): [ThemeName, () => void] {

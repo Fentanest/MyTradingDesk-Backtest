@@ -7,7 +7,7 @@
  * Fable Track 2: 사이드바 2그룹 + 실매매 화면 링크, 상단 제목 1회, ③ 확인 필요 건수만 중립 배지.
  */
 
-import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -24,6 +24,7 @@ import { getBadRowSummary } from "@/lib/api/provider-bad-rows";
 import { ensureOpsSession, registerOpsPasswordPrompt, submitOpsPassword } from "@/lib/api/ops-session";
 import { formatMobileBadgeCount } from "@/lib/mobile-nav-badge";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
+import { useMounted } from "@/generated/frontend-shared/hooks/use-mounted";
 import { resolvePeerServiceUrl, type PeerLocationLike } from "@/generated/frontend-shared/utils/service-links";
 import "./shell-redesign.css";
 
@@ -52,8 +53,6 @@ const MOBILE_NAV_ITEMS = [
   { href: "/collection-targets", label: "종목", icon: ListPlus },
   { href: "/markets/candle-store", label: "데이터", icon: BarChart3 },
 ] as const;
-
-const subscribeNever = () => () => {};
 
 /** 현재 문서 호스트 기준으로 WTS 실매매 화면 URL을 해석한다(SSR은 env만 사용). */
 export function resolveBacktesterWtsUrl(
@@ -92,7 +91,8 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   const targetsPage = pathname.endsWith("/collection-targets");
   const badRowsPage = pathname.endsWith("/provider-bad-rows");
   // 빌드 값(NEXT_PUBLIC_WTS_URL)이 없거나 죽은 :8443 이어도 현재 접속 호스트의 WTS 게이트웨이(8080)로 유도한다.
-  const clientLocation = useSyncExternalStore(subscribeNever, getClientLocationSnapshot, getServerLocationSnapshot);
+  const mounted = useMounted();
+  const clientLocation = mounted ? getClientLocationSnapshot() : getServerLocationSnapshot();
   const wtsUrl = resolveBacktesterWtsUrl(theme, clientLocation);
   const [unhandled, setUnhandled] = useState<number | undefined>();
   const activeItemRef = useRef<HTMLAnchorElement | null>(null);

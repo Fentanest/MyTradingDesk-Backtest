@@ -19,6 +19,7 @@ import "./markets-redesign.css";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useVisiblePolling } from "@/generated/frontend-shared/hooks/use-visible-polling";
 import { safeRandomUUID } from "@/lib/safe-crypto";
 
 import { ApiError } from "@/lib/api/client";
@@ -159,47 +160,57 @@ export function CandleIngestionPanel() {
     }
   }, [recordSummarySuccess, recordSummaryFailure]);
 
+  const summaryControllerRef = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    void refresh(controller.signal);
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh(controller.signal);
-    }, SUMMARY_POLL_INTERVAL_MS);
+    summaryControllerRef.current = controller;
     return () => {
       controller.abort();
-      window.clearInterval(timer);
+      if (summaryControllerRef.current === controller) summaryControllerRef.current = null;
     };
   }, [refresh]);
+  const refreshSummary = useCallback(() => {
+    const controller = summaryControllerRef.current;
+    if (!controller || controller.signal.aborted) return;
+    return refresh(controller.signal);
+  }, [refresh]);
+  useVisiblePolling(refreshSummary, SUMMARY_POLL_INTERVAL_MS, { pollOnFocus: false });
 
+  const badRowsControllerRef = useRef<AbortController | null>(null);
+  const badRowsActiveRef = useRef(false);
   useEffect(() => {
     const controller = new AbortController();
-    let active = true;
-    const loadBadRows = async () => {
-      try {
-        const [kr, us] = await Promise.all([
-          retryOnceOn503(() => getBadRowSummary({ market: "kr" }, controller.signal)),
-          retryOnceOn503(() => getBadRowSummary({ market: "us" }, controller.signal)),
-        ]);
-        if (!active || controller.signal.aborted) return;
-        setBadRows({
-          status: "ready",
-          kr: kr.unhandled_count,
-          us: us.unhandled_count,
-          oldKr: kr.old_unhandled_count,
-          oldUs: us.old_unhandled_count,
-        });
-      } catch {
-        if (!active || controller.signal.aborted) return;
-        setBadRows({ status: "failed", kr: null, us: null });
-      }
-    };
+    badRowsControllerRef.current = controller;
+    badRowsActiveRef.current = true;
     setBadRows(previous => previous ?? { status: "loading", kr: null, us: null });
-    void loadBadRows();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void loadBadRows();
-    }, 60_000);
-    return () => { active = false; controller.abort(); window.clearInterval(timer); };
+    return () => {
+      badRowsActiveRef.current = false;
+      controller.abort();
+      if (badRowsControllerRef.current === controller) badRowsControllerRef.current = null;
+    };
   }, []);
+  const loadBadRows = useCallback(async () => {
+    const controller = badRowsControllerRef.current;
+    if (!badRowsActiveRef.current || !controller || controller.signal.aborted) return;
+    try {
+      const [kr, us] = await Promise.all([
+        retryOnceOn503(() => getBadRowSummary({ market: "kr" }, controller.signal)),
+        retryOnceOn503(() => getBadRowSummary({ market: "us" }, controller.signal)),
+      ]);
+      if (!badRowsActiveRef.current || controller.signal.aborted) return;
+      setBadRows({
+        status: "ready",
+        kr: kr.unhandled_count,
+        us: us.unhandled_count,
+        oldKr: kr.old_unhandled_count,
+        oldUs: us.old_unhandled_count,
+      });
+    } catch {
+      if (!badRowsActiveRef.current || controller.signal.aborted) return;
+      setBadRows({ status: "failed", kr: null, us: null });
+    }
+  }, []);
+  useVisiblePolling(loadBadRows, 60_000, { pollOnFocus: false });
 
   useEffect(() => { void ensureOpsSession().catch(() => undefined); }, []);
 
@@ -318,15 +329,23 @@ export function CandleIngestionPanel() {
   }, [expectedOwner, expectedSymbol, expectedTimeframe]);
 
   // 자동 운영 세션으로 수집기 상태를 읽는다. 배경 갱신은 기존 상태를 지우지 않는다.
+  const collectorsControllerRef = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    const load = () => retryOnceOn503(() => getCollectors("", controller.signal))
+    collectorsControllerRef.current = controller;
+    return () => {
+      controller.abort();
+      if (collectorsControllerRef.current === controller) collectorsControllerRef.current = null;
+    };
+  }, [collectorTick, recordCollectorsSuccess, recordCollectorsFailure]);
+  const loadCollectors = useCallback(() => {
+    const controller = collectorsControllerRef.current;
+    if (!controller || controller.signal.aborted) return Promise.resolve();
+    return retryOnceOn503(() => getCollectors("", controller.signal))
       .then(next => { if (!controller.signal.aborted) recordCollectorsSuccess(next); })
       .catch(cause => { if (!controller.signal.aborted) recordCollectorsFailure(formatOperatorError(cause)); });
-    void load();
-    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void load(); }, SUMMARY_POLL_INTERVAL_MS);
-    return () => { controller.abort(); window.clearInterval(timer); };
   }, [collectorTick, recordCollectorsSuccess, recordCollectorsFailure]);
+  useVisiblePolling(loadCollectors, SUMMARY_POLL_INTERVAL_MS, { pollOnFocus: false });
 
   useEffect(() => {
     const timer = window.setInterval(() => setClock(Date.now()), 1_000);

@@ -268,8 +268,7 @@ test("UX-P1-3: SymbolOmnibox closes on outside click, Escape, and draft mode tra
   assert.match(source, /id="symbol-omnibox"\s+ref=\{inputRef\}/);
   assert.match(source, /setPanelOpen\(Boolean\(val\.trim\(\)\)\);/);
   assert.match(source, /onFocus=\{\(\) => \{ if \(trimmed\) setPanelOpen\(true\); \}\}/);
-  assert.match(source, /document\.addEventListener\("mousedown", handleOutsideMouseDown\)/);
-  assert.match(source, /containerRef\.current\.contains\(event\.target as Node\)/);
+  assert.match(source, /useOutsideClick\(containerRef, \(\) => setPanelOpen\(false\)\)/);
   assert.match(source, /document\.addEventListener\("keydown", handleEscape\)/);
   assert.match(source, /if \(document\.querySelector\("\.mr-modal-layer, \.mr-drawer-layer"\)\) return;/);
 

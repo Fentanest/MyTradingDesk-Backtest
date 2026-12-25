@@ -1,5 +1,8 @@
 /** BT #82-A: shared KR/US screener + universe snapshot client (contracts/universe schema 1.0). */
 import { apiDelete, apiGet, apiGetBlob, apiPost } from "./client";
+import { UNIVERSE_ID_PATTERN } from "@/generated/frontend-shared/api/common-types";
+
+export { UNIVERSE_ID_PATTERN };
 
 export type UniverseMarket = "kr" | "us";
 export type UniverseKind = "static_pit" | "current_snapshot";
@@ -62,7 +65,6 @@ export interface UniverseSummary {
   created_at: string; as_of: string | null; symbol_count: number;
 }
 
-export const UNIVERSE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** Filters that exist only for the current catalog; never valid for a backtest PIT universe. */
 export const CURRENT_ONLY_FILTERS = ["industry_code"] as const;
 
