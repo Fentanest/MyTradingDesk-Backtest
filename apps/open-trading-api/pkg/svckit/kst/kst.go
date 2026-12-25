@@ -6,7 +6,11 @@
 // domestic market uses this zone explicitly instead of the container-local zone.
 package kst
 
-import "time"
+import (
+	"strconv"
+	"strings"
+	"time"
+)
 
 const (
 	// Name is the zone name attached to times produced by this package.
@@ -36,4 +40,18 @@ func DateISO(t time.Time) string { return In(t).Format("2006-01-02") }
 // Parse parses value using layout in KST.
 func Parse(layout, value string) (time.Time, error) {
 	return time.ParseInLocation(layout, value, location)
+}
+
+// ParseHHMM parses a "HH:MM" string into hour/minute, reporting validity.
+func ParseHHMM(s string) (int, int, bool) {
+	parts := strings.SplitN(strings.TrimSpace(s), ":", 2)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	hh, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	mm, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err1 != nil || err2 != nil || hh < 0 || hh > 23 || mm < 0 || mm > 59 {
+		return 0, 0, false
+	}
+	return hh, mm, true
 }

@@ -50,7 +50,7 @@ func strategyHistoryDir(d *Deps, id string, create bool) (string, error) {
 		return "", err
 	}
 	if create {
-		if err = os.MkdirAll(root, 0755); err != nil {
+		if err = fsutil.EnsurePrivateDir(root, 0o755); err != nil {
 			return "", err
 		}
 	}
@@ -68,7 +68,7 @@ func strategyHistoryDir(d *Deps, id string, create bool) (string, error) {
 			if !create {
 				return "", nil
 			}
-			if err = os.Mkdir(dir, 0755); err != nil {
+			if err = fsutil.EnsurePrivateDir(dir, 0o755); err != nil {
 				return "", err
 			}
 			continue
@@ -76,7 +76,7 @@ func strategyHistoryDir(d *Deps, id string, create bool) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if !info.IsDir() || fsutil.RejectSymlink(dir) != nil {
 			return "", unsafeHistoryPath()
 		}
 	}

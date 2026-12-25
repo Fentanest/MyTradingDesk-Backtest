@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/httperr"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
 )
@@ -132,6 +133,16 @@ func (c *Client) CallWithHeadersLimitBeforeSend(
 		maxAttempts = 4
 	}
 	return c.callWithHeadersLimitHook(ctx, user, mode, method, path, trID, query, body, extraHeaders, maxAttempts, beforeSend)
+}
+
+// StatusError marks a non-2xx HTTP response while preserving the compact
+// historical error text.
+type StatusError struct {
+	httperr.UpstreamStatusError
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("kis status %d", e.UpstreamStatusError.StatusCode)
 }
 
 // CalendarCallStage identifies the boundary actually reached by a calendar call.
@@ -388,7 +399,11 @@ func (c *Client) callWithHeadersLimitHook(ctx context.Context, user, mode, metho
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return respBody, responseHeaders, fmt.Errorf("kis status %d", resp.StatusCode)
+			return respBody, responseHeaders, &StatusError{UpstreamStatusError: httperr.UpstreamStatusError{
+				StatusCode: resp.StatusCode,
+				Body:       string(respBody),
+				Op:         "kis",
+			}}
 		}
 		if providerErr != nil {
 			return respBody, responseHeaders, providerErr

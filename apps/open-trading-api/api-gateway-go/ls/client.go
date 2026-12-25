@@ -1,7 +1,6 @@
 package ls
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,7 +11,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/hmacauth"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/lsproto"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/retryutil"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/config"
 )
 
@@ -46,12 +48,12 @@ func NewClient(cfg *config.Config) *Client {
 	if secretPath == "" {
 		secretPath = filepath.Join("/run/secrets", "ls_coordinator_api_gateway")
 	}
-	secret, _ := os.ReadFile(secretPath)
+	secret, _ := hmacauth.LoadSecretFile(secretPath)
 	return &Client{
 		cfg:               cfg,
 		coordinatorURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("LS_COORDINATOR_URL")), "/"),
 		coordinatorHTTP:   &http.Client{Timeout: 5 * time.Minute, Transport: netdial.IPv4Transport()},
-		coordinatorSecret: bytes.TrimSpace(secret),
+		coordinatorSecret: secret,
 	}
 }
 
@@ -66,7 +68,7 @@ func normalizeProfile(profile string) string {
 // Order/account callers must keep using Available, including its account guard.
 func (c *Client) QueryAvailable(profile string) bool {
 	return c != nil && normalizeProfile(profile) == "prod" &&
-		c.coordinatorURL != "" && len(c.coordinatorSecret) >= 32 && c.coordinatorHTTP != nil
+		c.coordinatorURL != "" && len(c.coordinatorSecret) >= hmacauth.MinSecretLength && c.coordinatorHTTP != nil
 }
 
 func (c *Client) Call(
@@ -171,25 +173,14 @@ func lsRetryDelay(attempt int) time.Duration {
 }
 
 func waitLSRetry(ctx context.Context, attempt int) error {
-	timer := time.NewTimer(lsRetryDelay(attempt))
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return retryutil.SleepContext(ctx, lsRetryDelay(attempt))
 }
 
 // lsResponseCodeOK는 LS가 성공/조회완료로 쓰는 rsp_cd를 판별한다.
 // P1: 주문 접수(00040)·취소 완료(00156) 코드는 주문 TR 제거와 함께 뺐다 —
 // 조회 TR만 보내므로 그 코드가 오면 성공으로 보지 않는다.
 func lsResponseCodeOK(code string) bool {
-	switch code {
-	case "00000", "00001", "00136":
-		return true
-	}
-	return false
+	return lsproto.SuccessResponseCode(code)
 }
 
 func looseString(value any) string {

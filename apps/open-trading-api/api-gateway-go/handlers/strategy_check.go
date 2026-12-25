@@ -3,8 +3,6 @@ package handlers
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/hashutil"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -81,8 +80,7 @@ func unavailableStrategyCheck(err error) *strategyCheckError {
 }
 
 func strategySHA(content string) string {
-	sum := sha256.Sum256([]byte(content))
-	return hex.EncodeToString(sum[:])
+	return hashutil.SHA256String(content)
 }
 
 // Only execution services own document/support rules. This RPC never submits a job.

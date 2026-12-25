@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/fentanest/mytradingdesk/pkg/svckit/atomicfile"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/jsonx"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -90,14 +92,12 @@ func readUniverseFile(path string) ([]byte, error) {
 }
 
 func decodeUniverse(raw []byte) (*universeSnapshot, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
 	var s universeSnapshot
-	if err := dec.Decode(&s); err != nil {
+	if err := jsonx.DecodeStrict(raw, &s); err != nil {
+		if errors.Is(err, jsonx.ErrTrailingData) {
+			return nil, errors.New("유니버스 JSON 뒤에 불필요한 내용이 있습니다")
+		}
 		return nil, fmt.Errorf("유니버스 형식 오류: %v", err)
-	}
-	if dec.More() {
-		return nil, errors.New("유니버스 JSON 뒤에 불필요한 내용이 있습니다")
 	}
 	return &s, validateUniverse(&s)
 }
@@ -212,11 +212,11 @@ func saveUniverse(d *Deps) fiber.Handler {
 // writeUniverseAtomic: temp file + fsync + rename; refuses symlinked directory or target.
 func writeUniverseAtomic(d *Deps, id string, raw []byte) error {
 	dir := universeDir(d)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := fsutil.EnsurePrivateDir(dir, 0o755); err != nil {
+		if errors.Is(err, fsutil.ErrSymlink) || errors.Is(err, fsutil.ErrNotDirectory) {
+			return errors.New("universe directory is not a real directory")
+		}
 		return err
-	}
-	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
-		return errors.New("universe directory is not a real directory")
 	}
 	target := universePath(d, id)
 	if info, err := os.Lstat(target); err == nil && !info.Mode().IsRegular() {

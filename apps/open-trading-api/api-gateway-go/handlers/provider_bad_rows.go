@@ -14,6 +14,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/hashutil"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/jsonx"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -49,15 +51,7 @@ type badRowValues struct {
 }
 
 func badRowDigest(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for _, c := range s {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
+	return hashutil.IsValidSHA256Hex(s)
 }
 func normalizeBadRows(action string, b *badRowBody) (OperatorScope, bool) {
 	if !oneOf(action, "approve", "revoke", "refetch") || len(b.Items) == 0 || len(b.Items) > 20 {
@@ -183,12 +177,7 @@ func mutateBadRows(d *Deps, action string) fiber.Handler {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"code": "gateway_unavailable"}})
 		}
 		var body badRowBody
-		dec := json.NewDecoder(bytes.NewReader(c.Body()))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&body); err != nil {
-			return operatorError(c, 400, "invalid_badrow_request", "validation", "invalid bad-row operation", false)
-		}
-		if err := dec.Decode(new(any)); err != io.EOF {
+		if err := jsonx.DecodeStrict(c.Body(), &body); err != nil {
 			return operatorError(c, 400, "invalid_badrow_request", "validation", "invalid bad-row operation", false)
 		}
 		expected, ok := normalizeBadRows(action, &body)

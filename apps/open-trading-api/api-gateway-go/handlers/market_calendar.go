@@ -51,7 +51,9 @@ import (
 	"github.com/fentanest/mytradingdesk/pkg/svckit/et"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/kst"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/lsproto"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/sanitize"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/config"
 )
@@ -774,7 +776,7 @@ func parseUSKISResponse(record *calendarProviderRecord, raw []byte) {
 func parseUSLSResponse(record *calendarProviderRecord, payload map[string]any) {
 	record.ExpectedOutBlocks = []string{"g3204OutBlock", "g3204OutBlock1"}
 	// IGW40011 can report a qrycnt type error, not a completed empty query.
-	if !lsResponseCodeForCalendar(record.ProviderCode) {
+	if !lsproto.SuccessResponseCode(record.ProviderCode) {
 		record.ErrorClass = "provider_code"
 		record.Error = "LS US calendar returned a non-success rsp_cd"
 		return
@@ -826,15 +828,6 @@ func parseUSLSResponse(record *calendarProviderRecord, payload map[string]any) {
 
 func kisHasMore(value string) bool {
 	return strings.EqualFold(strings.TrimSpace(value), "M") || strings.EqualFold(strings.TrimSpace(value), "F")
-}
-
-func lsResponseCodeForCalendar(code string) bool {
-	switch strings.TrimSpace(code) {
-	case "00000", "00001", "00136":
-		return true
-	default:
-		return false
-	}
 }
 
 func cursorAllNines(value string) bool {
@@ -1290,22 +1283,7 @@ func strictSortedYears(years []int) bool {
 }
 
 func sanitizeCalendarError(err error) string {
-	if err == nil {
-		return ""
-	}
-	text := strings.Join(strings.Fields(err.Error()), " ")
-	lower := strings.ToLower(text)
-	cut := len(text)
-	for _, needle := range []string{"authorization", "access_token", "appsecret", "bearer ", "client_secret", "token="} {
-		if index := strings.Index(lower, needle); index >= 0 && index < cut {
-			cut = index
-		}
-	}
-	safe := []rune(text[:cut])
-	if len(safe) > 240 {
-		safe = safe[:240]
-	}
-	return string(safe)
+	return sanitize.CalendarError(err)
 }
 
 func writeCalendarAtomic(path string, value any) error {
