@@ -26,7 +26,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::candle::Candle;
 
@@ -644,7 +643,7 @@ impl HistoricalCandleCache {
                     record_file_read(bytes.len());
                     record_hash();
                 }
-                format!("{:x}", Sha256::digest(bytes))
+                crate::util::sha256_hex(&bytes)
             })
             .map_err(|error| {
                 HistoricalCacheLoadError::Source(format!(
@@ -1450,7 +1449,7 @@ mod tests {
             },
             file: file_gen(),
         };
-        let sha = format!("{:x}", Sha256::digest(b"x"));
+        let sha = crate::util::sha256_hex(b"x");
         let measured_floor = std::mem::size_of::<HistoricalCacheEntry>()
             + 2 * std::mem::size_of::<HistoricalCacheKey>()
             + 2 * (cache_key.view.capacity()

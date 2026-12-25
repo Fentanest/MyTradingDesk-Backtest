@@ -8,10 +8,10 @@ use super::{
     paths::{self, Dir},
     reader, Caps, ErrorKind, Result, StoreError,
 };
+use crate::util::FileLockGuard;
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::File,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -164,7 +164,7 @@ pub struct StoreHandle {
     pub(crate) uid: u32,
     pub(crate) caps: Caps,
     pub(crate) resolver: IdentityResolver,
-    lock: File,
+    lock: FileLockGuard,
     owner_sha: String,
     lease: Arc<RwLock<()>>,
     startup_write_error: Mutex<Option<String>>,
@@ -356,20 +356,19 @@ impl StoreHandle {
         let namespace = root.descend(paths::NAMESPACE, create_installation)?;
         let uid = unsafe { libc::geteuid() };
         let lock = namespace.regular("OWNER.lock", uid, create_installation)?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-            let io = std::io::Error::last_os_error();
+        let lock = FileLockGuard::try_lock_exclusive(lock).map_err(|io| {
             let kind = if io.raw_os_error() == Some(libc::EWOULDBLOCK) {
                 ErrorKind::OwnerBusy
             } else {
                 ErrorKind::StorageUnavailable
             };
-            return Err(StoreError {
+            StoreError {
                 kind,
                 detail: "flock OWNER.lock".into(),
                 io: Some(io),
                 missing_calendar_date: None,
-            });
-        }
+            }
+        })?;
         let metadata = Budget::new(caps.max_metadata_lock_pin_cache_bytes);
         let memory = metadata.reserve(std::mem::size_of::<Self>() + 4096)?;
         let owner = match namespace.read("OWNER.json", uid, caps.max_metadata_root_bytes) {
@@ -483,6 +482,7 @@ impl StoreHandle {
         let current = self.namespace.regular("OWNER.lock", self.uid, false)?;
         let a = self
             .lock
+            .file()
             .metadata()
             .map_err(|e| StoreError::storage("owner fstat", e))?;
         let b = current
@@ -542,7 +542,7 @@ impl StoreHandle {
             return Err(StoreError::new(ErrorKind::OwnerMismatch, "audit namespace replaced"));
         }
         let lock = self.namespace.regular("OWNER.lock", self.uid, false)?;
-        let a = self.lock.metadata().map_err(|e| StoreError::storage("audit owner", e))?;
+        let a = self.lock.file().metadata().map_err(|e| StoreError::storage("audit owner", e))?;
         let b = lock.metadata().map_err(|e| StoreError::storage("audit owner path", e))?;
         if a.dev() != b.dev() || a.ino() != b.ino() || a.nlink() != 1 {
             return Err(StoreError::new(ErrorKind::OwnerMismatch, "audit owner lock replaced"));

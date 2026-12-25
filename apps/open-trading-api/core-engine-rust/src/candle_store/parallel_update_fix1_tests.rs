@@ -76,7 +76,7 @@ async fn mk2_fix1_campaign_write_measurement() {
                 state.source = "ls".into();
                 state.last_seen_at = Utc::now().to_rfc3339();
                 state.resolved_at = Some(state.last_seen_at.clone());
-                state.proof_ids = vec![hex::encode(Sha256::digest(task.key.as_bytes()))];
+                state.proof_ids = vec![crate::util::sha256_hex(task.key.as_bytes())];
                 save_update_progress(root, &local).unwrap();
             })
             .await;

@@ -264,9 +264,9 @@ mod tests {
             return false;
         }
         if complete == Some(true) {
-            let hash = value["rows_sha256"].as_str().is_some_and(|raw| {
-                raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit())
-            });
+            let hash = value["rows_sha256"]
+                .as_str()
+                .is_some_and(crate::util::is_valid_sha256_hex);
             return value["status"] == "verified"
                 && value["coverage_state"] == "complete"
                 && value["reason"].is_null()

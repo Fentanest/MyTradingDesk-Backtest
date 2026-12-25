@@ -2,7 +2,6 @@
 //! crash replay, visible leg failures, and the single backfill throttle contract.
 use super::*;
 use super::super::kis_pages::{self, Journal};
-use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 struct Gateway {
@@ -253,7 +252,7 @@ fn minute_checkpoint(root: &str, journal: Journal) -> (UpdateTask, PathBuf) {
         venue: "krx".into(), symbol: "005930".into(), timeframe: "1m".into(),
         bucket_id: "2026-09-10".into(), kis_pages: Some(journal), ..Default::default() });
     let path = super::super::store_dir(root).join("minute-backfill")
-        .join(format!("{}.json", hex::encode(Sha256::digest(task.key.as_bytes()))));
+        .join(format!("{}.json", crate::util::sha256_hex(task.key.as_bytes())));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
     (task, path)

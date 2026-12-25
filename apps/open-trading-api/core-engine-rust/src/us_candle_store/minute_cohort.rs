@@ -43,11 +43,11 @@ fn manifest_root(data_root: &str) -> PathBuf {
 }
 
 fn valid_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    crate::util::is_valid_sha256_hex(value)
 }
 
 fn digest(value: &[u8]) -> String {
-    crate::calendar_contract::hash(value)
+    crate::util::sha256_hex(value)
 }
 
 fn eligibility_hash(symbols: &[String]) -> String {

@@ -1,6 +1,7 @@
 //! Shared file primitives for the two independent identity stores.
 
 use crate::backfill_util::{create_parent, sync_parent};
+use crate::util::FileLockGuard;
 use anyhow::Result;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -9,19 +10,11 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) fn lock_exclusive(path: &Path, gid: Option<libc::gid_t>) -> Result<File> {
+pub(super) fn lock_exclusive(path: &Path, gid: Option<libc::gid_t>) -> Result<FileLockGuard> {
     create_parent(path)?;
     let file = open_lock_file(path, gid)?;
     // The returned open file description owns the lock until it is dropped.
-    loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(file);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error.into());
-        }
-    }
+    Ok(FileLockGuard::lock_exclusive(file)?)
 }
 
 fn open_lock_file(path: &Path, gid: Option<libc::gid_t>) -> Result<File> {

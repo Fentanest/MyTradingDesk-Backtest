@@ -3770,7 +3770,7 @@ fn merged_rows_inner(
     );
     let bucket = |ts: i64| -> Result<String> {
         let date = chrono::DateTime::from_timestamp(
-            ts + if period.ends_with('m') { 9 * 3600 } else { 0 },
+            ts + if period.ends_with('m') { crate::util::KST_OFFSET_SECS } else { 0 },
             0,
         )
         .context("invalid transition timestamp")?;

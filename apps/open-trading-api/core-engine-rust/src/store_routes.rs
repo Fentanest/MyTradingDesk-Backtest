@@ -2000,7 +2000,7 @@ async fn candles_read_legacy(
             "live_window_closed_or_store_current"
         }
     });
-    let provider_error_message = live_outcome.failure().map(redact_provider_message);
+    let provider_error_message = live_outcome.failure().map(crate::util::redact_provider_message);
     let provider_error_class = provider_error_message.as_ref().map(|_| {
         if store_period.is_some() {
             "ls_t8451"
@@ -2180,30 +2180,6 @@ fn domestic_backing_period(
     candle_store::period_for_timeframe(timeframe)
         .map(str::to_string)
         .ok_or_else(|| format!("historical_data_unavailable: unsupported timeframe {timeframe}"))
-}
-
-/// Provider 오류는 UI/로그에 필요한 분류만 남긴다. 줄바꿈을 접고 자격 문자열이
-/// 시작되는 지점부터 잘라 비밀이 응답으로 전파되지 않게 한 뒤 240자로 제한한다.
-fn redact_provider_message(raw: &str) -> String {
-    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = compact.to_ascii_lowercase();
-    let cut = [
-        "authorization",
-        "access_token",
-        "appsecret",
-        "app_secret",
-        "bearer ",
-        "client_secret",
-    ]
-    .iter()
-    .filter_map(|needle| lower.find(needle))
-    .min()
-    .unwrap_or(compact.len());
-    let mut safe: String = compact[..cut].chars().take(240).collect();
-    if cut < compact.len() {
-        safe.push_str("[REDACTED]");
-    }
-    safe
 }
 
 /// `SkippedByGuard`는 현재 봉이 없다는 관측이 아니라 조회를 생략했다는 사실이다.

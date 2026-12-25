@@ -15,8 +15,9 @@
 //! file before publication and its parent directory afterwards; propagate errors.
 
 use std::collections::HashMap;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
@@ -503,8 +504,8 @@ pub fn file_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// Tmp sibling used by [`write_atomic`]: `005930.csv` → `005930.csv.tmp`
-/// (matches the pre-extraction `with_extension("csv.tmp")` naming exactly).
+/// Tmp sibling naming shape kept for the progress test contract.
+#[cfg(test)]
 fn tmp_path(path: &Path) -> PathBuf {
     match path.extension().and_then(|e| e.to_str()) {
         Some(ext) => path.with_extension(format!("{ext}.tmp")),
@@ -514,39 +515,15 @@ fn tmp_path(path: &Path) -> PathBuf {
 
 /// Write-then-rename so a crash mid-write can never leave a truncated file
 /// behind a progress entry that says the symbol is completed. Creates parent
-/// directories as needed.
+/// directories as needed. Delegates to the shared durable writer in `util`.
 pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     write_atomic_with(path, contents, false)
 }
 
 /// `private` creates the temp (and so the final) file owner-only from the start.
 pub fn write_atomic_with(path: &Path, contents: &str, private: bool) -> Result<()> {
-    create_parent(path)?;
-    let tmp = tmp_path(path).with_extension(format!(
-        "{}-{}.tmp",
-        std::process::id(),
-        ATOMIC_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    if private {
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    }
-    let mut file = options
-        .open(&tmp)
-        .with_context(|| format!("create {}", tmp.display()))?;
-    file.write_all(contents.as_bytes())
-        .with_context(|| format!("write {}", tmp.display()))?;
-    file.sync_all()
-        .with_context(|| format!("fsync {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
-    sync_parent(path)?;
-    Ok(())
+    crate::util::write_atomic_bytes_with(path, contents.as_bytes(), private)
 }
-
-static ATOMIC_WRITE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Sync each newly created ancestor before a file can depend on its existence.
 pub fn create_parent(path: &Path) -> Result<()> {

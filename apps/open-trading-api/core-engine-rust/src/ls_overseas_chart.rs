@@ -1887,7 +1887,7 @@ async fn build_chart(
                         }
                         tracing::debug!("us chart {symbol}: 분봉 LS 조회 실패({reason})");
                         prov.provider_error_class = "ls_g3203".to_string();
-                        prov.provider_error_message = redact_provider_message(&reason);
+                        prov.provider_error_message = crate::util::redact_provider_message(&reason);
                         prov.live_leg_outcome = "error".to_string();
                         prov.live_error = Some(prov.provider_error_message.clone());
                     }
@@ -2066,7 +2066,7 @@ async fn build_chart(
                             "us chart {symbol}/{period}: 오늘 봉 LS 조회 실패({reason})"
                         );
                         prov.provider_error_class = "ls_g3204".to_string();
-                        prov.provider_error_message = redact_provider_message(&reason);
+                        prov.provider_error_message = crate::util::redact_provider_message(&reason);
                         prov.live_leg_outcome = "error".to_string();
                         prov.live_error = Some(prov.provider_error_message.clone());
                     }
@@ -2271,28 +2271,6 @@ fn json_f64(block: &Value, key: &str) -> f64 {
         })
         .filter(|value| value.is_finite())
         .unwrap_or(0.0)
-}
-
-fn redact_provider_message(raw: &str) -> String {
-    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = compact.to_ascii_lowercase();
-    let cut = [
-        "authorization",
-        "access_token",
-        "appsecret",
-        "app_secret",
-        "bearer ",
-        "client_secret",
-    ]
-    .iter()
-    .filter_map(|needle| lower.find(needle))
-    .min()
-    .unwrap_or(compact.len());
-    let mut safe: String = compact[..cut].chars().take(240).collect();
-    if cut < compact.len() {
-        safe.push_str("[REDACTED]");
-    }
-    safe
 }
 
 fn regular_daily_seed_path(data_root: &str) -> std::path::PathBuf {

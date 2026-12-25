@@ -344,7 +344,7 @@ pub(crate) fn classify_with_key_persisted(
             let clock = row[if kis { "stck_cntg_hour" } else { "loctime" }].as_str()?;
             if kis {
                 let t = chrono::NaiveTime::parse_from_str(clock, "%H%M%S").ok()?;
-                Some(d.and_time(t).and_utc().timestamp() - 9 * 3600)
+                Some(d.and_time(t).and_utc().timestamp() - crate::util::KST_OFFSET_SECS)
             } else {
                 let ts = crate::us_session::local_yyyymmdd_hhmmss_to_epoch(
                     &d.format("%Y%m%d").to_string(),

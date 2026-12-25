@@ -19,13 +19,10 @@ mod calendar_contract {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")
     }
 }
-// Test-profile compilation of the shared sources also needs these two helpers.
+// Reuse the production shared helpers instead of keeping a drifting local copy.
+#[path = "../src/util.rs"]
 #[allow(dead_code)]
-mod util {
-    pub fn kst_offset() -> chrono::FixedOffset {
-        chrono::FixedOffset::east_opt(9 * 3600).expect("KST fixed offset must be valid")
-    }
-}
+mod util;
 mod candle_wal {
     #[allow(dead_code)]
     pub fn tx_id() -> String {

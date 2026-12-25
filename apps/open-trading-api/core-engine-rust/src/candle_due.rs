@@ -229,7 +229,7 @@ pub fn freeze_work<T: Serialize>(root: &str, work: &T) -> Result<String> {
 
 pub fn thaw_work<T: serde::de::DeserializeOwned>(root: &str, hash: &str) -> Result<T> {
     anyhow::ensure!(
-        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        crate::util::is_valid_sha256_hex(hash),
         "invalid campaign hash"
     );
     let bytes = std::fs::read(

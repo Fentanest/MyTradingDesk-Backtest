@@ -72,7 +72,6 @@ use chrono::TimeZone;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::backfill_util::FETCH_TIMEOUT_DEEP;
 use crate::candle::Candle;
@@ -391,7 +390,7 @@ pub(crate) async fn manual_retry_one(
     };
     let native_ref = format!(
         "native1:{}",
-        hex::encode(Sha256::digest(serde_json::to_vec(coordinate)?))
+        crate::util::sha256_hex(&serde_json::to_vec(coordinate)?)
     );
     Ok(crate::coordinate_retry::NativeRetryOutcome {
         state: state_name.into(),
@@ -1307,7 +1306,7 @@ pub fn heal_daily_ts_stamps(data_root: &str) {
 /// 스탬프를 흘려도 읽기/병합에서 여기로 걷혀 일자당 1행이 보장된다(재발 방지).
 /// 분봉 ts 는 절대 시각 규약이므로 절대 이 함수를 태우면 안 된다.
 pub fn normalize_daily_ts(ts: i64) -> i64 {
-    (ts + crate::candle::KST_OFFSET_SECONDS).div_euclid(86400) * 86400
+    (ts + crate::util::KST_OFFSET_SECS).div_euclid(86400) * 86400
 }
 
 /// Read stored candles for (venue, period, code), ascending by ts. Empty when absent.
@@ -2054,7 +2053,7 @@ async fn backfill_symbol_period(
         .coordinates
         .insert(coordinate_id(&progress, &task), coordinate);
     let outcome = if period == "1m" {
-        let hash = hex::encode(Sha256::digest(task.key.as_bytes()));
+        let hash = crate::util::sha256_hex(task.key.as_bytes());
         let checkpoint = store_dir(&state.data_root).join("minute-backfill").join(format!("{hash}.json"));
         match std::fs::read(&checkpoint) {
             Ok(bytes) => progress = serde_json::from_slice(&bytes)?,
@@ -2102,7 +2101,7 @@ async fn backfill_symbol_period(
         // `_update.json` via save_update_progress. A walk stopped at a per-run
         // cap preserves its cursor (like 1m) so the next run resumes; other
         // outcomes keep the previous fresh-start cleanup contract.
-        let hash = hex::encode(Sha256::digest(task.key.as_bytes()));
+        let hash = crate::util::sha256_hex(task.key.as_bytes());
         let checkpoint = store_dir(&state.data_root).join("kis-backfill").join(format!("{hash}.json"));
         match std::fs::read(&checkpoint) {
             Ok(bytes) => progress = serde_json::from_slice(&bytes)?,
@@ -2181,7 +2180,7 @@ fn load_symbols_checked(data_root: &str) -> Result<LoadedSymbols> {
     }
     Ok(LoadedSymbols {
         symbols,
-        proof_id: hex::encode(Sha256::digest(&bytes)),
+        proof_id: crate::util::sha256_hex(&bytes),
     })
 }
 
@@ -3081,7 +3080,7 @@ fn sync_backfill_progress_counts(progress: &mut BackfillProgress, legs: &HashSet
 }
 
 fn remove_kis_backfill_checkpoint(root: &str, key: &str) {
-    let hash = hex::encode(Sha256::digest(key.as_bytes()));
+    let hash = crate::util::sha256_hex(key.as_bytes());
     let path = store_dir(root).join("kis-backfill").join(format!("{hash}.json"));
     match std::fs::remove_file(&path) {
         Ok(()) => {}
@@ -4019,7 +4018,6 @@ pub fn scan_corporate_event_jumps(candles: &[Candle]) -> Vec<(i64, f64)> {
 /// 전 종목 일봉을 스캔해 원장(`corporate-events.json`)을 새로 쓴다.
 /// 일일 갱신 뒤에 돈다 — 파일 4,368개 읽기는 1초 미만이라 매일 무해하다.
 pub fn rebuild_corporate_event_ledger(data_root: &str, venue: &str) -> Result<usize> {
-    use std::io::Write;
     let symbols = load_symbols(data_root);
     let mut ledger: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
     for symbol in &symbols {
@@ -4043,13 +4041,7 @@ pub fn rebuild_corporate_event_ledger(data_root: &str, venue: &str) -> Result<us
     }
     let n = ledger.len();
     let path = store_dir(data_root).join("corporate-events.json");
-    let tmp = path.with_extension("json.tmp");
-    if let Some(parent) = tmp.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut fh = std::fs::File::create(&tmp)?;
-    fh.write_all(serde_json::to_string(&ledger)?.as_bytes())?;
-    std::fs::rename(&tmp, &path)?;
+    crate::util::write_atomic_bytes(&path, serde_json::to_string(&ledger)?.as_bytes())?;
     Ok(n)
 }
 
@@ -4093,7 +4085,7 @@ fn current_nxt_roster_for_update(
     let bytes = std::fs::read(path).ok()?;
     Some((
         idx.current_codes.clone(),
-        hex::encode(Sha256::digest(bytes)),
+        crate::util::sha256_hex(&bytes),
     ))
 }
 
@@ -4122,7 +4114,7 @@ fn update_tasks_at(
         let path = nxt_roster_path(data_root);
         let proof_ids = std::fs::read(&path)
             .ok()
-            .map(|bytes| vec![hex::encode(Sha256::digest(bytes))])
+            .map(|bytes| vec![crate::util::sha256_hex(&bytes)])
             .unwrap_or_default();
         plan.scope_blocks.push(PlannedScopeBlock {
             scope: "venue:nxt".to_string(),
@@ -4389,7 +4381,7 @@ pub(crate) fn classify_attempt_error(
         kind,
         error_class: error_class.to_string(),
         retry_after_secs: retry_after_seconds(&message),
-        proof_ids: vec![hex::encode(Sha256::digest(proof_material.as_bytes()))],
+        proof_ids: vec![crate::util::sha256_hex(proof_material.as_bytes())],
         message,
         basis_change,
     }
@@ -4588,9 +4580,9 @@ impl UpdateExecutor for ProductionUpdateExecutor<'_> {
                         kind: UpdateErrorKind::RecoveryConflict,
                         error_class: "requires_rebase".into(),
                         retry_after_secs: None,
-                        proof_ids: vec![hex::encode(Sha256::digest(
+                        proof_ids: vec![crate::util::sha256_hex(
                             b"manual_retry_requires_rebase",
-                        ))],
+                        )],
                         message: "requires_rebase".into(),
                         basis_change: None,
                     }
@@ -5009,7 +5001,7 @@ fn require_stored_target<E: UpdateExecutor>(
     Err(UpdateAttemptError {
         kind: UpdateErrorKind::Deterministic,
         error_class: "provider_empty".into(),
-        proof_ids: vec![hex::encode(Sha256::digest(message.as_bytes()))],
+        proof_ids: vec![crate::util::sha256_hex(message.as_bytes())],
         retry_after_secs: None,
         message,
         basis_change: None,
@@ -5836,7 +5828,7 @@ fn preserve_retired_kr_minutes(root: &str, previous: &UpdateProgress) -> Result<
         }
         anyhow::ensure!(coordinate.timeframe == "1m" && parse_target_date(&coordinate.bucket_id).is_some(),
             "invalid retired minute coordinate");
-        let hash = hex::encode(Sha256::digest(id.as_bytes()));
+        let hash = crate::util::sha256_hex(id.as_bytes());
         let path = directory.join(format!("{}-{hash}.json", coordinate.bucket_id));
         if path.try_exists()? {
             continue; // an interrupted replacement may already have saved this coordinate
@@ -7398,7 +7390,7 @@ async fn run_update_admitted_with_origin<E: UpdateExecutor>(
             Ok(loaded) => loaded,
             Err(error) => {
                 let message: String = format!("{error:#}").chars().take(512).collect();
-                let proof_id = hex::encode(Sha256::digest(message.as_bytes()));
+                let proof_id = crate::util::sha256_hex(message.as_bytes());
                 apply_scope_block(
                     &mut progress,
                     PlannedScopeBlock {
@@ -11618,7 +11610,7 @@ mod update_checkpoint_tests {
             },
         );
         let path = store_dir(&root).join("minute-backfill")
-            .join(format!("{}.json", hex::encode(Sha256::digest(update_task.key.as_bytes()))));
+            .join(format!("{}.json", crate::util::sha256_hex(update_task.key.as_bytes())));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
 

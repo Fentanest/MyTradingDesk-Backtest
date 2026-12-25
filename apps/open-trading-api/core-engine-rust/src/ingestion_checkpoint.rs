@@ -1,7 +1,6 @@
 //! Read-only UI projection. Never deserialize this view back into collector state.
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 
 // Admission envelope: 64 MiB campaign metadata + 100,000 coordinate
@@ -259,7 +258,7 @@ pub(crate) fn read(path: &Path, cap: usize) -> Result<(Value, String), super::Fa
     if bytes.len() > cap {
         return Err(Failure("too_large", "too_large"));
     }
-    let generation = hex::encode(Sha256::digest(&bytes));
+    let generation = crate::util::sha256_hex(&bytes);
     let value = from_slice(&bytes).map_err(|_| Failure("invalid", "malformed_checkpoint"))?;
     Ok((value, generation))
 }

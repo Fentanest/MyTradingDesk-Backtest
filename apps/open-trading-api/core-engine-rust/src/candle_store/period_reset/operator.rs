@@ -287,11 +287,7 @@ fn dispatch(
     request: Request,
 ) -> Result<Value> {
     anyhow::ensure!(
-        request.operation_digest.len() == 64
-            && request
-                .operation_digest
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit())
+        crate::util::is_valid_sha256_hex(&request.operation_digest)
             && request.scope_ref
                 == format!(
                     "reset1:{}",

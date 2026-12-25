@@ -179,14 +179,7 @@ pub(crate) fn resolve_param_value(value: &Value, params: &BTreeMap<String, Value
     value.clone()
 }
 
-fn value_as_f64(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.parse::<f64>().ok(),
-        Value::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
-        _ => None,
-    }
-}
+use crate::util::value_as_f64;
 
 fn align_series_to_base(
     source_candles: &[Candle],

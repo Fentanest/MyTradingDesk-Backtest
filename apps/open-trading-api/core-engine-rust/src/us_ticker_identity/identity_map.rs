@@ -781,7 +781,7 @@ impl IdentityMapStore {
         })
     }
 
-    fn lock(&self) -> Result<fs::File> {
+    fn lock(&self) -> Result<crate::util::FileLockGuard> {
         storage::lock_exclusive(&self.path.with_file_name(".identity-map.lock"), None)
             .context("us_identity_map_unavailable")
     }

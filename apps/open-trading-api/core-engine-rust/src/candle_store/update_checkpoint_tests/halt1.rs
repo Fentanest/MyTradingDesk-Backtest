@@ -532,13 +532,13 @@ async fn halt1_t1405_paginated_transport_retains_raw_and_rejects_partial_list() 
                     .join(format!("{id}.json")),
             )
             .unwrap();
-            assert_eq!(hex::encode(Sha256::digest(&bytes)), *id);
+            assert_eq!(crate::util::sha256_hex(&bytes), *id);
             let v: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(
                 v["response_sha256"],
-                hex::encode(Sha256::digest(
+                crate::util::sha256_hex(
                     v["raw_response"].as_str().unwrap().as_bytes()
-                ))
+                )
             );
             assert!(DateTime::parse_from_rfc3339(v["collected_at"].as_str().unwrap()).is_ok());
         }
@@ -576,7 +576,7 @@ async fn halt1_real_source_health_selection_and_kis_raw_status() {
             .route("/internal/candle-ingestion/domestic-halt/006380",axum::routing::get(move ||{let count=count.clone();async move{
                 count.fetch_add(1,Ordering::SeqCst);
                 let raw=r#"{ "rt_cd":"0", "output":{"iscd_stat_cls_code":"58","temp_stop_yn":"N","sltr_yn":"N"}}"#;
-                axum::Json(serde_json::json!({"raw_response":raw,"response_sha256":hex::encode(Sha256::digest(raw.as_bytes()))}))
+                axum::Json(serde_json::json!({"raw_response":raw,"response_sha256":crate::util::sha256_hex(raw.as_bytes())}))
             }}));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

@@ -6,7 +6,6 @@ use crate::{
     intraday_generation as binding,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{path::Path, sync::OnceLock};
 
 pub fn unavailable(payload: &mut Value, reason: &str) {
@@ -33,10 +32,7 @@ pub fn load_bundle(dir: &Path) -> Result<Codec, &'static str> {
     use crate::generated_intraday_bundle::*;
     let read = |file: &str, want: &str| -> Result<Vec<u8>, &'static str> {
         let b = std::fs::read(dir.join(file)).map_err(|_| "generation_unavailable:policy")?;
-        let got: String = Sha256::digest(&b)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let got = crate::util::sha256_hex(&b);
         if got != want {
             return Err("generation_unavailable:policy");
         };

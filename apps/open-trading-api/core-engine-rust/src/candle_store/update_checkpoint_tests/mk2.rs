@@ -128,8 +128,8 @@ fn attributed(root: &str, task: &UpdateTask) -> Vec<crate::candle_csv::Row> {
             endpoint_tr: "t8451".into(),
             request_date_start: ymd.clone(),
             request_date_end: ymd.clone(),
-            request_hash: hex::encode(Sha256::digest(task.code.as_bytes())),
-            response_hash: hex::encode(Sha256::digest(raw.as_bytes())),
+            request_hash: crate::util::sha256_hex(task.code.as_bytes()),
+            response_hash: crate::util::sha256_hex(raw.as_bytes()),
             raw_response: raw,
             end_proof: Some(crate::candle_ingestion::EndProof::TrContN),
             ..Default::default()

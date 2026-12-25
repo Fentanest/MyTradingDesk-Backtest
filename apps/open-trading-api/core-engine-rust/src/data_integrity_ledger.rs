@@ -63,7 +63,7 @@ use calendar_resolver::resolve_calendar_evidence;
 use calendar_resolver::{replay_holiday_entry, CalendarAccumulator};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -73,7 +73,6 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use chrono_tz::{America::Chicago, America::New_York, Asia::Seoul, Tz, UTC};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::candle_ingestion::{IngestionRequest, RequestState};
 use crate::state::EngineState;
@@ -355,11 +354,11 @@ pub struct ReconcileLimits {
 impl ReconcileLimits {
     pub(crate) fn from_env() -> Self {
         Self {
-            max_series: env_usize("N1_RECONCILE_MAX_SERIES", 100_000).clamp(1, 200_000),
-            max_bytes: env_u64("N1_RECONCILE_MAX_BYTES", 8 * 1024 * 1024 * 1024)
+            max_series: crate::util::env_usize("N1_RECONCILE_MAX_SERIES", 100_000).clamp(1, 200_000),
+            max_bytes: crate::util::env_u64("N1_RECONCILE_MAX_BYTES", 8 * 1024 * 1024 * 1024)
                 .clamp(1024 * 1024, 32 * 1024 * 1024 * 1024),
-            max_entries: env_usize("N1_RECONCILE_MAX_ENTRIES", 1_000_000).clamp(1, 2_000_000),
-            max_wall_seconds: env_u64("N1_RECONCILE_MAX_WALL_SECONDS", 600).clamp(10, 1_800),
+            max_entries: crate::util::env_usize("N1_RECONCILE_MAX_ENTRIES", 1_000_000).clamp(1, 2_000_000),
+            max_wall_seconds: crate::util::env_u64("N1_RECONCILE_MAX_WALL_SECONDS", 600).clamp(10, 1_800),
         }
     }
 }
@@ -737,11 +736,11 @@ pub fn reconcile_market_calendar(
     write_market_ledger(
         root,
         &ledger,
-        env_u64(
+        crate::util::env_u64(
             "N1_MARKET_LEDGER_MAX_BYTES",
             calendar_contract::MAX_MARKET_BYTES,
         ),
-        env_usize(
+        crate::util::env_usize(
             "N1_MARKET_LEDGER_MAX_ENTRIES",
             calendar_contract::MAX_MARKET_ENTRIES,
         ),
@@ -2021,7 +2020,7 @@ fn apply_nxt_calendar(
     let mut hashes = HashSet::new();
     let mut open_proofs = BTreeMap::<String, BTreeSet<String>>::new();
     for walk_id in &candidate.walk_ids {
-        if walk_id.len() != 64 || !walk_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !crate::util::is_valid_sha256_hex(walk_id) {
             return Err(anyhow!("invalid NXT walk id"));
         }
         let manifest: serde_json::Value = serde_json::from_slice(&replay_cache::read(
@@ -2147,7 +2146,7 @@ fn apply_nxt_calendar(
     Ok(())
 }
 pub(crate) fn read_nxt_raw(root: &Path, h: &str) -> Result<Vec<u8>> {
-    if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !crate::util::is_valid_sha256_hex(h) {
         return Err(anyhow!("invalid NXT raw hash"));
     }
     let raw = replay_cache::read(root.join(format!("nxt-archiver/calendar-raw/{h}.json")))?;
@@ -3580,27 +3579,12 @@ fn record_reconcile_failure(data_root: &str, stage: &str, error: &anyhow::Error)
 }
 
 fn sanitize_error(error: &str) -> String {
-    let compact = error.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = compact.to_ascii_lowercase();
-    let mut cut = compact.len();
-    for marker in [
-        "authorization",
-        "access_token",
-        "appsecret",
-        "bearer ",
-        "client_secret",
-    ] {
-        if let Some(index) = lower.find(marker) {
-            cut = cut.min(index);
-        }
-    }
-    compact[..cut].chars().take(500).collect()
+    crate::util::redact_secret_prefix(error, 500)
 }
 
 struct DurableReplace {
     destination: PathBuf,
-    temporary: PathBuf,
-    file: Option<File>,
+    buffer: Vec<u8>,
 }
 
 impl DurableReplace {
@@ -3609,70 +3593,29 @@ impl DurableReplace {
             .parent()
             .ok_or_else(|| anyhow!("ledger path has no parent"))?;
         fs::create_dir_all(parent)?;
-        let temporary = parent.join(format!(
-            ".{}.{}.{}.tmp",
-            path.file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("ledger"),
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o640);
-        }
-        let file = options.open(&temporary)?;
         Ok(Self {
             destination: path.to_owned(),
-            temporary,
-            file: Some(file),
+            buffer: Vec::new(),
         })
     }
 
-    fn commit(mut self) -> Result<()> {
-        let mut file = self
-            .file
-            .take()
-            .ok_or_else(|| anyhow!("durable replacement already closed"))?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&self.temporary, &self.destination)?;
-        File::open(
-            self.destination
-                .parent()
-                .ok_or_else(|| anyhow!("ledger path has no parent"))?,
-        )?
-        .sync_all()?;
-        self.temporary = PathBuf::new();
-        Ok(())
+    fn commit(self) -> Result<()> {
+        #[cfg(unix)]
+        let mode = Some(0o640);
+        #[cfg(not(unix))]
+        let mode = None;
+        crate::util::write_atomic_bytes_mode(&self.destination, &self.buffer, mode)
     }
 }
 
 impl Write for DurableReplace {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.file
-            .as_mut()
-            .expect("durable replacement file open")
-            .write(buffer)
+        self.buffer.extend_from_slice(buffer);
+        Ok(buffer.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.file
-            .as_mut()
-            .expect("durable replacement file open")
-            .flush()
-    }
-}
-
-impl Drop for DurableReplace {
-    fn drop(&mut self) {
-        if !self.temporary.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.temporary);
-        }
+        Ok(())
     }
 }
 
@@ -3688,21 +3631,7 @@ fn valid_yyyymmdd(value: &str) -> bool {
 }
 
 fn sha256_hex(raw: &[u8]) -> String {
-    hex::encode(Sha256::digest(raw))
-}
-
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(default)
-}
-
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(default)
+    crate::util::sha256_hex(raw)
 }
 
 #[cfg(test)]
@@ -5007,7 +4936,6 @@ mod degate_tests {
 #[cfg(test)]
 mod nxt_cutover_startup_tests {
     use super::*;
-    use sha2::{Digest, Sha256};
 
     fn write(root: &Path, v: serde_json::Value) {
         let d = root.join("shared/market-calendar");
@@ -5023,7 +4951,7 @@ mod nxt_cutover_startup_tests {
             ("official_schema_sha256", "official-calendar-v1.schema.json"),
         ] {
             let bytes = fs::read(calendar_contract::contract_dir().join(f)).unwrap();
-            b[k] = serde_json::json!(format!("{:x}", Sha256::digest(bytes)));
+            b[k] = serde_json::json!(crate::util::sha256_hex(&bytes));
         }
         b
     }
@@ -5079,9 +5007,8 @@ mod nxt_cutover_startup_tests {
         }
         let dir = crate::test_temp::TestTempDir::new("bt71-v3-ok");
         let root = dir.to_path_buf();
-        let sha = format!(
-            "{:x}",
-            Sha256::digest(fs::read(calendar_contract::contract_dir().join("candle-slot-contract.json")).unwrap())
+        let sha = crate::util::sha256_hex(
+            &fs::read(calendar_contract::contract_dir().join("candle-slot-contract.json")).unwrap(),
         );
         write(&root, serde_json::json!({"schema_version":3,"watermark":"20250304","verified_at":"2026-10-14T00:00:00Z",
             "walk_ids":["w1"],"candle_slot_contract_sha256":sha,

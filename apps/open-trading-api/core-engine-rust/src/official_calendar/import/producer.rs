@@ -7,15 +7,7 @@ const BASE: &str =
     "https://raw.githubusercontent.com/Fentanest/WorklazyTools/market-calendar-data/public/v2/";
 
 fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    fs::create_dir_all(path.parent().context("parent")?)?;
-    let tmp = path.with_extension("incoming");
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    fs::rename(tmp, path)?;
-    fs::File::open(path.parent().unwrap())?.sync_all()?;
-    Ok(())
+    crate::util::write_atomic_bytes(path, bytes)
 }
 fn save_state(root: &Path, state: &Value) -> Result<()> {
     atomic(

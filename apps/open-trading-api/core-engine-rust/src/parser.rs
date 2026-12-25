@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::Value as YamlValue;
 
 use crate::graph_runtime::model::WATCH_BOT_GRAPH_TRIGGERS;
+use crate::graph_runtime::{yaml_string, yaml_string_value};
 use crate::indicator_map::resolve_indicator;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1170,17 +1171,6 @@ fn validate_graph_edges(graph: &StrategyGraph, errors: &mut Vec<String>) {
                 edge.target
             ));
         }
-    }
-}
-
-fn yaml_string(value: Option<&YamlValue>) -> Option<String> {
-    value.and_then(yaml_string_value)
-}
-
-fn yaml_string_value(value: &YamlValue) -> Option<String> {
-    match value {
-        YamlValue::String(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
-        _ => None,
     }
 }
 

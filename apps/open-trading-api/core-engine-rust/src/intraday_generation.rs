@@ -44,10 +44,7 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) -> Result<(), &'static str> {
 pub fn hash(value: &Value) -> Result<String, &'static str> {
     let mut bytes = vec![];
     encode(value, &mut bytes)?;
-    Ok(Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(crate::util::sha256_hex(&bytes))
 }
 pub fn source(generation: &Value) -> Option<String> {
     let mut groups = vec![];

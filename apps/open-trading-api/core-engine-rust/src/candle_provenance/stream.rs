@@ -705,8 +705,8 @@ pub(crate) fn verify_proof(
         ensure!(input.inner.get_ref().digest() == id, "proof_id mismatch");
         let hash = input.inner.into_inner();
         let digest = hash.digest();
-        let bytes = hash.bytes;
-        Ok((hash.inner, digest, bytes))
+        let bytes = hash.bytes_read();
+        Ok((hash.into_inner(), digest, bytes))
     })();
     let (file, digest, bytes) = parsed?;
     if let Some(error) = storage.into_inner() {

@@ -247,11 +247,7 @@ fn identity_map_file(root: &Path) -> PathBuf {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::backfill_util::create_parent(path)?;
-    let tmp = path.with_extension(format!("{}.tmp", crate::candle_wal::tx_id()));
-    crate::candle_wal::write_synced_with(&tmp, bytes, false)?;
-    fs::rename(&tmp, path)?;
-    crate::backfill_util::sync_parent(path)
+    crate::util::write_atomic_bytes(path, bytes)
 }
 
 fn ensure_clean(root: &Path, path: &Path) -> Result<()> {

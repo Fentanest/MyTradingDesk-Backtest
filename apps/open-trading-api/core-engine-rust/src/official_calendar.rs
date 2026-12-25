@@ -38,7 +38,7 @@ pub fn canonical(v: &Value) -> Vec<u8> {
     b
 }
 fn digest(v: &Value) -> String {
-    hash(&canonical(v))
+    crate::util::sha256_hex(&canonical(v))
 }
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")

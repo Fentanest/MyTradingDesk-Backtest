@@ -277,11 +277,7 @@ pub struct RuntimeRiskSettings {
 }
 
 fn read_json_string(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
+    super::json_string(value).map(ToOwned::to_owned)
 }
 
 pub fn normalize_series_target(raw: &str) -> String {
@@ -817,11 +813,7 @@ fn collect_strategy_state_defaults(variables: &[StateVariable]) -> BTreeMap<Stri
 }
 
 fn value_as_f64(value: Option<&Value>) -> Option<f64> {
-    match value {
-        Some(Value::Number(number)) => number.as_f64(),
-        Some(Value::String(text)) => text.parse::<f64>().ok(),
-        _ => None,
-    }
+    value.and_then(crate::util::value_as_f64)
 }
 
 fn collect_builder_risk_settings(state: &Value) -> Result<RuntimeRiskSettings, String> {
@@ -1016,10 +1008,6 @@ fn runtime_edge(
     }
 }
 
-fn is_price_field(name: &str) -> bool {
-    matches!(name.trim(), "close" | "open" | "high" | "low" | "price" | "volume")
-}
-
 fn alias_or_id(indicator: &Indicator) -> Option<String> {
     let alias = indicator.alias.trim();
     if !alias.is_empty() {
@@ -1044,13 +1032,6 @@ fn trimmed_non_empty(value: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
-}
-
-fn yaml_string(value: Option<&YamlValue>) -> Option<String> {
-    match value {
-        Some(YamlValue::String(text)) => trimmed_non_empty(Some(text)),
-        _ => None,
-    }
 }
 
 fn merge_optional_metadata(
@@ -1121,7 +1102,7 @@ fn collect_legacy_indicator_metadata(
                 condition.compare_low.as_ref(),
                 condition.compare_high.as_ref(),
             ] {
-                if let Some(alias) = yaml_string(operand)
+                if let Some(alias) = super::yaml_string(operand)
                     .filter(|alias| indicator_aliases.contains(alias.as_str()))
                 {
                     merge_legacy_indicator_metadata(&mut metadata, &alias, condition)?;
@@ -1155,7 +1136,7 @@ fn insert_operand_from_string(
         data.insert(format!("{prefix}_value"), value);
         return Ok(());
     }
-    if is_price_field(trimmed) {
+    if super::is_price_field(trimmed) {
         data.insert(format!("{prefix}_type"), Value::String("price".to_string()));
         data.insert(
             format!("{prefix}_price_field"),

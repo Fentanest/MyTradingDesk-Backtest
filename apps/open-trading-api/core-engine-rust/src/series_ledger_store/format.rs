@@ -13,7 +13,6 @@ use serde::{
     Deserialize, Serialize,
 };
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashSet},
@@ -37,7 +36,7 @@ thread_local! {
 }
 
 pub fn sha(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    crate::util::sha256_hex(bytes)
 }
 pub fn invalid(detail: impl Into<String>) -> StoreError {
     StoreError::new(ErrorKind::InvalidFormat, detail)

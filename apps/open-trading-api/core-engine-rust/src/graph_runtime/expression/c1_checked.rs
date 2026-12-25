@@ -6,6 +6,7 @@
 //! while expressions outside the supported input surface stay UnsupportedRequirement.
 use super::*;
 use crate::c1_preparation::requirements::{add, integer, Checked, Unavailable};
+use crate::graph_runtime::is_price_field;
 use std::collections::HashSet;
 pub struct Facts {
     pub requirements: HashMap<String, u64>,

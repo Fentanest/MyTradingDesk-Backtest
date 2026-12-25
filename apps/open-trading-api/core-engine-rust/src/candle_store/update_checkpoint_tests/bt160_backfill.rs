@@ -2,7 +2,6 @@
 //! cap cursor preservation with the cap reason recorded.
 use super::*;
 use crate::candle_store::kis_pages::{self, Journal};
-use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 struct Bt160Gateway {
@@ -83,7 +82,7 @@ fn bt160_checkpoint_path(root: &str, period: &str) -> PathBuf {
     let key = format!("krx:005930:{period}");
     store_dir(root)
         .join("kis-backfill")
-        .join(format!("{}.json", hex::encode(Sha256::digest(key.as_bytes()))))
+        .join(format!("{}.json", crate::util::sha256_hex(key.as_bytes())))
 }
 
 fn bt160_write_checkpoint(
