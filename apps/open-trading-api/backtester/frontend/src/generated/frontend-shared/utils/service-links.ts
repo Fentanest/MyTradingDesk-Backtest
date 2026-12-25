@@ -69,7 +69,7 @@ function parseEnvOrigin(value: string | undefined): string | null {
   return url.origin;
 }
 
-function hostnameFromOrigin(origin: string): string {
+export function hostnameFromOrigin(origin: string): string {
   try {
     return new URL(origin).hostname;
   } catch {
