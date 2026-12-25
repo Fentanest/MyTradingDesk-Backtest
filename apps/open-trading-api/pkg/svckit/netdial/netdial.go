@@ -6,6 +6,7 @@ package netdial
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"net/http"
 	"net/netip"
@@ -70,4 +71,28 @@ func IPv4Transport() *http.Transport {
 		base = &http.Transport{}
 	}
 	return Transport(base)
+}
+
+// SingleUseHTTPClient returns a copy of client whose real transport uses one
+// fresh IPv4 connection per request: keep-alives, HTTP/2 and redirects are
+// disabled so Go cannot silently retry a send on a reused connection. A
+// non-*http.Transport (for example a test mock) is preserved as-is.
+func SingleUseHTTPClient(client *http.Client) *http.Client {
+	copy := *client
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	if t, ok := transport.(*http.Transport); ok {
+		t = t.Clone()
+		t.DialContext = WrapIPv4Dial(t.DialContext)
+		t.DisableKeepAlives = true
+		t.ForceAttemptHTTP2 = false
+		// A clone of an already-used default transport may retain its h2 map.
+		// Explicitly disable it so HTTP/2 GOAWAY retries cannot add a send.
+		t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+		copy.Transport = t
+	}
+	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &copy
 }

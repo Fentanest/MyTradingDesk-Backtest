@@ -142,6 +142,26 @@ func TestDateBoundaries(t *testing.T) {
 	}
 }
 
+func TestValidYYYYMMDD(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"20260101", true},
+		{"20261231", true},
+		{"20260229", false},
+		{"20240229", true},
+		{"2026111", false},
+		{"2026-01-01", false},
+		{"", false},
+		{"abcdefgh", false},
+	} {
+		if got := ValidYYYYMMDD(tc.in); got != tc.want {
+			t.Fatalf("ValidYYYYMMDD(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestParseHHMM(t *testing.T) {
 	cases := []struct {
 		in     string

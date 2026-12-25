@@ -39,6 +39,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/kst"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/symnorm"
 	"github.com/gofiber/fiber/v2"
 )
@@ -184,15 +185,7 @@ func privateBondSecurityCandles(d *Deps) fiber.Handler {
 	}
 }
 
-func validYYYYMMDD(value string) bool {
-	if len(value) != 8 {
-		return false
-	}
-	if _, err := time.Parse("20060102", value); err != nil {
-		return false
-	}
-	return true
-}
+func validYYYYMMDD(value string) bool { return kst.ValidYYYYMMDD(value) }
 
 // U16: private collection uses the existing numbered KIS pool, never the generated proxy.
 const domesticIndexPeriodPath = "/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice"
