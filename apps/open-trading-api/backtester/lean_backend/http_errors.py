@@ -1,10 +1,17 @@
-"""Track 12 FastAPI non-2xx envelope adapter; broker payloads are not owned here."""
+"""Track 12 FastAPI non-2xx envelope adapter; broker payloads are not owned here.
+
+Envelope helper structure mirrors WTS ``apps/py-shared/mtd_shared/http_errors.py``
+(``_default_status_message``, ``_message_from_details``, ``error_payload``,
+``error_response``, ``install_error_handlers``) while preserving the backtester's
+Korean guidance and ``backtest_user_errors.json`` mapping.
+"""
 
 from __future__ import annotations
 
 import json
 import logging
 import re
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -105,14 +112,7 @@ def error_code(status: int) -> str:
     return HTTP_ERROR_CODES.get(status, "http_error")
 
 
-def _message_from_details(details: Any, status: int) -> str:
-    if isinstance(details, str) and details.strip():
-        return details.strip()
-    if isinstance(details, dict):
-        for key in ("message", "detail", "error"):
-            value = details.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
+def _default_status_message(status: int) -> str:
     if status == 422:
         return "입력한 실행 조건이 올바르지 않습니다. 종목, 기간과 전략을 확인해 주세요."
     return {
@@ -125,16 +125,39 @@ def _message_from_details(details: Any, status: int) -> str:
     }.get(status, "요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
 
 
+def _message_from_details(
+    details: Any,
+    status: int,
+    *,
+    default_message_resolver: Callable[[int], str] | None = None,
+) -> str:
+    if isinstance(details, str) and details.strip():
+        return details.strip()
+    if isinstance(details, dict):
+        for key in ("message", "detail", "error"):
+            value = details.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    resolver = default_message_resolver or _default_status_message
+    return resolver(status)
+
+
 def error_payload(
     status: int,
     details: Any = None,
     *,
     message: str | None = None,
     code: str | None = None,
+    default_message_resolver: Callable[[int], str] | None = None,
 ) -> dict[str, Any]:
     return {
         "code": code or error_code(status),
-        "message": message or _message_from_details(details, status),
+        "message": message
+        or _message_from_details(
+            details,
+            status,
+            default_message_resolver=default_message_resolver,
+        ),
         "details": details,
     }
 
@@ -145,10 +168,17 @@ def error_response(
     *,
     message: str | None = None,
     code: str | None = None,
+    default_message_resolver: Callable[[int], str] | None = None,
 ) -> JSONResponse:
     return JSONResponse(
         status_code=status,
-        content=error_payload(status, details, message=message, code=code),
+        content=error_payload(
+            status,
+            details,
+            message=message,
+            code=code,
+            default_message_resolver=default_message_resolver,
+        ),
     )
 
 
@@ -166,12 +196,25 @@ def validation_message(errors: list[dict[str, Any]]) -> str:
     return _message_from_details(None, 422)
 
 
-def install_error_handlers(app: FastAPI) -> None:
+def install_error_handlers(
+    app: FastAPI,
+    *,
+    validation_details_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
+    validation_message_fn: Callable[[Any], str] | None = None,
+    on_validation_error: Callable[[Any], None] | None = None,
+    unhandled_message: str = "서버 오류로 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+) -> None:
+    details_builder = validation_details_fn or validation_details
+    message_builder = validation_message_fn or validation_message
+
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(_, exc: RequestValidationError) -> JSONResponse:
-        details = validation_details(exc.errors())
-        logger.warning("request validation failed: %s", details)
-        return error_response(422, details, message=validation_message(details))
+        details = details_builder(exc.errors())
+        if on_validation_error is not None:
+            on_validation_error(details)
+        else:
+            logger.warning("request validation failed: %s", details)
+        return error_response(422, details, message=message_builder(details))
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error_handler(_, exc: StarletteHTTPException) -> JSONResponse:
@@ -182,5 +225,5 @@ def install_error_handlers(app: FastAPI) -> None:
         return error_response(
             500,
             {"type": type(exc).__name__},
-            message="서버 오류로 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+            message=unhandled_message,
         )

@@ -31,6 +31,14 @@ class ParameterSpec:
     max_value: float
     step: float
 
+    def __post_init__(self) -> None:
+        if not self.name or not self.name.strip():
+            raise ValueError("파라미터 이름은 비어 있을 수 없습니다.")
+        if self.step <= 0:
+            raise ValueError(f"파라미터 '{self.name}'의 step은 0보다 커야 합니다.")
+        if self.max_value < self.min_value:
+            raise ValueError(f"파라미터 '{self.name}'의 max는 min보다 크거나 같아야 합니다.")
+
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "ParameterSpec":
         try:
@@ -42,13 +50,6 @@ class ParameterSpec:
             raise ValueError(f"필수 파라미터 키 누락: {exc}") from exc
         except (TypeError, ValueError) as exc:
             raise ValueError(f"파라미터 스펙 형식 오류: {raw}") from exc
-
-        if not name:
-            raise ValueError("파라미터 이름은 비어 있을 수 없습니다.")
-        if step <= 0:
-            raise ValueError(f"파라미터 '{name}'의 step은 0보다 커야 합니다.")
-        if max_value < min_value:
-            raise ValueError(f"파라미터 '{name}'의 max는 min보다 크거나 같아야 합니다.")
 
         return cls(
             name=name,
@@ -77,6 +78,9 @@ class ParameterSpec:
             raise ValueError(f"파라미터 '{self.name}'에서 생성된 값이 없습니다.")
 
         return values
+
+    def __len__(self) -> int:
+        return len(self.values())
 
 
 def _grid_size(specs: Sequence[ParameterSpec]) -> int:

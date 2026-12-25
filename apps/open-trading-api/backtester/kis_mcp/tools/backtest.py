@@ -31,6 +31,7 @@ from kis_mcp.strategy_runtime import (
     parse_strategy_name,
     render_preset_yaml,
 )
+from kis_mcp.tools._api import api_base_url, api_timeout, trade_mode
 
 logger = logging.getLogger(__name__)
 
@@ -185,22 +186,15 @@ _BACKTEST_SEMAPHORE = asyncio.Semaphore(3)
 
 
 def _api_base_url() -> str:
-    return os.environ.get(
-        "TRADING_API_GATEWAY_URL",
-        os.environ.get("KIS_API_BASE_URL", f"http://127.0.0.1:{os.environ.get('API_GATEWAY_PORT', '3097')}"),
-    ).rstrip("/")
+    return api_base_url()
 
 
 def _trade_mode() -> str:
-    return "prod"
+    return trade_mode()
 
 
 def _api_timeout() -> float:
-    raw = os.environ.get("KIS_API_TIMEOUT", "600")
-    try:
-        return float(raw)
-    except ValueError:
-        return 600.0
+    return api_timeout(default=600.0)
 
 
 def _api_headers() -> Dict[str, str]:

@@ -7,15 +7,26 @@ Grid Search / Random Search를 통한 전략 파라미터 최적화 기능 제�
 """
 
 import logging
+import random
 import statistics
 import time
 from dataclasses import dataclass, field
 from functools import reduce
 from itertools import product
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Literal, Optional, Tuple
-import random
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Literal,
+    Optional,
+    Tuple,
+)
 
 import pandas as pd
+from kis_mcp.parameter_grid import ParameterSpec
 
 if TYPE_CHECKING:
     from ..client import LeanClient
@@ -28,34 +39,8 @@ logger = logging.getLogger(__name__)
 # 1. Parameter Specification & Grid
 # ============================================================
 
-@dataclass
-class ParameterSpec:
-    """파라미터 정의
-    
-    Example:
-        spec = ParameterSpec("short_window", 5, 20, 5)
-        # 생성되는 값: [5, 10, 15, 20]
-    """
-    name: str
-    min_value: float
-    max_value: float
-    step: float
-    
-    def values(self) -> List[float]:
-        """가능한 값 목록 생성"""
-        result = []
-        current = self.min_value
-        while current <= self.max_value + 1e-9:  # float 오차 보정
-            # 정수 파라미터면 int로 변환
-            if self.step == int(self.step) and self.min_value == int(self.min_value):
-                result.append(int(current))
-            else:
-                result.append(round(current, 6))
-            current += self.step
-        return result
-    
-    def __len__(self) -> int:
-        return len(self.values())
+# ParameterSpec lives in kis_mcp.parameter_grid (canonical Decimal
+# implementation) and is re-exported here for existing optimizer callers.
 
 
 class ParameterGrid:
