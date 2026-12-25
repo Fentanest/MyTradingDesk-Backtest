@@ -826,9 +826,7 @@ fn session_context_rejection(
 const MAX_BACKTEST_SYMBOLS: usize = 100;
 
 fn parse_backtest_date(value: &str) -> Option<chrono::NaiveDate> {
-    chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
-        .ok()
-        .or_else(|| chrono::NaiveDate::parse_from_str(value.trim(), "%Y%m%d").ok())
+    crate::util::parse_ymd_flexible(value)
 }
 
 fn validate_backtest_inputs(

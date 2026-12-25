@@ -254,10 +254,7 @@ pub const LS_PACE_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 /// still decides admission; this delay prevents every caller rejected in the
 /// same burst from returning to the queue on one fixed linear cadence.
 fn ls_retry_delay(attempt: u32) -> std::time::Duration {
-    let exponent = attempt.saturating_sub(1).min(5);
-    let base_ms = (250u64.saturating_mul(1u64 << exponent)).min(5_000);
-    let jitter_percent = 90 + ((attempt as u64 * 17) % 21);
-    std::time::Duration::from_millis(base_ms * jitter_percent / 100)
+    crate::util::exponential_jitter_delay(attempt, 250, 5_000, 10)
 }
 
 /// 다중 페이지 walk 을 부르는 **긴 호출자**가 넘기는 제어 손잡이.
@@ -381,6 +378,124 @@ pub struct LsAuth {
     /// Missing configuration fails only that lane closed; it never falls back
     /// to the broad core-engine principal.
     ingestion: Option<crate::ls_coordinator::Client>,
+}
+
+/// Shared option bag for domestic and overseas chart fetch wrappers.
+#[derive(Clone, Copy)]
+pub(crate) struct ChartFetchOptions<'a> {
+    pub(crate) code: &'a str,
+    pub(crate) exchcd: &'a str,
+    pub(crate) period: &'a str,
+    pub(crate) start_yyyymmdd: &'a str,
+    pub(crate) end_yyyymmdd: &'a str,
+    pub(crate) exchgubun: &'a str,
+    pub(crate) qrycnt: u32,
+    pub(crate) max_pages: u32,
+    pub(crate) max_transient_attempts: u32,
+    pub(crate) lane: &'a str,
+    pub(crate) execution_window: Option<crate::ls_coordinator::ExecutionWindow>,
+    pub(crate) max_physical_attempts: Option<u8>,
+    pub(crate) guard: Option<&'a OverseasWalkGuard>,
+}
+
+impl<'a> ChartFetchOptions<'a> {
+    pub(crate) fn domestic(
+        code: &'a str,
+        period: &'a str,
+        start_yyyymmdd: &'a str,
+        end_yyyymmdd: &'a str,
+        exchgubun: &'a str,
+    ) -> Self {
+        Self {
+            code,
+            exchcd: "",
+            period,
+            start_yyyymmdd,
+            end_yyyymmdd,
+            exchgubun,
+            qrycnt: 500,
+            max_pages: 40,
+            max_transient_attempts: 12,
+            lane: "background-repair/backfill",
+            execution_window: None,
+            max_physical_attempts: None,
+            guard: None,
+        }
+    }
+
+    pub(crate) fn page(
+        code: &'a str,
+        period: &'a str,
+        start_yyyymmdd: &'a str,
+        end_yyyymmdd: &'a str,
+        exchgubun: &'a str,
+    ) -> Self {
+        Self {
+            qrycnt: 20,
+            max_pages: 1,
+            lane: "interactive-market-data",
+            ..Self::domestic(code, period, start_yyyymmdd, end_yyyymmdd, exchgubun)
+        }
+    }
+
+    pub(crate) fn overseas(
+        exchcd: &'a str,
+        symbol: &'a str,
+        period: &'a str,
+        start_yyyymmdd: &'a str,
+        end_yyyymmdd: &'a str,
+        max_pages: u32,
+        guard: Option<&'a OverseasWalkGuard>,
+    ) -> Self {
+        Self {
+            code: symbol,
+            exchcd,
+            period,
+            start_yyyymmdd,
+            end_yyyymmdd,
+            exchgubun: "",
+            qrycnt: 0,
+            max_pages,
+            max_transient_attempts: 0,
+            lane: if guard.is_some() {
+                "background-repair/backfill"
+            } else {
+                "interactive-market-data"
+            },
+            execution_window: None,
+            max_physical_attempts: None,
+            guard,
+        }
+    }
+
+    pub(crate) fn with_window(
+        mut self,
+        execution_window: crate::ls_coordinator::ExecutionWindow,
+    ) -> Self {
+        self.execution_window = Some(execution_window);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_update(mut self) -> Self {
+        self.max_transient_attempts = 1;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capped_daily(mut self, max_physical_attempts: u8) -> Self {
+        self.max_pages = u32::from(max_physical_attempts);
+        self.max_physical_attempts = Some(max_physical_attempts);
+        self
+    }
+
+    pub(crate) fn capped_overseas(mut self, max_physical_attempts: u8) -> Self {
+        self.max_pages = self
+            .max_pages
+            .min(u32::from(max_physical_attempts));
+        self.max_physical_attempts = Some(max_physical_attempts);
+        self
+    }
 }
 
 impl LsAuth {
@@ -532,19 +647,13 @@ impl LsAuth {
         end_yyyymmdd: &str,
         exchgubun: &str,
     ) -> Result<Vec<Candle>> {
-        self.fetch_daily_chart_bounded(
+        self.fetch_daily_chart_bounded(ChartFetchOptions::domestic(
             code,
             period,
             start_yyyymmdd,
             end_yyyymmdd,
             exchgubun,
-            500,
-            40,
-            12,
-            "background-repair/backfill",
-            None,
-            None,
-        )
+        ))
         .await
     }
 
@@ -559,17 +668,8 @@ impl LsAuth {
         execution_window: crate::ls_coordinator::ExecutionWindow,
     ) -> Result<Vec<Candle>> {
         self.fetch_daily_chart_bounded(
-            code,
-            period,
-            start_yyyymmdd,
-            end_yyyymmdd,
-            exchgubun,
-            500,
-            40,
-            12,
-            "background-repair/backfill",
-            Some(execution_window),
-            None,
+            ChartFetchOptions::domestic(code, period, start_yyyymmdd, end_yyyymmdd, exchgubun)
+                .with_window(execution_window),
         )
         .await
     }
@@ -591,19 +691,13 @@ impl LsAuth {
         end_yyyymmdd: &str,
         exchgubun: &str,
     ) -> Result<Vec<Candle>> {
-        self.fetch_daily_chart_bounded(
+        self.fetch_daily_chart_bounded(ChartFetchOptions::page(
             code,
             period,
             start_yyyymmdd,
             end_yyyymmdd,
             exchgubun,
-            20,
-            1,
-            12,
-            "interactive-market-data",
-            None,
-            None,
-        )
+        ))
         .await
     }
 
@@ -620,17 +714,8 @@ impl LsAuth {
         exchgubun: &str,
     ) -> Result<Vec<Candle>> {
         self.fetch_daily_chart_bounded(
-            code,
-            period,
-            start_yyyymmdd,
-            end_yyyymmdd,
-            exchgubun,
-            500,
-            40,
-            1,
-            "background-repair/backfill",
-            None,
-            None,
+            ChartFetchOptions::domestic(code, period, start_yyyymmdd, end_yyyymmdd, exchgubun)
+                .for_update(),
         )
         .await
     }
@@ -647,17 +732,9 @@ impl LsAuth {
         max_physical_attempts: u8,
     ) -> Result<Vec<Candle>> {
         self.fetch_daily_chart_bounded(
-            code,
-            period,
-            start_yyyymmdd,
-            end_yyyymmdd,
-            exchgubun,
-            500,
-            u32::from(max_physical_attempts),
-            1,
-            "background-repair/backfill",
-            None,
-            Some(max_physical_attempts),
+            ChartFetchOptions::domestic(code, period, start_yyyymmdd, end_yyyymmdd, exchgubun)
+                .for_update()
+                .capped_daily(max_physical_attempts),
         )
         .await
     }
@@ -674,17 +751,9 @@ impl LsAuth {
         execution_window: crate::ls_coordinator::ExecutionWindow,
     ) -> Result<Vec<Candle>> {
         self.fetch_daily_chart_bounded(
-            code,
-            period,
-            start_yyyymmdd,
-            end_yyyymmdd,
-            exchgubun,
-            500,
-            40,
-            1,
-            "background-repair/backfill",
-            Some(execution_window),
-            None,
+            ChartFetchOptions::domestic(code, period, start_yyyymmdd, end_yyyymmdd, exchgubun)
+                .for_update()
+                .with_window(execution_window),
         )
         .await
     }
@@ -702,17 +771,10 @@ impl LsAuth {
         max_physical_attempts: u8,
     ) -> Result<Vec<Candle>> {
         self.fetch_daily_chart_bounded(
-            code,
-            period,
-            start_yyyymmdd,
-            end_yyyymmdd,
-            exchgubun,
-            500,
-            u32::from(max_physical_attempts),
-            1,
-            "background-repair/backfill",
-            Some(execution_window),
-            Some(max_physical_attempts),
+            ChartFetchOptions::domestic(code, period, start_yyyymmdd, end_yyyymmdd, exchgubun)
+                .for_update()
+                .with_window(execution_window)
+                .capped_daily(max_physical_attempts),
         )
         .await
     }
@@ -721,18 +783,22 @@ impl LsAuth {
     /// `max_pages`는 연속 커서를 따라갈 최대 페이지 수(1이면 커서를 아예 따라가지 않는다).
     async fn fetch_daily_chart_bounded(
         &self,
-        code: &str,
-        period: &str,
-        start_yyyymmdd: &str,
-        end_yyyymmdd: &str,
-        exchgubun: &str,
-        qrycnt: u32,
-        max_pages: u32,
-        max_transient_attempts: u32,
-        lane: &str,
-        execution_window: Option<crate::ls_coordinator::ExecutionWindow>,
-        max_physical_attempts: Option<u8>,
+        options: ChartFetchOptions<'_>,
     ) -> Result<Vec<Candle>> {
+        let ChartFetchOptions {
+            code,
+            period,
+            start_yyyymmdd,
+            end_yyyymmdd,
+            exchgubun,
+            qrycnt,
+            max_pages,
+            max_transient_attempts,
+            lane,
+            execution_window,
+            max_physical_attempts,
+            ..
+        } = options;
         let work_unit = format!("{code}:{period}:{exchgubun}");
         let gubun = ls_period_gubun(period);
         let mut out: Vec<Candle> = Vec::new();
@@ -1075,15 +1141,18 @@ impl LsAuth {
         guard: Option<&OverseasWalkGuard>,
     ) -> Result<OverseasChartFetch> {
         self.walk_overseas_minute(
-            exchcd,
-            symbol,
+            ChartFetchOptions::overseas(
+                exchcd,
+                symbol,
+                "",
+                start_yyyymmdd,
+                end_yyyymmdd,
+                max_pages,
+                guard,
+            ),
             ncnt,
-            start_yyyymmdd,
-            end_yyyymmdd,
-            max_pages,
             stop_before_local_date,
             None,
-            guard,
             None,
             None,
         )
@@ -1093,25 +1162,25 @@ impl LsAuth {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn walk_overseas_minute(
         &self,
-        exchcd: &str,
-        symbol: &str,
+        options: ChartFetchOptions<'_>,
         ncnt: u32,
-        start_yyyymmdd: &str,
-        end_yyyymmdd: &str,
-        max_pages: u32,
         stop_before_local_date: Option<&str>,
         stop_before_start_ts: Option<i64>,
-        guard: Option<&OverseasWalkGuard>,
         collection_root: Option<&str>,
         resume: Option<&(String, String)>,
     ) -> Result<OverseasChartFetch> {
+        let ChartFetchOptions {
+            code: symbol,
+            exchcd,
+            start_yyyymmdd,
+            end_yyyymmdd,
+            max_pages,
+            lane,
+            guard,
+            ..
+        } = options;
         let symbol = symbol.trim().to_ascii_uppercase();
         let exchcd = exchcd.trim().to_string();
-        let lane = if guard.is_some() {
-            "background-repair/backfill"
-        } else {
-            "interactive-market-data"
-        };
         let work_unit = format!("{exchcd}{symbol}:{ncnt}m");
         let mut acc = OverseasChartFetch::new("g3203");
         acc.request_generation = crate::us_chart_observation::next_generation();
@@ -1293,7 +1362,7 @@ impl LsAuth {
         max_pages: u32,
         guard: Option<&OverseasWalkGuard>,
     ) -> Result<OverseasChartFetch> {
-        self.fetch_overseas_daily_chart_inner(
+        self.fetch_overseas_daily_chart_inner(ChartFetchOptions::overseas(
             exchcd,
             symbol,
             period,
@@ -1301,9 +1370,7 @@ impl LsAuth {
             end_yyyymmdd,
             max_pages,
             guard,
-            None,
-            None,
-        )
+        ))
         .await
     }
 
@@ -1320,15 +1387,16 @@ impl LsAuth {
         execution_window: crate::ls_coordinator::ExecutionWindow,
     ) -> Result<OverseasChartFetch> {
         self.fetch_overseas_daily_chart_inner(
-            exchcd,
-            symbol,
-            period,
-            start_yyyymmdd,
-            end_yyyymmdd,
-            max_pages,
-            guard,
-            Some(execution_window),
-            None,
+            ChartFetchOptions::overseas(
+                exchcd,
+                symbol,
+                period,
+                start_yyyymmdd,
+                end_yyyymmdd,
+                max_pages,
+                guard,
+            )
+            .with_window(execution_window),
         )
         .await
     }
@@ -1347,15 +1415,17 @@ impl LsAuth {
         max_physical_attempts: u8,
     ) -> Result<OverseasChartFetch> {
         self.fetch_overseas_daily_chart_inner(
-            exchcd,
-            symbol,
-            period,
-            start_yyyymmdd,
-            end_yyyymmdd,
-            max_pages.min(u32::from(max_physical_attempts)),
-            guard,
-            Some(execution_window),
-            Some(max_physical_attempts),
+            ChartFetchOptions::overseas(
+                exchcd,
+                symbol,
+                period,
+                start_yyyymmdd,
+                end_yyyymmdd,
+                max_pages,
+                guard,
+            )
+            .with_window(execution_window)
+            .capped_overseas(max_physical_attempts),
         )
         .await
     }
@@ -1373,40 +1443,40 @@ impl LsAuth {
         max_physical_attempts: u8,
     ) -> Result<OverseasChartFetch> {
         self.fetch_overseas_daily_chart_inner(
-            exchcd,
-            symbol,
-            period,
-            start_yyyymmdd,
-            end_yyyymmdd,
-            max_pages.min(u32::from(max_physical_attempts)),
-            guard,
-            None,
-            Some(max_physical_attempts),
+            ChartFetchOptions::overseas(
+                exchcd,
+                symbol,
+                period,
+                start_yyyymmdd,
+                end_yyyymmdd,
+                max_pages,
+                guard,
+            )
+            .capped_overseas(max_physical_attempts),
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn fetch_overseas_daily_chart_inner(
         &self,
-        exchcd: &str,
-        symbol: &str,
-        period: &str,
-        start_yyyymmdd: &str,
-        end_yyyymmdd: &str,
-        max_pages: u32,
-        guard: Option<&OverseasWalkGuard>,
-        execution_window: Option<crate::ls_coordinator::ExecutionWindow>,
-        max_physical_attempts: Option<u8>,
+        options: ChartFetchOptions<'_>,
     ) -> Result<OverseasChartFetch> {
+        let ChartFetchOptions {
+            code: symbol,
+            exchcd,
+            period,
+            start_yyyymmdd,
+            end_yyyymmdd,
+            max_pages,
+            lane,
+            guard,
+            execution_window,
+            max_physical_attempts,
+            ..
+        } = options;
         let symbol = symbol.trim().to_ascii_uppercase();
         let exchcd = exchcd.trim().to_string();
         let gubun = ls_period_gubun(period);
-        let lane = if guard.is_some() {
-            "background-repair/backfill"
-        } else {
-            "interactive-market-data"
-        };
         let work_unit = format!("{exchcd}{symbol}:{period}");
         let mut acc = OverseasChartFetch::new("g3204");
         acc.gubun = gubun.to_string();

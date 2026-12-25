@@ -877,7 +877,14 @@ pub(crate) async fn collect(staging_parent: &Path, canonical_root: &Path, gatewa
     require_daily(&spec.coordinates)?;
     require_targets(canonical_root, &spec.coordinates)?;
     let ls = if spec.coordinates.iter().any(Coordinate::is_us) {
-        Some(crate::ls_rest::LsAuth::from_env(reqwest::Client::new()).context("LS ingestion principal unavailable")?)
+        Some(
+            crate::ls_rest::LsAuth::from_env(
+                crate::net_egress::ipv4_client_builder()
+                    .build()
+                    .context("LS ingestion HTTP client")?,
+            )
+            .context("LS ingestion principal unavailable")?,
+        )
     } else { None };
     collect_sources(staging_parent, canonical_root, gateway_url, spec, ls.as_ref()).await
 }

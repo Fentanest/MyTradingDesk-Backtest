@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
-use chrono::{Duration, FixedOffset, NaiveDate, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, TimeZone, Utc};
 use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -49,6 +49,101 @@ pub fn now_kst_naive() -> chrono::NaiveDateTime {
 pub fn today_kst_yyyymmdd() -> String {
     today_kst_date().format("%Y%m%d").to_string()
 }
+
+/// Parse a `%Y-%m-%d` or `%Y%m%d` calendar date (trimmed).
+pub fn parse_ymd_flexible(raw: &str) -> Option<NaiveDate> {
+    let raw = raw.trim();
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(raw, "%Y%m%d"))
+        .ok()
+}
+
+/// Local wall-clock time `date` + `seconds` in `tz` as a UTC epoch second.
+/// Returns `None` on invalid/ambiguous/nonexistent local times.
+pub fn local_epoch(
+    date: NaiveDate,
+    seconds: u32,
+    tz: chrono_tz::Tz,
+) -> Option<i64> {
+    let wall = date
+        .and_hms_opt(0, 0, 0)?
+        .checked_add_signed(Duration::seconds(i64::from(seconds)))?;
+    tz.from_local_datetime(&wall).single().map(|at| at.timestamp())
+}
+
+/// UTC epoch second formatted as RFC3339 (empty on out-of-range input).
+pub fn epoch_to_rfc3339(ts: i64) -> String {
+    DateTime::from_timestamp(ts, 0)
+        .map(|value| value.to_rfc3339())
+        .unwrap_or_default()
+}
+
+/// Current UTC time as RFC3339 with millisecond precision and `Z` suffix.
+pub fn now_rfc3339_millis() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Parse a strict 24-hour `"HH:MM"` timestamp into `(hour, minute)`.
+pub fn parse_hhmm_tuple(raw: &str) -> Option<(u32, u32)> {
+    let (hour, minute) = raw.trim().split_once(':')?;
+    let hour: u32 = hour.trim().parse().ok()?;
+    let minute: u32 = minute.trim().parse().ok()?;
+    (hour < 24 && minute < 60).then_some((hour, minute))
+}
+
+/// Validate a single path component against traversal and separator injection.
+/// Mirrors the historical reader rule: non-empty, no `..`, only
+/// ASCII alphanumerics plus `-`, `_`, `@`, `.`.
+pub fn safe_path_component(raw: &str) -> Option<&str> {
+    let value = raw.trim();
+    if value.is_empty()
+        || value.contains("..")
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'@' | b'.'))
+    {
+        return None;
+    }
+    Some(value)
+}
+
+/// Bounded cache insertion helper: preserves the historical clear-when-full
+/// policy shared by the HTTP summary/list/update summary projections.
+pub struct LruCacheStore;
+
+impl LruCacheStore {
+    pub fn insert_bounded<K: std::hash::Hash + Eq, V>(
+        cache: &mut std::collections::HashMap<K, V>,
+        capacity: usize,
+        key: K,
+        value: V,
+    ) {
+        if cache.len() >= capacity && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, value);
+    }
+}
+
+/// Exponential backoff with deterministic jitter percent in
+/// `[100 - jitter_pct, 100 + jitter_pct]`.
+pub fn exponential_jitter_delay(
+    attempt: u32,
+    base_ms: u64,
+    max_ms: u64,
+    jitter_pct: u64,
+) -> std::time::Duration {
+    let exponent = attempt.saturating_sub(1).min(5);
+    let base_ms = base_ms
+        .saturating_mul(1u64 << exponent)
+        .min(max_ms);
+    let spread = jitter_pct.saturating_mul(2).saturating_add(1);
+    let jitter_percent = 100u64
+        .saturating_sub(jitter_pct)
+        .saturating_add((u64::from(attempt) * 17) % spread);
+    std::time::Duration::from_millis(base_ms.saturating_mul(jitter_percent) / 100)
+}
+
 
 /// Wall-clock wait until the next KST `hh:mm:00` (today if still ahead,
 /// otherwise tomorrow). Falls back to 1h when the interval doesn't convert.

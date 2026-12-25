@@ -70,7 +70,7 @@ impl EngineState {
         }
         crate::boot_recovery_metrics::progress(true, if ledger.error.is_some() { "failed" } else { "complete" });
         drop(_capture);
-        let http = reqwest::Client::builder()
+        let http = crate::net_egress::ipv4_client_builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .expect("reqwest client");

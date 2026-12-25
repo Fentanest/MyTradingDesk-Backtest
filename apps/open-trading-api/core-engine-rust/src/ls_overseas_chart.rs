@@ -2458,9 +2458,7 @@ fn next_regular_open_after(now: i64) -> i64 {
 }
 
 fn rfc3339_epoch(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|value| value.to_rfc3339())
-        .unwrap_or_default()
+    crate::util::epoch_to_rfc3339(ts)
 }
 
 /// D 현재 봉의 권위 단계가 바뀌는 다음 ET 경계(평일 09:30 / 16:00 / 20:00)를

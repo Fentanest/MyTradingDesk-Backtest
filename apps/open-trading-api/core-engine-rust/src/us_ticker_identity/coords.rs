@@ -185,8 +185,7 @@ pub(crate) fn initialize_by_id_layout(
 }
 
 pub(crate) fn valid_period(period: &str) -> bool {
-    matches!(period, "D" | "W" | "M" | "Y")
-        || crate::candle_store::minute_ncnt(period).is_some()
+    crate::store_timeframe::valid_us_period(period)
 }
 
 fn ensure_period(period: &str) -> Result<()> {

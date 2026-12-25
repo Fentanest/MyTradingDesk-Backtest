@@ -298,7 +298,7 @@ impl Client {
         if secret.len() < 32 {
             return None;
         }
-        let http = reqwest::Client::builder()
+        let http = crate::net_egress::ipv4_client_builder()
             .timeout(std::time::Duration::from_secs(300))
             .build()
             .expect("LS coordinator HTTP client");
@@ -530,14 +530,7 @@ impl Client {
 /// Bounded exponential retry with per-process/time jitter. This only retries
 /// coordinator admission; it never resends an already-issued broker request.
 fn coordinator_retry_delay(attempt: u32) -> std::time::Duration {
-    let exponent = attempt.saturating_sub(1).min(5);
-    let base_ms = (200u64.saturating_mul(1u64 << exponent)).min(3_200);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos() as u64;
-    let jitter_percent = 80 + nanos % 41;
-    std::time::Duration::from_millis(base_ms * jitter_percent / 100)
+    crate::util::exponential_jitter_delay(attempt, 200, 3_200, 20)
 }
 
 #[cfg(test)]

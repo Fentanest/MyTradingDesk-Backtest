@@ -1,5 +1,5 @@
 //! SPLIT-P6-U10D: LEAN 17744/a2537513, Apache-2.0, default settings.
-use super::{body, lower_shadow, upper, Candle, Decimal, DecimalBar, BODY, DOJI, NEAR};
+use super::{body, color_decimal as color, hi, lo, lower_shadow, upper, Candle, Decimal, DecimalBar, BODY, DOJI, NEAR};
 
 pub(super) fn warmup(id: &str) -> Option<usize> {
     match id {
@@ -11,20 +11,6 @@ pub(super) fn warmup(id: &str) -> Option<usize> {
         _ => None,
     }
 }
-fn color(c: &DecimalBar) -> Decimal {
-    if c.close >= c.open {
-        Decimal::ONE
-    } else {
-        -Decimal::ONE
-    }
-}
-fn hi(c: &DecimalBar) -> Decimal {
-    c.open.max(c.close)
-}
-fn lo(c: &DecimalBar) -> Decimal {
-    c.open.min(c.close)
-}
-
 pub(super) fn signals(id: &str, input: &[Candle], period: usize) -> Vec<f64> {
     let decimal: Vec<_> = input.iter().map(DecimalBar::from_candle).collect();
     let mut out = vec![0.0; input.len()];

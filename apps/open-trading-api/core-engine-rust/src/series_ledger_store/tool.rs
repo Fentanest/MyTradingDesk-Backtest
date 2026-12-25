@@ -4,12 +4,13 @@
 
 use super::{
     format,
+    invalid,
     migration::{self, ImportRequest},
-    owner::IdentityResolver,
+    parse_usize, resolver,
     Caps, ErrorKind, StoreError,
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 #[derive(Serialize)]
 struct Status {
@@ -52,26 +53,12 @@ struct Args {
     deadline: Duration,
 }
 
-fn input_error(detail: impl Into<String>) -> StoreError {
-    StoreError::new(ErrorKind::InvalidFormat, detail)
-}
-
-fn parse_usize(values: &BTreeMap<String, String>, key: &str) -> Result<usize, StoreError> {
-    values
-        .get(key)
-        .ok_or_else(|| input_error(format!("missing --{key}")))?
-        .parse::<usize>()
-        .ok()
-        .filter(|value| *value > 0)
-        .ok_or_else(|| input_error(format!("invalid --{key}")))
-}
-
 fn required<'a>(values: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str, StoreError> {
     values
         .get(key)
         .map(String::as_str)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| input_error(format!("missing --{key}")))
+        .ok_or_else(|| invalid(format!("missing --{key}")))
 }
 
 fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, StoreError> {
@@ -80,18 +67,18 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, StoreError> {
         .next()
         .as_deref()
         .and_then(Command::parse)
-        .ok_or_else(|| input_error("expected inspect/import/resume/verify/activate"))?;
+        .ok_or_else(|| invalid("expected inspect/import/resume/verify/activate"))?;
     let mut values = BTreeMap::new();
     while let Some(flag) = raw.next() {
         let key = flag
             .strip_prefix("--")
             .filter(|key| !key.is_empty())
-            .ok_or_else(|| input_error(format!("invalid argument {flag}")))?;
+            .ok_or_else(|| invalid(format!("invalid argument {flag}")))?;
         let value = raw
             .next()
-            .ok_or_else(|| input_error(format!("missing value for {flag}")))?;
+            .ok_or_else(|| invalid(format!("missing value for {flag}")))?;
         if values.insert(key.to_owned(), value).is_some() {
-            return Err(input_error(format!("duplicate {flag}")));
+            return Err(invalid(format!("duplicate {flag}")));
         }
     }
     let common = [
@@ -113,7 +100,7 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, StoreError> {
     };
     for key in values.keys() {
         if !common.contains(&key.as_str()) && !specific.contains(&key.as_str()) {
-            return Err(input_error(format!("unknown --{key}")));
+            return Err(invalid(format!("unknown --{key}")));
         }
     }
     for key in common.iter().chain(specific) {
@@ -125,7 +112,7 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, StoreError> {
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        return Err(input_error(
+        return Err(invalid(
             "--expected-head must be a lowercase git digest",
         ));
     }
@@ -144,7 +131,7 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, StoreError> {
         || caps.max_date_entries > defaults.max_date_entries
         || caps.max_coordinate_bytes > defaults.max_coordinate_bytes
     {
-        return Err(input_error("CLI may lower but not raise the adopted caps"));
+        return Err(invalid("CLI may lower but not raise the adopted caps"));
     }
     let deadline_seconds = parse_usize(&values, "deadline-seconds")? as u64;
     let deadline_cap = match command {
@@ -154,7 +141,7 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, StoreError> {
         Command::Inspect => defaults.small_fault_case_deadline_seconds,
     };
     if deadline_seconds > deadline_cap {
-        return Err(input_error("deadline exceeds the adopted command cap"));
+        return Err(invalid("deadline exceeds the adopted command cap"));
     }
     Ok(Args {
         command,
@@ -165,10 +152,6 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, StoreError> {
         deadline: Duration::from_secs(deadline_seconds),
         values,
     })
-}
-
-fn resolver() -> IdentityResolver {
-    Arc::new(crate::data_integrity_ledger::series_identity_for_store_ref)
 }
 
 fn execute(args: &Args) -> Result<Status, StoreError> {
@@ -240,7 +223,7 @@ fn execute(args: &Args) -> Result<Status, StoreError> {
                 None
             } else {
                 if !format::is_hex(expected, 64) {
-                    return Err(input_error("--expected-active must be none or sha256"));
+                    return Err(invalid("--expected-active must be none or sha256"));
                 }
                 Some(expected)
             };

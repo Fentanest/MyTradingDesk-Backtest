@@ -9,7 +9,7 @@ use crate::candle_ingestion_fetch::{index_bucket_start, index_next_bucket};
 // A shared general-purpose client may transparently retry protocol NACKs or
 // follow redirects. Page reservations authorize exactly one gateway delivery.
 static PAGE_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
+    crate::net_egress::ipv4_client_builder()
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(0)

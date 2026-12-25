@@ -285,6 +285,28 @@ pub fn validate_or_quarantine_with_raw(
     })
 }
 
+/// Persist one integrity record to its quarantine lane.
+fn write_integrity_record<T: Serialize>(
+    data_root: &str,
+    target: &str,
+    lane: &str,
+    record: &T,
+) -> Result<PathBuf, IntegrityError> {
+    let path = quarantine_path_in_lane(data_root, target, lane);
+    let body = serde_json::to_string_pretty(record)
+        .map_err(|error| IntegrityError::QuarantineWrite {
+            target: target.to_string(),
+            source: anyhow::Error::new(error),
+        })?;
+    crate::backfill_util::write_atomic(&path, &(body + "\n")).map_err(|error| {
+        IntegrityError::QuarantineWrite {
+            target: target.to_string(),
+            source: error,
+        }
+    })?;
+    Ok(path)
+}
+
 /// Record exact source-row replacements before the canonical writer runs.
 pub fn record_provider_repairs(
     data_root: &str,
@@ -296,7 +318,6 @@ pub fn record_provider_repairs(
     if repairs.is_empty() {
         return Ok(None);
     }
-    let path = quarantine_path_in_lane(data_root, target, "provider-repairs");
     let record = ProviderRepairRecord {
         schema_version: 2,
         reason: "independent_provider_row_replacement",
@@ -307,18 +328,7 @@ pub fn record_provider_repairs(
         recorded_at: chrono::Utc::now().to_rfc3339(),
         repairs,
     };
-    let body =
-        serde_json::to_string_pretty(&record).map_err(|error| IntegrityError::QuarantineWrite {
-            target: target.to_string(),
-            source: anyhow::Error::new(error),
-        })?;
-    crate::backfill_util::write_atomic(&path, &(body + "\n")).map_err(|error| {
-        IntegrityError::QuarantineWrite {
-            target: target.to_string(),
-            source: error,
-        }
-    })?;
-    Ok(Some(path))
+    write_integrity_record(data_root, target, "provider-repairs", &record).map(Some)
 }
 
 /// Persist every explicitly skippable provider placeholder before ingestion
@@ -333,7 +343,6 @@ pub fn quarantine_provider_skips(
     if skipped_rows.is_empty() {
         return Ok(None);
     }
-    let path = quarantine_path_in_lane(data_root, target, "skipped-provider-rows");
     let record = ProviderSkipRecord {
         schema_version: 2,
         reason: "provider_non_market_rows_skipped",
@@ -344,18 +353,7 @@ pub fn quarantine_provider_skips(
         recorded_at: chrono::Utc::now().to_rfc3339(),
         skipped_rows,
     };
-    let body =
-        serde_json::to_string_pretty(&record).map_err(|error| IntegrityError::QuarantineWrite {
-            target: target.to_string(),
-            source: anyhow::Error::new(error),
-        })?;
-    crate::backfill_util::write_atomic(&path, &(body + "\n")).map_err(|error| {
-        IntegrityError::QuarantineWrite {
-            target: target.to_string(),
-            source: error,
-        }
-    })?;
-    Ok(Some(path))
+    write_integrity_record(data_root, target, "skipped-provider-rows", &record).map(Some)
 }
 
 fn quarantine_path(data_root: &str, target: &str) -> PathBuf {

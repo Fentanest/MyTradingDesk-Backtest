@@ -56,12 +56,10 @@ fn count_provenance_fsync() {
     PROVENANCE_FSYNC_COUNT.with(|count| count.set(count.get() + 1));
 }
 fn fsync_file(file: &std::fs::File) -> std::io::Result<()> {
-    count_provenance_fsync();
-    file.sync_all()
+    crate::backfill_util::fsync_file_counted(file, count_provenance_fsync)
 }
 fn sync_parent(path: &Path) -> Result<()> {
-    count_provenance_fsync();
-    crate::backfill_util::sync_parent(path)
+    crate::backfill_util::sync_parent_counted(path, count_provenance_fsync)
 }
 fn durable_key(path: &Path, metadata: &std::fs::Metadata) -> DurableImmutableKey {
     (

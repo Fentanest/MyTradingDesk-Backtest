@@ -221,10 +221,7 @@ fn queue_identity(state: &UpdateCoordinateState) -> (String, String, String) {
 
 fn bucket_target(bucket_id: &str) -> Option<String> {
     let raw = bucket_id.trim().strip_prefix("D:").unwrap_or(bucket_id.trim());
-    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        .ok()
-        .or_else(|| NaiveDate::parse_from_str(raw, "%Y%m%d").ok())
-        .map(|date| date.format("%Y%m%d").to_string())
+    crate::util::parse_ymd_flexible(raw).map(|date| date.format("%Y%m%d").to_string())
 }
 
 fn coordinate_path(

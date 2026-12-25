@@ -668,7 +668,7 @@ pub async fn collect_domestic(path: &Path) -> Result<Value> {
 }
 
 async fn collect_domestic_from(path: &Path, base_url: &str) -> Result<Value> {
-    let client = reqwest::Client::builder()
+    let client = crate::net_egress::ipv4_client_builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()?;
     let (kospi, kosdaq) = tokio::try_join!(

@@ -1251,12 +1251,10 @@ fn count_wal_fsync() {
     WAL_FSYNC_COUNT.with(|count| count.set(count.get() + 1));
 }
 fn sync_file(file: &fs::File) -> std::io::Result<()> {
-    count_wal_fsync();
-    file.sync_all()
+    crate::backfill_util::fsync_file_counted(file, count_wal_fsync)
 }
 fn sync_parent(path: &Path) -> Result<()> {
-    count_wal_fsync();
-    crate::backfill_util::sync_parent(path)
+    crate::backfill_util::sync_parent_counted(path, count_wal_fsync)
 }
 
 #[cfg(test)]

@@ -19,9 +19,7 @@ pub(super) fn membership(rows: &[Candle], period: &str) -> BTreeSet<String> {
     bucket_membership(rows, period)
 }
 fn date(raw: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(raw, "%Y%m%d"))
-        .ok()
+    crate::util::parse_ymd_flexible(raw)
 }
 
 pub(super) fn plan(

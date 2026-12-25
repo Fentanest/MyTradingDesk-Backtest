@@ -36,6 +36,50 @@ pub(crate) fn read_for_timeframe(
     crate::candle_store::period_for_timeframe(timeframe).map(&mut read).unwrap_or_default()
 }
 
+/// Shared boolean query parsing for `include_today`.
+pub(crate) fn parse_include_today(raw: Option<&str>, default: bool) -> bool {
+    match raw
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+/// Provider observation period validation (KR rejects foreign minute periods).
+pub(crate) fn valid_period(market: Option<&str>, period: &str) -> bool {
+    matches!(period, "D" | "W" | "M" | "Y" | "1m")
+        || (market != Some("kr")
+            && matches!(period, "3m" | "5m" | "10m" | "15m" | "30m" | "60m" | "120m" | "240m"))
+}
+
+/// US store coordinate period validation.
+pub(crate) fn valid_us_period(period: &str) -> bool {
+    matches!(period, "D" | "W" | "M" | "Y")
+        || crate::candle_store::minute_ncnt(period).is_some()
+}
+
+/// Canonical benchmark timeframe component (`D`/`W`/`M`/`Y`/`Nm`).
+pub(crate) fn canonical_timeframe(raw: &str) -> Option<String> {
+    let normalized = crate::historical_reader::normalize_timeframe(raw);
+    crate::util::safe_path_component(&normalized).map(str::to_owned)
+}
+
+/// Canonical provider observation period to its expectation timeframe.
+pub(crate) fn canonical_period_timeframe(
+    period: &str,
+) -> anyhow::Result<Option<crate::candle_expectations::Timeframe>> {
+    if crate::candle_store::minute_ncnt(period).is_some() {
+        Ok(None)
+    } else {
+        crate::candle_expectations::Timeframe::parse(period).map(Some)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

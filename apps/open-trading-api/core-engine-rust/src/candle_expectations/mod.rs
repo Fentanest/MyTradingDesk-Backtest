@@ -25,7 +25,7 @@ pub use periods::{DateRange, FormingReason, PeriodKey, PeriodOutcome, PeriodStat
 
 use crate::calendar_contract::{clock_seconds, hash, Contract, Window};
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use chrono_tz::{America::New_York, Asia::Seoul, Tz};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -484,16 +484,17 @@ fn minute_step(interval: &str) -> Result<i64> {
     }
 }
 fn local_epoch(date: NaiveDate, seconds: i64, zone: Tz) -> Result<i64> {
-    let wall = date
-        .and_hms_opt(0, 0, 0)
-        .context("date midnight")?
-        .checked_add_signed(Duration::seconds(seconds))
-        .context("date overflow")?;
-    Ok(zone
-        .from_local_datetime(&wall)
-        .single()
-        .context("ambiguous_or_nonexistent_boundary")?
-        .timestamp())
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let shifted = if days == 0 && seconds >= 0 {
+        date
+    } else {
+        date.checked_add_signed(Duration::days(days))
+            .context("date overflow")?
+    };
+    let seconds = u32::try_from(day_seconds).context("date overflow")?;
+    crate::util::local_epoch(shifted, seconds, zone)
+        .context("ambiguous_or_nonexistent_boundary")
 }
 fn clock_label(seconds: i64) -> String {
     let s = seconds.rem_euclid(86400);

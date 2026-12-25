@@ -132,12 +132,14 @@ pub(crate) fn open(path: &Path) -> Result<File> {
 /// Legacy callers classify missing evidence as a coordinate conflict. Keep the
 /// original io::Error, while physical readers may still supply StoreError.
 pub(crate) fn is_not_found(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        || error
-            .downcast_ref::<StoreError>()
-            .is_some_and(StoreError::is_not_found)
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            || cause
+                .downcast_ref::<StoreError>()
+                .is_some_and(StoreError::is_not_found)
+    })
 }
 pub(crate) struct HashRead<R> {
     reader: crate::util::HashingReader<R>,

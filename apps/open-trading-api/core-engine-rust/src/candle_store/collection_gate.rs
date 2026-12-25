@@ -53,6 +53,34 @@ pub(crate) struct ShuttingDown;
 
 static ACTIVE: LazyLock<Mutex<HashMap<String, Active>>> = LazyLock::new(Default::default);
 
+/// Shared per-root FIFO slot pool state used by the US gate and both gate
+/// notifiers. The candle gate owns its wider `Active` record.
+#[derive(Default)]
+pub(crate) struct SlotPoolState {
+    pub(crate) pool: TrSlotPool,
+    pub(crate) changed: Arc<tokio::sync::Notify>,
+}
+
+/// Notify wake primitive shared by both collection gates.
+pub(crate) fn gate_changed<K: Eq + std::hash::Hash, V: Default>(
+    active: &Mutex<HashMap<K, V>>,
+    key: K,
+    changed: impl FnOnce(&mut V) -> &mut Arc<tokio::sync::Notify>,
+) -> Arc<tokio::sync::Notify> {
+    let mut all = active.lock().unwrap();
+    changed(all.entry(key).or_default()).clone()
+}
+
+/// Release an admitted TR slot and wake waiters.
+pub(crate) fn release_pool_slot(
+    pool: &mut TrSlotPool,
+    changed: &Arc<tokio::sync::Notify>,
+    tr: &'static str,
+) {
+    pool.release(tr);
+    changed.notify_waiters();
+}
+
 #[cfg(test)]
 static AUTO_MAINTENANCE_REQUESTS: LazyLock<Mutex<BTreeMap<String, usize>>> =
     LazyLock::new(Default::default);
@@ -168,8 +196,7 @@ impl Drop for Slot {
     fn drop(&mut self) {
         let mut all = ACTIVE.lock().unwrap();
         let active = all.get_mut(&self.root).expect("admitted store");
-        active.slots.release(self.tr);
-        active.changed.notify_waiters();
+        release_pool_slot(&mut active.slots, &active.changed, self.tr);
     }
 }
 pub(crate) fn try_enter(root: &str, period: &str, healthy: usize, ceiling: usize) -> Option<Slot> {
@@ -190,13 +217,7 @@ pub(crate) fn try_enter(root: &str, period: &str, healthy: usize, ceiling: usize
     }
 }
 pub(crate) fn changed(root: &str) -> Arc<tokio::sync::Notify> {
-    ACTIVE
-        .lock()
-        .unwrap()
-        .entry(root_key(root))
-        .or_default()
-        .changed
-        .clone()
+    gate_changed(&ACTIVE, root_key(root), |active| &mut active.changed)
 }
 pub(crate) fn begin_shutdown(root: &str) {
     let mut all = ACTIVE.lock().unwrap();
@@ -414,12 +435,18 @@ pub(crate) fn coordinate_lock(
     crate::backfill_util::file_lock(&path)
 }
 
-tokio::task_local! { static DEADLINE: Instant; }
-pub(crate) async fn with_deadline<T>(deadline: Instant, future: impl Future<Output = T>) -> T {
-    DEADLINE.scope(deadline, future).await
+tokio::task_local! { static DEADLINE: Option<Instant>; }
+pub(crate) async fn with_deadline<T>(
+    deadline: impl Into<Option<Instant>>,
+    future: impl Future<Output = T>,
+) -> T {
+    DEADLINE.scope(deadline.into(), future).await
 }
 pub(crate) fn deadline_or(fallback: Instant) -> Instant {
-    DEADLINE.try_with(|d| *d).unwrap_or(fallback)
+    DEADLINE.try_with(|d| d.unwrap_or(fallback)).unwrap_or(fallback)
+}
+pub(crate) fn current_deadline() -> Option<Instant> {
+    DEADLINE.try_with(|d| *d).ok().flatten()
 }
 
 // F3: the existing root admission owns maintenance too. Refuse rather than

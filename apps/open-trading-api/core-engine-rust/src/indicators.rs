@@ -1490,6 +1490,28 @@ pub fn opening_range_range_pct(candles: &[Candle], opening_bars: usize) -> Vec<f
     opening_range_components(candles, opening_bars).3
 }
 
+fn time_window_guard(
+    candles: &[Candle],
+    allow_entry_after_hhmm: usize,
+    allow_entry_before_hhmm: usize,
+    force_exit_at_hhmm: usize,
+    allow_overnight: bool,
+    field: usize,
+) -> Vec<f64> {
+    let (allow_entry, force_exit, overnight) = time_window_guard_components(
+        candles,
+        allow_entry_after_hhmm,
+        allow_entry_before_hhmm,
+        force_exit_at_hhmm,
+        allow_overnight,
+    );
+    match field {
+        0 => allow_entry,
+        1 => force_exit,
+        _ => overnight,
+    }
+}
+
 pub fn time_window_guard_allow_entry(
     candles: &[Candle],
     allow_entry_after_hhmm: usize,
@@ -1497,14 +1519,14 @@ pub fn time_window_guard_allow_entry(
     force_exit_at_hhmm: usize,
     allow_overnight: bool,
 ) -> Vec<f64> {
-    time_window_guard_components(
+    time_window_guard(
         candles,
         allow_entry_after_hhmm,
         allow_entry_before_hhmm,
         force_exit_at_hhmm,
         allow_overnight,
+        0,
     )
-    .0
 }
 
 pub fn time_window_guard_force_exit(
@@ -1514,14 +1536,14 @@ pub fn time_window_guard_force_exit(
     force_exit_at_hhmm: usize,
     allow_overnight: bool,
 ) -> Vec<f64> {
-    time_window_guard_components(
+    time_window_guard(
         candles,
         allow_entry_after_hhmm,
         allow_entry_before_hhmm,
         force_exit_at_hhmm,
         allow_overnight,
+        1,
     )
-    .1
 }
 
 pub fn time_window_guard_overnight_allowed(
@@ -1531,14 +1553,14 @@ pub fn time_window_guard_overnight_allowed(
     force_exit_at_hhmm: usize,
     allow_overnight: bool,
 ) -> Vec<f64> {
-    time_window_guard_components(
+    time_window_guard(
         candles,
         allow_entry_after_hhmm,
         allow_entry_before_hhmm,
         force_exit_at_hhmm,
         allow_overnight,
+        2,
     )
-    .2
 }
 
 fn rolling_rsi_extreme(values: &[f64], period: usize, lookback: usize, use_min: bool) -> Vec<f64> {
@@ -1562,24 +1584,35 @@ fn rolling_rsi_extreme(values: &[f64], period: usize, lookback: usize, use_min: 
     out
 }
 
-pub fn rsi_regime_bull(
+#[allow(clippy::too_many_arguments)]
+fn rsi_regime(
     values: &[f64],
     period: usize,
     lookback: usize,
-    bull_floor: f64,
+    threshold: f64,
+    bull: bool,
 ) -> Vec<f64> {
-    rolling_rsi_extreme(values, period, lookback, true)
+    rolling_rsi_extreme(values, period, lookback, bull)
         .into_iter()
         .map(|value| {
             if value.is_nan() {
                 NAN
-            } else if value >= bull_floor {
+            } else if if bull { value >= threshold } else { value <= threshold } {
                 1.0
             } else {
                 0.0
             }
         })
         .collect()
+}
+
+pub fn rsi_regime_bull(
+    values: &[f64],
+    period: usize,
+    lookback: usize,
+    bull_floor: f64,
+) -> Vec<f64> {
+    rsi_regime(values, period, lookback, bull_floor, true)
 }
 
 pub fn rsi_regime_bear(
@@ -1588,56 +1621,34 @@ pub fn rsi_regime_bear(
     lookback: usize,
     bear_ceiling: f64,
 ) -> Vec<f64> {
-    rolling_rsi_extreme(values, period, lookback, false)
-        .into_iter()
-        .map(|value| {
-            if value.is_nan() {
-                NAN
-            } else if value <= bear_ceiling {
-                1.0
-            } else {
-                0.0
-            }
-        })
-        .collect()
+    rsi_regime(values, period, lookback, bear_ceiling, false)
+}
+
+fn is_local_pivot(values: &[f64], index: usize, span: usize, low: bool) -> bool {
+    if index < span || index + span >= values.len() {
+        return false;
+    }
+    let center = values[index];
+    if center.is_nan() {
+        return false;
+    }
+    for (offset, value) in values[index - span..=index + span].iter().enumerate() {
+        if offset == span {
+            continue;
+        }
+        if value.is_nan() || if low { *value <= center } else { *value >= center } {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_local_pivot_low(values: &[f64], index: usize, span: usize) -> bool {
-    if index < span || index + span >= values.len() {
-        return false;
-    }
-    let center = values[index];
-    if center.is_nan() {
-        return false;
-    }
-    for (offset, value) in values[index - span..=index + span].iter().enumerate() {
-        if offset == span {
-            continue;
-        }
-        if value.is_nan() || *value <= center {
-            return false;
-        }
-    }
-    true
+    is_local_pivot(values, index, span, true)
 }
 
 fn is_local_pivot_high(values: &[f64], index: usize, span: usize) -> bool {
-    if index < span || index + span >= values.len() {
-        return false;
-    }
-    let center = values[index];
-    if center.is_nan() {
-        return false;
-    }
-    for (offset, value) in values[index - span..=index + span].iter().enumerate() {
-        if offset == span {
-            continue;
-        }
-        if value.is_nan() || *value >= center {
-            return false;
-        }
-    }
-    true
+    is_local_pivot(values, index, span, false)
 }
 
 fn macd_divergence_signal(
@@ -2090,6 +2101,49 @@ pub(crate) fn adaptive_exit_components(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn adaptive_exit_field(
+    candles: &[Candle],
+    lookback: usize,
+    offset: usize,
+    trend_period: usize,
+    rsi_period: usize,
+    regime_lookback: usize,
+    bull_floor: f64,
+    base_trail_pct: f64,
+    bull_trail_pct: f64,
+    overheat_rsi: f64,
+    field: usize,
+) -> Vec<f64> {
+    let (
+        trail_level,
+        inhibit_exit,
+        allow_exit,
+        overheat_exit,
+        bull_mode,
+        trail_pct,
+    ) = adaptive_exit_components(
+        candles,
+        lookback,
+        offset,
+        trend_period,
+        rsi_period,
+        regime_lookback,
+        bull_floor,
+        base_trail_pct,
+        bull_trail_pct,
+        overheat_rsi,
+    );
+    match field {
+        0 => trail_level,
+        1 => inhibit_exit,
+        2 => allow_exit,
+        3 => overheat_exit,
+        4 => bull_mode,
+        _ => trail_pct,
+    }
+}
+
 pub fn adaptive_exit_trail_level(
     candles: &[Candle],
     lookback: usize,
@@ -2102,7 +2156,7 @@ pub fn adaptive_exit_trail_level(
     bull_trail_pct: f64,
     overheat_rsi: f64,
 ) -> Vec<f64> {
-    adaptive_exit_components(
+    adaptive_exit_field(
         candles,
         lookback,
         offset,
@@ -2113,8 +2167,8 @@ pub fn adaptive_exit_trail_level(
         base_trail_pct,
         bull_trail_pct,
         overheat_rsi,
+        0,
     )
-    .0
 }
 
 pub fn adaptive_exit_inhibit_exit(
@@ -2129,7 +2183,7 @@ pub fn adaptive_exit_inhibit_exit(
     bull_trail_pct: f64,
     overheat_rsi: f64,
 ) -> Vec<f64> {
-    adaptive_exit_components(
+    adaptive_exit_field(
         candles,
         lookback,
         offset,
@@ -2140,8 +2194,8 @@ pub fn adaptive_exit_inhibit_exit(
         base_trail_pct,
         bull_trail_pct,
         overheat_rsi,
+        1,
     )
-    .1
 }
 
 pub fn adaptive_exit_allow_exit(
@@ -2156,7 +2210,7 @@ pub fn adaptive_exit_allow_exit(
     bull_trail_pct: f64,
     overheat_rsi: f64,
 ) -> Vec<f64> {
-    adaptive_exit_components(
+    adaptive_exit_field(
         candles,
         lookback,
         offset,
@@ -2167,8 +2221,8 @@ pub fn adaptive_exit_allow_exit(
         base_trail_pct,
         bull_trail_pct,
         overheat_rsi,
+        2,
     )
-    .2
 }
 
 pub fn adaptive_exit_overheat_exit(
@@ -2183,7 +2237,7 @@ pub fn adaptive_exit_overheat_exit(
     bull_trail_pct: f64,
     overheat_rsi: f64,
 ) -> Vec<f64> {
-    adaptive_exit_components(
+    adaptive_exit_field(
         candles,
         lookback,
         offset,
@@ -2194,8 +2248,8 @@ pub fn adaptive_exit_overheat_exit(
         base_trail_pct,
         bull_trail_pct,
         overheat_rsi,
+        3,
     )
-    .3
 }
 
 pub fn adaptive_exit_bull_mode(
@@ -2210,7 +2264,7 @@ pub fn adaptive_exit_bull_mode(
     bull_trail_pct: f64,
     overheat_rsi: f64,
 ) -> Vec<f64> {
-    adaptive_exit_components(
+    adaptive_exit_field(
         candles,
         lookback,
         offset,
@@ -2221,8 +2275,8 @@ pub fn adaptive_exit_bull_mode(
         base_trail_pct,
         bull_trail_pct,
         overheat_rsi,
+        4,
     )
-    .4
 }
 
 pub fn adaptive_exit_trail_pct(
@@ -2237,7 +2291,7 @@ pub fn adaptive_exit_trail_pct(
     bull_trail_pct: f64,
     overheat_rsi: f64,
 ) -> Vec<f64> {
-    adaptive_exit_components(
+    adaptive_exit_field(
         candles,
         lookback,
         offset,
@@ -2248,8 +2302,8 @@ pub fn adaptive_exit_trail_pct(
         base_trail_pct,
         bull_trail_pct,
         overheat_rsi,
+        5,
     )
-    .5
 }
 
 /// Full supercycle-regime bundle: (active, score). Single-output wrappers below
@@ -2327,6 +2381,39 @@ pub(crate) fn supercycle_regime_components(
     (active, score_out)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn supercycle_regime_field(
+    candles: &[Candle],
+    trend_period: usize,
+    slope_lookback: usize,
+    rsi_period: usize,
+    regime_lookback: usize,
+    bull_floor: f64,
+    atr_period: usize,
+    atr_long_period: usize,
+    min_atr_ratio: f64,
+    volume_period: usize,
+    min_volume_ratio: f64,
+    min_score: f64,
+    field: usize,
+) -> Vec<f64> {
+    let (active, score) = supercycle_regime_components(
+        candles,
+        trend_period,
+        slope_lookback,
+        rsi_period,
+        regime_lookback,
+        bull_floor,
+        atr_period,
+        atr_long_period,
+        min_atr_ratio,
+        volume_period,
+        min_volume_ratio,
+        min_score,
+    );
+    if field == 0 { active } else { score }
+}
+
 pub fn supercycle_regime_active(
     candles: &[Candle],
     trend_period: usize,
@@ -2341,7 +2428,7 @@ pub fn supercycle_regime_active(
     min_volume_ratio: f64,
     min_score: f64,
 ) -> Vec<f64> {
-    supercycle_regime_components(
+    supercycle_regime_field(
         candles,
         trend_period,
         slope_lookback,
@@ -2354,8 +2441,8 @@ pub fn supercycle_regime_active(
         volume_period,
         min_volume_ratio,
         min_score,
+        0,
     )
-    .0
 }
 
 pub fn supercycle_regime_score(
@@ -2372,7 +2459,7 @@ pub fn supercycle_regime_score(
     min_volume_ratio: f64,
     min_score: f64,
 ) -> Vec<f64> {
-    supercycle_regime_components(
+    supercycle_regime_field(
         candles,
         trend_period,
         slope_lookback,
@@ -2385,8 +2472,8 @@ pub fn supercycle_regime_score(
         volume_period,
         min_volume_ratio,
         min_score,
+        1,
     )
-    .1
 }
 
 /// Daily-or-higher bars are at least ~23h apart (daily UTC-midnight bars are
@@ -2561,8 +2648,7 @@ pub(crate) fn higher_tf_rsi_regime_with(
     align_higher_tf_series(&higher_series, &mapping, candles.len())
 }
 
-/// Rolling N-bar high (e.g., 52-week high if N=52*5 daily bars).
-pub fn rolling_high(values: &[f64], period: usize) -> Vec<f64> {
+fn rolling_extreme(values: &[f64], period: usize, high: bool) -> Vec<f64> {
     let n = values.len();
     let mut out = vec![NAN; n];
     if period == 0 || period > n {
@@ -2572,24 +2658,21 @@ pub fn rolling_high(values: &[f64], period: usize) -> Vec<f64> {
         out[i] = values[i + 1 - period..=i]
             .iter()
             .cloned()
-            .fold(f64::MIN, f64::max);
+            .fold(
+                if high { f64::MIN } else { f64::MAX },
+                if high { f64::max } else { f64::min },
+            );
     }
     out
 }
 
+/// Rolling N-bar high (e.g., 52-week high if N=52*5 daily bars).
+pub fn rolling_high(values: &[f64], period: usize) -> Vec<f64> {
+    rolling_extreme(values, period, true)
+}
+
 pub fn rolling_low(values: &[f64], period: usize) -> Vec<f64> {
-    let n = values.len();
-    let mut out = vec![NAN; n];
-    if period == 0 || period > n {
-        return out;
-    }
-    for i in (period - 1)..n {
-        out[i] = values[i + 1 - period..=i]
-            .iter()
-            .cloned()
-            .fold(f64::MAX, f64::min);
-    }
-    out
+    rolling_extreme(values, period, false)
 }
 
 pub fn volume_sma(volume: &[f64], period: usize) -> Vec<f64> {
@@ -2782,7 +2865,12 @@ pub fn range_compression(
     out
 }
 
-pub fn lower_high_count(candles: &[Candle], lookback_bars: usize, offset_bars: usize) -> Vec<f64> {
+fn directional_change_count(
+    candles: &[Candle],
+    lookback_bars: usize,
+    offset_bars: usize,
+    high: bool,
+) -> Vec<f64> {
     let n = candles.len();
     let mut out = vec![NAN; n];
     if lookback_bars < 2 || offset_bars == 0 || lookback_bars + offset_bars > n {
@@ -2795,7 +2883,12 @@ pub fn lower_high_count(candles: &[Candle], lookback_bars: usize, offset_bars: u
         let window = &candles[start..end];
         let mut count = 0usize;
         for j in 1..window.len() {
-            if window[j].high < window[j - 1].high {
+            let changed = if high {
+                window[j].high < window[j - 1].high
+            } else {
+                window[j].low > window[j - 1].low
+            };
+            if changed {
                 count += 1;
             }
         }
@@ -2805,55 +2898,49 @@ pub fn lower_high_count(candles: &[Candle], lookback_bars: usize, offset_bars: u
     out
 }
 
+pub fn lower_high_count(candles: &[Candle], lookback_bars: usize, offset_bars: usize) -> Vec<f64> {
+    directional_change_count(candles, lookback_bars, offset_bars, true)
+}
+
 pub fn higher_low_count(candles: &[Candle], lookback_bars: usize, offset_bars: usize) -> Vec<f64> {
-    let n = candles.len();
+    directional_change_count(candles, lookback_bars, offset_bars, false)
+}
+
+fn shifted_rolling_extreme(values: &[f64], period: usize, offset: usize, high: bool) -> Vec<f64> {
+    let n = values.len();
     let mut out = vec![NAN; n];
-    if lookback_bars < 2 || offset_bars == 0 || lookback_bars + offset_bars > n {
+    if period == 0 || period + offset > n {
         return out;
     }
-
-    for i in (lookback_bars + offset_bars - 1)..n {
-        let end = i + 1 - offset_bars;
-        let start = end - lookback_bars;
-        let window = &candles[start..end];
-        let mut count = 0usize;
-        for j in 1..window.len() {
-            if window[j].low > window[j - 1].low {
-                count += 1;
-            }
-        }
-        out[i] = count as f64;
+    for i in (period + offset - 1)..n {
+        let end = i - offset;
+        let start = end + 1 - period;
+        out[i] = values[start..=end].iter().cloned().fold(
+            if high { f64::MIN } else { f64::MAX },
+            if high { f64::max } else { f64::min },
+        );
     }
-
     out
 }
 
 pub fn shifted_rolling_high(values: &[f64], period: usize, offset: usize) -> Vec<f64> {
-    let n = values.len();
-    let mut out = vec![NAN; n];
-    if period == 0 || period + offset > n {
-        return out;
-    }
-    for i in (period + offset - 1)..n {
-        let end = i - offset;
-        let start = end + 1 - period;
-        out[i] = values[start..=end].iter().cloned().fold(f64::MIN, f64::max);
-    }
-    out
+    shifted_rolling_extreme(values, period, offset, true)
 }
 
 pub fn shifted_rolling_low(values: &[f64], period: usize, offset: usize) -> Vec<f64> {
-    let n = values.len();
-    let mut out = vec![NAN; n];
-    if period == 0 || period + offset > n {
-        return out;
-    }
-    for i in (period + offset - 1)..n {
-        let end = i - offset;
-        let start = end + 1 - period;
-        out[i] = values[start..=end].iter().cloned().fold(f64::MAX, f64::min);
-    }
-    out
+    shifted_rolling_extreme(values, period, offset, false)
+}
+
+fn scale_rolling_level(refs: Vec<f64>, pct: f64) -> Vec<f64> {
+    refs.into_iter()
+        .map(|value| {
+            if value.is_nan() {
+                NAN
+            } else {
+                value * (1.0 + pct / 100.0)
+            }
+        })
+        .collect()
 }
 
 pub fn high_pullback_level(
@@ -2862,29 +2949,14 @@ pub fn high_pullback_level(
     offset: usize,
     pullback_pct: f64,
 ) -> Vec<f64> {
-    let refs = shifted_rolling_high(high, period, offset);
-    refs.into_iter()
-        .map(|value| {
-            if value.is_nan() {
-                NAN
-            } else {
-                value * (1.0 - pullback_pct / 100.0)
-            }
-        })
-        .collect()
+    scale_rolling_level(
+        shifted_rolling_high(high, period, offset),
+        -pullback_pct,
+    )
 }
 
 pub fn low_rebound_level(low: &[f64], period: usize, offset: usize, rebound_pct: f64) -> Vec<f64> {
-    let refs = shifted_rolling_low(low, period, offset);
-    refs.into_iter()
-        .map(|value| {
-            if value.is_nan() {
-                NAN
-            } else {
-                value * (1.0 + rebound_pct / 100.0)
-            }
-        })
-        .collect()
+    scale_rolling_level(shifted_rolling_low(low, period, offset), rebound_pct)
 }
 
 /// Upside mirror of `high_pullback_level`: the rolling-high reference (the highest
@@ -2897,16 +2969,10 @@ pub fn high_breakout_level(
     offset: usize,
     breakout_pct: f64,
 ) -> Vec<f64> {
-    let refs = shifted_rolling_high(high, period, offset);
-    refs.into_iter()
-        .map(|value| {
-            if value.is_nan() {
-                NAN
-            } else {
-                value * (1.0 + breakout_pct / 100.0)
-            }
-        })
-        .collect()
+    scale_rolling_level(
+        shifted_rolling_high(high, period, offset),
+        breakout_pct,
+    )
 }
 
 /// The single-series indicators (input is one `&[f64]`, not OHLC candles).

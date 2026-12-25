@@ -16,7 +16,6 @@ use std::{
     cell::RefCell,
     fs::{File, Metadata},
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -290,28 +289,10 @@ fn decode<T>(
     Ok((value, ticket))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Stamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mt: (i64, i64),
-    ct: (i64, i64),
-    mode: u32,
-    uid: u32,
-    links: u64,
-}
+type Stamp = crate::file_stamp::FileStamp;
 fn stamp(m: &Metadata) -> Stamp {
-    Stamp {
-        dev: m.dev(),
-        ino: m.ino(),
-        len: m.len(),
-        mt: (m.mtime(), m.mtime_nsec()),
-        ct: (m.ctime(), m.ctime_nsec()),
-        mode: m.mode(),
-        uid: m.uid(),
-        links: m.nlink(),
-    }
+    crate::file_stamp::FileStamp::from_metadata(m)
+        .unwrap_or(crate::file_stamp::FileStamp::NotRegular)
 }
 struct Observed {
     dir: Dir,
@@ -398,7 +379,7 @@ impl Observation {
         let size = input
             .stamp
             .as_ref()
-            .map(|s| s.len)
+            .and_then(|s| s.len())
             .context("audit missing file")?;
         if size > cap as u64 {
             return Err(Stop(Outcome::Unavailable).into());

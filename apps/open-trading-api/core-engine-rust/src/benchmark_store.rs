@@ -19,17 +19,11 @@ use std::path::{Path, PathBuf};
 use crate::candle::Candle;
 
 fn safe_component(raw: &str) -> Option<String> {
-    let value = raw.trim().to_string();
-    (!value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'@')))
-    .then_some(value)
+    crate::util::safe_path_component(raw).map(str::to_owned)
 }
 
 fn canonical_timeframe(raw: &str) -> Option<String> {
-    let normalized = crate::historical_reader::normalize_timeframe(raw);
-    safe_component(&normalized)
+    crate::store_timeframe::canonical_timeframe(raw)
 }
 
 fn canonical_target(market: &str, raw: &str) -> Option<String> {

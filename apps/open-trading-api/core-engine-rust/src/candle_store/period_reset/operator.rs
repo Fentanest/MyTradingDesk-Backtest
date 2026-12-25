@@ -6,6 +6,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use crate::candle_store::operator_common::{http_error, read, write, Request};
 use serde_json::json;
 
 // 1,000 ASCII paths of <=256 bytes fit twice (current + confirmed missing)
@@ -32,21 +33,8 @@ struct Intent {
     #[serde(default)]
     confirmed_unreceived: Vec<String>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Request {
-    intent_json: String,
-    scope_ref: String,
-    operation_digest: String,
-}
 fn run(root: &str, id: &str) -> PathBuf {
     directory(root).join("runs").join(id)
-}
-fn write(path: &Path, value: &impl Serialize) -> Result<()> {
-    crate::backfill_util::write_atomic(path, &serde_json::to_string_pretty(value)?)
-}
-fn read(path: &Path) -> Result<Value> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 fn artifact(root: &str, id: &str, expected: &str) -> Result<Artifact> {
     anyhow::ensure!(
@@ -187,7 +175,7 @@ fn release(root: &str, id: &str, expected: &str, cleanup: bool, confirmed: &[Str
     let missing = unreceived(&a, &receipts);
     if cleanup {
         anyhow::ensure!(confirmed.is_empty(), "confirm unreceived coordinates via confirm-release");
-        let saved = read(&confirmation).context("release confirmation required before cleanup")?;
+        let saved: Value = read(&confirmation).context("release confirmation required before cleanup")?;
         anyhow::ensure!(saved["artifact_sha256"] == expected && saved["run_id"] == id, "release binding mismatch");
         let accepted: Vec<String> = serde_json::from_value(saved.get("confirmed_unreceived").cloned().unwrap_or(json!([])))?;
         anyhow::ensure!(missing.iter().all(|c| accepted.contains(c)), "unreceived coordinates require explicit confirmation");
@@ -366,9 +354,6 @@ fn dispatch(
         }
     });
     Ok(response)
-}
-fn http_error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
-    (StatusCode::CONFLICT, Json(json!({"error":e.to_string()})))
 }
 pub(crate) async fn post_handler(
     State(state): State<Arc<EngineState>>,
@@ -646,7 +631,7 @@ mod tests {
         assert!(release(&root, "exception", hash, false, &[]).is_err());
         assert!(release(&root, "exception", hash, false, &[C.into()]).is_err());
         release(&root, "exception", hash, false, &missing).unwrap();
-        assert_eq!(read(&run(&root, "exception").join("release-confirmation.json")).unwrap()["confirmed_unreceived"], json!(missing));
+        assert_eq!(read::<Value>(&run(&root, "exception").join("release-confirmation.json")).unwrap()["confirmed_unreceived"], json!(missing));
         release(&root, "exception", hash, true, &[]).unwrap();
         assert!(!bundle_root(&root).unwrap().join("exception").exists());
         super::super::tests::cleanup(&root);

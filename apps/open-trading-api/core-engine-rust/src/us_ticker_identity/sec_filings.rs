@@ -2117,15 +2117,19 @@ fn contains_ascii_word(lower_haystack: &str, lower_needle: &str) -> bool {
     false
 }
 
-/// Strictly distinguishes primary common equity classes in Form 25-NSE
-/// `<descriptionClassSecurity>` from debt notes, warrants, rights, SPAC units,
-/// preferred shares, and preferred depositary shares.
-pub(crate) fn is_primary_equity_class(description: &str) -> bool {
-    let lower = description.to_ascii_lowercase();
+/// Equity cover-page vs class-description word policy.
+#[derive(Clone, Copy)]
+enum PrimaryEquityMode {
+    Class,
+    Cover,
+}
+
+fn is_primary_equity(text: &str, mode: PrimaryEquityMode) -> bool {
+    let lower = text.to_ascii_lowercase();
     if lower.contains('%') {
         return false;
     }
-    const HARD_NON_EQUITY_WORDS: &[&str] = &[
+    const CLASS_NON_EQUITY_WORDS: &[&str] = &[
         "note",
         "notes",
         "debenture",
@@ -2149,9 +2153,38 @@ pub(crate) fn is_primary_equity_class(description: &str) -> bool {
         "purchase contract",
         "purchase contracts",
     ];
-    if HARD_NON_EQUITY_WORDS
-        .iter()
-        .any(|w| contains_ascii_word(&lower, w))
+    const COVER_NON_EQUITY_WORDS: &[&str] = &[
+        "debenture",
+        "debentures",
+        "warrant",
+        "warrants",
+        "preferred",
+        "preference",
+        "purchase right",
+        "purchase rights",
+        "subscription right",
+        "subscription rights",
+        "senior note",
+        "senior notes",
+        "subordinated note",
+        "subordinated notes",
+        "convertible note",
+        "convertible notes",
+        "medium-term note",
+        "medium-term notes",
+        "promissory note",
+        "promissory notes",
+        "fixed rate",
+        "floating rate",
+        "trust preferred",
+        "purchase contract",
+        "purchase contracts",
+    ];
+    let terms = match mode {
+        PrimaryEquityMode::Class => CLASS_NON_EQUITY_WORDS,
+        PrimaryEquityMode::Cover => COVER_NON_EQUITY_WORDS,
+    };
+    if terms.iter().any(|w| contains_ascii_word(&lower, w))
         || lower.contains("due 19")
         || lower.contains("due 20")
     {
@@ -2182,6 +2215,13 @@ pub(crate) fn is_primary_equity_class(description: &str) -> bool {
     PRIMARY_EQUITY_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// Strictly distinguishes primary common equity classes in Form 25-NSE
+/// `<descriptionClassSecurity>` from debt notes, warrants, rights, SPAC units,
+/// preferred shares, and preferred depositary shares.
+pub(crate) fn is_primary_equity_class(description: &str) -> bool {
+    is_primary_equity(description, PrimaryEquityMode::Class)
+}
+
 /// Equity cover-page check for Form `8-A12B` / non-PDF `CERT` filings.
 /// Uses ASCII word boundaries so standard EDGAR headers ("UNITED STATES
 /// SECURITIES AND EXCHANGE COMMISSION") or boilerplate ("voting rights",
@@ -2189,66 +2229,7 @@ pub(crate) fn is_primary_equity_class(description: &str) -> bool {
 /// blocking debt, preferred, warrant, poison-pill purchase-right, and SPAC unit
 /// registrations.
 fn is_primary_equity_cover(cover: &str) -> bool {
-    let lower = cover.to_ascii_lowercase();
-    if lower.contains('%') {
-        return false;
-    }
-    const NON_EQUITY_COVER_TERMS: &[&str] = &[
-        "debenture",
-        "debentures",
-        "warrant",
-        "warrants",
-        "preferred",
-        "preference",
-        "purchase right",
-        "purchase rights",
-        "subscription right",
-        "subscription rights",
-        "senior note",
-        "senior notes",
-        "subordinated note",
-        "subordinated notes",
-        "convertible note",
-        "convertible notes",
-        "medium-term note",
-        "medium-term notes",
-        "promissory note",
-        "promissory notes",
-        "fixed rate",
-        "floating rate",
-        "trust preferred",
-        "purchase contract",
-        "purchase contracts",
-    ];
-    if NON_EQUITY_COVER_TERMS
-        .iter()
-        .any(|w| contains_ascii_word(&lower, w))
-        || lower.contains("due 19")
-        || lower.contains("due 20")
-    {
-        return false;
-    }
-    if lower.contains("american depositary share") || lower.contains("american depositary receipt")
-    {
-        return true;
-    }
-    if lower.contains("depositary share") || lower.contains("deposit share") {
-        return false;
-    }
-    if contains_ascii_word(&lower, "common unit") || contains_ascii_word(&lower, "common units") {
-        return true;
-    }
-    if contains_ascii_word(&lower, "unit") || contains_ascii_word(&lower, "units") {
-        return false;
-    }
-    const PRIMARY_EQUITY_MARKERS: &[&str] = &[
-        "common stock",
-        "common share",
-        "ordinary share",
-        "capital stock",
-        "shares of beneficial interest",
-    ];
-    PRIMARY_EQUITY_MARKERS.iter().any(|m| lower.contains(m))
+    is_primary_equity(cover, PrimaryEquityMode::Cover)
 }
 
 /// Collect every distinct canonical exchange (`NAS` / `AMS` / `NYS`) explicitly

@@ -48,13 +48,7 @@ fn directory(root: &str) -> PathBuf {
 /// A key's lower-case `cik-`/`fb__` segments are grammatical, so it is preserved
 /// verbatim instead of being corrupted by ticker uppercasing.
 pub(crate) fn normalize_identity(market: Market, raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if market == Market::Us {
-        if let Ok(key) = raw.parse::<crate::us_ticker_identity::UsSecurityKey>() {
-            return Some(key.as_str().to_owned());
-        }
-    }
-    targets::normalize_code(market, raw)
+    targets::normalize_override_key(market, raw)
 }
 
 fn path(root: &str, market: Market, code: &str) -> Result<PathBuf> {
@@ -484,14 +478,6 @@ fn resolved_us_ticker(
         .and_then(|key| key.symbol())
 }
 
-fn is_not_found(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    })
-}
-
 fn projected(root: &str, r: &Record) -> Value {
     let pending = r.state == "deleting" || r.state == "trashed" && Utc::now() >= r.expires_at;
     let mut v = json!(r);
@@ -842,7 +828,7 @@ fn saved_symbol_page(root: &str, market: Market, raw: &str, page: &Page) -> Resu
                                     }
                                 }
                             }
-                            Err(error) if is_not_found(&error) => {
+                            Err(error) if crate::candle_authority::is_not_found(&error) => {
                                 for timeframe in &timeframes {
                                     let dir = by_id.join(timeframe);
                                     let entries = match std::fs::read_dir(&dir) {

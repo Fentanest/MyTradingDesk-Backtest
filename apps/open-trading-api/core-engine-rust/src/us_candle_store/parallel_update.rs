@@ -209,26 +209,9 @@ pub(super) fn project(st: &mut UsUpdateState, legs: &[UpdateLeg]) {
 // lookup stats the file: atomic replacement, in-place corruption, permissions,
 // missing entries and failed directory reads must remain observable. Bound the
 // cache to four campaigns (daily/period plus their replacements).
-#[derive(PartialEq, Eq)]
-struct Stamp {
-    len: u64,
-    modified: std::time::SystemTime,
-    readonly: bool,
-    #[cfg(unix)]
-    identity: (u64, u64, i64, i64, u32),
-}
+type Stamp = crate::file_stamp::FileStamp;
 fn stamp(path: &Path) -> Result<Stamp> {
-    let m = std::fs::metadata(path)?;
-    Ok(Stamp {
-        len: m.len(),
-        modified: m.modified()?,
-        readonly: m.permissions().readonly(),
-        #[cfg(unix)]
-        identity: {
-            use std::os::unix::fs::MetadataExt;
-            (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.mode())
-        },
-    })
+    Ok(crate::file_stamp::FileStamp::read(path)?)
 }
 #[derive(Default)]
 struct ReadCache {

@@ -865,7 +865,7 @@ async fn sync_from(
     let Some(user_agent) = configured_user_agent()? else {
         return Ok(SecSyncOutcome::DisabledNoUserAgent);
     };
-    let client = Client::builder()
+    let client = crate::net_egress::ipv4_client_builder()
         .user_agent(user_agent)
         .timeout(Duration::from_secs_f64(REQUEST_TIMEOUT))
         .redirect(reqwest::redirect::Policy::none())
@@ -2005,13 +2005,13 @@ pub(crate) async fn sync_submissions_and_apply_from(
         return Ok(SecSubmissionsSyncReport::default());
     }
 
-    let client = Client::builder()
+    let client = crate::net_egress::ipv4_client_builder()
         .user_agent(user_agent.clone())
         .timeout(Duration::from_secs_f64(REQUEST_TIMEOUT))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()?;
-    let bulk_client = Client::builder()
+    let bulk_client = crate::net_egress::ipv4_client_builder()
         .user_agent(user_agent)
         .timeout(Duration::from_secs_f64(BULK_DOWNLOAD_TIMEOUT))
         .redirect(reqwest::redirect::Policy::none())

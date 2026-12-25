@@ -443,7 +443,7 @@ async fn refresh_from(root: &Path, base: &str) -> Result<()> {
         .filter(Value::is_object)
         .unwrap_or(json!({"schema_version":1}));
     let downloaded = async {
-        let client = reqwest::Client::builder()
+        let client = crate::net_egress::ipv4_client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
         let Some(raw) = download_until_shutdown(key, &client, base, "manifest.json").await? else {

@@ -1,6 +1,6 @@
 //! SPLIT-P6-U10B: literal rules from LEAN 17744 (a2537513), Apache-2.0.
 //! GapSideBySideWhite is explicitly in this batch but reads three candles.
-use super::{body, lower_shadow, upper, Candle, Decimal, DecimalBar, BODY, DEFAULTS, DOJI, NEAR};
+use super::{body, color, lower_shadow, upper, Candle, Decimal, DecimalBar, BODY, DEFAULTS, DOJI, NEAR};
 
 pub(super) fn warmup(id: &str) -> Option<usize> {
     match id {
@@ -14,13 +14,6 @@ pub(super) fn warmup(id: &str) -> Option<usize> {
     }
 }
 
-fn color(c: &DecimalBar) -> f64 {
-    if c.close >= c.open {
-        1.0
-    } else {
-        -1.0
-    }
-}
 fn body_gap_up(c: &DecimalBar, p: &DecimalBar) -> bool {
     c.open.min(c.close) > p.open.max(p.close)
 }

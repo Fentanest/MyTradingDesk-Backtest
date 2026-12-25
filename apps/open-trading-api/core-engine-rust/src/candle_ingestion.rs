@@ -130,11 +130,6 @@ impl AdmissionRetryGuard {
 impl Drop for AdmissionRetryGuard {
     fn drop(&mut self) {ADMISSION_RETRY_SCHEDULED.store(false, Ordering::SeqCst);}
 }
-struct WorkerRunningGuard<'a>(&'a AtomicBool);
-impl Drop for WorkerRunningGuard<'_> {
-    fn drop(&mut self) {self.0.store(false,Ordering::SeqCst);}
-}
-
 const INTEGRITY_RECOLLECTION_MAX_ATTEMPTS: u32 = 3;
 pub(super) const INDEX_PERIOD_FINALIZATION_CURSOR: &str = "index_period_finalization_v1";
 const INDEX_PERIOD_FINALIZATION_MARKER: &str = "index_kr_period_finalization_v4";
@@ -4811,7 +4806,7 @@ fn spawn_worker_for_requests_with_clock(
         }
         return;
     }
-    let running_guard=WorkerRunningGuard(&WORKER_RUNNING);
+    let running_guard=crate::backfill_util::AtomicFlagGuard::new(&WORKER_RUNNING);
     tokio::spawn(async move {
         let running_guard=running_guard;
         // BT #127: admission runs here (not on the HTTP handler thread) with the
@@ -6309,7 +6304,7 @@ mod tests {
     #[test]
     fn unit2_worker_liveness_clears_when_unpolled_future_is_dropped() {
         let running=AtomicBool::new(true);
-        let guard=WorkerRunningGuard(&running);
+        let guard=crate::backfill_util::AtomicFlagGuard::new(&running);
         let future=async move {let _guard=guard;std::future::pending::<()>().await;};
         drop(future);
         assert!(!running.load(Ordering::Acquire));
@@ -9282,7 +9277,7 @@ mod tests {
         let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")));
         // Exercise unbounded public registration without starting a second worker.
         assert!(WORKER_RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok());
-        let _worker = WorkerRunningGuard(&WORKER_RUNNING);
+        let _worker = crate::backfill_util::AtomicFlagGuard::new(&WORKER_RUNNING);
         for (asset, market, symbol) in [("equity_kr","krx","005930"),("equity_us","us","AAPL")] {
             let body = serde_json::from_value(json!({"asset":asset,"market":market,"symbol":symbol,"timeframe":"D"})).unwrap();
             let (status, Json(registered)) = registration_handler(State(state.clone()), Json(body)).await.unwrap();

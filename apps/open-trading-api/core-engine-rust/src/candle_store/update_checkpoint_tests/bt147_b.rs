@@ -399,7 +399,7 @@ async fn bt147_b_batched_commit_keeps_basis_mismatch_rejection() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("basis_mismatch"), "{error:#}");
-    assert_eq!(mock.requests.lock().unwrap().len(), 2, "two pages in one batched commit");
+    assert_eq!(mock.requests.lock().unwrap().len(), 1, "single page covers the requested window");
     assert_eq!(test_offloaded_merge_runtime_count(&root), 1);
     let stored = read_candles(&root, "krx", "W", "000001");
     assert!(stored.iter().all(|row| (row.close - 100.0).abs() < 0.01), "rejected batch preserves stored rows");

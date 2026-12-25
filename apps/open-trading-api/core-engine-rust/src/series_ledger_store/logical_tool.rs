@@ -3,7 +3,9 @@
 //! payloads, and emits JSONL. Legacy input is strict-streamed one series at a
 //! time. It never creates a namespace, candidate, output, WAL record, or ACK.
 
-use super::{migration, owner::IdentityResolver, Caps, ErrorKind, StoreError};
+use super::{
+    invalid, migration, parse_usize, resolver, Caps, ErrorKind, StoreError,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -11,7 +13,6 @@ use std::{
     fs::File,
     io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 #[derive(Deserialize)]
@@ -42,20 +43,6 @@ struct Args {
     scope: PathBuf,
     max_scope_bytes: usize,
     caps: Caps,
-}
-
-fn invalid(detail: impl Into<String>) -> StoreError {
-    StoreError::new(ErrorKind::InvalidFormat, detail)
-}
-
-fn parse_usize(values: &BTreeMap<String, String>, key: &str) -> Result<usize, StoreError> {
-    values
-        .get(key)
-        .ok_or_else(|| invalid(format!("missing --{key}")))?
-        .parse::<usize>()
-        .ok()
-        .filter(|value| *value > 0)
-        .ok_or_else(|| invalid(format!("invalid --{key}")))
 }
 
 fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, StoreError> {
@@ -113,10 +100,6 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, StoreError> {
         max_scope_bytes,
         caps,
     })
-}
-
-fn resolver() -> IdentityResolver {
-    Arc::new(crate::data_integrity_ledger::series_identity_for_store_ref)
 }
 
 fn read_scope(path: &Path, max_bytes: usize, caps: &Caps) -> Result<Scope, StoreError> {

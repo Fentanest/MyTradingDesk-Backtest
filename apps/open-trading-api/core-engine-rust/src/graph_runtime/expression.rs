@@ -818,129 +818,60 @@ impl Parser {
         self.parse_or()
     }
 
-    fn parse_or(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_and()?;
-        while matches!(self.peek(), Some(Token::Op("||"))) {
+    fn parse_left_assoc(
+        &mut self,
+        operand: fn(&mut Self) -> Result<Expr, String>,
+        operators: &[&'static str],
+    ) -> Result<Expr, String> {
+        let mut expr = operand(self)?;
+        while let Some(op) = self.peek_binary_op(operators) {
             self.next();
+            let right = operand(self)?;
             expr = Expr::Binary {
                 left: Box::new(expr),
-                op: "||",
-                right: Box::new(self.parse_and()?),
+                op,
+                right: Box::new(right),
             };
         }
         Ok(expr)
+    }
+
+    fn peek_binary_op(&self, operators: &[&'static str]) -> Option<&'static str> {
+        let Some(Token::Op(current)) = self.peek() else {
+            return None;
+        };
+        operators
+            .iter()
+            .copied()
+            .find(|candidate| *candidate == *current)
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        self.parse_left_assoc(Self::parse_and, &["||"])
     }
 
     fn parse_and(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_coalesce()?;
-        while matches!(self.peek(), Some(Token::Op("&&"))) {
-            self.next();
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op: "&&",
-                right: Box::new(self.parse_coalesce()?),
-            };
-        }
-        Ok(expr)
+        self.parse_left_assoc(Self::parse_coalesce, &["&&"])
     }
 
     fn parse_coalesce(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_equality()?;
-        while matches!(self.peek(), Some(Token::Op("??"))) {
-            self.next();
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op: "??",
-                right: Box::new(self.parse_equality()?),
-            };
-        }
-        Ok(expr)
+        self.parse_left_assoc(Self::parse_equality, &["??"])
     }
 
     fn parse_equality(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_comparison()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Op("==")) => Some("=="),
-                Some(Token::Op("!=")) => Some("!="),
-                _ => None,
-            };
-            let Some(op) = op else {
-                break;
-            };
-            self.next();
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(self.parse_comparison()?),
-            };
-        }
-        Ok(expr)
+        self.parse_left_assoc(Self::parse_comparison, &["==", "!="])
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_term()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Op(">")) => Some(">"),
-                Some(Token::Op("<")) => Some("<"),
-                Some(Token::Op(">=")) => Some(">="),
-                Some(Token::Op("<=")) => Some("<="),
-                _ => None,
-            };
-            let Some(op) = op else {
-                break;
-            };
-            self.next();
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(self.parse_term()?),
-            };
-        }
-        Ok(expr)
+        self.parse_left_assoc(Self::parse_term, &[">", "<", ">=", "<="])
     }
 
     fn parse_term(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_factor()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Op("+")) => Some("+"),
-                Some(Token::Op("-")) => Some("-"),
-                _ => None,
-            };
-            let Some(op) = op else {
-                break;
-            };
-            self.next();
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(self.parse_factor()?),
-            };
-        }
-        Ok(expr)
+        self.parse_left_assoc(Self::parse_factor, &["+", "-"])
     }
 
     fn parse_factor(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_unary()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Op("*")) => Some("*"),
-                Some(Token::Op("/")) => Some("/"),
-                _ => None,
-            };
-            let Some(op) = op else {
-                break;
-            };
-            self.next();
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(self.parse_unary()?),
-            };
-        }
-        Ok(expr)
+        self.parse_left_assoc(Self::parse_unary, &["*", "/"])
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {

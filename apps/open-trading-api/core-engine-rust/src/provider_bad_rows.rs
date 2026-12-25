@@ -4,6 +4,7 @@
 use anyhow::{anyhow, ensure, Context, Result};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use crate::candle_store::minute_ncnt;
+use crate::file_stamp::FileStamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -198,13 +199,13 @@ fn snapshot_cache_lookup_and_touch(
     drop(retired);
     Ok(hit)
 }
-struct DecodeFlight {
-    outcome: Mutex<Option<std::result::Result<Arc<Snapshot>, String>>>,
+struct SingleFlight<T> {
+    outcome: Mutex<Option<T>>,
     done: Condvar,
     #[cfg(test)]
     waiters: std::sync::atomic::AtomicUsize,
 }
-impl Default for DecodeFlight {
+impl<T> Default for SingleFlight<T> {
     fn default() -> Self {
         Self {
             outcome: Mutex::new(None),
@@ -214,14 +215,42 @@ impl Default for DecodeFlight {
         }
     }
 }
-static INFLIGHT_DECODE: LazyLock<Mutex<HashMap<SnapshotKey, Arc<DecodeFlight>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-struct DecodeFlightGuard {
-    key: SnapshotKey,
-    flight: Arc<DecodeFlight>,
+type SharedFlight<T, E> =
+    Arc<SingleFlight<std::result::Result<T, E>>>;
+type FlightRegistry<K, T, E> =
+    LazyLock<Mutex<HashMap<K, SharedFlight<T, E>>>>;
+struct SingleFlightGuard<K, T, E>
+where
+    K: Eq + std::hash::Hash + Clone + 'static,
+    T: 'static,
+    E: 'static,
+{
+    key: K,
+    flight: SharedFlight<T, E>,
+    inflight: &'static FlightRegistry<K, T, E>,
+    aborted: Option<E>,
 }
-impl DecodeFlightGuard {
-    fn complete(&self, result: std::result::Result<Arc<Snapshot>, String>) {
+impl<K, T, E> SingleFlightGuard<K, T, E>
+where
+    K: Eq + std::hash::Hash + Clone + 'static,
+    T: 'static,
+    E: 'static,
+{
+    fn new(
+        key: K,
+        flight: SharedFlight<T, E>,
+        inflight: &'static FlightRegistry<K, T, E>,
+        aborted: E,
+    ) -> Self {
+        Self {
+            key,
+            flight,
+            inflight,
+            aborted: Some(aborted),
+        }
+    }
+
+    fn complete(&self, result: std::result::Result<T, E>) {
         let mut outcome = self
             .flight
             .outcome
@@ -232,7 +261,12 @@ impl DecodeFlightGuard {
         }
     }
 }
-impl Drop for DecodeFlightGuard {
+impl<K, T, E> Drop for SingleFlightGuard<K, T, E>
+where
+    K: Eq + std::hash::Hash + Clone + 'static,
+    T: 'static,
+    E: 'static,
+{
     fn drop(&mut self) {
         {
             let mut outcome = self
@@ -241,10 +275,13 @@ impl Drop for DecodeFlightGuard {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if outcome.is_none() {
-                *outcome = Some(Err("badrow_decode_aborted".into()));
+                if let Some(aborted) = self.aborted.take() {
+                    *outcome = Some(Err(aborted));
+                }
             }
         }
-        let mut inflight = INFLIGHT_DECODE
+        let mut inflight = self
+            .inflight
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if inflight
@@ -257,6 +294,11 @@ impl Drop for DecodeFlightGuard {
         self.flight.done.notify_all();
     }
 }
+
+type DecodeFlight = SingleFlight<std::result::Result<Arc<Snapshot>, String>>;
+static INFLIGHT_DECODE: LazyLock<Mutex<HashMap<SnapshotKey, Arc<DecodeFlight>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+type DecodeFlightGuard = SingleFlightGuard<SnapshotKey, Arc<Snapshot>, String>;
 #[cfg(test)]
 static DECODE_SNAPSHOT_CALLS: LazyLock<Mutex<HashMap<SnapshotKey, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -413,60 +455,6 @@ pub(crate) const REFETCH_CONCURRENCY: usize = 1;
 pub(crate) const REFETCH_COOLDOWN_SECONDS: i64 = 60;
 const KIS_HASH: &str = "kis-raw-row-strings-v1";
 const JSON_HASH: &str = "provider-json-row-v1";
-
-#[derive(Clone, PartialEq, Eq)]
-enum FileStamp {
-    Missing,
-    Present {
-        len: u64,
-        modified: SystemTime,
-        #[cfg(unix)]
-        inode: (u64, u64),
-        #[cfg(unix)]
-        changed: (i64, i64),
-    },
-}
-
-impl FileStamp {
-    fn read(path: &Path) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::Missing),
-            Err(error) => return Err(error),
-        };
-        Ok(Self::Present {
-            len: metadata.len(),
-            modified: metadata.modified()?,
-            #[cfg(unix)]
-            inode: (metadata.dev(), metadata.ino()),
-            #[cfg(unix)]
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        })
-    }
-
-    /// Racy-clean guard (git "racy" rule): a file modified or changed within one
-    /// second of `verified_at` may still be rewritten inside the same timestamp
-    /// tick with the same length, so its stamp is never evidence of its bytes.
-    fn racy(&self, verified_at: i64) -> bool {
-        let Self::Present { modified, #[cfg(unix)] changed, .. } = self else {
-            return false;
-        };
-        let modified_secs = modified
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(i64::MAX);
-        if modified_secs >= verified_at - 1 {
-            return true;
-        }
-        #[cfg(unix)]
-        if changed.0 >= verified_at - 1 {
-            return true;
-        }
-        false
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -630,9 +618,7 @@ pub(crate) fn row_hash(raw: &Value, version: &str) -> Result<String> {
 }
 
 pub(crate) fn valid_period(market: Option<&str>, period: &str) -> bool {
-    matches!(period, "D" | "W" | "M" | "Y" | "1m")
-        || (market != Some("kr")
-            && matches!(period, "3m" | "5m" | "10m" | "15m" | "30m" | "60m" | "120m" | "240m"))
+    crate::store_timeframe::valid_period(market, period)
 }
 
 pub(crate) fn bucket(o: &Observation) -> Result<Option<String>> {
@@ -1007,10 +993,12 @@ pub(super) fn load_cached(root: &str) -> Result<Arc<Snapshot>> {
             Err(message) => Err(anyhow!(message)),
         };
     }
-    let guard = DecodeFlightGuard {
-        key: key.clone(),
-        flight: flight.clone(),
-    };
+    let guard = DecodeFlightGuard::new(
+        key.clone(),
+        flight.clone(),
+        &INFLIGHT_DECODE,
+        "badrow_decode_aborted".into(),
+    );
     #[cfg(test)]
     {
         let want = DECODE_LEADER_HOLD
@@ -1758,11 +1746,7 @@ fn validate_canonical_rows(rows: &[crate::candle_csv::Row]) -> Result<()> {
 }
 
 fn canonical_timeframe(period: &str) -> Result<Option<crate::candle_expectations::Timeframe>> {
-    if minute_ncnt(period).is_some() {
-        Ok(None)
-    } else {
-        crate::candle_expectations::Timeframe::parse(period).map(Some)
-    }
+    crate::store_timeframe::canonical_period_timeframe(period)
 }
 
 fn canonical_bucket(
@@ -2084,13 +2068,7 @@ pub(crate) fn list(root: &str, f: &Filter) -> Result<Value> {
 /// Last field: true = full verification (`summary`), false = incremental (HTTP).
 type SummaryFlightKey = (SummaryCacheKey, u64, u64, bool);
 type SummaryFlightOutcome = std::result::Result<(Value, usize), Arc<anyhow::Error>>;
-#[derive(Default)]
-struct SummaryFlight {
-    outcome: Mutex<Option<SummaryFlightOutcome>>,
-    done: Condvar,
-    #[cfg(test)]
-    waiters: std::sync::atomic::AtomicUsize,
-}
+type SummaryFlight = SingleFlight<SummaryFlightOutcome>;
 static INFLIGHT_SUMMARY: LazyLock<Mutex<HashMap<SummaryFlightKey, Arc<SummaryFlight>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 #[cfg(test)]
@@ -2111,26 +2089,34 @@ struct SummaryFinished {
 }
 pub(crate) const HTTP_SUMMARY_STALE_WAIT: std::time::Duration =
     std::time::Duration::from_secs(2);
-#[cfg(test)]
 static HTTP_SUMMARY_STALE_WAIT_MS: LazyLock<Mutex<HashMap<String, u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 #[cfg(test)]
 static HTTP_SUMMARY_WORKER_DELAY_MS: LazyLock<Mutex<HashMap<String, u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn http_summary_stale_wait(canonical_root: &str) -> std::time::Duration {
-    #[cfg(test)]
+fn stale_wait_override(
+    canonical_root: &str,
+    overrides: &LazyLock<Mutex<HashMap<String, u64>>>,
+    default: std::time::Duration,
+) -> std::time::Duration {
+    if let Some(ms) = overrides
+        .lock()
+        .ok()
+        .and_then(|map| map.get(canonical_root).copied())
     {
-        if let Some(ms) = HTTP_SUMMARY_STALE_WAIT_MS
-            .lock()
-            .ok()
-            .and_then(|map| map.get(canonical_root).copied())
-        {
-            return std::time::Duration::from_millis(ms);
-        }
+        return std::time::Duration::from_millis(ms);
     }
     let _ = canonical_root;
-    HTTP_SUMMARY_STALE_WAIT
+    default
+}
+
+fn http_summary_stale_wait(canonical_root: &str) -> std::time::Duration {
+    stale_wait_override(
+        canonical_root,
+        &HTTP_SUMMARY_STALE_WAIT_MS,
+        HTTP_SUMMARY_STALE_WAIT,
+    )
 }
 
 #[cfg(test)]
@@ -2159,56 +2145,15 @@ pub(crate) fn set_http_summary_worker_delay_for_test(root: &str, ms: u64) {
     }
 }
 
-struct HttpSummaryFlight {
-    outcome: Mutex<Option<std::result::Result<SummaryFinished, Arc<anyhow::Error>>>>,
-    done: Condvar,
-    #[cfg(test)]
-    waiters: std::sync::atomic::AtomicUsize,
-}
-impl Default for HttpSummaryFlight {
-    fn default() -> Self {
-        Self {
-            outcome: Mutex::new(None),
-            done: Condvar::new(),
-            #[cfg(test)]
-            waiters: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-}
+type HttpSummaryFlight =
+    SingleFlight<std::result::Result<SummaryFinished, Arc<anyhow::Error>>>;
 static INFLIGHT_HTTP_SUMMARY: LazyLock<Mutex<HashMap<SummaryCacheKey, Arc<HttpSummaryFlight>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 #[cfg(test)]
 static HTTP_SUMMARY_LEADER_HOLD: LazyLock<Mutex<HashMap<String, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-struct HttpSummaryFlightGuard {
-    key: SummaryCacheKey,
-    flight: Arc<HttpSummaryFlight>,
-}
-impl Drop for HttpSummaryFlightGuard {
-    fn drop(&mut self) {
-        {
-            let mut outcome = self
-                .flight
-                .outcome
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if outcome.is_none() {
-                *outcome = Some(Err(Arc::new(anyhow!("summary_compute_aborted"))));
-            }
-        }
-        let mut inflight = INFLIGHT_HTTP_SUMMARY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if inflight
-            .get(&self.key)
-            .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
-        {
-            inflight.remove(&self.key);
-        }
-        drop(inflight);
-        self.flight.done.notify_all();
-    }
-}
+type HttpSummaryFlightGuard =
+    SingleFlightGuard<SummaryCacheKey, SummaryFinished, Arc<anyhow::Error>>;
 
 fn is_transient_shared_summary(error: &anyhow::Error) -> bool {
     is_transient_canonical_contention(error)
@@ -2260,10 +2205,12 @@ fn start_http_summary_flight(
     let spawned = std::thread::Builder::new()
         .name("badrow-summary-refresh".into())
         .spawn(move || {
-            let guard = HttpSummaryFlightGuard {
-                key: thread_key.clone(),
-                flight: thread_flight.clone(),
-            };
+            let guard = HttpSummaryFlightGuard::new(
+                thread_key.clone(),
+                thread_flight.clone(),
+                &INFLIGHT_HTTP_SUMMARY,
+                Arc::new(anyhow!("summary_compute_aborted")),
+            );
             #[cfg(test)]
             {
                 let want = HTTP_SUMMARY_LEADER_HOLD
@@ -2360,25 +2307,8 @@ impl std::error::Error for SharedSummaryError {
 }
 
 /// Removes the flight and wakes followers even if the leader panics.
-struct SummaryFlightGuard {
-    key: SummaryFlightKey,
-    flight: Arc<SummaryFlight>,
-}
-impl Drop for SummaryFlightGuard {
-    fn drop(&mut self) {
-        {
-            let mut outcome = self.flight.outcome.lock().unwrap_or_else(|e| e.into_inner());
-            if outcome.is_none() {
-                *outcome = Some(Err(Arc::new(anyhow!("summary_compute_aborted"))));
-            }
-        }
-        INFLIGHT_SUMMARY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
-        self.flight.done.notify_all();
-    }
-}
+type SummaryFlightGuard =
+    SingleFlightGuard<SummaryFlightKey, (Value, usize), Arc<anyhow::Error>>;
 
 fn singleflight_summary(
     key: SummaryFlightKey,
@@ -2404,7 +2334,12 @@ fn singleflight_summary(
         }
         return outcome.clone().expect("flight outcome set");
     }
-    let guard = SummaryFlightGuard { key: key.clone(), flight: flight.clone() };
+    let guard = SummaryFlightGuard::new(
+        key.clone(),
+        flight.clone(),
+        &INFLIGHT_SUMMARY,
+        Arc::new(anyhow!("summary_compute_aborted")),
+    );
     #[cfg(test)]
     {
         let want = SUMMARY_LEADER_HOLD
@@ -2517,10 +2452,9 @@ fn store_http_summary_cache(
     let Ok(mut cache) = HTTP_SUMMARY_CACHE.lock() else {
         return;
     };
-    if cache.len() >= HTTP_SUMMARY_CACHE_CAPACITY && !cache.contains_key(&cache_key) {
-        cache.clear();
-    }
-    cache.insert(
+    crate::util::LruCacheStore::insert_bounded(
+        &mut cache,
+        HTTP_SUMMARY_CACHE_CAPACITY,
         cache_key,
         HttpSummaryCacheEntry {
             value,
@@ -2723,7 +2657,6 @@ fn finish_summary(cache_key: SummaryCacheKey, outcome: SummaryFlightOutcome) -> 
 // ---------------------------------------------------------------------------
 pub(crate) const HTTP_LIST_STALE_WAIT: std::time::Duration =
     std::time::Duration::from_millis(500);
-#[cfg(test)]
 static HTTP_LIST_STALE_WAIT_MS: LazyLock<Mutex<HashMap<String, u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 #[cfg(test)]
@@ -2731,18 +2664,11 @@ static HTTP_LIST_WORKER_DELAY_MS: LazyLock<Mutex<HashMap<String, u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn http_list_stale_wait(canonical_root: &str) -> std::time::Duration {
-    #[cfg(test)]
-    {
-        if let Some(ms) = HTTP_LIST_STALE_WAIT_MS
-            .lock()
-            .ok()
-            .and_then(|map| map.get(canonical_root).copied())
-        {
-            return std::time::Duration::from_millis(ms);
-        }
-    }
-    let _ = canonical_root;
-    HTTP_LIST_STALE_WAIT
+    stale_wait_override(
+        canonical_root,
+        &HTTP_LIST_STALE_WAIT_MS,
+        HTTP_LIST_STALE_WAIT,
+    )
 }
 
 #[cfg(test)]
@@ -2790,57 +2716,15 @@ impl std::error::Error for SharedSnapshotError {
 }
 
 type SnapshotFlightOutcome = std::result::Result<Arc<Snapshot>, Arc<anyhow::Error>>;
-struct HttpSnapshotFlight {
-    outcome: Mutex<Option<SnapshotFlightOutcome>>,
-    done: Condvar,
-    #[cfg(test)]
-    waiters: std::sync::atomic::AtomicUsize,
-}
-impl Default for HttpSnapshotFlight {
-    fn default() -> Self {
-        Self {
-            outcome: Mutex::new(None),
-            done: Condvar::new(),
-            #[cfg(test)]
-            waiters: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-}
+type HttpSnapshotFlight = SingleFlight<SnapshotFlightOutcome>;
 static INFLIGHT_HTTP_SNAPSHOT: LazyLock<Mutex<HashMap<String, Arc<HttpSnapshotFlight>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 #[cfg(test)]
 static HTTP_SNAPSHOT_LEADER_HOLD: LazyLock<Mutex<HashMap<String, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-struct HttpSnapshotFlightGuard {
-    key: String,
-    flight: Arc<HttpSnapshotFlight>,
-}
-impl Drop for HttpSnapshotFlightGuard {
-    fn drop(&mut self) {
-        {
-            let mut outcome = self
-                .flight
-                .outcome
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if outcome.is_none() {
-                *outcome = Some(Err(Arc::new(anyhow!("snapshot_refresh_aborted"))));
-            }
-        }
-        let mut inflight = INFLIGHT_HTTP_SNAPSHOT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if inflight
-            .get(&self.key)
-            .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
-        {
-            inflight.remove(&self.key);
-        }
-        drop(inflight);
-        self.flight.done.notify_all();
-    }
-}
+type HttpSnapshotFlightGuard =
+    SingleFlightGuard<String, Arc<Snapshot>, Arc<anyhow::Error>>;
 
 fn start_http_snapshot_flight(
     root: String,
@@ -2852,10 +2736,12 @@ fn start_http_snapshot_flight(
     let spawned = std::thread::Builder::new()
         .name("badrow-snapshot-refresh".into())
         .spawn(move || {
-            let guard = HttpSnapshotFlightGuard {
-                key: thread_key.clone(),
-                flight: thread_flight.clone(),
-            };
+            let guard = HttpSnapshotFlightGuard::new(
+                thread_key.clone(),
+                thread_flight.clone(),
+                &INFLIGHT_HTTP_SNAPSHOT,
+                Arc::new(anyhow!("snapshot_refresh_aborted")),
+            );
             #[cfg(test)]
             {
                 let want = HTTP_SNAPSHOT_LEADER_HOLD
@@ -3058,10 +2944,9 @@ fn store_http_list_cache(
     let Ok(mut cache) = HTTP_LIST_CACHE.lock() else {
         return;
     };
-    if cache.len() >= HTTP_LIST_CACHE_CAPACITY && !cache.contains_key(&cache_key) {
-        cache.clear();
-    }
-    cache.insert(
+    crate::util::LruCacheStore::insert_bounded(
+        &mut cache,
+        HTTP_LIST_CACHE_CAPACITY,
         cache_key,
         HttpListCacheEntry {
             value,
