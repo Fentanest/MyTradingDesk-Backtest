@@ -60,6 +60,24 @@ fn progress_path(data_root: &str) -> PathBuf {
     store_dir(data_root).join("kis").join("_progress.json")
 }
 
+struct InvestorProgressStore;
+
+impl crate::backfill_util::ProgressStore for InvestorProgressStore {
+    type Progress = InvestorBackfillProgress;
+
+    fn store_dir(data_root: &str) -> PathBuf {
+        store_dir(data_root)
+    }
+
+    fn progress_file() -> &'static str {
+        "kis/_progress.json"
+    }
+
+    fn progress_path(data_root: &str) -> PathBuf {
+        progress_path(data_root)
+    }
+}
+
 fn completed_key(venue: &str, code: &str) -> String {
     format!("{}:{}", normalize_venue(venue), code)
 }
@@ -302,10 +320,7 @@ pub struct KisFlowCoverage {
 }
 
 fn coverage_day(value: &str) -> Option<(String, String)> {
-    let text = value.trim();
-    let date = NaiveDate::parse_from_str(text, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(text, "%Y%m%d"))
-        .ok()?;
+    let date = crate::util::parse_ymd_flexible(value)?;
     Some((yyyymmdd(date), date.format("%Y-%m-%d").to_string()))
 }
 
@@ -395,26 +410,27 @@ pub fn read_series(
 // ---------------------------------------------------------------------------
 
 fn load_progress(data_root: &str) -> InvestorBackfillProgress {
-    crate::backfill_util::load_progress_json(&progress_path(data_root))
+    <InvestorProgressStore as crate::backfill_util::ProgressStore>::load_progress(data_root)
 }
 
 fn save_progress(data_root: &str, progress: &InvestorBackfillProgress) {
-    crate::backfill_util::save_progress_json(&progress_path(data_root), progress);
+    <InvestorProgressStore as crate::backfill_util::ProgressStore>::save_progress(data_root, progress);
     *PROGRESS.lock().unwrap() = Some((data_root.to_owned(), progress.clone()));
 }
 
 /// 현재 백필 진행 상태 (같은 루트의 메모리 사본 우선, 없으면 on-disk 체크포인트).
 pub fn current_progress(data_root: &str) -> InvestorBackfillProgress {
-    if let Some((root, progress)) = PROGRESS.lock().unwrap().clone() {
-        if root == data_root {
-            return progress;
-        }
+    if let Some(progress) = <InvestorProgressStore as crate::backfill_util::ProgressStore>::cached_progress(
+        &PROGRESS,
+        data_root,
+    ) {
+        return progress;
     }
     load_progress(data_root)
 }
 
 pub fn is_running() -> bool {
-    RUNNING.load(Ordering::SeqCst)
+    <InvestorProgressStore as crate::backfill_util::ProgressStore>::is_running(&RUNNING)
 }
 
 fn yyyymmdd(d: NaiveDate) -> String {
@@ -459,18 +475,46 @@ async fn wait_for_automatic_collection_open(root: &str) -> bool {
     }
 }
 
-fn arm_auto_backfill_resume(state: Arc<EngineState>) {
-    if AUTO_BACKFILL_RESUME_ARMED.swap(true, Ordering::SeqCst) {
+fn arm_auto_retry(
+    state: Arc<EngineState>,
+    flag: &'static std::sync::atomic::AtomicBool,
+    kind: AutoRetryKind,
+) {
+    if flag.swap(true, Ordering::SeqCst) {
         return;
     }
     tokio::spawn(async move {
         let root = state.data_root.clone();
         let open = wait_for_automatic_collection_open(&root).await;
-        AUTO_BACKFILL_RESUME_ARMED.store(false, Ordering::SeqCst);
+        flag.store(false, Ordering::SeqCst);
         if open {
-            resume_investor_backfill(state);
+            match kind {
+                AutoRetryKind::Backfill => resume_investor_backfill(state),
+                AutoRetryKind::Update {
+                    venues,
+                    throttle_ms,
+                    days,
+                } => run_daily_update(&state, &venues, throttle_ms, days).await,
+            }
         }
     });
+}
+
+enum AutoRetryKind {
+    Backfill,
+    Update {
+        venues: Vec<String>,
+        throttle_ms: u64,
+        days: i64,
+    },
+}
+
+fn arm_auto_backfill_resume(state: Arc<EngineState>) {
+    arm_auto_retry(
+        state,
+        &AUTO_BACKFILL_RESUME_ARMED,
+        AutoRetryKind::Backfill,
+    );
 }
 
 fn arm_auto_update_retry(
@@ -479,17 +523,15 @@ fn arm_auto_update_retry(
     throttle_ms: u64,
     days: i64,
 ) {
-    if AUTO_UPDATE_RETRY_ARMED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    tokio::spawn(async move {
-        let root = state.data_root.clone();
-        let open = wait_for_automatic_collection_open(&root).await;
-        AUTO_UPDATE_RETRY_ARMED.store(false, Ordering::SeqCst);
-        if open {
-            run_daily_update(&state, &venues, throttle_ms, days).await;
-        }
-    });
+    arm_auto_retry(
+        state,
+        &AUTO_UPDATE_RETRY_ARMED,
+        AutoRetryKind::Update {
+            venues,
+            throttle_ms,
+            days,
+        },
+    );
 }
 
 fn note_auto_pause(state: &Arc<EngineState>, automatic: bool, backfill: bool) {
@@ -699,6 +741,41 @@ async fn run_investor_backfill(
     save_progress(&state.data_root, &progress);
 }
 
+enum InvestorJobKind {
+    Backfill { depth_days: i64 },
+    Update { days: i64 },
+}
+
+fn spawn_investor_job(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    throttle_ms: u64,
+    kind: InvestorJobKind,
+) -> bool {
+    #[cfg(test)]
+    crate::backfill_util::test_record_worker_start(
+        &state.data_root,
+        match kind {
+            InvestorJobKind::Backfill { .. } => "investor_backfill",
+            InvestorJobKind::Update { .. } => "investor_update",
+        },
+    );
+    let Ok(writer) = collection_gate::enter_named_writer(&state.data_root, "investor_flow") else {
+        return false;
+    };
+    crate::backfill_util::spawn_exclusive(&RUNNING, async move {
+        let _writer = writer;
+        match kind {
+            InvestorJobKind::Backfill { depth_days } => {
+                run_investor_backfill(state, venues, throttle_ms, depth_days, None).await;
+            }
+            InvestorJobKind::Update { days } => {
+                run_investor_update(state, venues, throttle_ms, days, None).await;
+            }
+        }
+    })
+}
+
 /// 전 종목 투자자 흐름 백필을 백그라운드로 시작한다. 이미 돌고 있으면 false.
 /// RUNNING 락은 candle 백필과 별도(동시 실행 시 LsAuth::pace() 가 직렬화).
 pub fn spawn_investor_backfill(
@@ -707,15 +784,12 @@ pub fn spawn_investor_backfill(
     throttle_ms: u64,
     depth_days: i64,
 ) -> bool {
-    #[cfg(test)]
-    crate::backfill_util::test_record_worker_start(&state.data_root, "investor_backfill");
-    let Ok(writer) = collection_gate::enter_named_writer(&state.data_root, "investor_flow") else {
-        return false;
-    };
-    crate::backfill_util::spawn_exclusive(&RUNNING, async move {
-        let _writer = writer;
-        run_investor_backfill(state, venues, throttle_ms, depth_days, None).await;
-    })
+    spawn_investor_job(
+        state,
+        venues,
+        throttle_ms,
+        InvestorJobKind::Backfill { depth_days },
+    )
 }
 
 /// At startup only, resume a previously interrupted checkpoint if collection is open.
@@ -827,15 +901,7 @@ pub fn spawn_investor_update(
     throttle_ms: u64,
     days: i64,
 ) -> bool {
-    #[cfg(test)]
-    crate::backfill_util::test_record_worker_start(&state.data_root, "investor_update");
-    let Ok(writer) = collection_gate::enter_named_writer(&state.data_root, "investor_flow") else {
-        return false;
-    };
-    crate::backfill_util::spawn_exclusive(&RUNNING, async move {
-        let _writer = writer;
-        run_investor_update(state, venues, throttle_ms, days, None).await;
-    })
+    spawn_investor_job(state, venues, throttle_ms, InvestorJobKind::Update { days })
 }
 
 fn try_spawn_daily_update(
@@ -885,7 +951,7 @@ async fn run_daily_update(state: &Arc<EngineState>, venues: &[String], throttle_
 /// "HH:MM"(KST) 파싱 — 기본 16:40 (KRX 15:30 마감 + 수급 확정 이후).
 /// candle 국장 갱신은 2026-10-22 부터 20:10(KRX 애프터 종료 뒤)이라 그 전에 시작한다.
 fn parse_hhmm(s: &str) -> (u32, u32) {
-    crate::backfill_util::parse_hhmm_or(s, (16, 40))
+    crate::util::parse_hhmm_tuple(s).unwrap_or((16, 40))
 }
 
 /// 일일 스케줄러: 마감 후 1회 investor update (candle spawn_daily_updater 패턴).

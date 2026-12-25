@@ -1,7 +1,7 @@
 //! SPLIT-P6-U10C: LEAN 17744/a2537513, Apache-2.0, default settings.
 //! Preserve the pinned source's unusual accumulators; do not normalize them.
 use super::{
-    body, lower_shadow, upper, Candle, Decimal, DecimalBar, Setting, BODY, DEFAULTS, DOJI, NEAR,
+    body, color, hi, lo, lower_shadow, upper, Candle, Decimal, DecimalBar, Setting, BODY, DEFAULTS, DOJI, NEAR,
 };
 
 pub(super) fn warmup(id: &str) -> Option<usize> {
@@ -26,19 +26,6 @@ pub(super) fn warmup(id: &str) -> Option<usize> {
         | "identical_three_crows" => Some(13),
         _ => None,
     }
-}
-fn color(c: &DecimalBar) -> f64 {
-    if c.close >= c.open {
-        1.0
-    } else {
-        -1.0
-    }
-}
-fn hi(c: &DecimalBar) -> Decimal {
-    c.open.max(c.close)
-}
-fn lo(c: &DecimalBar) -> Decimal {
-    c.open.min(c.close)
 }
 fn gap_up(c: &DecimalBar, p: &DecimalBar) -> bool {
     lo(c) > hi(p)

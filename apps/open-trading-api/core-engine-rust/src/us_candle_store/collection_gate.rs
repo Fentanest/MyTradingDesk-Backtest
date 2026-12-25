@@ -2,8 +2,9 @@
 //! The coordinator remains the only authority for physical TR/key pacing.
 use super::*;
 use crate::candle_store::collection_gate::{
-    canonical_root_path, max_inflight_cap, TrSlotPool,
+    canonical_root_path, gate_changed, max_inflight_cap, release_pool_slot, SlotPoolState,
 };
+pub(crate) use crate::candle_store::collection_gate::with_deadline;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -14,22 +15,12 @@ pub(super) use crate::candle_store::collection_gate::max_inflight_cap as cap;
 #[error("collectors_paused")]
 pub(super) struct CollectorsPaused;
 
-#[derive(Default)]
-struct PoolState {
-    pool: TrSlotPool,
-    changed: Arc<tokio::sync::Notify>,
-}
-static ACTIVE: LazyLock<Mutex<HashMap<PathBuf, PoolState>>> = LazyLock::new(Default::default);
+static ACTIVE: LazyLock<Mutex<HashMap<PathBuf, SlotPoolState>>> =
+    LazyLock::new(Default::default);
 
 /// Wakes waiters the moment a slot is released or a queued ticket is cancelled.
 pub(super) fn changed(root: &str) -> Arc<tokio::sync::Notify> {
-    ACTIVE
-        .lock()
-        .unwrap()
-        .entry(canonical_root_path(root))
-        .or_default()
-        .changed
-        .clone()
+    gate_changed(&ACTIVE, canonical_root_path(root), |state| &mut state.changed)
 }
 pub(super) struct Ticket {
     root: PathBuf,
@@ -77,17 +68,10 @@ impl Drop for Slot {
     fn drop(&mut self) {
         let mut all = ACTIVE.lock().unwrap();
         let state = all.get_mut(&self.root).unwrap();
-        state.pool.release(self.tr);
-        state.changed.notify_waiters();
+        release_pool_slot(&mut state.pool, &state.changed, self.tr);
     }
 }
-tokio::task_local! { static ADMITTED: (); static DEADLINE: Option<std::time::Instant>; }
-pub(super) async fn with_deadline<T>(
-    deadline: Option<std::time::Instant>,
-    future: impl std::future::Future<Output = T>,
-) -> T {
-    DEADLINE.scope(deadline, future).await
-}
+tokio::task_local! { static ADMITTED: (); }
 pub(super) async fn scope<T>(future: impl std::future::Future<Output = T>) -> T {
     ADMITTED.scope((), future).await
 }
@@ -97,10 +81,7 @@ pub(super) async fn enter(state: &EngineState, period: &str) -> Result<Option<Sl
     }
     let ticket = Ticket::new(&state.data_root, period);
     let changed = changed(&state.data_root);
-    let deadline = DEADLINE
-        .try_with(|d| *d)
-        .ok()
-        .flatten()
+    let deadline = crate::candle_store::collection_gate::current_deadline()
         .unwrap_or_else(|| std::time::Instant::now() + backfill_leg_budget(period).0);
     loop {
         // Register before the admission attempt so a release in between is not lost.

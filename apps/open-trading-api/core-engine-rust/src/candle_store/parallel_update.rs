@@ -239,20 +239,9 @@ impl CoordinateRecord {
 // BT #68: parsed coordinate records are cached by file signature (same pattern as
 // the US store). Every lookup still stats the file, so atomic replacement,
 // in-place rewrite and removal stay observable; only the re-parse is skipped.
-#[derive(PartialEq, Eq)]
-struct Stamp {
-    len: u64,
-    modified: std::time::SystemTime,
-    identity: (u64, u64, i64, i64, u32),
-}
+type Stamp = crate::file_stamp::FileStamp;
 fn stamp(path: &std::path::Path) -> std::io::Result<Stamp> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path)?;
-    Ok(Stamp {
-        len: m.len(),
-        modified: m.modified()?,
-        identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.mode()),
-    })
+    crate::file_stamp::FileStamp::read(path)
 }
 #[derive(Default)]
 struct ReadCache {

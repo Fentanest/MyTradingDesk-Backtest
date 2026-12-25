@@ -3592,7 +3592,7 @@ fn bt_ui_r2_3b_non_transient_background_failure_evicts_root_caches() {
         .any(|entry| entry.0 == canonical));
 
     hooks.stale_wait(&env.root, 20);
-    hooks.worker_delay(&env.root, 150);
+    hooks.worker_delay(&env.root, 1000);
     std::fs::write(path(&env.root), b"{broken").unwrap();
     let started = std::time::Instant::now();
     let stale = summary_for_http_cached(&env.root, &env.filter, env.now).unwrap();
@@ -3756,7 +3756,7 @@ fn d571_http_list_stale_returns_confirmed_and_corruption_evicts_and_fails_closed
         .contains_key(&canonical_root_string(&env.root)));
     assert!(LAST_CONFIRMED_LIST.lock().unwrap().contains_key(&key));
     hooks.stale_wait(&env.root, 20);
-    hooks.worker_delay(&env.root, 150);
+    hooks.worker_delay(&env.root, 1000);
     // Change the state stamp with still-valid JSON so a refresh must run.
     let mut original = std::fs::read(path(&env.root)).unwrap();
     original.push(b'\n');
@@ -3772,7 +3772,7 @@ fn d571_http_list_stale_returns_confirmed_and_corruption_evicts_and_fails_closed
     let warm = list_for_http_cached(&corrupted.root, &filter, corrupted.now).unwrap();
     assert!(LAST_CONFIRMED_SNAPSHOT.lock().unwrap().contains_key(&canonical));
     hooks.stale_wait(&corrupted.root, 10);
-    hooks.worker_delay(&corrupted.root, 150);
+    hooks.worker_delay(&corrupted.root, 1000);
     std::fs::write(path(&corrupted.root), b"{broken").unwrap();
     let started = Instant::now();
     let stale = list_for_http_cached(&corrupted.root, &filter, corrupted.now).unwrap();

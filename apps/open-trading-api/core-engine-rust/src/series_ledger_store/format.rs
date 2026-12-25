@@ -3,7 +3,7 @@
 //! Value-first parsing without duplicate/presence checks was rejected: it loses
 //! keys and silently accepts missing Option fields before a validator sees them.
 
-use super::{Caps, ErrorKind, Result, StoreError};
+use super::{invalid, Caps, ErrorKind, Result, StoreError};
 use crate::data_integrity_ledger::{
     EligibilityEvidence, SeriesDateEntry, SeriesDateLedger, SeriesDateState, SeriesLedgerSeries,
     SeriesScanStats,
@@ -37,9 +37,6 @@ thread_local! {
 
 pub fn sha(bytes: &[u8]) -> String {
     crate::util::sha256_hex(bytes)
-}
-pub fn invalid(detail: impl Into<String>) -> StoreError {
-    StoreError::new(ErrorKind::InvalidFormat, detail)
 }
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|e| invalid(e.to_string()))

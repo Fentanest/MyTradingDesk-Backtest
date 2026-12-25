@@ -12,53 +12,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: std::time::SystemTime,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    ctime: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
-    #[cfg(unix)]
-    mtime: i64,
-    #[cfg(unix)]
-    mtime_nsec: i64,
-    #[cfg(unix)]
-    mode: u32,
-}
-
-impl FileStamp {
-    fn read(path: &Path) -> Result<Self> {
-        let metadata = fs::metadata(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Ok(Self {
-                len: metadata.len(),
-                modified: metadata.modified()?,
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-                ctime: metadata.ctime(),
-                ctime_nsec: metadata.ctime_nsec(),
-                mtime: metadata.mtime(),
-                mtime_nsec: metadata.mtime_nsec(),
-                mode: metadata.mode(),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(Self {
-                len: metadata.len(),
-                modified: metadata.modified()?,
-            })
-        }
-    }
-}
+use crate::file_stamp::FileStamp;
 
 struct CachedContract {
     stamps: Vec<(PathBuf, FileStamp)>,
@@ -157,7 +111,7 @@ impl Contract {
             let mut cache = CONTRACT_CACHE.lock().unwrap();
             if let Some(entry) = cache.get(&canonical_dir) {
                 let unchanged = entry.stamps.iter().all(|(path, previous)| {
-                    FileStamp::read(path).is_ok_and(|current| current == *previous)
+                    FileStamp::stat(path).is_ok_and(|current| current == *previous)
                 });
                 if unchanged {
                     return Ok(entry.contract.clone());
@@ -177,7 +131,7 @@ impl Contract {
             let post_stamps = pre_stamps
                 .iter()
                 .map(|(path, _)| {
-                    FileStamp::read(path)
+                    FileStamp::stat(path)
                         .ok()
                         .map(|stamp| (path.clone(), stamp))
                 })
@@ -197,7 +151,7 @@ impl Contract {
     fn load_from_disk(dir: &Path) -> Result<(Self, Option<Vec<(PathBuf, FileStamp)>>)> {
         fn record_pre(stamps: &mut Option<Vec<(PathBuf, FileStamp)>>, path: &Path) {
             if let Some(list) = stamps.as_mut() {
-                match FileStamp::read(path) {
+                match FileStamp::stat(path) {
                     Ok(stamp) => list.push((path.to_path_buf(), stamp)),
                     Err(_) => *stamps = None,
                 }

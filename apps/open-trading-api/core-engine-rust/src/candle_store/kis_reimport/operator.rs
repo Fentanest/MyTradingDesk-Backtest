@@ -3,7 +3,7 @@
 //! No broker call occurs in apply or recovery. Immutable intent precedes WAL.
 use super::*;
 use crate::candle_ingestion_fetch::{index_bucket_start};
-use crate::candle_store::{self as store, collection_gate, parallel_update};
+use crate::candle_store::{self as store, collection_gate, operator_common::{http_error, read, write, Request}, parallel_update};
 use crate::state::EngineState;
 use axum::{
     extract::{Path as HttpPath, Query, State},
@@ -12,13 +12,6 @@ use axum::{
 };
 use std::{path::PathBuf, sync::Arc};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Request {
-    intent_json: String,
-    scope_ref: String,
-    operation_digest: String,
-}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Intent {
@@ -75,13 +68,6 @@ pub(crate) fn parent(root: &Path) -> Result<PathBuf> {
         .context("root encoding")?;
     Ok(root.with_file_name(format!("{name}-kis-reimport")))
 }
-fn write(path: &Path, value: &impl Serialize) -> Result<()> {
-    crate::backfill_util::write_atomic(path, &serde_json::to_string_pretty(value)?)
-}
-fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
-}
-
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ManifestFileStamp {
     len: u64,
@@ -604,9 +590,7 @@ pub(super) fn reconcile(
 fn backfill_hold_covered_by_candidate(state: &store::UpdateCoordinateState, c: &Coordinate) -> bool {
     let raw = state.bucket_id.trim();
     let raw = raw.strip_prefix("D:").unwrap_or(raw);
-    let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(raw, "%Y%m%d"))
-    else {
+    let Some(date) = crate::util::parse_ymd_flexible(raw) else {
         return false;
     };
     let Ok(target) = NaiveDate::parse_from_str(&c.target, "%Y%m%d") else {
@@ -1438,10 +1422,6 @@ pub(crate) async fn get_handler(
     .map(Json)
     .map_err(http_error)
 }
-fn http_error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
-    (StatusCode::CONFLICT, Json(json!({"error":e.to_string()})))
-}
-
 pub(crate) async fn post_handler(
     State(state): State<Arc<EngineState>>,
     HttpPath(action): HttpPath<String>,

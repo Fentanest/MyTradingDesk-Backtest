@@ -9,7 +9,7 @@ mod three_bar;
 mod multi_bar;
 
 #[derive(Clone)]
-struct DecimalBar {
+pub(super) struct DecimalBar {
     open: Decimal,
     high: Decimal,
     low: Decimal,
@@ -132,6 +132,26 @@ fn body(c: &DecimalBar) -> Decimal {
 }
 fn upper(c: &DecimalBar) -> Decimal {
     c.high - c.open.max(c.close)
+}
+pub(super) fn color(c: &DecimalBar) -> f64 {
+    if c.close >= c.open {
+        1.0
+    } else {
+        -1.0
+    }
+}
+pub(super) fn color_decimal(c: &DecimalBar) -> Decimal {
+    if c.close >= c.open {
+        Decimal::ONE
+    } else {
+        -Decimal::ONE
+    }
+}
+pub(super) fn hi(c: &DecimalBar) -> Decimal {
+    c.open.max(c.close)
+}
+pub(super) fn lo(c: &DecimalBar) -> Decimal {
+    c.open.min(c.close)
 }
 fn lower_shadow(c: &DecimalBar) -> Decimal {
     c.open.min(c.close) - c.low

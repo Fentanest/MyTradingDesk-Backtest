@@ -14,7 +14,7 @@ use super::{
     owner::{IdentityResolver, StoreHandle, ToolExclusivePurpose},
     paths::{self, AtomicMode, Dir},
     reader::{self, ListingEntry},
-    Caps, ErrorKind, Result, StoreError,
+    invalid, Caps, ErrorKind, Result, StoreError,
 };
 use crate::data_integrity_ledger::{ReconcileLimits, SeriesLedgerSeries, SeriesScanStats};
 use crate::util::HashingReader;
@@ -292,10 +292,6 @@ pub struct LogicalReadSummary {
     pub header: LegacyHeader,
     pub selected_series: usize,
     pub missing_store_refs: Vec<String>,
-}
-
-fn invalid(detail: impl Into<String>) -> StoreError {
-    StoreError::new(ErrorKind::InvalidFormat, detail)
 }
 
 fn capacity(detail: impl Into<String>) -> StoreError {

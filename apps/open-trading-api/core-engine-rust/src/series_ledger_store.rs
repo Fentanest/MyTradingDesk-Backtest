@@ -71,6 +71,30 @@ pub fn runtime_write(root: &str) -> Result<RuntimeWritePermit> {
 
 static CONTENTION_JITTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Shared CLI/store input-format error constructor.
+pub(crate) fn invalid(detail: impl Into<String>) -> StoreError {
+    StoreError::new(ErrorKind::InvalidFormat, detail)
+}
+
+/// Parse a positive `usize` CLI flag value.
+pub(crate) fn parse_usize(
+    values: &std::collections::BTreeMap<String, String>,
+    key: &str,
+) -> Result<usize> {
+    values
+        .get(key)
+        .ok_or_else(|| invalid(format!("missing --{key}")))?
+        .parse::<usize>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| invalid(format!("invalid --{key}")))
+}
+
+/// Shared logical series identity resolver used by CLI/owner entry points.
+pub(crate) fn resolver() -> owner::IdentityResolver {
+    std::sync::Arc::new(crate::data_integrity_ledger::series_identity_for_store_ref)
+}
+
 /// Retry only generation contention before any coordinate or provider work.
 /// Bounded staggered async retries break thundering-herd lockstep across
 /// concurrent US/KR writers and bad-row summary readers.

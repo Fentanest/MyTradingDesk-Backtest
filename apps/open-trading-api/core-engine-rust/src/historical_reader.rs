@@ -477,7 +477,7 @@ impl HistoricalCandleCache {
         snapshot: &HistoricalReadSnapshot,
         loader: impl FnOnce() -> Result<Vec<Candle>, String>,
     ) -> Result<crate::candle_cache_budget::PinnedCandles, HistoricalCacheLoadError> {
-        self.load_required_with_generation_scope(
+        self.load_required_with_scope(
             data_root,
             physical,
             view,
@@ -487,7 +487,6 @@ impl HistoricalCandleCache {
             loader,
             ReadRetryScope::Internal,
         )
-        .map(|(candles, _)| candles)
     }
 
     /// HTTP route variant using the gateway-safe retry budget (`20s`).
@@ -502,7 +501,7 @@ impl HistoricalCandleCache {
         snapshot: &HistoricalReadSnapshot,
         loader: impl FnOnce() -> Result<Vec<Candle>, String>,
     ) -> Result<crate::candle_cache_budget::PinnedCandles, HistoricalCacheLoadError> {
-        self.load_required_with_generation_scope(
+        self.load_required_with_scope(
             data_root,
             physical,
             view,
@@ -511,6 +510,30 @@ impl HistoricalCandleCache {
             snapshot,
             loader,
             ReadRetryScope::Http,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_required_with_scope(
+        &self,
+        data_root: &str,
+        physical: HistoricalKey,
+        view: &str,
+        required_start_ts: Option<i64>,
+        required_end_ts: Option<i64>,
+        snapshot: &HistoricalReadSnapshot,
+        loader: impl FnOnce() -> Result<Vec<Candle>, String>,
+        scope: ReadRetryScope,
+    ) -> Result<crate::candle_cache_budget::PinnedCandles, HistoricalCacheLoadError> {
+        self.load_required_with_generation_scope(
+            data_root,
+            physical,
+            view,
+            required_start_ts,
+            required_end_ts,
+            snapshot,
+            loader,
+            scope,
         )
         .map(|(candles, _)| candles)
     }
@@ -862,12 +885,13 @@ impl fmt::Display for HistoricalReadError {
 
 impl std::error::Error for HistoricalReadError {}
 
-pub fn read_required(
+fn read_required_with_scope(
     data_root: &str,
     key: HistoricalKey,
     required_start_ts: Option<i64>,
     required_end_ts: Option<i64>,
     sink: &dyn BackfillSink,
+    scope: ReadRetryScope,
 ) -> Result<Vec<Candle>, HistoricalReadError> {
     read_required_inner(
         data_root,
@@ -876,6 +900,24 @@ pub fn read_required(
         required_end_ts,
         Some(sink),
         false,
+        scope,
+    )
+}
+
+#[allow(dead_code)]
+pub fn read_required(
+    data_root: &str,
+    key: HistoricalKey,
+    required_start_ts: Option<i64>,
+    required_end_ts: Option<i64>,
+    sink: &dyn BackfillSink,
+) -> Result<Vec<Candle>, HistoricalReadError> {
+    read_required_with_scope(
+        data_root,
+        key,
+        required_start_ts,
+        required_end_ts,
+        sink,
         ReadRetryScope::Internal,
     )
 }
@@ -888,13 +930,12 @@ pub(crate) fn read_required_http(
     required_end_ts: Option<i64>,
     sink: &dyn BackfillSink,
 ) -> Result<Vec<Candle>, HistoricalReadError> {
-    read_required_inner(
+    read_required_with_scope(
         data_root,
         key,
         required_start_ts,
         required_end_ts,
-        Some(sink),
-        false,
+        sink,
         ReadRetryScope::Http,
     )
 }
@@ -1284,16 +1325,9 @@ fn emit_store_miss(
 }
 
 fn safe_component(raw: &str) -> Result<String, HistoricalReadError> {
-    let value = raw.trim();
-    if value.is_empty()
-        || value.contains("..")
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'@' | b'.'))
-    {
-        return Err(HistoricalReadError::UnsafeComponent(raw.to_string()));
-    }
-    Ok(value.to_string())
+    crate::util::safe_path_component(raw)
+        .map(str::to_owned)
+        .ok_or_else(|| HistoricalReadError::UnsafeComponent(raw.to_string()))
 }
 
 pub(crate) fn normalize_timeframe(raw: &str) -> String {

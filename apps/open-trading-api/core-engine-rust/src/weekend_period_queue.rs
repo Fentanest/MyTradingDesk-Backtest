@@ -4,7 +4,7 @@
 //! physical TR/key pacing and attempt budgets belong to the coordinator.
 
 use anyhow::{bail, Context, Result};
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, Utc};
 #[cfg(test)]
 use chrono::TimeZone;
 #[cfg(test)]
@@ -174,12 +174,18 @@ pub(crate) struct QueryPeriodAdmission {
     pub window: ExecutionWindow,
 }
 
+fn transport_window_of(
+    window: &ExecutionWindow,
+) -> crate::ls_coordinator::ExecutionWindow {
+    crate::ls_coordinator::ExecutionWindow {
+        start_utc: window.start_utc,
+        end_utc: window.end_utc,
+    }
+}
+
 impl QueryPeriodAdmission {
     pub(crate) fn transport_window(&self) -> crate::ls_coordinator::ExecutionWindow {
-        crate::ls_coordinator::ExecutionWindow {
-            start_utc: self.window.start_utc,
-            end_utc: self.window.end_utc,
-        }
+        transport_window_of(&self.window)
     }
 
     pub(crate) fn venue(&self) -> &str {
@@ -207,10 +213,7 @@ impl Eq for PeriodAdmission {}
 
 impl PeriodAdmission {
     pub(crate) fn transport_window(&self) -> crate::ls_coordinator::ExecutionWindow {
-        crate::ls_coordinator::ExecutionWindow {
-            start_utc: self.window.start_utc,
-            end_utc: self.window.end_utc,
-        }
+        transport_window_of(&self.window)
     }
 
     pub(crate) fn retry(&self, next_attempt_at: i64, reason: &str) -> Result<()> {
@@ -435,9 +438,7 @@ impl WeekendPeriodQueue {
 }
 
 pub(crate) fn logical_bucket_id(period: &str, target: &str) -> String {
-    let parsed = NaiveDate::parse_from_str(target, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(target, "%Y%m%d"));
-    let Ok(date) = parsed else {
+    let Some(date) = crate::util::parse_ymd_flexible(target) else {
         return target.to_string();
     };
     match period {
@@ -562,9 +563,10 @@ pub(crate) struct ConfirmedPeriodTransition<'a> {
     pub(crate) reason: &'a str,
 }
 
-pub(crate) fn retry_confirmed_period_if_present(
+fn confirmed_period_if_present(
     data_root: &str,
     transition: ConfirmedPeriodTransition<'_>,
+    apply: impl FnOnce(&WeekendPeriodQueue, &PeriodQueueKey, i64, &str) -> Result<bool>,
 ) -> Result<bool> {
     let Some(key) = confirmed_period_key(
         transition.market,
@@ -575,7 +577,22 @@ pub(crate) fn retry_confirmed_period_if_present(
     ) else {
         return Ok(false);
     };
-    runtime_queue(data_root)?.retry_if_present(&key, transition.occurred_at, transition.reason)
+    let queue = runtime_queue(data_root)?;
+    apply(
+        queue.as_ref(),
+        &key,
+        transition.occurred_at,
+        transition.reason,
+    )
+}
+
+pub(crate) fn retry_confirmed_period_if_present(
+    data_root: &str,
+    transition: ConfirmedPeriodTransition<'_>,
+) -> Result<bool> {
+    confirmed_period_if_present(data_root, transition, |queue, key, at, reason| {
+        queue.retry_if_present(key, at, reason)
+    })
 }
 
 pub(crate) fn complete_confirmed_period_if_present(
@@ -597,16 +614,9 @@ pub(crate) fn isolate_confirmed_period_if_present(
     data_root: &str,
     transition: ConfirmedPeriodTransition<'_>,
 ) -> Result<bool> {
-    let Some(key) = confirmed_period_key(
-        transition.market,
-        transition.venue,
-        transition.symbol,
-        transition.period,
-        transition.bucket_id,
-    ) else {
-        return Ok(false);
-    };
-    runtime_queue(data_root)?.isolate_if_present(&key, transition.occurred_at, transition.reason)
+    confirmed_period_if_present(data_root, transition, |queue, key, at, reason| {
+        queue.isolate_if_present(key, at, reason)
+    })
 }
 
 pub(crate) fn resume_isolated_confirmed_period_if_present(

@@ -16,7 +16,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use chrono::{DateTime, Duration, NaiveDate, TimeZone};
+use chrono::{DateTime, Duration, NaiveDate};
 use chrono_tz::America::New_York;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -142,16 +142,17 @@ pub(crate) struct DeskAuthorityContext {
 }
 #[allow(dead_code)]
 fn local_epoch(date: NaiveDate, seconds: i64) -> Result<i64> {
-    let local = date
-        .and_hms_opt(0, 0, 0)
-        .context("date")?
-        .checked_add_signed(Duration::seconds(seconds))
-        .context("boundary_overflow")?;
-    Ok(New_York
-        .from_local_datetime(&local)
-        .single()
-        .context("ambiguous_or_nonexistent_boundary")?
-        .timestamp())
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let shifted = if days == 0 && seconds >= 0 {
+        date
+    } else {
+        date.checked_add_signed(Duration::days(days))
+            .context("boundary_overflow")?
+    };
+    let seconds = u32::try_from(day_seconds).context("boundary_overflow")?;
+    crate::util::local_epoch(shifted, seconds, New_York)
+        .context("ambiguous_or_nonexistent_boundary")
 }
 #[allow(dead_code)]
 fn session(code: &str) -> Result<&str> {

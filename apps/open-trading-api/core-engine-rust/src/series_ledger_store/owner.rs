@@ -121,27 +121,7 @@ impl Drop for Ticket {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct ReadinessFileSig {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
-    mode: u32,
-}
-
-fn readiness_file_sig(path: &Path) -> Option<ReadinessFileSig> {
-    let m = std::fs::metadata(path).ok()?;
-    Some(ReadinessFileSig {
-        dev: m.dev(),
-        ino: m.ino(),
-        len: m.len(),
-        mtime: (m.mtime(), m.mtime_nsec()),
-        ctime: (m.ctime(), m.ctime_nsec()),
-        mode: m.mode(),
-    })
-}
+use crate::file_stamp::{file_sig as readiness_file_sig, FileSig as ReadinessFileSig};
 
 #[derive(Clone)]
 pub(crate) struct ReadinessSnapshot {

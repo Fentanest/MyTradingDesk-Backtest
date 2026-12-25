@@ -31,16 +31,7 @@ pub struct ReadFile {
     pub inode: u64,
     pub stamp: FileStamp,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileStamp {
-    pub dev: u64,
-    pub inode: u64,
-    pub len: u64,
-    pub mtime: i64,
-    pub mtime_nsec: i64,
-    pub ctime: i64,
-    pub ctime_nsec: i64,
-}
+pub use crate::file_stamp::FileStamp;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtomicMode {
     CreateOnly,
@@ -248,7 +239,14 @@ impl Dir {
         }
         Ok(Some(f))
     }
-    pub fn read(&self, path: &str, uid: u32, cap: usize) -> Result<ReadFile> {
+    /// Shared read retry loop: records test traces/faults and retries atomic
+    /// replacement (`Ok(None)`) up to `READ_REPLACE_RETRIES`.
+    fn retry_read_attempt<T>(
+        &self,
+        path: &str,
+        mut attempt: impl FnMut() -> Result<Option<T>>,
+    ) -> Result<T> {
+        let _ = path;
         #[cfg(test)]
         READ_TRACE.with(|reads| reads.borrow_mut().push(path.to_owned()));
         #[cfg(test)]
@@ -264,8 +262,8 @@ impl Dir {
             ));
         }
         for _ in 0..READ_REPLACE_RETRIES {
-            if let Some(r) = self.read_attempt(path, uid, cap)? {
-                return Ok(r);
+            if let Some(value) = attempt()? {
+                return Ok(value);
             }
             std::thread::yield_now();
         }
@@ -274,9 +272,17 @@ impl Dir {
             "file replaced during read",
         ))
     }
-    /// One read attempt; `Ok(None)` means the file was atomically replaced
-    /// (unlinked, `nlink == 0`) while being read and the caller may retry.
-    fn read_attempt(&self, path: &str, uid: u32, cap: usize) -> Result<Option<ReadFile>> {
+
+    /// Shared open/read/race-checked attempt for `read` and `sha256_streaming`.
+    /// `consume` receives the capped reader and the pre-read metadata; returning
+    /// `(bytes_consumed, output)`.
+    fn attempt_checked<T>(
+        &self,
+        path: &str,
+        uid: u32,
+        cap: usize,
+        consume: impl FnOnce(&mut dyn Read, &Metadata) -> Result<(u64, T)>,
+    ) -> Result<Option<(Metadata, T)>> {
         let Some(f) = self.regular_for_read(path, uid)? else {
             return Ok(None);
         };
@@ -289,16 +295,12 @@ impl Dir {
                 format!("file cap: {path}"),
             ));
         }
-        let mut bytes = Vec::with_capacity((before.len() as usize).min(cap));
-        crate::boot_recovery_metrics::CountRead { inner: &f, source: crate::boot_recovery_metrics::Source::Metadata }.take((cap as u64).saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| StoreError::storage(path, e))?;
-        if bytes.len() > cap {
-            return Err(StoreError::new(
-                ErrorKind::CapacityExceeded,
-                format!("file cap: {path}"),
-            ));
+        let mut reader = crate::boot_recovery_metrics::CountRead {
+            inner: &f,
+            source: crate::boot_recovery_metrics::Source::Metadata,
         }
+        .take((cap as u64).saturating_add(1));
+        let (total, value) = consume(&mut reader, &before)?;
         let after = f
             .metadata()
             .map_err(|e| StoreError::storage("fstat after", e))?;
@@ -307,7 +309,7 @@ impl Dir {
             && before.len() == after.len()
             && before.mtime() == after.mtime()
             && before.mtime_nsec() == after.mtime_nsec()
-            && bytes.len() as u64 == before.len();
+            && total == before.len();
         let ctime_same =
             before.ctime() == after.ctime() && before.ctime_nsec() == after.ctime_nsec();
         if content_same && !ctime_same && after.nlink() == 0 {
@@ -320,20 +322,39 @@ impl Dir {
                 "file changed during read",
             ));
         }
+        Ok(Some((before, value)))
+    }
+
+    pub fn read(&self, path: &str, uid: u32, cap: usize) -> Result<ReadFile> {
+        self.retry_read_attempt(path, || self.read_attempt(path, uid, cap))
+    }
+    /// One read attempt; `Ok(None)` means the file was atomically replaced
+    /// (unlinked, `nlink == 0`) while being read and the caller may retry.
+    fn read_attempt(&self, path: &str, uid: u32, cap: usize) -> Result<Option<ReadFile>> {
+        let Some((before, bytes)) = self.attempt_checked(path, uid, cap, |reader, before| {
+            let mut bytes = Vec::with_capacity((before.len() as usize).min(cap));
+            reader
+                .read_to_end(&mut bytes)
+                .map_err(|e| StoreError::storage(path, e))?;
+            if bytes.len() > cap {
+                return Err(StoreError::new(
+                    ErrorKind::CapacityExceeded,
+                    format!("file cap: {path}"),
+                ));
+            }
+            let total = bytes.len() as u64;
+            Ok((total, bytes))
+        })?
+        else {
+            return Ok(None);
+        };
         Ok(Some(ReadFile {
             sha256: format::sha(&bytes),
             bytes,
             dev: before.dev(),
             inode: before.ino(),
-            stamp: FileStamp {
-                dev: before.dev(),
-                inode: before.ino(),
-                len: before.len(),
-                mtime: before.mtime(),
-                mtime_nsec: before.mtime_nsec(),
-                ctime: before.ctime(),
-                ctime_nsec: before.ctime_nsec(),
-            },
+            stamp: FileStamp::from_metadata(&before)
+                .map_err(|e| StoreError::storage("fstat stamp", e))?,
         }))
     }
     /// One no-follow `fstatat` of a regular file under this dirfd. Same
@@ -380,101 +401,60 @@ impl Dir {
                 format!("file cap: {path}"),
             ));
         }
-        Ok(FileStamp {
-            dev: st.st_dev as u64,
-            inode: st.st_ino as u64,
+        Ok(FileStamp::Present {
+            dev: st.st_dev,
+            ino: st.st_ino,
             len: st.st_size as u64,
-            mtime: st.st_mtime as i64,
-            mtime_nsec: st.st_mtime_nsec as i64,
-            ctime: st.st_ctime as i64,
-            ctime_nsec: st.st_ctime_nsec as i64,
+            modified: if st.st_mtime >= 0 {
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::new(st.st_mtime as u64, st.st_mtime_nsec as u32)
+            } else {
+                std::time::UNIX_EPOCH
+            },
+            mtime: (st.st_mtime, st.st_mtime_nsec),
+            ctime: (st.st_ctime, st.st_ctime_nsec),
+            mode: st.st_mode,
+            uid: st.st_uid,
+            links: st.st_nlink,
+            readonly: (st.st_mode & 0o222) == 0,
         })
     }
     /// Hash a regular file under this dirfd using a fixed 8 KiB stack buffer
     /// without retaining the file bytes in memory. Preserves O_NOFOLLOW, uid,
     /// cap, and pre/post-read race checks identical to `read`.
     pub fn sha256_streaming(&self, path: &str, uid: u32, cap: usize) -> Result<String> {
-        #[cfg(test)]
-        READ_TRACE.with(|reads| reads.borrow_mut().push(path.to_owned()));
-        #[cfg(test)]
-        if let Some(errno) = READ_FAULT.with(|f| {
-            f.borrow()
-                .as_ref()
-                .filter(|(p, _)| p == path)
-                .map(|(_, e)| *e)
-        }) {
-            return Err(StoreError::storage(
-                path,
-                std::io::Error::from_raw_os_error(errno),
-            ));
-        }
-        for _ in 0..READ_REPLACE_RETRIES {
-            if let Some(h) = self.sha256_attempt(path, uid, cap)? {
-                return Ok(h);
-            }
-            std::thread::yield_now();
-        }
-        Err(StoreError::new(
-            ErrorKind::GenerationBusy,
-            "file replaced during read",
-        ))
+        self.retry_read_attempt(path, || self.sha256_attempt(path, uid, cap))
     }
     /// One hash attempt; `Ok(None)` means the file was atomically replaced
     /// (unlinked, `nlink == 0`) before it could be read and may be retried.
     fn sha256_attempt(&self, path: &str, uid: u32, cap: usize) -> Result<Option<String>> {
-        let Some(f) = self.regular_for_read(path, uid)? else {
+        use sha2::{Digest, Sha256};
+        let Some((_, digest)) = self.attempt_checked(path, uid, cap, |reader, _| {
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 65536];
+            let mut total = 0usize;
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| StoreError::storage(path, e))?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n);
+                if total > cap {
+                    return Err(StoreError::new(
+                        ErrorKind::CapacityExceeded,
+                        format!("file cap: {path}"),
+                    ));
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok((total as u64, hex::encode(hasher.finalize())))
+        })?
+        else {
             return Ok(None);
         };
-        let before = f
-            .metadata()
-            .map_err(|e| StoreError::storage("fstat before", e))?;
-        if before.len() > cap as u64 {
-            return Err(StoreError::new(
-                ErrorKind::CapacityExceeded,
-                format!("file cap: {path}"),
-            ));
-        }
-        use sha2::{Digest, Sha256};
-        let mut reader = crate::boot_recovery_metrics::CountRead {
-            inner: &f,
-            source: crate::boot_recovery_metrics::Source::Metadata,
-        }
-        .take((cap as u64).saturating_add(1));
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 65536];
-        let mut total = 0usize;
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| StoreError::storage(path, e))?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n);
-            if total > cap {
-                return Err(StoreError::new(
-                    ErrorKind::CapacityExceeded,
-                    format!("file cap: {path}"),
-                ));
-            }
-            hasher.update(&buf[..n]);
-        }
-        let after = f
-            .metadata()
-            .map_err(|e| StoreError::storage("fstat after", e))?;
-        if before.dev() != after.dev()
-            || before.ino() != after.ino()
-            || before.len() != after.len()
-            || before.mtime() != after.mtime()
-            || before.mtime_nsec() != after.mtime_nsec()
-            || total as u64 != before.len()
-        {
-            return Err(StoreError::new(
-                ErrorKind::StorageUnavailable,
-                "file changed during read",
-            ));
-        }
-        Ok(Some(hex::encode(hasher.finalize())))
+        Ok(Some(digest))
     }
     pub fn entry_exists(&self, name: &str) -> Result<bool> {
         let c = cstr(name)?;

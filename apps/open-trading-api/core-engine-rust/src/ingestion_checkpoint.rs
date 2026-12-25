@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use std::{fs::File, io::Read, path::Path};
 
 // Admission envelope: 64 MiB campaign metadata + 100,000 coordinate
-// records at 4 KiB + EXECUTION_CAP KIS pages at 8 KiB, rounded up to 1 GiB.
+// records at 4 KiB + EXECUTION_CAP KIS pages at 8 KiB, rounded up to 2 GiB.
 // Manifests: 64 MiB metadata + 100,000 records at 16 KiB, rounded to 2 GiB.
 // The copied period manifests contain records up to 15,404 bytes (allowed/missing).
 // Both US owners use UsUpdateState/UpdateLeg: no retained per-call KIS journal,
@@ -14,7 +14,7 @@ use std::{fs::File, io::Read, path::Path};
 // isolation and provider diagnostics have no producer byte/count ceiling.
 // A universal producer upper bound cannot be claimed without a writer contract.
 // Keep the fixed ceiling and the producer-budget regression test together.
-pub(crate) const READ_CAP: usize = 1 << 30;
+pub(crate) const READ_CAP: usize = 2 << 30;
 pub(crate) const MANIFEST_CAP: usize = 2 << 30;
 // 12,000 symbols × (D + nine minute periods), with headroom.
 pub(crate) const US_DAILY_TASK_CAP: usize = 128_000;
@@ -271,7 +271,7 @@ mod tests {
         use crate::candle_store::kis_pages::{COORDINATE_CAP, EXECUTION_CAP};
         // A producer budget edit requires an explicit size/memory reassessment,
         // even while the rounded admission ceiling still has spare room.
-        assert_eq!((COORDINATE_CAP, EXECUTION_CAP), (512, 65_536));
+        assert_eq!((COORDINATE_CAP, EXECUTION_CAP), (512, 131_072));
         let envelope =
             METADATA_BYTES + COORDINATES * RECORD_BYTES + EXECUTION_CAP as usize * PAGE_BYTES;
         assert!(READ_CAP >= envelope);

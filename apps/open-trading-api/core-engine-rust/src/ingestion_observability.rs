@@ -16,6 +16,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
+use crate::file_stamp::FileStamp;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
@@ -327,7 +328,7 @@ fn sensitive_json(encoded: &str) -> bool {
         || lower.contains("\"/")
 }
 fn now() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    crate::util::now_rfc3339_millis()
 }
 fn utc(v: &Value) -> Result<Value> {
     if v.is_null() {
@@ -1464,8 +1465,8 @@ fn campaign_with_stamps(
     let path = Path::new(root)
         .join("candle-store")
         .join(spec.campaign.expect("campaign owner has a checkpoint file"));
-    let checkpoint_before = FileStamp::read(&path);
-    let queue_before = FileStamp::read(&queue_json_path(root));
+    let checkpoint_before = FileStamp::read_no_follow(&path);
+    let queue_before = FileStamp::read_no_follow(&queue_json_path(root));
     let (raw, generation) = checkpoint::read(&path, CHECKPOINT_CAP)?;
     required(
         &raw,
@@ -1926,8 +1927,8 @@ fn campaign_with_stamps(
                 Some(MinuteWork::project(&raw, &manifest.minutes));
         }
     }
-    let checkpoint_after = FileStamp::read(&path);
-    let queue_after = FileStamp::read(&queue_json_path(root));
+    let checkpoint_after = FileStamp::read_no_follow(&path);
+    let queue_after = FileStamp::read_no_follow(&queue_json_path(root));
     let verified_unix = file_stamp_now_unix_secs(root);
     let stamps = match manifest_meta {
         Some((manifest_path, manifest_sig))
@@ -1938,7 +1939,7 @@ fn campaign_with_stamps(
                 && !checkpoint_after.racy(verified_unix)
                 && !queue_after.racy(verified_unix) =>
         {
-            let manifest_stamp = FileStamp::read(&manifest_path);
+            let manifest_stamp = FileStamp::read_no_follow(&manifest_path);
             let manifest_stable = signature(&manifest_path).ok().as_ref() == Some(&manifest_sig);
             if manifest_stamp.is_present()
                 && !manifest_stamp.racy(verified_unix)
@@ -1962,79 +1963,6 @@ fn campaign_with_stamps(
 }
 
 const FULL_VERIFY_REUSE_WINDOW: Duration = Duration::from_secs(60);
-
-/// Regular-file metadata stamp used only to skip re-reading unchanged campaign
-/// sources. Symlinks and non-regular entries are never trusted. The racy guard
-/// rejects stamps written within one second of the verification instant.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum FileStamp {
-    Missing,
-    NotRegular,
-    Present {
-        len: u64,
-        modified: std::time::SystemTime,
-        #[cfg(unix)]
-        inode: (u64, u64),
-        #[cfg(unix)]
-        changed: (i64, i64),
-    },
-}
-
-impl FileStamp {
-    fn read(path: &Path) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        let metadata = match std::fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Self::Missing;
-            }
-            Err(_) => return Self::NotRegular,
-        };
-        if !metadata.file_type().is_file() {
-            return Self::NotRegular;
-        }
-        let Ok(modified) = metadata.modified() else {
-            return Self::NotRegular;
-        };
-        Self::Present {
-            len: metadata.len(),
-            modified,
-            #[cfg(unix)]
-            inode: (metadata.dev(), metadata.ino()),
-            #[cfg(unix)]
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        }
-    }
-
-    fn is_present(&self) -> bool {
-        matches!(self, Self::Present { .. })
-    }
-
-    fn racy(&self, verified_at: i64) -> bool {
-        let Self::Present {
-            modified,
-            #[cfg(unix)]
-            changed,
-            ..
-        } = self
-        else {
-            return true;
-        };
-        let modified_secs = modified
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(i64::MAX);
-        if modified_secs >= verified_at - 1 {
-            return true;
-        }
-        #[cfg(unix)]
-        if changed.0 >= verified_at - 1 {
-            return true;
-        }
-        false
-    }
-}
 
 #[cfg(test)]
 static TEST_STAMP_NOW_OFFSETS: LazyLock<Mutex<BTreeMap<String, i64>>> =
@@ -2097,9 +2025,9 @@ impl CampaignStamps {
         let Some(checkpoint_path) = self.checkpoint_path.as_ref() else {
             return false;
         };
-        FileStamp::read(checkpoint_path) == self.checkpoint
-            && FileStamp::read(&queue_json_path(root)) == self.queue
-            && FileStamp::read(manifest_path) == self.manifest_stamp
+        FileStamp::read_no_follow(checkpoint_path) == self.checkpoint
+            && FileStamp::read_no_follow(&queue_json_path(root)) == self.queue
+            && FileStamp::read_no_follow(manifest_path) == self.manifest_stamp
             && signature(manifest_path).ok().as_ref() == Some(manifest_sig)
     }
 }

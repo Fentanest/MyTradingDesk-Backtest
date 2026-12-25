@@ -184,6 +184,7 @@ fn is_yield_stop(stopped_because: &str) -> bool {
 
 pub(crate) mod collection_gate;
 pub(crate) mod common_engine;
+pub(crate) mod operator_common;
 pub(crate) mod halt;
 pub(crate) mod kis_pages;
 pub(crate) mod period_reset;
@@ -222,13 +223,6 @@ fn current_collection_intent() -> Option<String> {
     COLLECTION_INTENT_MIRROR.try_with(Clone::clone).ok()
 }
 
-struct ManualUpdateGuard(&'static AtomicBool);
-impl Drop for ManualUpdateGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
 pub(crate) fn manual_retry_preflight(
     state: &EngineState,
     descriptor: &crate::ingestion_coordinates::RetryDescriptor,
@@ -257,7 +251,7 @@ pub(crate) async fn manual_retry_one(
     UPDATE_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
-    let _guard = ManualUpdateGuard(&UPDATE_RUNNING);
+    let _guard = crate::backfill_util::AtomicFlagGuard::new(&UPDATE_RUNNING);
     let _regular = crate::backfill_util::RegularUpdateMark::new("kr", &state.data_root);
     let fresh = crate::ingestion_coordinates::resolve_current_retry(
         &state.data_root,
@@ -1169,7 +1163,7 @@ pub(crate) fn csv_path(data_root: &str, venue: &str, period: &str, code: &str) -
 }
 
 fn progress_path(data_root: &str) -> PathBuf {
-    store_dir(data_root).join("_progress.json")
+    <CandleProgressStore as crate::backfill_util::ProgressStore>::progress_path(data_root)
 }
 
 fn update_progress_path(data_root: &str) -> PathBuf {
@@ -1341,9 +1335,7 @@ pub fn read_candles(data_root: &str, venue: &str, period: &str, code: &str) -> V
 /// 저장 규약 6/10컬럼 CSV 한 행 → `Candle`. 컬럼 수/파싱이 어긋나면 그 행을 버린다.
 /// `read_candles` 와 `read_candles_tail` 이 **같은 파서**를 쓰게 하는 단일 지점이다.
 fn parse_candle_line(line: &str) -> Option<Candle> {
-    crate::candle_csv::Row::parse(line)
-        .ok()
-        .map(|row| row.candle)
+    crate::candle_csv::parse_candle(line)
 }
 
 /// 일봉 계열이면 ts 를 규약(UTC 자정)으로 스냅한다. D는 일자당,
@@ -2316,7 +2308,7 @@ fn minute_store_plausibly_complete(
 }
 
 fn load_progress(data_root: &str) -> BackfillProgress {
-    crate::backfill_util::load_progress_json(&progress_path(data_root))
+    <CandleProgressStore as crate::backfill_util::ProgressStore>::load_progress(data_root)
 }
 
 #[cfg(test)]
@@ -2397,6 +2389,18 @@ const BACKFILL_STARTUP_RETRY_BACKOFF_SECS: [u64; 6] = [5, 15, 45, 135, 405, 1215
 /// checkpoint scope, and never fabricate `paused_resume_pending` on a finished
 /// checkpoint or disturb an already armed resume slot.
 impl crate::backfill_util::StartupFailureProgress for BackfillProgress {
+    fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    fn set_last_error(&mut self, reason: &str) {
+        self.last_error = Some(reason.to_string());
+    }
+
+    fn updated_at_mut(&mut self) -> &mut String {
+        &mut self.updated_at
+    }
+
     fn apply_startup_failure(&mut self, reason: &str, transient: bool, auto_retry: bool) -> bool {
         let before = (
             self.last_error.as_deref() == Some(reason),
@@ -2445,22 +2449,33 @@ impl crate::backfill_util::StartupFailureProgress for BackfillProgress {
         before != after
     }
 
-    fn stamp_updated_at(&mut self) {
-        self.updated_at = Utc::now().to_rfc3339();
-    }
 }
 
 impl crate::backfill_util::StartupFailureProgress for UpdateProgress {
-    fn apply_startup_failure(&mut self, reason: &str, _transient: bool, _auto_retry: bool) -> bool {
-        if self.last_error.as_deref() == Some(reason) {
-            return false;
-        }
-        self.last_error = Some(reason.to_string());
-        true
+    fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
-    fn stamp_updated_at(&mut self) {
-        self.updated_at = Utc::now().to_rfc3339();
+    fn set_last_error(&mut self, reason: &str) {
+        self.last_error = Some(reason.to_string());
+    }
+
+    fn updated_at_mut(&mut self) -> &mut String {
+        &mut self.updated_at
+    }
+}
+
+struct CandleProgressStore;
+
+impl crate::backfill_util::ProgressStore for CandleProgressStore {
+    type Progress = BackfillProgress;
+
+    fn store_dir(data_root: &str) -> PathBuf {
+        store_dir(data_root)
+    }
+
+    fn progress_file() -> &'static str {
+        "_progress.json"
     }
 }
 
@@ -2492,10 +2507,10 @@ static BT163_TEST_HOLD_AFTER_STARTUP_ERROR: AtomicBool = AtomicBool::new(false);
 
 /// Current backfill progress (in-memory, falls back to the on-disk checkpoint).
 pub fn current_progress(data_root: &str) -> BackfillProgress {
-    if let Some((cached_root, p)) = PROGRESS.lock().unwrap().clone() {
-        if cached_root == data_root {
-            return p;
-        }
+    if let Some(progress) =
+        <CandleProgressStore as crate::backfill_util::ProgressStore>::cached_progress(&PROGRESS, data_root)
+    {
+        return progress;
     }
     load_progress(data_root)
 }
@@ -3262,7 +3277,7 @@ pub(crate) fn start_reseed_backfill(state: Arc<EngineState>) -> bool {
 /// True while a BACKFILL run is in flight. The daily updater no longer holds
 /// `RUNNING`, so this reports backfill activity only.
 pub fn is_running() -> bool {
-    RUNNING.load(Ordering::SeqCst)
+    <CandleProgressStore as crate::backfill_util::ProgressStore>::is_running(&RUNNING)
 }
 
 /// Map a watch-bot `signal_timeframe` to a stored period code, or None for
@@ -3747,9 +3762,7 @@ fn minute_update_window_start_at(now: chrono::DateTime<Utc>, target_date: &str) 
 }
 
 fn parse_target_date(raw: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(raw, "%Y%m%d"))
-        .ok()
+    crate::util::parse_ymd_flexible(raw)
 }
 
 /// CAL-0c F02: a past target (catch-up, or a campaign resumed after midnight)
@@ -8077,7 +8090,7 @@ fn spawn_update_with_fire(
 }
 
 pub fn update_is_running() -> bool {
-    UPDATE_RUNNING.load(Ordering::SeqCst)
+    <CandleProgressStore as crate::backfill_util::ProgressStore>::is_running(&UPDATE_RUNNING)
 }
 
 /// The last weekday (Mon–Fri) on/before the last calendar day of `date`'s month.
@@ -8200,7 +8213,7 @@ pub const KR_DAILY_SETTLE_FLOOR: (u32, u32) = (20, 10);
 
 /// Parse "HH:MM" (KST) → (hour, minute), defaulting to 20:10 on any malformed input.
 fn parse_hhmm(s: &str) -> (u32, u32) {
-    crate::backfill_util::parse_hhmm_or(s, KR_DAILY_SETTLE_FLOOR)
+    crate::util::parse_hhmm_tuple(s).unwrap_or(KR_DAILY_SETTLE_FLOOR)
 }
 
 /// Per-venue daily update time (KST "HH:MM"), never earlier than
@@ -8259,7 +8272,7 @@ fn prepare_interrupted_update_resume(
     UPDATE_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .ok()?;
-    let _guard = ManualUpdateGuard(&UPDATE_RUNNING);
+    let _guard = crate::backfill_util::AtomicFlagGuard::new(&UPDATE_RUNNING);
     #[cfg(test)]
     BT139_INTERRUPTED_UPDATE_LOADS.fetch_add(1, Ordering::SeqCst);
     let progress = parallel_update::load(data_root).ok()?;

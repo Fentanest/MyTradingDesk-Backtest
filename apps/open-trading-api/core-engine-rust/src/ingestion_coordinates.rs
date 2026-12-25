@@ -96,7 +96,7 @@ fn typed_hash<T: serde::Serialize>(value: &T) -> String {
 }
 
 fn now() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    crate::util::now_rfc3339_millis()
 }
 
 fn read_bounded(path: &Path, cap: usize, absent: &'static str) -> Result<Vec<u8>> {

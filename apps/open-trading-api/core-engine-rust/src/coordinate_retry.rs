@@ -47,7 +47,7 @@ fn valid_typed_digest(value: &str, prefix: &str) -> bool {
     value.strip_prefix(prefix).is_some_and(valid_digest)
 }
 fn now() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    crate::util::now_rfc3339_millis()
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

@@ -90,6 +90,10 @@ impl Row {
         Ok(row)
     }
 }
+/// Parse one 6/10-column CSV line to its candle, discarding invalid rows.
+pub fn parse_candle(line: &str) -> Option<Candle> {
+    Row::parse(line).ok().map(|row| row.candle)
+}
 pub fn is_hash(s: &str) -> bool {
     crate::util::is_valid_lowercase_sha256_hex(s)
 }

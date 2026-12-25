@@ -1,5 +1,5 @@
 //! SPLIT-P6-U10D: LEAN 17744/a2537513, Apache-2.0, default settings.
-use super::{body, lower_shadow, upper, Candle, Decimal, DecimalBar, BODY, DOJI, NEAR};
+use super::{body, color_decimal, hi, lo, lower_shadow, upper, Candle, Decimal, DecimalBar, BODY, DOJI, NEAR};
 
 pub(super) fn warmup(id: &str) -> Option<usize> {
     match id {
@@ -10,19 +10,6 @@ pub(super) fn warmup(id: &str) -> Option<usize> {
         "mat_hold" | "rising_three_methods" | "falling_three_methods" => Some(16),
         _ => None,
     }
-}
-fn color(c: &DecimalBar) -> Decimal {
-    if c.close >= c.open {
-        Decimal::ONE
-    } else {
-        -Decimal::ONE
-    }
-}
-fn hi(c: &DecimalBar) -> Decimal {
-    c.open.max(c.close)
-}
-fn lo(c: &DecimalBar) -> Decimal {
-    c.open.min(c.close)
 }
 
 pub(super) fn signals(id: &str, input: &[Candle], period: usize) -> Vec<f64> {
@@ -43,28 +30,28 @@ pub(super) fn signals(id: &str, input: &[Candle], period: usize) -> Vec<f64> {
         let (found, sign) = match id {
             // ThreeLineStrike.cs:87-122; signal is the first three candles' color.
             "three_line_strike" => (
-                color(b) == color(c)
-                    && color(c) == color(d)
-                    && color(e) == -color(d)
+                color_decimal(b) == color_decimal(c)
+                    && color_decimal(c) == color_decimal(d)
+                    && color_decimal(e) == -color_decimal(d)
                     && c.open >= lo(b) - avg(NEAR, 3)
                     && c.open <= hi(b) + avg(NEAR, 3)
                     && d.open >= lo(c) - avg(NEAR, 2)
                     && d.open <= hi(c) + avg(NEAR, 2)
-                    && ((color(d) > Decimal::ZERO
+                    && ((color_decimal(d) > Decimal::ZERO
                         && d.close > c.close
                         && c.close > b.close
                         && e.open > d.close
                         && e.close < b.open)
-                        || (color(d) < Decimal::ZERO
+                        || (color_decimal(d) < Decimal::ZERO
                             && d.close < c.close
                             && c.close < b.close
                             && e.open < d.close
                             && e.close > b.open)),
-                color(d),
+                color_decimal(d),
             ),
             // Registry name differs: ConcealedBabySwallow.cs:89-112.
             "concealing_baby_swallow" => (
-                [b, c, d, e].iter().all(|v| color(v) < Decimal::ZERO)
+                [b, c, d, e].iter().all(|v| color_decimal(v) < Decimal::ZERO)
                     && lower_shadow(b) < avg(DOJI, 3)
                     && upper(b) < avg(DOJI, 3)
                     && lower_shadow(c) < avg(DOJI, 2)
@@ -81,10 +68,10 @@ pub(super) fn signals(id: &str, input: &[Candle], period: usize) -> Vec<f64> {
                 // Breakaway.cs:86-121; third candle color is unrestricted.
                 (
                     body(a) > avg(BODY, 4)
-                        && color(a) == color(b)
-                        && color(b) == color(d)
-                        && color(d) == -color(e)
-                        && ((color(a) < Decimal::ZERO
+                        && color_decimal(a) == color_decimal(b)
+                        && color_decimal(b) == color_decimal(d)
+                        && color_decimal(d) == -color_decimal(e)
+                        && ((color_decimal(a) < Decimal::ZERO
                             && hi(b) < lo(a)
                             && c.high < b.high
                             && c.low < b.low
@@ -92,7 +79,7 @@ pub(super) fn signals(id: &str, input: &[Candle], period: usize) -> Vec<f64> {
                             && d.low < c.low
                             && e.close > b.open
                             && e.close < a.close)
-                            || (color(a) > Decimal::ZERO
+                            || (color_decimal(a) > Decimal::ZERO
                                 && lo(b) > hi(a)
                                 && c.high > b.high
                                 && c.low > b.low
@@ -100,7 +87,7 @@ pub(super) fn signals(id: &str, input: &[Candle], period: usize) -> Vec<f64> {
                                 && d.low > c.low
                                 && e.close < b.open
                                 && e.close > a.close)),
-                    color(e),
+                    color_decimal(e),
                 )
             }
             "mat_hold" => {
@@ -111,9 +98,9 @@ pub(super) fn signals(id: &str, input: &[Candle], period: usize) -> Vec<f64> {
                         && body(b) < avg(BODY, 3)
                         && body(c) < avg(BODY, 2)
                         && body(d) < avg(BODY, 1)
-                        && color(a) > Decimal::ZERO
-                        && color(b) < Decimal::ZERO
-                        && color(e) > Decimal::ZERO
+                        && color_decimal(a) > Decimal::ZERO
+                        && color_decimal(b) < Decimal::ZERO
+                        && color_decimal(e) > Decimal::ZERO
                         && lo(b) > hi(a)
                         && lo(c) < a.close
                         && lo(d) < a.close
@@ -128,7 +115,7 @@ pub(super) fn signals(id: &str, input: &[Candle], period: usize) -> Vec<f64> {
             }
             "rising_three_methods" | "falling_three_methods" => {
                 let a = &bars[i - 4];
-                let direction = color(a);
+                let direction = color_decimal(a);
                 // RiseFallThreeMethods.cs:97-121. Both registry IDs instantiate
                 // this same bidirectional class; condition.signal selects the sign.
                 (
@@ -137,10 +124,10 @@ pub(super) fn signals(id: &str, input: &[Candle], period: usize) -> Vec<f64> {
                         && body(c) < avg(BODY, 2)
                         && body(d) < avg(BODY, 1)
                         && body(e) > avg(BODY, 0)
-                        && direction == -color(b)
-                        && color(b) == color(c)
-                        && color(c) == color(d)
-                        && color(d) == -color(e)
+                        && direction == -color_decimal(b)
+                        && color_decimal(b) == color_decimal(c)
+                        && color_decimal(c) == color_decimal(d)
+                        && color_decimal(d) == -color_decimal(e)
                         && [b, c, d].iter().all(|v| lo(v) < a.high && hi(v) > a.low)
                         && c.close * direction < b.close * direction
                         && d.close * direction < c.close * direction
@@ -153,13 +140,13 @@ pub(super) fn signals(id: &str, input: &[Candle], period: usize) -> Vec<f64> {
                 let a = &bars[i - 4];
                 // LadderBottom.cs:84-103.
                 (
-                    [a, b, c, d].iter().all(|v| color(v) < Decimal::ZERO)
+                    [a, b, c, d].iter().all(|v| color_decimal(v) < Decimal::ZERO)
                         && a.open > b.open
                         && b.open > c.open
                         && a.close > b.close
                         && b.close > c.close
                         && upper(d) > avg(DOJI, 1)
-                        && color(e) > Decimal::ZERO
+                        && color_decimal(e) > Decimal::ZERO
                         && e.open > d.open
                         && e.close > d.high,
                     Decimal::ONE,

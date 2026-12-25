@@ -169,7 +169,6 @@ mod period_completion;
 pub(crate) mod update_metrics;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -281,7 +280,7 @@ const DEEPEN_EDATE_IGNORED_MIN_SYMBOLS: usize = 2;
 /// (2026-07-10 "백필이 업데이터를 굶겨 스토어가 얼어붙은" 사고). 같은 파일 안전성은
 /// `merge_write` 안의 per-file 락이 담당한다.
 static RUNNING: AtomicBool = AtomicBool::new(false);
-static PROGRESS: Mutex<Option<UsProgress>> = Mutex::new(None);
+static PROGRESS: Mutex<Option<(String, UsProgress)>> = Mutex::new(None);
 #[cfg(test)]
 static PROGRESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
@@ -395,8 +394,22 @@ fn csv_path(data_root: &str, period: &str, symbol: &str) -> PathBuf {
         .join(format!("{symbol}.csv"))
 }
 
+struct UsProgressStore;
+
+impl crate::backfill_util::ProgressStore for UsProgressStore {
+    type Progress = UsProgress;
+
+    fn store_dir(data_root: &str) -> PathBuf {
+        store_dir(data_root)
+    }
+
+    fn progress_file() -> &'static str {
+        "_us_progress.json"
+    }
+}
+
 fn progress_path(data_root: &str) -> PathBuf {
-    store_dir(data_root).join("_us_progress.json")
+    <UsProgressStore as crate::backfill_util::ProgressStore>::progress_path(data_root)
 }
 
 fn completion_snapshot_path(data_root: &str) -> PathBuf {
@@ -515,9 +528,7 @@ pub fn write_bar_labeling_marker(data_root: &str) {
 // ---------------------------------------------------------------------------
 
 fn parse_row(line: &str) -> Option<Candle> {
-    crate::candle_csv::Row::parse(line)
-        .ok()
-        .map(|row| row.candle)
+    crate::candle_csv::parse_candle(line)
 }
 
 /// 저장된 봉을 ts 오름차순으로 읽는다. 일봉 계열은 `normalize_daily_ts` 로 스냅해
@@ -634,9 +645,7 @@ pub(crate) fn leg_collection_csv_path(root: &str, leg: &UpdateLeg) -> Option<Pat
 }
 
 fn parse_target_date(target: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(target, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(target, "%Y%m%d"))
-        .ok()
+    crate::util::parse_ymd_flexible(target)
 }
 
 /// [`read_candles`] 의 구간 한정판. **파일을 통째로 메모리에 올리지 않는다.**
@@ -2631,15 +2640,18 @@ async fn fetch_minute(
         limit,
         &format!("ls g3203 {}{}/{ncnt}m", sym.exchcd, sym.symbol),
         ls.walk_overseas_minute(
-            &sym.exchcd,
-            &sym.symbol,
+            crate::ls_rest::ChartFetchOptions::overseas(
+                &sym.exchcd,
+                &sym.symbol,
+                "",
+                sdate,
+                edate,
+                max_pages,
+                Some(guard),
+            ),
             ncnt,
-            sdate,
-            edate,
-            max_pages,
             stop_before_local_date,
             stop_before_start_ts,
-            Some(guard),
             Some(&state.data_root),
             resume,
         ),
@@ -3177,7 +3189,7 @@ fn load_progress_checked(data_root: &str) -> (UsProgress, bool) {
         if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy);
     let migration_permit = admission.ok();
     let mut progress: UsProgress =
-        crate::backfill_util::load_progress_json(&progress_path(data_root));
+        <UsProgressStore as crate::backfill_util::ProgressStore>::load_progress(data_root);
     let legacy_completed = std::mem::take(&mut progress.completed);
     let legacy_completions = std::mem::take(&mut progress.completions);
     let _guard = COMPLETION_LEDGER_IO.lock().unwrap();
@@ -3253,19 +3265,21 @@ fn save_progress(data_root: &str, p: &UsProgress) {
     let p = &clean;
     // `completed`/`completions`는 serde skip으로 별도 원장에만 있고, 여기에는 수 KB
     // 실행 상태만 원자 교체된다.
-    crate::backfill_util::save_progress_json(&progress_path(data_root), p);
-    *PROGRESS.lock().unwrap() = Some(p.clone());
+    <UsProgressStore as crate::backfill_util::ProgressStore>::save_progress(data_root, p);
+    *PROGRESS.lock().unwrap() = Some((data_root.to_owned(), p.clone()));
     })
 }
 
 /// 현재 진행 상황(메모리 우선, 없으면 디스크 체크포인트).
 pub fn current_progress(data_root: &str) -> UsProgress {
-    if let Some(p) = PROGRESS.lock().unwrap().clone() {
+    if let Some(p) =
+        <UsProgressStore as crate::backfill_util::ProgressStore>::cached_progress(&PROGRESS, data_root)
+    {
         return p;
     }
     let (progress, migration_deferred) = load_progress_checked(data_root);
     if !migration_deferred {
-        *PROGRESS.lock().unwrap() = Some(progress.clone());
+        *PROGRESS.lock().unwrap() = Some((data_root.to_owned(), progress.clone()));
     }
     progress
 }
@@ -3276,7 +3290,7 @@ pub fn current_progress(data_root: &str) -> UsProgress {
 /// 쓴다. 딥닝을 별도 task로 그냥 spawn하면 수동 백필·중복 딥닝이 같은 progress를
 /// 서로 덮고 같은 checkpoint를 중복 전진시킬 수 있다.
 pub fn is_running() -> bool {
-    RUNNING.load(Ordering::SeqCst)
+    <UsProgressStore as crate::backfill_util::ProgressStore>::is_running(&RUNNING)
 }
 
 // ---------------------------------------------------------------------------
@@ -3749,30 +3763,30 @@ fn stop_on_ls_collection_error(path: &'static str, error: anyhow::Error) -> bool
 }
 
 impl crate::backfill_util::StartupFailureProgress for UsProgress {
-    fn apply_startup_failure(&mut self, reason: &str, _transient: bool, _auto_retry: bool) -> bool {
-        if self.last_error.as_deref() == Some(reason) {
-            return false;
-        }
-        self.last_error = Some(reason.to_string());
-        true
+    fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
-    fn stamp_updated_at(&mut self) {
-        self.updated_at = Utc::now().to_rfc3339();
+    fn set_last_error(&mut self, reason: &str) {
+        self.last_error = Some(reason.to_string());
+    }
+
+    fn updated_at_mut(&mut self) -> &mut String {
+        &mut self.updated_at
     }
 }
 
 impl crate::backfill_util::StartupFailureProgress for UsUpdateState {
-    fn apply_startup_failure(&mut self, reason: &str, _transient: bool, _auto_retry: bool) -> bool {
-        if self.last_error.as_deref() == Some(reason) {
-            return false;
-        }
-        self.last_error = Some(reason.to_string());
-        true
+    fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
-    fn stamp_updated_at(&mut self) {
-        self.updated_at = Utc::now().to_rfc3339();
+    fn set_last_error(&mut self, reason: &str) {
+        self.last_error = Some(reason.to_string());
+    }
+
+    fn updated_at_mut(&mut self) -> &mut String {
+        &mut self.updated_at
     }
 }
 
@@ -4399,7 +4413,7 @@ pub fn start_target_campaign(state: Arc<EngineState>, trigger: &str) -> bool {
     let was_pending = TARGET_CAMPAIGN_PENDING.swap(false, Ordering::SeqCst);
     let started = crate::backfill_util::spawn_exclusive(&RUNNING, async move {
         TARGET_CAMPAIGN_ACTIVE.store(true, Ordering::SeqCst);
-        let _active = ManualUpdateGuard(&TARGET_CAMPAIGN_ACTIVE);
+        let _active = crate::backfill_util::AtomicFlagGuard::new(&TARGET_CAMPAIGN_ACTIVE);
         run_backfill_admitted(state, opts, campaign).await;
     });
     // 결함1: 딥닝·수동 백필이 RUNNING 을 쥐고 있어 막혔으면 잃지 않고 대기로 남긴다
@@ -5866,9 +5880,7 @@ fn retry_error_message(raw: &str) -> String {
 }
 
 fn retry_rfc3339(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|value| value.to_rfc3339())
-        .unwrap_or_default()
+    crate::util::epoch_to_rfc3339(ts)
 }
 
 fn upsert_daily_retry(
@@ -7855,13 +7867,6 @@ static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
 // lock; UPDATE_RUNNING still serializes daily, D retry and period work.
 static DAILY_UPDATE_PENDING: AtomicBool = AtomicBool::new(false);
 
-struct ManualUpdateGuard(&'static AtomicBool);
-impl Drop for ManualUpdateGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
 pub(crate) async fn manual_retry_preflight_at(
     state: &EngineState,
     descriptor: &crate::ingestion_coordinates::RetryDescriptor,
@@ -7888,7 +7893,7 @@ pub(crate) async fn manual_retry_one_at(
     UPDATE_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
-    let _guard = ManualUpdateGuard(&UPDATE_RUNNING);
+    let _guard = crate::backfill_util::AtomicFlagGuard::new(&UPDATE_RUNNING);
     // Manual retry reserves a durable LS-only call budget. Keep its initial and
     // final native checkpoint writes inside physical admission as well.
     let _retirement_guard = crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await?;
@@ -8068,7 +8073,7 @@ pub(crate) async fn manual_retry_one_at(
 /// 현재 프로세스의 미장 증분 실행 여부. 디스크 `UsUpdateState.running`은 재기동
 /// 복구용 체크포인트이고, 이 값은 status가 실제 task 생존 여부를 구분하는 축이다.
 pub fn update_is_running() -> bool {
-    UPDATE_RUNNING.load(Ordering::SeqCst)
+    <UsProgressStore as crate::backfill_util::ProgressStore>::is_running(&UPDATE_RUNNING)
 }
 
 /// 증분 적재 시작(백그라운드). 백필 락과 무관하게 시작하고, **직전 갱신 런이 아직
@@ -8366,7 +8371,7 @@ async fn run_deepen(
         return;
     }
     DEEPEN_ACTIVE.store(true, Ordering::SeqCst);
-    let _active = ManualUpdateGuard(&DEEPEN_ACTIVE);
+    let _active = crate::backfill_util::AtomicFlagGuard::new(&DEEPEN_ACTIVE);
     let _ledger_permit =
         match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
             Ok(permit) => permit,
@@ -8828,27 +8833,7 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TickFileSig {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
-    mode: u32,
-}
-
-fn tick_file_sig(path: &Path) -> Option<TickFileSig> {
-    let m = std::fs::metadata(path).ok()?;
-    Some(TickFileSig {
-        dev: m.dev(),
-        ino: m.ino(),
-        len: m.len(),
-        mtime: (m.mtime(), m.mtime_nsec()),
-        ctime: (m.ctime(), m.ctime_nsec()),
-        mode: m.mode(),
-    })
-}
+use crate::file_stamp::{file_sig as tick_file_sig, FileSig as TickFileSig};
 
 /// Signature of every input `daily_retry_tick` needs from a state generation:
 /// the (large) state file, the journal directory entries and the frozen work

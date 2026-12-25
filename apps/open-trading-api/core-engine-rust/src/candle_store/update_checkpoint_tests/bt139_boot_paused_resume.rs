@@ -334,7 +334,7 @@ async fn bt139_expired_supersede_skips_when_update_is_already_running() {
     // A scheduled fire / manual run holds the gate.
     assert!(UPDATE_RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok());
     {
-        let _held = ManualUpdateGuard(&UPDATE_RUNNING);
+        let _held = crate::backfill_util::AtomicFlagGuard::new(&UPDATE_RUNNING);
         assert!(prepare_interrupted_update_resume(&root, later).is_none());
         let saved = parallel_update::load(&root).unwrap();
         assert!(saved.running, "the running campaign's checkpoint is untouched");

@@ -15,9 +15,7 @@
 //! file before publication and its parent directory afterwards; propagate errors.
 
 use std::collections::HashMap;
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
@@ -548,6 +546,18 @@ pub fn sync_parent(path: &Path) -> Result<()> {
         .with_context(|| format!("fsync directory {}", parent.display()))
 }
 
+/// Fsync a file while invoking a per-store test counting hook first.
+pub fn fsync_file_counted(file: &std::fs::File, on_sync: impl FnOnce()) -> std::io::Result<()> {
+    on_sync();
+    file.sync_all()
+}
+
+/// Fsync a parent directory while invoking a per-store test counting hook first.
+pub fn sync_parent_counted(path: &Path, on_sync: impl FnOnce()) -> Result<()> {
+    on_sync();
+    sync_parent(path)
+}
+
 /// Read a `_progress.json`-style checkpoint; any missing/unparseable file falls
 /// back to `Default` (both stores' historical behavior — a wiped checkpoint just
 /// re-crawls, it never crashes the run).
@@ -583,14 +593,67 @@ pub(crate) enum StartOutcome {
     GateRefused(&'static str),
 }
 
+/// Read a store RUNNING flag with the shared SeqCst/consistent visibility.
+pub(crate) fn flag_is_running(flag: &AtomicBool) -> bool {
+    flag.load(Ordering::SeqCst)
+}
+
+/// Shared `_progress.json`-style progress persistence contract. Stores keep
+/// their own progress shape and memory cache; paths, JSON mechanics and running
+/// flag access go through this single helper.
+pub(crate) trait ProgressStore {
+    type Progress: Clone + Default + serde::Serialize + serde::de::DeserializeOwned;
+
+    fn store_dir(data_root: &str) -> PathBuf;
+    fn progress_file() -> &'static str;
+
+    fn progress_path(data_root: &str) -> PathBuf {
+        Self::store_dir(data_root).join(Self::progress_file())
+    }
+
+    fn load_progress(data_root: &str) -> Self::Progress {
+        load_progress_json(&Self::progress_path(data_root))
+    }
+
+    fn save_progress(data_root: &str, progress: &Self::Progress) {
+        save_progress_json(&Self::progress_path(data_root), progress);
+    }
+
+    fn is_running(flag: &AtomicBool) -> bool {
+        flag_is_running(flag)
+    }
+
+    fn cached_progress(
+        cache: &Mutex<Option<(String, Self::Progress)>>,
+        data_root: &str,
+    ) -> Option<Self::Progress> {
+        cache.lock().unwrap().clone().and_then(|(root, progress)| {
+            (root == data_root).then_some(progress)
+        })
+    }
+}
+
 /// BT #161: shared startup-failure recording shape for KR/US checkpoints.
 /// Each store keeps its own progress file/lock via the load/save closures, but
 /// the record path is one function instead of market-specific copies.
 pub(crate) trait StartupFailureProgress {
+    fn last_error(&self) -> Option<&str>;
+    fn set_last_error(&mut self, reason: &str);
+    fn updated_at_mut(&mut self) -> &mut String;
+
     /// Returns true when stored failure fields changed (identical repeats skip
     /// the save so 30s retries cannot rewrite the checkpoint with only a new time).
-    fn apply_startup_failure(&mut self, reason: &str, transient: bool, auto_retry: bool) -> bool;
-    fn stamp_updated_at(&mut self);
+    fn apply_startup_failure(&mut self, reason: &str, _transient: bool, _auto_retry: bool) -> bool {
+        if self.last_error() == Some(reason) {
+            return false;
+        }
+        self.set_last_error(reason);
+        true
+    }
+
+    fn stamp_updated_at(&mut self) {
+        *self.updated_at_mut() = chrono::Utc::now().to_rfc3339();
+    }
 }
 
 /// BT #164 r5: memory-only startup refusals are keyed by market/work lane so
@@ -675,9 +738,17 @@ pub(crate) fn apply_startup_failure<P: StartupFailureProgress>(
     true
 }
 
-struct ClearExclusiveOnDrop(&'static AtomicBool);
+/// RAII guard clearing an `AtomicBool` flag on drop (`SeqCst`, matching the
+/// exclusive spawn/manual-update/worker guards it replaces).
+pub struct AtomicFlagGuard<'a>(&'a AtomicBool);
 
-impl Drop for ClearExclusiveOnDrop {
+impl<'a> AtomicFlagGuard<'a> {
+    pub fn new(flag: &'a AtomicBool) -> Self {
+        Self(flag)
+    }
+}
+
+impl Drop for AtomicFlagGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
@@ -691,7 +762,7 @@ where
         return false;
     }
     tokio::spawn(async move {
-        let clear = ClearExclusiveOnDrop(flag);
+        let clear = AtomicFlagGuard::new(flag);
         fut.await;
         drop(clear);
     });
@@ -714,7 +785,7 @@ where
         return false;
     }
     tokio::spawn(async move {
-        let clear = ClearExclusiveOnDrop(flag);
+        let clear = AtomicFlagGuard::new(flag);
         let output = fut.await;
         drop(clear);
         finally(output);
@@ -794,13 +865,7 @@ pub(crate) fn test_record_worker_start(root: &str, kind: &'static str) {
 /// malformed input. Shared by the stores' daily schedulers (only the default
 /// fire time differs per store).
 pub fn parse_hhmm_or(s: &str, default: (u32, u32)) -> (u32, u32) {
-    match s.split_once(':') {
-        Some((h, m)) => match (h.trim().parse::<u32>(), m.trim().parse::<u32>()) {
-            (Ok(h), Ok(m)) if h < 24 && m < 60 => (h, m),
-            _ => default,
-        },
-        None => default,
-    }
+    crate::util::parse_hhmm_tuple(s).unwrap_or(default)
 }
 
 #[cfg(test)]

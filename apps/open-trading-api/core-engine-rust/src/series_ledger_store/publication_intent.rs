@@ -266,7 +266,7 @@ fn cleanup(
         return Ok(false);
     };
     let intent: Intent =
-        serde_json::from_slice(&raw.bytes).map_err(|e| format::invalid(e.to_string()))?;
+        serde_json::from_slice(&raw.bytes).map_err(|e| invalid(e.to_string()))?;
     let generation = intent
         .root
         .target
@@ -274,14 +274,14 @@ fn cleanup(
         .next()
         .and_then(|name| name.strip_suffix(".json"))
         .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| format::invalid("publication cleanup generation"))?;
+        .ok_or_else(|| invalid("publication cleanup generation"))?;
     if intent.version != 1
         || intent.coordinate != coordinate
         || intent.tx_id != tx
         || intent.ledger_epoch != *epoch
         || intent.root.target != paths::root_ref(epoch, generation)
     {
-        return Err(format::invalid("publication cleanup intent binding"));
+        return Err(invalid("publication cleanup intent binding"));
     }
     let metadata_contains_coordinate = || -> Result<bool> {
         Ok(latest(handle, coordinate, &mut HotWriteMetrics::default())?
@@ -316,7 +316,7 @@ fn cleanup(
                     .sha256
             };
             if root_sha != intent.root.sha256 {
-                return Err(format::invalid("publication cleanup published root digest"));
+                return Err(invalid("publication cleanup published root digest"));
             }
             crate::candle_wal::publication_applied(
                 data_root,
@@ -379,7 +379,7 @@ fn cleanup(
     ] {
         if let Some(raw) = read(&path, cap)? {
             if raw.sha256 != blob.sha256 {
-                return Err(format::invalid("publication cleanup candidate digest"));
+                return Err(invalid("publication cleanup candidate digest"));
             }
             files.push((path, identity(&raw)));
         }
@@ -390,7 +390,7 @@ fn cleanup(
         handle.namespace.unlink_inode(&path, expected, handle.uid)?;
     }
     let (parent, name) = handle.namespace.parent(&dir)?;
-    let name = CString::new(name).map_err(|_| format::invalid("publication cleanup directory"))?;
+    let name = CString::new(name).map_err(|_| invalid("publication cleanup directory"))?;
     if unsafe { libc::unlinkat(parent.0.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
         return Err(StoreError::storage(
             "publication cleanup directory",
@@ -413,7 +413,7 @@ fn read_reserved(
     // Preserve actual I/O failures and namespace validation errors unchanged.
     let evidence_error = |error: StoreError| {
         if error.is_not_found() {
-            format::invalid(format!(
+            invalid(format!(
                 "coordinate absent from metadata: publication evidence missing: {path}"
             ))
         } else {
@@ -427,7 +427,7 @@ fn read_reserved(
         .metadata()
         .map_err(|e| StoreError::storage("intent fstat", e))?
         .len();
-    let size = usize::try_from(size).map_err(|_| format::invalid("intent size"))?;
+    let size = usize::try_from(size).map_err(|_| invalid("intent size"))?;
     if size > cap {
         return Err(StoreError::new(
             ErrorKind::CapacityExceeded,
@@ -455,7 +455,7 @@ fn candidate(
 ) -> Result<Vec<u8>> {
     let bytes = read_reserved(view, &format!("{dir}/{name}.json"), cap, tickets)?;
     if !format::is_hex(&blob.sha256, 64) || format::sha(&bytes) != blob.sha256 {
-        return Err(format::invalid("publication candidate digest"));
+        return Err(invalid("publication candidate digest"));
     }
     Ok(bytes)
 }
@@ -483,7 +483,7 @@ pub(crate) fn redo_new_coordinate(
     let view = handle.try_read_view()?;
     let active = view
         .active()
-        .ok_or_else(|| format::invalid("publication requires ACTIVE"))?;
+        .ok_or_else(|| invalid("publication requires ACTIVE"))?;
     let dir = directory(&active.ledger_epoch, coordinate, tx);
     let mut tickets = Vec::new();
     let raw = read_reserved(
@@ -493,7 +493,7 @@ pub(crate) fn redo_new_coordinate(
         &mut tickets,
     )?;
     let intent: Intent =
-        serde_json::from_slice(&raw).map_err(|e| format::invalid(e.to_string()))?;
+        serde_json::from_slice(&raw).map_err(|e| invalid(e.to_string()))?;
     if intent.version != 1
         || intent.tx_id != tx
         || intent.coordinate != coordinate
@@ -552,7 +552,7 @@ pub(crate) fn redo_new_coordinate(
             },
         )? != crate::series_ledger_store::ProjectionCheck::Satisfied
     {
-        return Err(format::invalid("publication payload/receipt binding"));
+        return Err(invalid("publication payload/receipt binding"));
     }
     let (candidate_active, _) = decode_active(&active_bytes, &handle.caps)?;
     let (candidate_root, _) = decode_root(&root_bytes, &handle.caps)?;
@@ -587,7 +587,7 @@ pub(crate) fn redo_new_coordinate(
             )
         || intent.active.target != "ACTIVE.json"
     {
-        return Err(format::invalid("publication target/base binding"));
+        return Err(invalid("publication target/base binding"));
     }
     current_page.entries.push(MetadataEntryV2::from_logical(
         &payload.logical,
@@ -600,7 +600,7 @@ pub(crate) fn redo_new_coordinate(
     current.root.pages[current.page_index].path = intent.page.target.clone();
     current.root.pages[current.page_index].sha256 = intent.page.sha256.clone();
     if candidate_page != current_page || candidate_root != current.root {
-        return Err(format::invalid(
+        return Err(invalid(
             "publication candidate is not the validated single-coordinate delta",
         ));
     }
@@ -611,7 +611,7 @@ pub(crate) fn redo_new_coordinate(
         &mut tickets,
     )?;
     if reserved != root_bytes {
-        return Err(format::invalid("publication generation reservation"));
+        return Err(invalid("publication generation reservation"));
     }
     let verified_receipt = CommittedReceiptMeta {
         payload_ref: intent.payload.target.clone(),
@@ -620,7 +620,7 @@ pub(crate) fn redo_new_coordinate(
         receipt: payload
             .projection_receipt
             .clone()
-            .ok_or_else(|| format::invalid("committed receipt absent"))?,
+            .ok_or_else(|| invalid("committed receipt absent"))?,
     };
     let prepared = PreparedProjection {
         payload_ref: intent.payload.target,

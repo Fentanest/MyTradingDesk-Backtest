@@ -5,7 +5,7 @@
 use super::{
     format::{self, *},
     owner::{SharedLease, StoreHandle, Ticket},
-    paths, ErrorKind, Result, StoreError,
+    paths, invalid, ErrorKind, Result, StoreError,
 };
 use crate::data_integrity_ledger::{EligibilityEvidence, SeriesDateLedger, SeriesLedgerSeries};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -102,7 +102,7 @@ fn pre_read_active_and_root(
         h.caps.max_metadata_root_bytes,
     )?;
     if root_raw.sha256 != peek.metadata_root_sha256 {
-        return Err(format::invalid("metadata root digest"));
+        return Err(invalid("metadata root digest"));
     }
     Ok(Some((active_raw, root_raw)))
 }
@@ -383,7 +383,7 @@ pub(crate) fn select(h: &StoreHandle) -> Result<StoreSelection> {
 }
 pub(crate) fn validate_root(a: &ActiveV2, r: &MetadataRootV2) -> Result<()> {
     if r.ledger_epoch != a.ledger_epoch || r.metadata_generation != a.metadata_generation {
-        return Err(format::invalid("active/root binding"));
+        return Err(invalid("active/root binding"));
     }
     for p in &r.pages {
         if p.path != paths::page_ref(&r.ledger_epoch, &p.bucket, &p.sha256) {
@@ -409,7 +409,7 @@ pub(crate) fn resolve(h: &StoreHandle, coordinate: &str) -> Result<Identity> {
 }
 pub(crate) fn validate_page(h: &StoreHandle, active: &ActiveV2, reference: &PageRefV2, page: &MetadataPageV2) -> Result<()> {
         if page.ledger_epoch != active.ledger_epoch || page.bucket != reference.bucket {
-            return Err(format::invalid("root/page binding"));
+            return Err(invalid("root/page binding"));
         }
         for e in &page.entries {
             let resolved = resolve(h, &e.store_ref)?;
@@ -814,26 +814,26 @@ pub(crate) fn coordinate_under_exclusive(
         h.caps.max_metadata_root_bytes,
     )?;
     if root_raw.sha256 != active.metadata_root_sha256 {
-        return Err(format::invalid("exclusive root digest"));
+        return Err(invalid("exclusive root digest"));
     }
     let (root, _) = decode_root(&root_raw.bytes, &h.caps)?;
     validate_root(&active, &root)?;
     let hash = format::sha(store_ref.as_bytes());
     let index = usize::from_str_radix(&hash[..2], 16)
-        .map_err(|_| format::invalid("exclusive coordinate bucket"))?;
+        .map_err(|_| invalid("exclusive coordinate bucket"))?;
     let reference = &root.pages[index];
     let page_raw = h
         .namespace
         .read(&reference.path, h.uid, h.caps.max_metadata_page_bytes)?;
     if page_raw.sha256 != reference.sha256 {
-        return Err(format::invalid("exclusive page digest"));
+        return Err(invalid("exclusive page digest"));
     }
     let (page, _) = decode_page(&page_raw.bytes, &h.caps)?;
     let entry = page
         .entries
         .iter()
         .find(|entry| entry.store_ref == store_ref)
-        .ok_or_else(|| format::invalid("exclusive coordinate absent"))?;
+        .ok_or_else(|| invalid("exclusive coordinate absent"))?;
     let raw = h
         .namespace
         .read(&entry.payload_ref, h.uid, h.caps.max_coordinate_bytes)?;
@@ -1006,7 +1006,7 @@ impl ReadView {
             snapshot
                 .pages
                 .lock()
-                .map_err(|_| format::invalid("pages poisoned"))?
+                .map_err(|_| invalid("pages poisoned"))?
                 .clear();
         }
         Ok(())
@@ -1034,7 +1034,7 @@ impl ReadView {
         let s = self
             .new
             .as_ref()
-            .ok_or_else(|| format::invalid("new snapshot required"))?;
+            .ok_or_else(|| invalid("new snapshot required"))?;
         let reference = &s.root.pages[index];
         // Read and digest-check the immutable page file before acquiring
         // `h.parse`, so disk I/O and SHA-256 never hold the parser mutex.
@@ -1042,7 +1042,7 @@ impl ReadView {
             .namespace
             .read(&reference.path, h.uid, h.caps.max_metadata_page_bytes)?;
         if raw.sha256 != reference.sha256 {
-            return Err(format::invalid("metadata page digest"));
+            return Err(invalid("metadata page digest"));
         }
         #[cfg(test)]
         if test_take_page_busy(index) {
@@ -1066,11 +1066,11 @@ impl ReadView {
         let s = self
             .new
             .as_ref()
-            .ok_or_else(|| format::invalid("new snapshot required"))?;
+            .ok_or_else(|| invalid("new snapshot required"))?;
         let mut pages = s
             .pages
             .lock()
-            .map_err(|_| format::invalid("pages poisoned"))?;
+            .map_err(|_| invalid("pages poisoned"))?;
         if let std::collections::btree_map::Entry::Vacant(slot) = pages.entry(index) {
             let (page, n) = self.load_page(index)?;
             let memory = h.metadata.reserve(n + std::mem::size_of::<Page>() + 256)?;
@@ -1094,12 +1094,12 @@ impl ReadView {
         let s = self
             .new
             .as_ref()
-            .ok_or_else(|| format::invalid("new snapshot required"))?;
+            .ok_or_else(|| invalid("new snapshot required"))?;
         {
             let pages = s
                 .pages
                 .lock()
-                .map_err(|_| format::invalid("pages poisoned"))?;
+                .map_err(|_| invalid("pages poisoned"))?;
             if let Some(page) = pages.get(&index) {
                 return f(&page.value);
             }
@@ -1132,7 +1132,7 @@ impl ReadView {
     pub(crate) fn metadata_entry(&self, store_ref: &str) -> Result<Option<MetadataEntryV2>> {
         let hash = format::sha(store_ref.as_bytes());
         let index = usize::from_str_radix(&hash[..2], 16)
-            .map_err(|_| format::invalid("coordinate bucket"))?;
+            .map_err(|_| invalid("coordinate bucket"))?;
         self.with_page(index, |page| {
             Ok(page
                 .entries
@@ -1147,7 +1147,7 @@ impl ReadView {
     pub(crate) fn metadata_entry_scan(&self, store_ref: &str) -> Result<Option<MetadataEntryV2>> {
         let hash = format::sha(store_ref.as_bytes());
         let index = usize::from_str_radix(&hash[..2], 16)
-            .map_err(|_| format::invalid("coordinate bucket"))?;
+            .map_err(|_| invalid("coordinate bucket"))?;
         self.with_page_scan(index, |page| {
             Ok(page
                 .entries
@@ -1167,7 +1167,7 @@ impl ReadView {
         for store_ref in store_refs {
             let hash = format::sha(store_ref.as_bytes());
             let index = usize::from_str_radix(&hash[..2], 16)
-                .map_err(|_| format::invalid("coordinate bucket"))?;
+                .map_err(|_| invalid("coordinate bucket"))?;
             buckets.entry(index).or_default().push(store_ref);
         }
         let mut result = HashMap::with_capacity(store_refs.len());
@@ -1236,7 +1236,7 @@ impl ReadView {
                 } else if let Some(error) = io_error.borrow_mut().take() {
                     StoreError::storage("old listing read", error)
                 } else {
-                    format::invalid(message)
+                    invalid(message)
                 }
             })?
         } else if self.selection == StoreSelection::New {
@@ -1262,7 +1262,7 @@ impl ReadView {
                                 + e.timeframe.len(),
                         )?;
                         if !seen.insert(e.identity()) {
-                            return Err(format::invalid("duplicate cross-page identity"));
+                            return Err(invalid("duplicate cross-page identity"));
                         }
                         if e.market == market {
                             memory.grow(
@@ -1289,7 +1289,7 @@ impl ReadView {
             }
             out
         } else {
-            return Err(format::invalid("no store listing"));
+            return Err(invalid("no store listing"));
         };
         entries.sort_by(|a, b| {
             (&a.asset, &a.venue, &a.symbol, &a.timeframe).cmp(&(
@@ -1317,14 +1317,14 @@ impl ReadView {
         let s = self
             .new
             .as_ref()
-            .ok_or_else(|| format::invalid("physical coordinate requires new store"))?;
+            .ok_or_else(|| invalid("physical coordinate requires new store"))?;
         let hash = format::sha(store_ref.as_bytes());
         let index = usize::from_str_radix(&hash[..2], 16).unwrap();
         let entry = self.with_page(index, |page| {
             page.entries
                 .binary_search_by(|e| e.store_ref.as_str().cmp(store_ref))
                 .map(|position| page.entries[position].clone())
-                .map_err(|_| format::invalid("coordinate absent from metadata"))
+                .map_err(|_| invalid("coordinate absent from metadata"))
         })?;
         // Disk read + SHA-256 happen before `h.parse`, like `load_page`; the
         // parser is taken only for a decode-cache miss (inside the cached decode).
@@ -1397,7 +1397,7 @@ impl ReadView {
             } else if let Some(error) = io_error.borrow_mut().take() {
                 StoreError::storage("old ledger read", error)
             } else {
-                format::invalid(message)
+                invalid(message)
             }
         })?;
         Ok(out)
@@ -1405,7 +1405,7 @@ impl ReadView {
     #[allow(dead_code)] // Explicit reader/tool or pin-audit API, tested without startup full scans.
     pub fn legacy_full(&self) -> Result<SeriesDateLedger> {
         if self.selection != StoreSelection::Legacy {
-            return Err(format::invalid("legacy full requires old store"));
+            return Err(invalid("legacy full requires old store"));
         }
         let h = &self.lease.handle;
         // This is bounded offline full-shape inspection, not the streaming

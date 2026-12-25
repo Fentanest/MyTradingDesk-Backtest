@@ -11,7 +11,7 @@ use super::{
     },
     owner::{ExclusivePurpose, NewWritePermit, StoreHandle},
     paths::{self, AtomicMode},
-    reader, ErrorKind, Result, StoreError,
+    reader, invalid, ErrorKind, Result, StoreError,
 };
 #[path = "publication_intent.rs"]
 mod intent;
@@ -288,7 +288,7 @@ fn latest(handle: &StoreHandle, coordinate: &str, metrics: &mut HotWriteMetrics)
     )?;
     metrics.metadata_root_reads += 1;
     if root_raw.sha256 != active.metadata_root_sha256 {
-        return Err(format::invalid("metadata root digest"));
+        return Err(invalid("metadata root digest"));
     }
     // Content-addressed reuse only after the exact on-disk SHA-256 matched;
     // the decoded root must still validate against the active epoch.
@@ -300,7 +300,7 @@ fn latest(handle: &StoreHandle, coordinate: &str, metrics: &mut HotWriteMetrics)
     reader::validate_root(&active, &root)?;
     let digest = format::sha(coordinate.as_bytes());
     let page_index = usize::from_str_radix(&digest[..2], 16)
-        .map_err(|_| format::invalid("coordinate bucket"))?;
+        .map_err(|_| invalid("coordinate bucket"))?;
     let reference = &root.pages[page_index];
     let page_raw = handle.namespace.read(
         &reference.path,
@@ -309,14 +309,14 @@ fn latest(handle: &StoreHandle, coordinate: &str, metrics: &mut HotWriteMetrics)
     )?;
     metrics.metadata_page_reads += 1;
     if page_raw.sha256 != reference.sha256 {
-        return Err(format::invalid("metadata page digest"));
+        return Err(invalid("metadata page digest"));
     }
     // Same content-addressed reuse/insert as the reader page cache: only after
     // the immutable page digest matched the active root. A miss populates the
     // cache and hits reuse the shared Arc without cloning the page.
     let (page, _) = reader::decode_page_cached(handle, &page_raw)?;
     if page.ledger_epoch != active.ledger_epoch || page.bucket != reference.bucket {
-        return Err(format::invalid("root/page binding"));
+        return Err(invalid("root/page binding"));
     }
     Ok(Latest {
         active,
@@ -352,7 +352,7 @@ fn envelope(
     new_sha: &str,
 ) -> Result<(CoordinateEnvelopeV2, Vec<u8>, String)> {
     if tx_id.is_empty() || !format::is_hex(new_sha, 64) {
-        return Err(format::invalid("receipt tx/new sha"));
+        return Err(invalid("receipt tx/new sha"));
     }
     let logical_bytes = encode(&logical)?;
     let digest = format::sha(&logical_bytes);
@@ -386,6 +386,15 @@ fn envelope(
     Ok((value, bytes, digest))
 }
 
+fn write_immutable(
+    handle: &StoreHandle,
+    path: &str,
+    bytes: &[u8],
+    cap: usize,
+) -> Result<()> {
+    write_immutable_inner(handle, path, bytes, cap, false)
+}
+
 /// Create-only write whose directory durability is deferred: the file data is
 /// fsynced (fresh temp file, or the existing file on collision) and renamed,
 /// but no directory is synced. The caller MUST `sync_dirs_of` every path
@@ -396,51 +405,45 @@ pub(super) fn write_immutable_deferred(
     bytes: &[u8],
     cap: usize,
 ) -> Result<()> {
-    if bytes.len() > cap {
-        return Err(StoreError::new(
-            ErrorKind::CapacityExceeded,
-            format!("immutable file cap: {path}"),
-        ));
-    }
-    match handle.namespace.atomic_write_deferred_dirs(
-        path,
-        bytes,
-        handle.uid,
-        AtomicMode::CreateOnly,
-        true,
-    ) {
-        Ok(_) => Ok(()),
-        Err(error) if error.io.as_ref().and_then(io::Error::raw_os_error) == Some(libc::EEXIST) => {
-            let existing = handle.namespace.read(path, handle.uid, cap)?;
-            if existing.bytes == bytes {
-                handle.namespace.sync_file(path, handle.uid)
-            } else {
-                Err(StoreError::new(
-                    ErrorKind::IdentityMismatch,
-                    format!("immutable path collision: {path}"),
-                ))
-            }
-        }
-        Err(error) => Err(error),
-    }
+    write_immutable_inner(handle, path, bytes, cap, true)
 }
 
-fn write_immutable(handle: &StoreHandle, path: &str, bytes: &[u8], cap: usize) -> Result<()> {
+fn write_immutable_inner(
+    handle: &StoreHandle,
+    path: &str,
+    bytes: &[u8],
+    cap: usize,
+    defer_dirs: bool,
+) -> Result<()> {
     if bytes.len() > cap {
         return Err(StoreError::new(
             ErrorKind::CapacityExceeded,
             format!("immutable file cap: {path}"),
         ));
     }
-    match handle
-        .namespace
-        .atomic_write(path, bytes, handle.uid, AtomicMode::CreateOnly, true)
-    {
+    let written = if defer_dirs {
+        handle.namespace.atomic_write_deferred_dirs(
+            path,
+            bytes,
+            handle.uid,
+            AtomicMode::CreateOnly,
+            true,
+        )
+    } else {
+        handle
+            .namespace
+            .atomic_write(path, bytes, handle.uid, AtomicMode::CreateOnly, true)
+    };
+    match written {
         Ok(_) => Ok(()),
         Err(error) if error.io.as_ref().and_then(io::Error::raw_os_error) == Some(libc::EEXIST) => {
             let existing = handle.namespace.read(path, handle.uid, cap)?;
             if existing.bytes == bytes {
-                handle.namespace.sync_file_chain(path, handle.uid)
+                if defer_dirs {
+                    handle.namespace.sync_file(path, handle.uid)
+                } else {
+                    handle.namespace.sync_file_chain(path, handle.uid)
+                }
             } else {
                 Err(StoreError::new(
                     ErrorKind::IdentityMismatch,
@@ -567,7 +570,7 @@ fn prepare_existing(
         receipt: projected
             .projection_receipt
             .clone()
-            .ok_or_else(|| format::invalid("committed receipt absent"))?,
+            .ok_or_else(|| invalid("committed receipt absent"))?,
     };
     Ok(PreparedProjection {
         payload_ref: entry.payload_ref.clone(),
@@ -704,7 +707,7 @@ fn refresh_index(
                 b.path == reference.path && b.sha256 == reference.sha256 && b.stamp == latest.page_stamp
             });
             if !same {
-                idx.replace_bucket(index, reference, latest.page_stamp, &latest.page)?;
+                idx.replace_bucket(index, reference, latest.page_stamp.clone(), &latest.page)?;
             }
             continue;
         }
@@ -728,7 +731,7 @@ fn refresh_index(
         )?;
         metrics.metadata_page_reads += 1;
         if raw.sha256 != reference.sha256 {
-            return Err(format::invalid("metadata page digest"));
+            return Err(invalid("metadata page digest"));
         }
         let page = decode_page(&raw.bytes, &handle.caps)?.0;
         idx.replace_bucket(index, reference, raw.stamp, &page)?;
@@ -851,7 +854,7 @@ fn prepare_new(
         receipt: new_envelope
             .projection_receipt
             .clone()
-            .ok_or_else(|| format::invalid("committed receipt absent"))?,
+            .ok_or_else(|| invalid("committed receipt absent"))?,
     };
 
     let mut page = (*latest.page).clone();
@@ -1320,7 +1323,7 @@ fn with_projection_input(
         }
         metrics.new_coordinate = true;
         let ProjectionInput::Rows(rows) = rows else {
-            return Err(format::invalid("redo coordinate absent from metadata").into());
+            return Err(invalid("redo coordinate absent from metadata").into());
         };
         let projected = project_new(
             data_root,

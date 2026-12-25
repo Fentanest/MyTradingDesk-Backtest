@@ -365,23 +365,46 @@ fn query_from_raw<T: serde::de::DeserializeOwned>(raw: Option<String>) -> Result
     Query::try_from_uri(&uri).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())
 }
 
+#[derive(Clone, Copy)]
+enum MarketJobKind {
+    Backfill,
+    Update,
+}
+
+async fn market_job_start(
+    state: State<Arc<EngineState>>,
+    market: String,
+    raw: Option<String>,
+    kind: MarketJobKind,
+) -> Response {
+    match (parse_ingest_market(&market), kind) {
+        (Some("kr"), MarketJobKind::Backfill) => match query_from_raw::<BackfillStartQuery>(raw) {
+            Ok(q) => candle_backfill_start(state, q).await.into_response(),
+            Err(e) => e,
+        },
+        (Some("kr"), MarketJobKind::Update) => match query_from_raw::<BackfillStartQuery>(raw) {
+            Ok(q) => candle_update_start(state, q).await.into_response(),
+            Err(e) => e,
+        },
+        (Some(_), MarketJobKind::Backfill) => match query_from_raw::<UsBackfillStartQuery>(raw) {
+            Ok(q) => us_candle_backfill_start(state, q).await.into_response(),
+            Err(e) => e,
+        },
+        (Some(_), MarketJobKind::Update) => match query_from_raw::<UsRunQuery>(raw) {
+            Ok(q) => us_candle_update_start(state, q).await.into_response(),
+            Err(e) => e,
+        },
+        (None, _) => unsupported_market(),
+    }
+}
+
 /// POST /api/candles/markets/:market/backfill/start — 기존 국장/미장 핸들러로 위임.
 pub(crate) async fn market_backfill_start(
     state: State<Arc<EngineState>>,
     Path(market): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    match parse_ingest_market(&market) {
-        Some("kr") => match query_from_raw::<BackfillStartQuery>(raw) {
-            Ok(q) => candle_backfill_start(state, q).await.into_response(),
-            Err(e) => e,
-        },
-        Some(_) => match query_from_raw::<UsBackfillStartQuery>(raw) {
-            Ok(q) => us_candle_backfill_start(state, q).await.into_response(),
-            Err(e) => e,
-        },
-        None => unsupported_market(),
-    }
+    market_job_start(state, market, raw, MarketJobKind::Backfill).await
 }
 
 /// GET /api/candles/markets/:market/backfill/status
@@ -402,17 +425,7 @@ pub(crate) async fn market_update_start(
     Path(market): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    match parse_ingest_market(&market) {
-        Some("kr") => match query_from_raw::<BackfillStartQuery>(raw) {
-            Ok(q) => candle_update_start(state, q).await.into_response(),
-            Err(e) => e,
-        },
-        Some(_) => match query_from_raw::<UsRunQuery>(raw) {
-            Ok(q) => us_candle_update_start(state, q).await.into_response(),
-            Err(e) => e,
-        },
-        None => unsupported_market(),
-    }
+    market_job_start(state, market, raw, MarketJobKind::Update).await
 }
 
 /// GET /api/candles/markets/:market/update/status
@@ -544,10 +557,12 @@ fn store_update_summary_cache(
     let Ok(mut cache) = UPDATE_SUMMARY_CACHE.lock() else {
         return;
     };
-    if cache.len() >= UPDATE_SUMMARY_CACHE_CAPACITY && !cache.contains_key(&path) {
-        cache.clear();
-    }
-    cache.insert(path, UpdateSummaryCacheEntry { stamp, data });
+    crate::util::LruCacheStore::insert_bounded(
+        &mut cache,
+        UPDATE_SUMMARY_CACHE_CAPACITY,
+        path,
+        UpdateSummaryCacheEntry { stamp, data },
+    );
 }
 
 fn spawn_update_summary_refresh(
@@ -633,60 +648,55 @@ async fn load_update_summary(market: &'static str, root: &str) -> UpdateSummaryF
     }
 }
 
+async fn market_update_summary(market: &'static str, root: &str) -> Value {
+    let data = load_update_summary(market, root).await;
+    let task = if market == "kr" {
+        crate::backfill_util::StartupTask::KrUpdate
+    } else {
+        crate::backfill_util::StartupTask::UsUpdate
+    };
+    let last_error = crate::backfill_util::memory_startup_error(root, task)
+        .or_else(|| data.last_error.clone());
+    let running = if market == "kr" {
+        candle_store::update_is_running()
+    } else {
+        us_candle_store::update_is_running()
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("running".into(), json!(running));
+    out.insert("checkpoint_running".into(), json!(data.running));
+    out.insert("target_date".into(), json!(data.target_date));
+    out.insert("done".into(), json!(data.done));
+    out.insert("errors".into(), json!(data.errors));
+    out.insert("current".into(), json!(data.current));
+    out.insert("started_at".into(), json!(data.started_at));
+    out.insert("updated_at".into(), json!(data.updated_at));
+    out.insert("finished_at".into(), json!(data.finished_at));
+    out.insert("stopped_because".into(), json!(data.stopped_because));
+    out.insert("last_error".into(), json!(last_error));
+    out.insert("campaign_id".into(), json!(data.campaign_id));
+    if market == "kr" {
+        out.insert("total".into(), json!(data.total));
+        out.insert("next_key".into(), json!(data.next_key));
+        out.insert("periods".into(), json!(data.periods));
+        out.insert("venues".into(), json!(data.venues));
+        out.insert("throttle_ms".into(), json!(data.throttle_ms));
+    } else {
+        out.insert("superseded_count".into(), json!(data.superseded_count));
+        out.insert("elapsed_seconds".into(), json!(data.elapsed_seconds));
+        out.insert("legs_total".into(), json!(data.legs_total));
+        out.insert("legs_attempted".into(), json!(data.legs_attempted));
+        out.insert("cursor".into(), json!(data.cursor));
+    }
+    Value::Object(out)
+}
+
 async fn kr_update_summary(root: &str) -> Value {
-    let data = load_update_summary("kr", root).await;
-    let last_error = crate::backfill_util::memory_startup_error(
-        root,
-        crate::backfill_util::StartupTask::KrUpdate,
-    )
-    .or_else(|| data.last_error.clone());
-    json!({
-        "running": candle_store::update_is_running(),
-        "checkpoint_running": data.running,
-        "target_date": data.target_date,
-        "total": data.total,
-        "done": data.done,
-        "errors": data.errors,
-        "current": data.current,
-        "next_key": data.next_key,
-        "periods": data.periods,
-        "venues": data.venues,
-        "throttle_ms": data.throttle_ms,
-        "started_at": data.started_at,
-        "updated_at": data.updated_at,
-        "finished_at": data.finished_at,
-        "stopped_because": data.stopped_because,
-        "last_error": last_error,
-        "campaign_id": data.campaign_id,
-    })
+    market_update_summary("kr", root).await
 }
 
 async fn us_update_summary(root: &str) -> Value {
-    let data = load_update_summary("us", root).await;
-    let last_error = crate::backfill_util::memory_startup_error(
-        root,
-        crate::backfill_util::StartupTask::UsUpdate,
-    )
-    .or_else(|| data.last_error.clone());
-    json!({
-        "running": us_candle_store::update_is_running(),
-        "checkpoint_running": data.running,
-        "campaign_id": data.campaign_id,
-        "superseded_count": data.superseded_count,
-        "target_date": data.target_date,
-        "started_at": data.started_at,
-        "updated_at": data.updated_at,
-        "finished_at": data.finished_at,
-        "elapsed_seconds": data.elapsed_seconds,
-        "current": data.current,
-        "legs_total": data.legs_total,
-        "legs_attempted": data.legs_attempted,
-        "done": data.done,
-        "errors": data.errors,
-        "cursor": data.cursor,
-        "stopped_because": data.stopped_because,
-        "last_error": last_error,
-    })
+    market_update_summary("us", root).await
 }
 
 /// Kick off the slow all-symbols (KOSPI/KOSDAQ) D/W/M/Y candle backfill into the
@@ -1282,22 +1292,13 @@ pub(crate) struct CandlesReadQuery {
 /// `market_daily.go:123`, 분봉 `market_minute_candles.go:71`, LEAN 백테스터
 /// `gateway_client.py:376`)는 코드 한 줄 안 고쳐도 지금까지와 똑같이 확정봉만 받는다.
 fn parse_include_today(raw: Option<&str>) -> bool {
-    parse_include_today_or(raw, false)
+    crate::store_timeframe::parse_include_today(raw, false)
 }
 
 /// 국장·미장 공용 `include_today` 어휘. 켬(1/true/yes/on)·끔(0/false/no/off) 밖의
 /// 값(빈 값 포함)은 경로별 기본값을 따른다 — 국장은 false(fail-safe), 미장은 true.
 pub(crate) fn parse_include_today_or(raw: Option<&str>, default: bool) -> bool {
-    match raw
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "1" | "true" | "yes" | "on" => true,
-        "0" | "false" | "no" | "off" => false,
-        _ => default,
-    }
+    crate::store_timeframe::parse_include_today(raw, default)
 }
 
 /// `empty_kind` 기계 분기용 공용 어휘 — 국장(`empty_series_verdict`)·미장(LS 차트) 공유.
