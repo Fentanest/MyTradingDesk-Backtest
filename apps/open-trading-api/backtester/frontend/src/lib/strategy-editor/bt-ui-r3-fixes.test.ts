@@ -4,10 +4,12 @@ import fs from "node:fs";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  DEFAULT_GRAPH_VIEWPORT,
   GRAPH_FIT_MAX_ZOOM,
   GRAPH_FIT_MIN_ZOOM,
   GRAPH_NODE_HEIGHT,
   GRAPH_NODE_WIDTH,
+  NODE_KIND_LABELS,
   computeFitCanvas,
 } from "./graph-fit";
 import { GraphCanvas, autoLayout, computeFitViewport } from "../../components/strategy-editor/GraphCanvas";
@@ -62,9 +64,12 @@ test("BT-UI-R3-02: GraphCanvas 포트 원형·노드 좌측 6px 색상띠·전�
 
   // 툴바 전체 맞춤 버튼과 편집 전환/자동 정렬의 fit 연동.
   assert.match(canvas, />전체 맞춤<\/button>/);
-  assert.match(canvas, /computeFitCanvas\(nodes, width, height\)/);
-  assert.match(editor, /computeFitCanvas\(layouted, VIEWPORT\.width, VIEWPORT\.height\)/);
+  assert.match(canvas, /computeFitCanvas\(nodes, viewportWidth, viewportHeight, \{ minZoom: MIN_ZOOM \}\)/);
+  assert.match(editor, /computeFitCanvas\(layouted, DEFAULT_GRAPH_VIEWPORT\.width, DEFAULT_GRAPH_VIEWPORT\.height\)/);
   assert.match(editor, /computeFitCanvas\(layouted, viewport\.width, viewport\.height\)/);
+  assert.equal(DEFAULT_GRAPH_VIEWPORT.width, 870);
+  assert.equal(DEFAULT_GRAPH_VIEWPORT.height, 440);
+  assert.deepEqual(Object.keys(NODE_KIND_LABELS), ["trigger", "indicator", "condition", "state", "action", "risk", "flow"]);
 });
 
 test("BT-UI-R3-02: computeFitCanvas는 넓은 노드 집합을 870x440 캔버스 안에 [0.3, 1] 배율로 맞춘다", () => {

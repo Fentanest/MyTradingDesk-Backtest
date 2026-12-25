@@ -8,7 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { statusTimestamp } from "../../lib/display";
 import { aggregateCoverageMatrix, basisReimportHref, isMarketIncrementalUpdateActive, shortTime } from "../../lib/api/ingestion-display";
-import { campaignHealth, coordinateStateLabel, issueKindLabel, OBSERVATION_OWNERS, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
+import { campaignHealth, coordinateStateLabel, issueShortLabel, OBSERVATION_OWNERS, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
 import { initialOwnerStaleStability, lastSuccessLabel, stablePresentationPerfNow, stabilizeObservationOwners } from "../../lib/api/ingestion-stability";
 import { formatRate, resolveBackfillDisplay, type TimeframeProgress } from "../../lib/api/timeframe-progress";
 import { BasisChangePanel } from "./BasisChangePanel";
@@ -22,26 +22,6 @@ export type BadRowSummaryState = {
 };
 
 const MARKET_OWNERS = ["kr_incremental", "us_incremental"] as const;
-const RETRY_REASON_LABELS: Record<string, string> = {
-  generation_busy: "다른 작업과 겹쳐 대기",
-  provider_transient: "증권사 응답 지연",
-  provider_empty: "증권사 응답에 봉 없음",
-  provider_response_invalid: "증권사 응답 형식 오류",
-  kis_page_cap: "조회 한도 도달",
-  retry_exhausted: "재시도 횟수 소진",
-  ls_period_unconfirmed: "기간봉 확인 필요",
-  kis_scale_mismatch: "가격 기준 불일치",
-  basis_other: "가격 기준 불일치",
-  ls_missing_outblock: "증권사 응답 누락",
-  supply_unavailable: "증권사 자료 제공 불가",
-  fallback_unsupported: "대체 조회 미지원",
-  recovery_conflict: "저장 기록 충돌",
-  target_unproven: "목표 구간 확인 필요",
-  integrity_rejected: "자료 오류로 저장 보류",
-  nonpositive_price: "0 이하 가격",
-  other: "그 밖의 사유",
-};
-const retryReasonLabel = (kind: string) => RETRY_REASON_LABELS[kind] ?? issueKindLabel(kind);
 const safeStateLabel = (value: unknown) => coordinateStateLabel(value).replace("상태 미확인", "원인 미확인");
 
 export function IngestionObservationCards({
@@ -289,12 +269,12 @@ export function IngestionObservationCards({
           <p className="mr-caption">걸러낸 오류 봉은 백테스트 가격에 섞이지 않고 그 날짜만 비어 있습니다. 아래 사유는 자동으로 다시 받을 항목을 사람이 읽는 말로 묶은 것입니다.</p>
           {allIssues.length > 0 ? (
             <>
-              {krIssues.length > 0 ? <p className="mr-status-line">국내: {krIssues.map(item => `${retryReasonLabel(item.kind)} ${item.count.toLocaleString("ko-KR")}`).join(" · ")}</p> : null}
-              {usIssues.length > 0 ? <p className="mr-status-line">미국: {usIssues.map(item => `${retryReasonLabel(item.kind)} ${item.count.toLocaleString("ko-KR")}`).join(" · ")}</p> : null}
+              {krIssues.length > 0 ? <p className="mr-status-line">국내: {krIssues.map(item => `${issueShortLabel(item.kind)} ${item.count.toLocaleString("ko-KR")}`).join(" · ")}</p> : null}
+              {usIssues.length > 0 ? <p className="mr-status-line">미국: {usIssues.map(item => `${issueShortLabel(item.kind)} ${item.count.toLocaleString("ko-KR")}`).join(" · ")}</p> : null}
               <div className="mr-chip-row">
                 {allIssues.slice(0, 5).map(({ owner, kind, count }) => (
                   <Link key={`${owner}:${kind}`} className="ds-badge ds-badge--muted" href={`/markets/candle-store?owner=${owner}&kind=${encodeURIComponent(kind)}#coordinate-issues`}>
-                    {retryReasonLabel(kind)} {count.toLocaleString("ko-KR")}
+                    {issueShortLabel(kind)} {count.toLocaleString("ko-KR")}
                   </Link>
                 ))}
                 {remainingIssues > 0 ? <span className="ds-badge ds-badge--muted">그 외 {remainingIssues.toLocaleString("ko-KR")}</span> : null}

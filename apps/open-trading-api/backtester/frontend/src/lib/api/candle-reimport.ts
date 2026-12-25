@@ -1,7 +1,7 @@
 /** Existing U10/U30 operator contracts. Tokens never leave call arguments. */
 import { safeRandomUUID, sha256Hex } from "@/lib/safe-crypto";
 import { apiGet, apiPost } from "./client";
-import { opsAuthHeaders, withOpsSession } from "./ops-session";
+import { opsRequestOptions, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge, type OperatorBinding } from "./system-status";
 import { stablePresentationPerfNow } from "./ingestion-stability";
 import { isPlainObject, isSafeNonNegInt, isSha256Hex } from "@/generated/frontend-shared/utils/runtime-guards";
@@ -17,7 +17,6 @@ export type MaintenanceRun = {
 };
 export type ReimportFailure = { coordinate: ReimportCoordinate; reason: string; permanent_failure?: boolean };
 export type Collectors = { paused: boolean; drained: boolean; maintenance: boolean; observed_at: string };
-const auth = (token: string) => ({ headers: opsAuthHeaders(token) });
 const root = "/api/system/ops/candle-ingestion";
 const object = isPlainObject;
 const count = (v: unknown) => isSafeNonNegInt(v);
@@ -40,7 +39,7 @@ export function decodeMaintenanceRun(raw: unknown): MaintenanceRun {
 }
 export async function getMaintenanceRuns(family: ReimportFamily, token: string = "", signal?: AbortSignal): Promise<MaintenanceRun[]> {
   return withOpsSession(async () => {
-    const raw = await apiGet<unknown>(`${root}/${family}/status`, { ...auth(token), signal });
+    const raw = await apiGet<unknown>(`${root}/${family}/status`, opsRequestOptions(token, signal));
     if (!object(raw) || !Array.isArray(raw.runs)) throw new Error("maintenance_protocol_error");
     if (family === "reimport" && raw.runs.some(r => !object(r) || !Array.isArray(r.coordinate_failures))) throw new Error("maintenance_protocol_error");
     return raw.runs.map(decodeMaintenanceRun);
@@ -48,14 +47,14 @@ export async function getMaintenanceRuns(family: ReimportFamily, token: string =
 }
 export async function getMaintenanceRun(family: ReimportFamily, id: string, token: string = "", signal?: AbortSignal) {
   return withOpsSession(async () => {
-    const result = decodeMaintenanceRun(await apiGet<unknown>(`${root}/${family}/${encodeURIComponent(id)}`, { ...auth(token), signal }));
+    const result = decodeMaintenanceRun(await apiGet<unknown>(`${root}/${family}/${encodeURIComponent(id)}`, opsRequestOptions(token, signal)));
     if (result.run_id !== id) throw new Error("maintenance_identity_changed");
     return result;
   }, token);
 }
 export async function getCollectors(token: string = "", signal?: AbortSignal): Promise<Collectors> {
   return withOpsSession(async () => {
-    const raw = await apiGet<unknown>(`${root}/collectors/status`, { ...auth(token), signal });
+    const raw = await apiGet<unknown>(`${root}/collectors/status`, opsRequestOptions(token, signal));
     if (!object(raw) || typeof raw.paused !== "boolean" || typeof raw.drained !== "boolean" || typeof raw.maintenance !== "boolean" || typeof raw.observed_at !== "string") throw new Error("collector_protocol_error");
     return raw as unknown as Collectors;
   }, token);
@@ -75,7 +74,7 @@ export async function maintenanceAction(family: ReimportFamily, action: "inspect
   return withOpsSession(async () => {
     const { intent, binding } = await maintenanceBinding(family, action, runID, hash, coordinates, key);
     const challenge = await issueOperatorChallenge(token, binding);
-    return apiPost<{ run_id?: string; stop_requested?: boolean }>(`${root}/${family}/${action}`, { intent, challenge_id: challenge.challenge_id, idempotency_key: key }, auth(token));
+    return apiPost<{ run_id?: string; stop_requested?: boolean }>(`${root}/${family}/${action}`, { intent, challenge_id: challenge.challenge_id, idempotency_key: key }, opsRequestOptions(token));
   }, token);
 }
 export async function collectorAction(action: "drain" | "resume", token: string = "") {
@@ -83,7 +82,7 @@ export async function collectorAction(action: "drain" | "resume", token: string 
     const key = safeRandomUUID();
     const binding: OperatorBinding = { operation_class: `ingestion_collectors_${action}`, scope: { request_id: "collectors" }, idempotency_key: key };
     const challenge = await issueOperatorChallenge(token, binding);
-    return apiPost<Collectors>(`${root}/collectors/${action}`, { scope: binding.scope, challenge_id: challenge.challenge_id, idempotency_key: key }, auth(token));
+    return apiPost<Collectors>(`${root}/collectors/${action}`, { scope: binding.scope, challenge_id: challenge.challenge_id, idempotency_key: key }, opsRequestOptions(token));
   }, token);
 }
 export const reimportFamily = (period: string): ReimportFamily => period === "D" || period === "1m" ? "reimport" : "period-reset";

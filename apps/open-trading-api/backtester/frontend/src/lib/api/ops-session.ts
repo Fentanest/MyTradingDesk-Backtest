@@ -6,7 +6,7 @@
  * `X-MTD-CSRF: 1` header. Only callers that still pass an explicit bearer
  * (legacy unit tests / CLI-like callers) get an Authorization header.
  */
-import { ApiError, apiGet, apiPost } from "./client";
+import { ApiError, apiGet, apiPost, type ApiRequestOptions } from "./client";
 
 export const OPS_CSRF_HEADER = "X-MTD-CSRF";
 export const OPS_CSRF_VALUE = "1";
@@ -38,6 +38,11 @@ export function opsAuthHeaders(token?: string): Record<string, string> {
   const trimmed = token?.trim();
   if (trimmed) headers.Authorization = `Bearer ${trimmed}`;
   return headers;
+}
+
+/** Shared operator request options: CSRF headers (and legacy bearer) plus an optional abort signal. */
+export function opsRequestOptions(token?: string, signal?: AbortSignal): ApiRequestOptions {
+  return signal ? { headers: opsAuthHeaders(token), signal } : { headers: opsAuthHeaders(token) };
 }
 
 /**

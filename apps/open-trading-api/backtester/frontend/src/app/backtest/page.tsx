@@ -54,7 +54,7 @@ import Link from "next/link";
 import { providerGapMessages } from "@/types/backtest";
 import { formatAvgHolding, formatMarketMoney, formatTradeHolding, resultMarket } from "@/lib/api/backtest-report";
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
-import { buildBacktestVerdictSummary, humanizePrerollDiagnostic } from "@/lib/api/backtest-verdict";
+import { buildBacktestVerdictSummary, humanizePrerollDiagnostic, parsePrerollRequiredBars, parsePrerollSpan } from "@/lib/api/backtest-verdict";
 import { summarizeStrategyIntent } from "@/lib/strategy-editor/intent-summary";
 import { RunPopover } from "@/components/backtest/RunPopover";
 import { ScreenerDrawer } from "./ScreenerDrawer";
@@ -2083,9 +2083,9 @@ export default function BacktestPage() {
                       } as Record<string, string>)[warning];
                       if (friendly) return <li key={warning}>{friendly}</li>;
                       if (/준비 자료 부족|(?:^|\s)self\s+\S+/.test(warning)) {
-                        const needed = /요구\s*(\d+)/.exec(warning)?.[1];
-                        const span = /\((\d{4}-\d{2}-\d{2})\s*~\s*(\d{4}-\d{2}-\d{2})\)/.exec(warning);
-                        return <li key={warning}>{`지표 계산에 필요한 앞쪽 데이터 ${needed ? `${needed}일치` : "일부"}가 없어요${span ? ` (${span[1]} ~ ${span[2]})` : ""}`}</li>;
+                        const needed = parsePrerollRequiredBars(warning);
+                        const span = parsePrerollSpan(warning);
+                        return <li key={warning}>{`지표 계산에 필요한 앞쪽 데이터 ${needed !== null && needed > 0 ? `${needed}일치` : "일부"}가 없어요${span ? ` (${span.from} ~ ${span.to})` : ""}`}</li>;
                       }
                       return <li key={warning}>{warning}</li>;
                     })}

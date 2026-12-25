@@ -15,9 +15,8 @@ import {
 import { candleMarketLabel, candlePeriodLabel, type ObservationView } from "@/lib/api/ingestion-observability";
 import { getBadRows } from "@/lib/api/provider-bad-rows";
 import { formatOperatorError, operatorErrorDetail } from "@/lib/api/system-status";
-import { formatCollectionDateLabel as dateLabel } from "@/lib/backtest-time";
 import { ErrorNotice } from "./ErrorNotice";
-import { formatYears } from "./markets-format";
+import { formatCoordinateRangeText, formatMinuteOverride, readMinuteOverride, type SearchMatch } from "./markets-format";
 import { isMinuteTimeframe } from "@/generated/frontend-shared/strategy/strategy-timeframes";
 
 export type QuickCheckVerdict = "ok" | "recheck" | "empty";
@@ -43,7 +42,6 @@ export function matchStoredSymbol(items: StoredSymbol[] | undefined, code: strin
   ) ?? null;
 }
 
-type SearchMatch = { code: string; name: string };
 type AnalysisResult = {
   market: Market;
   code: string;
@@ -61,13 +59,7 @@ function storedLinesFor(item: StoredSymbol, market: Market) {
     const labels = coordinateLabels(value);
     return { timeframe: labels.timeframe, range: value.range };
   });
-  const rangeText = (subset: typeof rows) => {
-    const froms = subset.map(row => row.range.from_ts).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
-    const tos = subset.map(row => row.range.to_ts).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
-    if (froms.length === 0 || tos.length === 0) return "기간 미확인";
-    const representative = subset[0]?.timeframe ?? "D";
-    return formatYears(dateLabel(Math.min(...froms), representative, market), dateLabel(Math.max(...tos), representative, market));
-  };
+  const rangeText = (subset: typeof rows) => formatCoordinateRangeText(subset, market);
   const daily = rows.filter(row => !isMinuteTimeframe(row.timeframe));
   const minute = rows.filter(row => isMinuteTimeframe(row.timeframe));
   const lines: Array<{ label: string; range: string; note: string }> = [];
@@ -161,12 +153,9 @@ export function SymbolQuickCheckCard({ observations = null }: { observations?: O
           : !excluded.has(normalized) && !excluded.has(match.code);
       const overrides = targets.symbol_minute_overrides ?? targets.targets.symbol_minute_overrides;
       const minuteDefault = targets.minute_collection_default ?? targets.targets.minute_collection_default;
-      const minuteValue = overrides && Object.prototype.hasOwnProperty.call(overrides, normalized)
-        ? overrides[normalized]
-        : overrides && Object.prototype.hasOwnProperty.call(overrides, match.code)
-          ? overrides[match.code]
-          : minuteDefault;
-      const minuteSetting = minuteValue === undefined ? "분봉 설정 확인 중" : minuteValue ? "분봉도 받기" : "일봉만";
+      const normalizedOverride = readMinuteOverride(overrides, normalized, undefined);
+      const minuteValue = normalizedOverride !== undefined ? normalizedOverride : readMinuteOverride(overrides, match.code, minuteDefault);
+      const minuteSetting = formatMinuteOverride(minuteValue);
       const storedItem = matchStoredSymbol(stored?.items, match.code);
       const storedBars = storedItem ? storedItem.coordinates.length : 0;
       const storedAvailable = storedBars > 0;

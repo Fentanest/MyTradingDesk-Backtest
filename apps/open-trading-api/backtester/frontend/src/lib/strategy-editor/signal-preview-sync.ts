@@ -1,4 +1,4 @@
-import type { SignalPreviewRequest } from "../api/signal-preview";
+import type { PreviewMarket, SignalPreviewRequest } from "../api/signal-preview";
 import type {
   BuilderAlgorithmState,
   BuilderConditionGroup,
@@ -12,7 +12,7 @@ import { parseYamlToBuilderState } from "@/generated/frontend-shared/strategy/ya
 import type { StrategyCheckResult } from "@/types/file";
 import { resolveRuntimeValue } from "./display-labels";
 
-export type SignalPreviewMarket = "kr" | "us";
+export type SignalPreviewMarket = PreviewMarket;
 export type SignalPreviewKrVenue = "krx" | "nxt" | "unified";
 export type SignalPreviewUsSession = "regular" | "premarket" | "after" | "daytime";
 
@@ -271,17 +271,7 @@ export function getYamlExternalSeriesPreviewNotice(yaml: string, previewTimefram
   }
 }
 
-export interface SignalPreviewRequestInput {
-  strategy_yaml: string;
-  market: SignalPreviewMarket;
-  symbol: string;
-  timeframe: string;
-  start_date: string;
-  end_date: string;
-  venue?: string;
-  session?: string;
-  max_bars?: number;
-}
+export type SignalPreviewRequestInput = SignalPreviewRequest;
 
 /** 미리보기 요청 페이로드. 전략이 세션 문맥을 요구해도 실패하지 않도록 항상 venue·session 을 싣는다. */
 export function buildSignalPreviewRequest(input: SignalPreviewRequestInput): SignalPreviewRequest {

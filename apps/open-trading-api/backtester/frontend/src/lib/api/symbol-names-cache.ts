@@ -1,4 +1,6 @@
 /** 종목명 조회 캐시 순수 로직. 정상 응답만 캐시하고 일시 오류는 짧은 쿨다운 뒤 재시도한다. */
+import { runWithConcurrency } from "../async-pool";
+
 export const SYMBOL_FAILURE_COOLDOWN_MS = 5000;
 
 export type SymbolNameStores = {
@@ -35,21 +37,11 @@ export async function fetchSymbolNameOnce(
 }
 
 /** 입력 순서를 보존하며 동시에 최대 limit 건만 실행한다. isCancelled 가 true 면 새 작업을 시작하지 않는다. */
-export async function mapWithConcurrency<T, R>(
+export function mapWithConcurrency<T, R>(
   items: readonly T[],
   limit: number,
   fn: (item: T, index: number) => Promise<R>,
   isCancelled: () => boolean = () => false,
 ): Promise<(R | undefined)[]> {
-  const results: (R | undefined)[] = new Array(items.length).fill(undefined);
-  let next = 0;
-  const worker = async () => {
-    while (!isCancelled()) {
-      const i = next++;
-      if (i >= items.length) return;
-      results[i] = await fn(items[i], i);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
-  return results;
+  return runWithConcurrency(items, limit, fn, isCancelled);
 }

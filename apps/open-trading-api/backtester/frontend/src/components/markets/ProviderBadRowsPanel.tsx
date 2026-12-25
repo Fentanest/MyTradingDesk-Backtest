@@ -15,6 +15,7 @@ import { formatOperatorError } from "@/lib/api/system-status";
 import { filtersFromSearch, keepSelection, refreshList, resolveOpen, symbolQueryFor } from "@/lib/api/provider-bad-rows-view";
 import { formatKstTimestamp } from "@/lib/markets/shared/desk-format";
 import { MARKET_SESSION_FORMAL_LABELS } from "@/generated/frontend-shared/utils/market-sessions";
+import { MINUTE_STRATEGY_TIMEFRAMES } from "@/generated/frontend-shared/strategy/strategy-timeframes";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { KIND_LABEL, fmt, problemText } from "./provider-bad-rows-display";
@@ -37,7 +38,7 @@ const marketTime = (ts: number, market: "kr" | "us", withLabel = true) => {
 };
 const VENUES: Record<string, string[]> = { kr: ["krx", "nxt", "unified"], us: ["us"] };
 const SESSIONS: Record<string, string[]> = { kr: ["J", "NX", "UN"], us: ["premarket", "regular", "after", "daytime"] };
-const US_MINUTE_PERIODS = ["1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"];
+const US_MINUTE_PERIODS: readonly string[] = MINUTE_STRATEGY_TIMEFRAMES;
 const isMinutePeriod = (period: string) => US_MINUTE_PERIODS.includes(period);
 const SESSION_LABEL: Record<string, string> = { ...MARKET_SESSION_FORMAL_LABELS };
 /** `11/03 19:44` (KST) from the shared full timestamp; invalid values keep the shared fallback. */

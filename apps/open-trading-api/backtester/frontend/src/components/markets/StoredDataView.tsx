@@ -12,7 +12,7 @@ import { candleMarketLabel, candlePeriodLabel, coordinateStateLabel } from "@/li
 import { formatCollectionDateLabel as dateLabel } from "@/lib/backtest-time";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { formatStorageSize, formatYears } from "./markets-format";
+import { formatCoordinateRangeText, formatStorageSize } from "./markets-format";
 import { isMinuteTimeframe } from "@/generated/frontend-shared/strategy/strategy-timeframes";
 import { TrashHistoryView } from "./TrashHistoryView";
 import type { TrashPage } from "@/lib/api/collection-targets";
@@ -29,15 +29,7 @@ export function storedSymbolSummary(item: StoredSymbol) {
     };
   });
   const totalBytes = coordinates.reduce((sum, row) => sum + (Number.isFinite(row.bytes) ? row.bytes : 0), 0);
-  const rangeText = (rows: typeof coordinates) => {
-    const froms = rows.map(row => row.range.from_ts).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
-    const tos = rows.map(row => row.range.to_ts).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
-    if (froms.length === 0 || tos.length === 0) return "기간 미확인";
-    const representative = rows[0]?.timeframe ?? "D";
-    const from = dateLabel(Math.min(...froms), representative, item.market);
-    const to = dateLabel(Math.max(...tos), representative, item.market);
-    return formatYears(from, to);
-  };
+  const rangeText = (rows: typeof coordinates) => formatCoordinateRangeText(rows, item.market);
   const daily = coordinates.filter(row => !isMinuteTimeframe(row.timeframe));
   const minute = coordinates.filter(row => isMinuteTimeframe(row.timeframe));
   const parts: string[] = [];

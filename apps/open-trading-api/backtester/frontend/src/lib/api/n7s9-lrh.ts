@@ -1,7 +1,7 @@
 /** N7-§9-L/R/H strict browser boundary (BT operator actions). */
 import { sha256Hex } from "@/lib/safe-crypto";
-import { apiGet, apiPost, type ApiRequestOptions } from "./client";
-import { opsAuthHeaders, withOpsSession } from "./ops-session";
+import { apiGet, apiPost } from "./client";
+import { opsRequestOptions, withOpsSession } from "./ops-session";
 import {
   decodeCoordinateRetry,
   decodeExpectedCoordinatePage,
@@ -27,10 +27,6 @@ export async function getExpectedCoordinates(
   );
 }
 
-function operatorOptions(token: string, signal?: AbortSignal): ApiRequestOptions {
-  return { headers: opsAuthHeaders(token), signal };
-}
-
 export async function requestCoordinateRetry(
   token: string = "",
   body: CoordinateRetryRequest,
@@ -38,7 +34,7 @@ export async function requestCoordinateRetry(
 ): Promise<CoordinateRetry> {
   return withOpsSession(
     async () => decodeCoordinateRetry(
-      await apiPost<unknown>("/api/system/ops/candle-ingestion/coordinate-retries", body, operatorOptions(token, signal)),
+      await apiPost<unknown>("/api/system/ops/candle-ingestion/coordinate-retries", body, opsRequestOptions(token, signal)),
     ),
     token,
   );
@@ -53,7 +49,7 @@ export async function getCoordinateRetry(
     async () => decodeCoordinateRetry(
       await apiGet<unknown>(
         `/api/system/ops/candle-ingestion/coordinate-retries/${encodeURIComponent(retryID)}`,
-        operatorOptions(token, signal),
+        opsRequestOptions(token, signal),
       ),
     ),
     token,

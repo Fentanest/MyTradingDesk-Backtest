@@ -1,3 +1,5 @@
+import { runWithConcurrency } from "../async-pool";
+
 export const CONFIRMED_END_DATE_MAX_LEN = 256;
 export const TRADES_PAGE_SIZE = 100;
 const CONFIRMED_END_DATE_CONCURRENCY = 4;
@@ -34,19 +36,12 @@ export async function fetchConfirmedEndDateChunked(
   fetchChunk: ConfirmedEndDateChunkFetcher,
 ): Promise<string | null> {
   const chunks = chunkSymbolsByLength(symbols);
-  const dates: Array<string | null> = new Array(chunks.length).fill(null);
-  let next = 0;
-  const worker = async () => {
-    while (next < chunks.length) {
-      const index = next++;
-      const response = await fetchChunk(chunks[index]);
-      dates[index] = response.data.end_date;
-    }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(CONFIRMED_END_DATE_CONCURRENCY, chunks.length) }, worker),
+  const dates = await runWithConcurrency(
+    chunks,
+    CONFIRMED_END_DATE_CONCURRENCY,
+    async (chunk) => (await fetchChunk(chunk)).data.end_date,
   );
-  if (dates.length === 0 || dates.some(date => date === null)) return null;
+  if (dates.length === 0 || dates.some(date => date === null || date === undefined)) return null;
   return (dates as string[]).reduce((min, date) => (date < min ? date : min));
 }
 

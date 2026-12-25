@@ -52,6 +52,7 @@ import { ReimportFailureDetails } from "./ReimportFailureDetails";
 import { CoordinateIssuesPanel } from "./CoordinateIssuesPanel";
 import { ManualIngestionPanel } from "./ManualIngestionPanel";
 import { SymbolQuickCheckCard } from "./SymbolQuickCheckCard";
+import { coordinateIssuesHref, loadWithCursorRecovery } from "./markets-format";
 
 type DrillTab = "issues" | "expected" | "history";
 
@@ -225,11 +226,7 @@ export function CandleIngestionPanel() {
 
   function openIssues(owner: CoverageMatrixRow["owner"], timeframe: string) {
     setActiveTab("issues");
-    const query = new URLSearchParams(search?.toString() ?? "");
-    query.set("owner", owner);
-    query.delete("kind");
-    if (timeframe) query.set("timeframe", timeframe); else query.delete("timeframe");
-    router.replace(`${pathname}?${query}#coordinate-issues`, { scroll: false });
+    router.replace(coordinateIssuesHref(pathname, search?.toString(), { owner, timeframe }), { scroll: false });
     window.setTimeout(() => document.getElementById("coordinate-issues")?.scrollIntoView(), 0);
   }
 
@@ -246,14 +243,11 @@ export function CandleIngestionPanel() {
     try {
       const filters: Record<string, string> = filterSymbol ? { symbol: filterSymbol } : {};
       if (filterState) filters[detailOwner === "ectl" ? "state" : "coverage_state"] = filterState;
-      let next: ObservationPage;
-      let expired = false;
-      try { next = await retryOnceOn503(() => getIngestionPage(detailOwner, filters, cursor, signal)); }
-      catch (cause) {
-        if (!cursor || !(cause instanceof ApiError) || cause.statusCode !== 410) throw cause;
-        expired = true; setTrail([]); cur.current = undefined;
-        next = await retryOnceOn503(() => getIngestionPage(detailOwner, filters, undefined, signal));
-      }
+      const { page: next, expired } = await loadWithCursorRecovery(
+        cursor,
+        (nextCursor) => retryOnceOn503(() => getIngestionPage(detailOwner, filters, nextCursor, signal)),
+        () => { setTrail([]); cur.current = undefined; },
+      );
       if (!signal?.aborted && sequence === pageSequence.current) { recordDetailSuccess(next); setDetailNotice(expired ? "목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다." : ""); }
     } catch (cause) { if (!signal?.aborted && sequence === pageSequence.current) recordDetailFailure(observationError(cause)); }
     finally { if (!signal?.aborted && sequence === pageSequence.current) setDetailLoading(false); }
@@ -280,14 +274,11 @@ export function CandleIngestionPanel() {
       const filters: Record<string, string> = {};
       if (expectedSymbol.trim()) filters.symbol = expectedSymbol.trim();
       if (expectedTimeframe) filters.timeframe = expectedTimeframe;
-      let next: ExpectedCoordinatePage;
-      let expired = false;
-      try { next = await retryOnceOn503(() => getExpectedCoordinates(expectedOwner, filters, cursor, signal)); }
-      catch (cause) {
-        if (!cursor || !(cause instanceof ApiError) || cause.statusCode !== 410) throw cause;
-        expired = true; setExpTrail([]); expCur.current = undefined;
-        next = await retryOnceOn503(() => getExpectedCoordinates(expectedOwner, filters, undefined, signal));
-      }
+      const { page: next, expired } = await loadWithCursorRecovery(
+        cursor,
+        (nextCursor) => retryOnceOn503(() => getExpectedCoordinates(expectedOwner, filters, nextCursor, signal)),
+        () => { setExpTrail([]); expCur.current = undefined; },
+      );
       if (expectedRequestIsCurrent(sequence, expectedSequence.current, signal?.aborted)) {
         if (next.projection_stale) {
           recordExpectedFailure("수집 스냅샷을 최신으로 갱신하지 못했습니다. 잠시 후 새로고침해 주세요.", performance.now(), next);
@@ -412,11 +403,11 @@ export function CandleIngestionPanel() {
     if (expectedSymbol.trim()) filters.symbol = expectedSymbol.trim();
     if (expectedTimeframe) filters.timeframe = expectedTimeframe;
     const fetchPage = async (query: Record<string, string>, cursor?: string) => {
-      try { return await retryOnceOn503(() => getExpectedCoordinates(expectedOwner, query, cursor)); }
-      catch (cause) {
-        if (!cursor || !(cause instanceof ApiError) || cause.statusCode !== 410) throw cause;
-        return await retryOnceOn503(() => getExpectedCoordinates(expectedOwner, query, undefined));
-      }
+      const { page } = await loadWithCursorRecovery(
+        cursor,
+        (nextCursor) => retryOnceOn503(() => getExpectedCoordinates(expectedOwner, query, nextCursor)),
+      );
+      return page;
     };
     expectedSequence.current += 1;
     let fresh = await fetchPage(filters, expCur.current);
