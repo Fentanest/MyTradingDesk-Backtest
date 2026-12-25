@@ -6,8 +6,8 @@
  * page owns an in-memory React state for the current mount only.
  */
 
-import { ApiError, apiPost, type ApiRequestOptions } from "./client";
-import { opsAuthHeaders, withOpsSession } from "./ops-session";
+import { ApiError, apiPost } from "./client";
+import { opsRequestOptions, withOpsSession } from "./ops-session";
 import {
   extractOperatorErrorDTO,
   type OperatorBinding,
@@ -55,17 +55,12 @@ export function operatorErrorDetail(cause: unknown): string {
   return [`HTTP ${cause.statusCode}`, dto?.code, dto?.category].filter(Boolean).join(" · ");
 }
 
-function operatorOptions(token: string): ApiRequestOptions {
-  return { headers: opsAuthHeaders(token) };
-}
-
-
 export function issueOperatorChallenge(
   token: string = "",
   binding: OperatorBinding,
 ): Promise<OperatorChallenge> {
   return withOpsSession(
-    () => apiPost<OperatorChallenge>("/api/system/ops/challenges", binding, operatorOptions(token)),
+    () => apiPost<OperatorChallenge>("/api/system/ops/challenges", binding, opsRequestOptions(token)),
     token,
   );
 }

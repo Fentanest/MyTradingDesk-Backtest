@@ -167,7 +167,7 @@ test("B2-P0-1: resolveBacktesterWtsUrl 은 죽은 :8443 을 무력화하고 현�
   assert.ok(shellSource.includes("resolvePeerServiceUrl"));
   assert.ok(shellSource.includes('target: "wts"'));
   assert.ok(shellSource.includes("query: { theme }"));
-  assert.ok(shellSource.includes("useSyncExternalStore"));
+  assert.ok(shellSource.includes("useMounted"));
   assert.ok(shellSource.includes("resolveBacktesterWtsUrl(theme, clientLocation)"));
   assert.ok(shellSource.includes("href={wtsUrl}"));
 });

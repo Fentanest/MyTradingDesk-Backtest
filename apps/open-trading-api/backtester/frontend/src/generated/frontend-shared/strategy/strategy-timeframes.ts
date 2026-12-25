@@ -19,6 +19,33 @@ export const STRATEGY_TIMEFRAME_OPTIONS: ReadonlyArray<{
   { value: "1y", label: "연봉" },
 ] as const;
 
+export type MinuteStrategyTimeframe =
+  | "1m"
+  | "3m"
+  | "5m"
+  | "10m"
+  | "15m"
+  | "30m"
+  | "60m"
+  | "120m"
+  | "240m";
+
+export const MINUTE_STRATEGY_TIMEFRAMES: readonly MinuteStrategyTimeframe[] =
+  STRATEGY_TIMEFRAME_OPTIONS.map((option) => option.value).filter(
+    (value): value is MinuteStrategyTimeframe => value.endsWith("m"),
+  );
+
+const MINUTE_INTERVAL_PATTERN = /^(\d+)m$/i;
+
+/** Parse a minute-bar token like `"15m"` into a positive integer minute count. */
+export function parseMinuteInterval(value?: string | null): number | null {
+  if (!value) return null;
+  const match = MINUTE_INTERVAL_PATTERN.exec(value);
+  if (!match) return null;
+  const minutes = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(minutes) && minutes > 0 ? minutes : null;
+}
+
 export function normalizeStrategyTimeframe(
   value?: string | null,
 ): CanonicalStrategyTimeframe {

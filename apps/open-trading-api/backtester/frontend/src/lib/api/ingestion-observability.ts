@@ -3,6 +3,7 @@
  * Transport loss and monotonic client age revoke completion without rewriting
  * the retained server facts; wall-clock freshness guesses were rejected. */
 import { ApiError, apiGet } from "./client";
+import { formatTimeframeDisplay } from "./ingestion-display";
 export const OBSERVATION_OWNERS = ["ectl", "kr_incremental", "us_incremental", "us_period_incremental"] as const;
 export type ObservationOwner = typeof OBSERVATION_OWNERS[number];
 export type ObservationFailure = "unsupported_version" | "unsupported" | "protocol_error" | "unavailable";
@@ -237,13 +238,28 @@ export function campaignHealth(block: DecodedBlock, servedAt: string | null | un
   return { label, warning: !stopped && !finished && ageMs >= 15 * 60_000, ageMs, averagePerHour };
 }
 
-const issueLabels: Record<ObservationIssueKind, string> = {
-  ls_period_unconfirmed: "LS 증권 기간봉 확인 필요", kis_scale_mismatch: "한국투자 가격 기준 불일치",
-  basis_other: "그 밖의 가격 기준 불일치", generation_busy: "저장소 점유", ls_missing_outblock: "LS 증권 응답 누락",
-  provider_empty: "증권사 봉 없음", nonpositive_price: "0 이하 가격", provider_response_invalid: "증권사 응답 형식 오류", recovery_conflict: "저장 기록 충돌",
-  target_unproven: "목표 구간 자료 확인 필요", integrity_rejected: "자료 오류로 저장하지 못함", kis_page_cap: "한국투자 조회 한도 도달", provider_transient: "증권사 일시 응답 오류", supply_unavailable: "증권사 자료 제공 불가", fallback_unsupported: "대체 조회 지원 안 됨", retry_exhausted: "재시도 횟수 소진", other: "사유 추가 확인 필요",
+/** 모든 보류·누락 사유의 짧은/전체 한국어 이름 단일 정본. */
+export const OBSERVATION_ISSUE_LABELS: Record<ObservationIssueKind, { short: string; full: string }> = {
+  ls_period_unconfirmed: { short: "기간봉 확인 필요", full: "LS 증권 기간봉 확인 필요" },
+  kis_scale_mismatch: { short: "가격 기준 불일치", full: "한국투자 가격 기준 불일치" },
+  basis_other: { short: "가격 기준 불일치", full: "그 밖의 가격 기준 불일치" },
+  generation_busy: { short: "다른 작업과 겹쳐 대기", full: "저장소 점유" },
+  ls_missing_outblock: { short: "증권사 응답 누락", full: "LS 증권 응답 누락" },
+  target_unproven: { short: "목표 구간 확인 필요", full: "목표 구간 자료 확인 필요" },
+  integrity_rejected: { short: "자료 오류로 저장 보류", full: "자료 오류로 저장하지 못함" },
+  kis_page_cap: { short: "조회 한도 도달", full: "한국투자 조회 한도 도달" },
+  provider_transient: { short: "증권사 응답 지연", full: "증권사 일시 응답 오류" },
+  supply_unavailable: { short: "증권사 자료 제공 불가", full: "증권사 자료 제공 불가" },
+  fallback_unsupported: { short: "대체 조회 미지원", full: "대체 조회 지원 안 됨" },
+  retry_exhausted: { short: "재시도 횟수 소진", full: "재시도 횟수 소진" },
+  provider_empty: { short: "증권사 응답에 봉 없음", full: "증권사 봉 없음" },
+  nonpositive_price: { short: "0 이하 가격", full: "0 이하 가격" },
+  provider_response_invalid: { short: "증권사 응답 형식 오류", full: "증권사 응답 형식 오류" },
+  recovery_conflict: { short: "저장 기록 충돌", full: "저장 기록 충돌" },
+  other: { short: "그 밖의 사유", full: "사유 추가 확인 필요" },
 };
-export const issueKindLabel = (value: unknown) => typeof value === "string" && Object.hasOwn(issueLabels, value) ? issueLabels[value as ObservationIssueKind] : "원인 미확인";
+export const issueKindLabel = (value: unknown) => typeof value === "string" && Object.hasOwn(OBSERVATION_ISSUE_LABELS, value) ? OBSERVATION_ISSUE_LABELS[value as ObservationIssueKind].full : "원인 미확인";
+export const issueShortLabel = (value: unknown) => typeof value === "string" && Object.hasOwn(OBSERVATION_ISSUE_LABELS, value) ? OBSERVATION_ISSUE_LABELS[value as ObservationIssueKind].short : issueKindLabel(value);
 const issueNotes: Partial<Record<ObservationIssueKind, string>> = {
   ls_period_unconfirmed: "LS의 마지막 기간 봉이 확정됐다는 증명이 없거나 한투 값과 종가가 달라 안전을 위해 보류했습니다. 현재 기록으로는 둘을 구분할 수 없습니다.",
   kis_scale_mismatch: "한투 봉의 가격이 저장된 값과 달라(가격 기준 불일치) 보류했습니다.",
@@ -325,13 +341,7 @@ export function coordinateFailureText(row: ObservationRow): string {
   const detail = hasError && !sameReason ? coordinateStateLabel(error) : null;
   return [label, halt, detail].filter(Boolean).join(" · ") || "—";
 }
-export const candlePeriodLabel = (value: string) => {
-  const upper = value.toUpperCase();
-  const labels: Record<string, string> = { D: "일봉", W: "주봉", M: "월봉", Y: "연봉" };
-  if (Object.hasOwn(labels, upper)) return labels[upper];
-  const minute = /^(\d+)M$/i.exec(value);
-  return minute ? `${Number(minute[1])}분봉` : "주기 미확인";
-};
+export const candlePeriodLabel = (value: string) => formatTimeframeDisplay(value);
 export const candleMarketLabel = (value: string) => {
   const labels: Record<string, string> = {
     kr: "국내 주식", us: "미국 주식", krx: "한국거래소", nxt: "넥스트레이드", regular: "정규장",

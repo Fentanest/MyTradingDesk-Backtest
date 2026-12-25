@@ -2,7 +2,9 @@
  * 백테스트 타입 정의 - QuantConnect Lean 결과 브리지 응답 기준
  */
 
-export type UsOrderWindow = "daytime" | "premarket" | "regular" | "after";
+import type { UsSessionWindow } from "@/generated/frontend-shared/api/common-types";
+
+export type UsOrderWindow = UsSessionWindow;
 
 /** 체결 모델. order_book 은 호가 스냅샷(book_snapshots)이 있어야 하며 UI 에서는 보내지 않는다. */
 export type BacktestFillModel = "candle_close" | "next_bar_open" | "intraday_hl" | "order_book";

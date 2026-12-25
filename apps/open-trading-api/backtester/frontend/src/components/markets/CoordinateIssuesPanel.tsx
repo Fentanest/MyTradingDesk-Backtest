@@ -5,7 +5,6 @@
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError } from "@/lib/api/client";
 import { INGESTION_TIMEFRAMES } from "@/lib/api/ingestion-controls";
 import {
   candleMarketLabel, candlePeriodLabel, coordinateStateLabel, coordinateFailureText, getIngestionPage, issueKindLabel, issueKindNote, observationError, ownerDetailGate,
@@ -17,6 +16,7 @@ import { attemptsText, campaignLabel, shortTime, bucketLabel } from "@/lib/api/i
 import { ensureOpsSession } from "@/lib/api/ops-session";
 import { lastSuccessLabel, useStablePoll } from "@/lib/api/ingestion-stability";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { coordinateIssuesHref, loadWithCursorRecovery } from "./markets-format";
 
 type CoordinateOwner = Exclude<ObservationOwner, "ectl">;
 const OWNERS: Array<[CoordinateOwner, string]> = [["kr_incremental", "국내"], ["us_incremental", "미국"], ["us_period_incremental", "미국 주·월·연봉"]];
@@ -52,12 +52,8 @@ export function CoordinateIssuesPanel({ observations, freshness, embedded = fals
   const router = useRouter();
   const pathname = usePathname();
   const select = (nextOwner: CoordinateOwner, nextKind: string, nextTimeframe = timeframe) => {
-    const query = new URLSearchParams(search?.toString() ?? "");
-    query.set("owner", nextOwner);
-    if (nextKind) query.set("kind", nextKind); else query.delete("kind");
-    if (nextTimeframe) query.set("timeframe", nextTimeframe); else query.delete("timeframe");
     setOwner(nextOwner); setKind(nextKind); setTimeframe(nextTimeframe);
-    router.replace(`${pathname}?${query}#coordinate-issues`, { scroll: false });
+    router.replace(coordinateIssuesHref(pathname, search?.toString(), { owner: nextOwner, kind: nextKind, timeframe: nextTimeframe }), { scroll: false });
   };
   const queryOwner = search?.get("owner") ?? null;
   const queryKind = search?.get("kind") ?? "";
@@ -85,12 +81,11 @@ export function CoordinateIssuesPanel({ observations, freshness, embedded = fals
     if (timeframe) filters.timeframe = timeframe;
     if (symbol.trim()) filters.symbol = symbol.trim();
     try {
-      let next: ObservationPage; let expired = false;
-      try { next = await getIngestionPage(owner, filters, cursor, signal); }
-      catch (cause) {
-        if (!cursor || !(cause instanceof ApiError) || cause.statusCode !== 410) throw cause;
-        expired = true; setTrail([]); cur.current = undefined; next = await getIngestionPage(owner, filters, undefined, signal);
-      }
+      const { page: next, expired } = await loadWithCursorRecovery(
+        cursor,
+        (nextCursor) => getIngestionPage(owner, filters, nextCursor, signal),
+        () => { setTrail([]); cur.current = undefined; },
+      );
       if (!signal?.aborted && mine === sequence.current) { recordPageSuccess(next); setNotice(expired ? "목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다." : ""); }
     } catch (cause) { if (!signal?.aborted && mine === sequence.current) recordPageFailure(observationError(cause)); }
     finally { if (!signal?.aborted && mine === sequence.current) setLoading(false); }

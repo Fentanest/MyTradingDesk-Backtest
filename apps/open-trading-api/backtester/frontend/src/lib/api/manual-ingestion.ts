@@ -2,10 +2,10 @@
 
 import { statusTimestamp } from "../display";
 import { safeRandomUUID } from "../safe-crypto";
-import { apiGet, apiPost, type ApiRequestOptions } from "./client";
+import { apiGet, apiPost } from "./client";
 import { basisReimportHref, nativeFailureReason } from "./ingestion-display";
 import { issueKindLabel } from "./ingestion-observability";
-import { opsAuthHeaders, withOpsSession } from "./ops-session";
+import { opsRequestOptions, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge } from "./system-status";
 
 export type ManualMarket = "kr" | "us";
@@ -29,13 +29,9 @@ export type ManualTriggerOptions = {
   signal?: AbortSignal;
 };
 
-function options(token: string, signal?: AbortSignal): ApiRequestOptions {
-  return { headers: opsAuthHeaders(token), signal };
-}
-
 export function getManualRunsStatus(market: ManualMarket, token: string = "", signal?: AbortSignal): Promise<ManualRunsStatus> {
   return withOpsSession(
-    () => apiGet<ManualRunsStatus>(`/api/system/ops/candle-ingestion/markets/${market}/runs/status`, options(token, signal)),
+    () => apiGet<ManualRunsStatus>(`/api/system/ops/candle-ingestion/markets/${market}/runs/status`, opsRequestOptions(token, signal)),
     token,
   );
 }
@@ -61,7 +57,7 @@ export async function triggerManualIngestion(
     const body: Record<string, unknown> = { scope: { asset }, challenge_id: challenge.challenge_id, idempotency_key: idempotencyKey };
     if (action === "backfill" && opts.periods && opts.periods.length > 0) body.periods = opts.periods;
     const path = action === "backfill" ? "backfill/start" : action;
-    return apiPost<unknown>(`/api/system/ops/candle-ingestion/markets/${market}/${path}`, body, options(token, opts.signal));
+    return apiPost<unknown>(`/api/system/ops/candle-ingestion/markets/${market}/${path}`, body, opsRequestOptions(token, opts.signal));
   }, token);
 }
 

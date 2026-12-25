@@ -15,6 +15,7 @@ import { ScopeBar } from "./ScopeBar";
 import { StoredDataView } from "./StoredDataView";
 import { SymbolOmnibox } from "./SymbolOmnibox";
 import { useCollectionTargets, type CollectionTab } from "./useCollectionTargets";
+import { readMinuteOverride } from "./markets-format";
 import "./markets-redesign.css";
 
 export function CollectionTargetsPanel() {
@@ -76,8 +77,7 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
   const rosterItems = mode === "list" ? listSymbols : (effectiveList ?? []);
   const overrides = targets?.symbol_minute_overrides ?? targets?.targets.symbol_minute_overrides;
   const minuteDefault = targets?.minute_collection_default ?? targets?.targets.minute_collection_default;
-  const minuteRaw = (code: string): boolean | undefined =>
-    overrides && Object.prototype.hasOwnProperty.call(overrides, code) ? overrides[code] : minuteDefault;
+  const minuteRaw = (code: string): boolean | undefined => readMinuteOverride(overrides, code, minuteDefault);
   const rosterCount = mode === "list" ? listSymbols.length : (effectiveList?.length ?? null);
   const minuteCount = mode === "list"
     ? rosterItems.filter(item => minuteRaw(item.code) === true).length

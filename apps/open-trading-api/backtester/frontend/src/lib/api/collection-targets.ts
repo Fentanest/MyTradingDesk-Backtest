@@ -4,8 +4,9 @@ import { searchSymbols } from "./symbols";
 import { apiGet, apiMutate } from "./client";
 import { opsAuthHeaders, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge, type OperatorScope } from "./system-status";
+import type { MarketId } from "@/generated/frontend-shared/api/common-types";
 
-export type Market = "kr" | "us";
+export type Market = MarketId;
 type MinuteSettings = {
   schema_version?: number;
   minute_collection_default?: boolean;

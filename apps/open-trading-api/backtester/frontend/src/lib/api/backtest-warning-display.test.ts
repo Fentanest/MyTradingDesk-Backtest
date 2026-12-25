@@ -4,6 +4,7 @@ import fs from "node:fs";
 import ts from "typescript";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { parsePrerollRequiredBars, parsePrerollSpan } from "./backtest-verdict";
 
 const source = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.meta.url), "utf8");
 const tree = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -24,7 +25,7 @@ const compiled = ts.transpileModule(
   `const isLowConfidence = ${confidenceInitializer || "undefined"}; return (${expression});`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React } },
 ).outputText;
-const renderWarning = new Function("React", "result", compiled);
+const renderWarning = new Function("React", "result", "parsePrerollRequiredBars", "parsePrerollSpan", compiled);
 
 for (const [kind, warning] of [
   ["unverified", "AAPL: 실행 기간의 종목 구성에 포함되었는지 확인할 수 없습니다."],
@@ -32,7 +33,7 @@ for (const [kind, warning] of [
 ] as const) {
   test(`saved membership ${kind} warning remains visible in actual result markup`, () => {
     const result = JSON.parse(JSON.stringify({ data_warnings: [warning] }));
-    const markup = renderToStaticMarkup(renderWarning(React, result));
+    const markup = renderToStaticMarkup(renderWarning(React, result, parsePrerollRequiredBars, parsePrerollSpan));
     assert.ok(markup.includes(warning), markup);
     assert.equal(markup.includes("구성 이력 읽기 실패"), kind === "read-error");
     assert.ok(markup.includes("신뢰 낮음"), markup);
@@ -41,8 +42,16 @@ for (const [kind, warning] of [
 
 test("ledger failure evidence alone shows a low-confidence warning and reason", () => {
   const result = { membership_evidence: [{ status: "ledger_unavailable" }] };
-  const markup = renderToStaticMarkup(renderWarning(React, result));
+  const markup = renderToStaticMarkup(renderWarning(React, result, parsePrerollRequiredBars, parsePrerollSpan));
   assert.ok(markup.includes("신뢰 낮음"), markup);
   assert.ok(markup.includes("구성 이력 읽기 실패"), markup);
-  assert.equal(renderToStaticMarkup(renderWarning(React, {})), "");
+  assert.equal(renderToStaticMarkup(renderWarning(React, {}, parsePrerollRequiredBars, parsePrerollSpan)), "");
+});
+
+test("preroll warning markup reuses the canonical Korean error parser", () => {
+  const warning = "준비 자료 부족: 005930 self 1d — 시작 전 확보 0 / 요구 21, 영향 20봉 (2026-11-10 ~ 2026-12-07)";
+  const result = JSON.parse(JSON.stringify({ data_warnings: [warning] }));
+  const markup = renderToStaticMarkup(renderWarning(React, result, parsePrerollRequiredBars, parsePrerollSpan));
+  assert.ok(markup.includes("지표 계산에 필요한 앞쪽 데이터 21일치가 없어요 (2026-11-10 ~ 2026-12-07)"), markup);
+  assert.ok(!markup.includes("self 1d"), markup);
 });

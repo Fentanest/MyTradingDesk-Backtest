@@ -19,6 +19,7 @@ import "./markets-redesign.css";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useVisiblePolling } from "@/generated/frontend-shared/hooks/use-visible-polling";
 import { safeRandomUUID } from "@/lib/safe-crypto";
 
 import { ApiError } from "@/lib/api/client";
@@ -51,6 +52,7 @@ import { ReimportFailureDetails } from "./ReimportFailureDetails";
 import { CoordinateIssuesPanel } from "./CoordinateIssuesPanel";
 import { ManualIngestionPanel } from "./ManualIngestionPanel";
 import { SymbolQuickCheckCard } from "./SymbolQuickCheckCard";
+import { coordinateIssuesHref, loadWithCursorRecovery } from "./markets-format";
 
 type DrillTab = "issues" | "expected" | "history";
 
@@ -159,47 +161,57 @@ export function CandleIngestionPanel() {
     }
   }, [recordSummarySuccess, recordSummaryFailure]);
 
+  const summaryControllerRef = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    void refresh(controller.signal);
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh(controller.signal);
-    }, SUMMARY_POLL_INTERVAL_MS);
+    summaryControllerRef.current = controller;
     return () => {
       controller.abort();
-      window.clearInterval(timer);
+      if (summaryControllerRef.current === controller) summaryControllerRef.current = null;
     };
   }, [refresh]);
+  const refreshSummary = useCallback(() => {
+    const controller = summaryControllerRef.current;
+    if (!controller || controller.signal.aborted) return;
+    return refresh(controller.signal);
+  }, [refresh]);
+  useVisiblePolling(refreshSummary, SUMMARY_POLL_INTERVAL_MS, { pollOnFocus: false });
 
+  const badRowsControllerRef = useRef<AbortController | null>(null);
+  const badRowsActiveRef = useRef(false);
   useEffect(() => {
     const controller = new AbortController();
-    let active = true;
-    const loadBadRows = async () => {
-      try {
-        const [kr, us] = await Promise.all([
-          retryOnceOn503(() => getBadRowSummary({ market: "kr" }, controller.signal)),
-          retryOnceOn503(() => getBadRowSummary({ market: "us" }, controller.signal)),
-        ]);
-        if (!active || controller.signal.aborted) return;
-        setBadRows({
-          status: "ready",
-          kr: kr.unhandled_count,
-          us: us.unhandled_count,
-          oldKr: kr.old_unhandled_count,
-          oldUs: us.old_unhandled_count,
-        });
-      } catch {
-        if (!active || controller.signal.aborted) return;
-        setBadRows({ status: "failed", kr: null, us: null });
-      }
-    };
+    badRowsControllerRef.current = controller;
+    badRowsActiveRef.current = true;
     setBadRows(previous => previous ?? { status: "loading", kr: null, us: null });
-    void loadBadRows();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void loadBadRows();
-    }, 60_000);
-    return () => { active = false; controller.abort(); window.clearInterval(timer); };
+    return () => {
+      badRowsActiveRef.current = false;
+      controller.abort();
+      if (badRowsControllerRef.current === controller) badRowsControllerRef.current = null;
+    };
   }, []);
+  const loadBadRows = useCallback(async () => {
+    const controller = badRowsControllerRef.current;
+    if (!badRowsActiveRef.current || !controller || controller.signal.aborted) return;
+    try {
+      const [kr, us] = await Promise.all([
+        retryOnceOn503(() => getBadRowSummary({ market: "kr" }, controller.signal)),
+        retryOnceOn503(() => getBadRowSummary({ market: "us" }, controller.signal)),
+      ]);
+      if (!badRowsActiveRef.current || controller.signal.aborted) return;
+      setBadRows({
+        status: "ready",
+        kr: kr.unhandled_count,
+        us: us.unhandled_count,
+        oldKr: kr.old_unhandled_count,
+        oldUs: us.old_unhandled_count,
+      });
+    } catch {
+      if (!badRowsActiveRef.current || controller.signal.aborted) return;
+      setBadRows({ status: "failed", kr: null, us: null });
+    }
+  }, []);
+  useVisiblePolling(loadBadRows, 60_000, { pollOnFocus: false });
 
   useEffect(() => { void ensureOpsSession().catch(() => undefined); }, []);
 
@@ -214,11 +226,7 @@ export function CandleIngestionPanel() {
 
   function openIssues(owner: CoverageMatrixRow["owner"], timeframe: string) {
     setActiveTab("issues");
-    const query = new URLSearchParams(search?.toString() ?? "");
-    query.set("owner", owner);
-    query.delete("kind");
-    if (timeframe) query.set("timeframe", timeframe); else query.delete("timeframe");
-    router.replace(`${pathname}?${query}#coordinate-issues`, { scroll: false });
+    router.replace(coordinateIssuesHref(pathname, search?.toString(), { owner, timeframe }), { scroll: false });
     window.setTimeout(() => document.getElementById("coordinate-issues")?.scrollIntoView(), 0);
   }
 
@@ -235,14 +243,11 @@ export function CandleIngestionPanel() {
     try {
       const filters: Record<string, string> = filterSymbol ? { symbol: filterSymbol } : {};
       if (filterState) filters[detailOwner === "ectl" ? "state" : "coverage_state"] = filterState;
-      let next: ObservationPage;
-      let expired = false;
-      try { next = await retryOnceOn503(() => getIngestionPage(detailOwner, filters, cursor, signal)); }
-      catch (cause) {
-        if (!cursor || !(cause instanceof ApiError) || cause.statusCode !== 410) throw cause;
-        expired = true; setTrail([]); cur.current = undefined;
-        next = await retryOnceOn503(() => getIngestionPage(detailOwner, filters, undefined, signal));
-      }
+      const { page: next, expired } = await loadWithCursorRecovery(
+        cursor,
+        (nextCursor) => retryOnceOn503(() => getIngestionPage(detailOwner, filters, nextCursor, signal)),
+        () => { setTrail([]); cur.current = undefined; },
+      );
       if (!signal?.aborted && sequence === pageSequence.current) { recordDetailSuccess(next); setDetailNotice(expired ? "목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다." : ""); }
     } catch (cause) { if (!signal?.aborted && sequence === pageSequence.current) recordDetailFailure(observationError(cause)); }
     finally { if (!signal?.aborted && sequence === pageSequence.current) setDetailLoading(false); }
@@ -269,14 +274,11 @@ export function CandleIngestionPanel() {
       const filters: Record<string, string> = {};
       if (expectedSymbol.trim()) filters.symbol = expectedSymbol.trim();
       if (expectedTimeframe) filters.timeframe = expectedTimeframe;
-      let next: ExpectedCoordinatePage;
-      let expired = false;
-      try { next = await retryOnceOn503(() => getExpectedCoordinates(expectedOwner, filters, cursor, signal)); }
-      catch (cause) {
-        if (!cursor || !(cause instanceof ApiError) || cause.statusCode !== 410) throw cause;
-        expired = true; setExpTrail([]); expCur.current = undefined;
-        next = await retryOnceOn503(() => getExpectedCoordinates(expectedOwner, filters, undefined, signal));
-      }
+      const { page: next, expired } = await loadWithCursorRecovery(
+        cursor,
+        (nextCursor) => retryOnceOn503(() => getExpectedCoordinates(expectedOwner, filters, nextCursor, signal)),
+        () => { setExpTrail([]); expCur.current = undefined; },
+      );
       if (expectedRequestIsCurrent(sequence, expectedSequence.current, signal?.aborted)) {
         if (next.projection_stale) {
           recordExpectedFailure("수집 스냅샷을 최신으로 갱신하지 못했습니다. 잠시 후 새로고침해 주세요.", performance.now(), next);
@@ -318,15 +320,23 @@ export function CandleIngestionPanel() {
   }, [expectedOwner, expectedSymbol, expectedTimeframe]);
 
   // 자동 운영 세션으로 수집기 상태를 읽는다. 배경 갱신은 기존 상태를 지우지 않는다.
+  const collectorsControllerRef = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    const load = () => retryOnceOn503(() => getCollectors("", controller.signal))
+    collectorsControllerRef.current = controller;
+    return () => {
+      controller.abort();
+      if (collectorsControllerRef.current === controller) collectorsControllerRef.current = null;
+    };
+  }, [collectorTick, recordCollectorsSuccess, recordCollectorsFailure]);
+  const loadCollectors = useCallback(() => {
+    const controller = collectorsControllerRef.current;
+    if (!controller || controller.signal.aborted) return Promise.resolve();
+    return retryOnceOn503(() => getCollectors("", controller.signal))
       .then(next => { if (!controller.signal.aborted) recordCollectorsSuccess(next); })
       .catch(cause => { if (!controller.signal.aborted) recordCollectorsFailure(formatOperatorError(cause)); });
-    void load();
-    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void load(); }, SUMMARY_POLL_INTERVAL_MS);
-    return () => { controller.abort(); window.clearInterval(timer); };
   }, [collectorTick, recordCollectorsSuccess, recordCollectorsFailure]);
+  useVisiblePolling(loadCollectors, SUMMARY_POLL_INTERVAL_MS, { pollOnFocus: false });
 
   useEffect(() => {
     const timer = window.setInterval(() => setClock(Date.now()), 1_000);
@@ -393,11 +403,11 @@ export function CandleIngestionPanel() {
     if (expectedSymbol.trim()) filters.symbol = expectedSymbol.trim();
     if (expectedTimeframe) filters.timeframe = expectedTimeframe;
     const fetchPage = async (query: Record<string, string>, cursor?: string) => {
-      try { return await retryOnceOn503(() => getExpectedCoordinates(expectedOwner, query, cursor)); }
-      catch (cause) {
-        if (!cursor || !(cause instanceof ApiError) || cause.statusCode !== 410) throw cause;
-        return await retryOnceOn503(() => getExpectedCoordinates(expectedOwner, query, undefined));
-      }
+      const { page } = await loadWithCursorRecovery(
+        cursor,
+        (nextCursor) => retryOnceOn503(() => getExpectedCoordinates(expectedOwner, query, nextCursor)),
+      );
+      return page;
     };
     expectedSequence.current += 1;
     let fresh = await fetchPage(filters, expCur.current);

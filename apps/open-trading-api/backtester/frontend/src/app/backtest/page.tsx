@@ -20,6 +20,7 @@ import { consumeHandoff, sourceHash } from "@/lib/strategy-editor/handoff";
 import { parseYamlToBuilderState } from "@/lib/strategy-editor/document";
 import { normalizeStrategyTimeframe } from "@/generated/frontend-shared/strategy/strategy-timeframes";
 import { formatKstIsoDate } from "@/generated/frontend-shared/utils/desk-format";
+import { formatSessionLabel } from "@/generated/frontend-shared/utils/market-sessions";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
 import { buildWtsStrategyHandoffUrl } from "@/lib/strategy-editor/wts-handoff";
 import { StrategyCheckDetails, strategyCheckErrorSummary } from "@/components/backtest/StrategyCheckDetails";
@@ -53,7 +54,7 @@ import Link from "next/link";
 import { providerGapMessages } from "@/types/backtest";
 import { formatAvgHolding, formatMarketMoney, formatTradeHolding, resultMarket } from "@/lib/api/backtest-report";
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
-import { buildBacktestVerdictSummary, humanizePrerollDiagnostic } from "@/lib/api/backtest-verdict";
+import { buildBacktestVerdictSummary, humanizePrerollDiagnostic, parsePrerollRequiredBars, parsePrerollSpan } from "@/lib/api/backtest-verdict";
 import { summarizeStrategyIntent } from "@/lib/strategy-editor/intent-summary";
 import { RunPopover } from "@/components/backtest/RunPopover";
 import { ScreenerDrawer } from "./ScreenerDrawer";
@@ -127,7 +128,7 @@ import type {
 const fixed = (value: number | null | undefined, digits: number) => Number.isFinite(value) ? value!.toFixed(digits) : "미제공";
 const formatPercent = (value: number, sign = true) => Number.isFinite(value) ? rawPercent(value, sign) : "미제공";
 const dateInput = (date: Date) => formatKstIsoDate(date);
-const sessionLabel = (session: string) => ({ J: "한국거래소", NX: "넥스트레이드", UN: "통합", daytime: "주간거래", premarket: "프리마켓", regular: "정규장", after: "애프터마켓" }[session] ?? "거래 시간대 미확인");
+const sessionLabel = (session: string) => formatSessionLabel(session, { variant: "formal", fallback: "거래 시간대 미확인" });
 
 // The engine marks daily-or-longer bars "UTC-date-label": boundaries are the candle date itself, with no clock time.
 const boundaryTimezoneLabel = (zone: string) => ({ "America/New_York": "미국 동부시간", "Asia/Seoul": "한국시간", "UTC-date-label": "캔들 날짜 기준" }[zone] ?? "시간대 미확인");
@@ -2082,9 +2083,9 @@ export default function BacktestPage() {
                       } as Record<string, string>)[warning];
                       if (friendly) return <li key={warning}>{friendly}</li>;
                       if (/준비 자료 부족|(?:^|\s)self\s+\S+/.test(warning)) {
-                        const needed = /요구\s*(\d+)/.exec(warning)?.[1];
-                        const span = /\((\d{4}-\d{2}-\d{2})\s*~\s*(\d{4}-\d{2}-\d{2})\)/.exec(warning);
-                        return <li key={warning}>{`지표 계산에 필요한 앞쪽 데이터 ${needed ? `${needed}일치` : "일부"}가 없어요${span ? ` (${span[1]} ~ ${span[2]})` : ""}`}</li>;
+                        const needed = parsePrerollRequiredBars(warning);
+                        const span = parsePrerollSpan(warning);
+                        return <li key={warning}>{`지표 계산에 필요한 앞쪽 데이터 ${needed !== null && needed > 0 ? `${needed}일치` : "일부"}가 없어요${span ? ` (${span.from} ~ ${span.to})` : ""}`}</li>;
                       }
                       return <li key={warning}>{warning}</li>;
                     })}

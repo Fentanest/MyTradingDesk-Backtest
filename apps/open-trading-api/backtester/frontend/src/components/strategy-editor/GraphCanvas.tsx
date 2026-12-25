@@ -8,11 +8,10 @@ import type {
   BuilderAlgorithmNodeKind,
 } from "@/generated/frontend-shared/strategy/builder-types";
 import {
-  GRAPH_FIT_MAX_ZOOM,
-  GRAPH_FIT_MIN_ZOOM,
-  GRAPH_FIT_PADDING,
+  DEFAULT_GRAPH_VIEWPORT,
   GRAPH_NODE_HEIGHT,
   GRAPH_NODE_WIDTH,
+  NODE_KIND_LABELS,
   computeFitCanvas,
 } from "@/lib/strategy-editor/graph-fit";
 import {
@@ -23,15 +22,9 @@ import type { BuilderIndicator, BuilderRuntimeParam } from "@/generated/frontend
 
 export const NODE_WIDTH = GRAPH_NODE_WIDTH;
 export const NODE_HEIGHT = GRAPH_NODE_HEIGHT;
-export { computeFitCanvas };
+export { computeFitCanvas, DEFAULT_GRAPH_VIEWPORT, NODE_KIND_LABELS };
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 2;
-const DEFAULT_VIEWPORT = { width: 870, height: 440 };
-
-export const NODE_KIND_LABELS: Record<BuilderAlgorithmNodeKind, string> = {
-  trigger: "평가 시점", indicator: "지표", condition: "조건·비교·연산", state: "상태 변수",
-  action: "매매 행동", risk: "위험 관리", flow: "흐름 제어",
-};
 const NODE_KIND_COLORS: Record<BuilderAlgorithmNodeKind, string> = {
   trigger: "var(--ds-primary)", flow: "var(--ds-primary)",
   indicator: "var(--ds-warning)", condition: "var(--ds-warning)", state: "var(--ds-warning)",
@@ -75,40 +68,8 @@ export function computeFitViewport(
   viewportWidth: number,
   viewportHeight: number,
 ) {
-  const width = Math.max(1, viewportWidth);
-  const height = Math.max(1, viewportHeight);
-  const base = computeFitCanvas(nodes, width, height);
-  if (nodes.length === 0) return base;
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const node of nodes) {
-    minX = Math.min(minX, node.position.x);
-    minY = Math.min(minY, node.position.y);
-    maxX = Math.max(maxX, node.position.x + NODE_WIDTH);
-    maxY = Math.max(maxY, node.position.y + NODE_HEIGHT);
-  }
-  const boxWidth = Math.max(1, maxX - minX);
-  const boxHeight = Math.max(1, maxY - minY);
-  const availableWidth = Math.max(1, width - GRAPH_FIT_PADDING * 2);
-  const availableHeight = Math.max(1, height - GRAPH_FIT_PADDING * 2);
-  const rawZoom = Math.min(
-    availableWidth / boxWidth,
-    availableHeight / boxHeight,
-    GRAPH_FIT_MAX_ZOOM,
-  );
-  if (rawZoom >= GRAPH_FIT_MIN_ZOOM) return base;
   // 2컬럼처럼 좁은 컨테이너에서도 모든 노드가 들어오도록 0.25까지 허용한다.
-  const zoom = Math.min(
-    GRAPH_FIT_MAX_ZOOM,
-    Math.max(MIN_ZOOM, Math.floor(rawZoom * 100) / 100 || MIN_ZOOM),
-  );
-  return {
-    x: Math.round((width - boxWidth * zoom) / 2 - minX * zoom),
-    y: Math.round((height - boxHeight * zoom) / 2 - minY * zoom),
-    zoom,
-  };
+  return computeFitCanvas(nodes, viewportWidth, viewportHeight, { minZoom: MIN_ZOOM });
 }
 
 export function GraphCanvas({
@@ -141,8 +102,8 @@ export function GraphCanvas({
   const byId = new Map(nodes.map((n) => [n.id, n] as const));
   const setZoom = (value: number) => onCanvasChange({ ...canvas, zoom: Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(value * 100) / 100)) });
   const measureViewport = () => ({
-    width: viewportRef.current?.clientWidth || DEFAULT_VIEWPORT.width,
-    height: viewportRef.current?.clientHeight || DEFAULT_VIEWPORT.height,
+    width: viewportRef.current?.clientWidth || DEFAULT_GRAPH_VIEWPORT.width,
+    height: viewportRef.current?.clientHeight || DEFAULT_GRAPH_VIEWPORT.height,
   });
   const measuredViewport = () => {
     const width = viewportRef.current?.clientWidth ?? 0;
@@ -246,7 +207,7 @@ export function GraphCanvas({
     <div
       ref={viewportRef}
       role="application" aria-label="전략 노드 그래프 캔버스"
-      style={{ position: "relative", height: 440, overflow: "hidden", border: "1px solid var(--ds-hairline)", borderRadius: 8, background: "var(--ds-surface-sunken)", touchAction: "none", cursor: drag?.type === "pan" ? "grabbing" : "grab" }}
+      style={{ position: "relative", height: DEFAULT_GRAPH_VIEWPORT.height, overflow: "hidden", border: "1px solid var(--ds-hairline)", borderRadius: 8, background: "var(--ds-surface-sunken)", touchAction: "none", cursor: drag?.type === "pan" ? "grabbing" : "grab" }}
       onPointerMove={onMove} onPointerUp={end} onPointerCancel={end}
       onPointerDown={(e) => { if (e.target === e.currentTarget || (e.target as HTMLElement).dataset?.canvasBg) { onSelectNode(""); onSelectEdge(""); begin({ type: "pan", startX: e.clientX, startY: e.clientY, origin: { x: pan.x, y: pan.y } }); (e.currentTarget as Element).setPointerCapture?.(e.pointerId); } }}
     >

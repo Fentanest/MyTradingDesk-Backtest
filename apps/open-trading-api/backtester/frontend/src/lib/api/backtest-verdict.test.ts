@@ -6,6 +6,8 @@ import {
   buildBacktestKpiCaptions,
   buildZeroTradeCauses,
   humanizePrerollDiagnostic,
+  parsePrerollRequiredBars,
+  parsePrerollSpan,
   type ZeroTradeCause,
 } from "./backtest-verdict";
 
@@ -195,4 +197,14 @@ test("결과가 없으면 중립 안내를 돌려준다", () => {
   assert.equal(summary.tone, "neutral");
   assert.equal(summary.sentences.length, 1);
   assert.match(summary.headline, /아직 실행 결과가 없습니다/);
+});
+
+test("parsePrerollRequiredBars 와 parsePrerollSpan 은 공용 한국어 오류 문구 파서로 동작한다", () => {
+  const warning = "준비 자료 부족: 000250 self 1d — 시작 전 확보 0 / 요구 21, 영향 20봉 (2026-11-10 ~ 2026-12-07)";
+  assert.equal(parsePrerollRequiredBars(warning), 21);
+  assert.deepEqual(parsePrerollSpan(warning), { from: "2026-11-10", to: "2026-12-07" });
+  assert.equal(parsePrerollRequiredBars("요구 없음"), null);
+  assert.equal(parsePrerollSpan("기간 없음"), null);
+  assert.equal(parsePrerollRequiredBars(null), null);
+  assert.equal(parsePrerollSpan(undefined), null);
 });

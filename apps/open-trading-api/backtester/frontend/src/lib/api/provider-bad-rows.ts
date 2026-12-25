@@ -4,7 +4,7 @@
  * as "empty" or "healthy". */
 import { sha256Hex } from "@/lib/safe-crypto";
 import { apiGet, apiMutate } from "./client";
-import { opsAuthHeaders, withOpsSession } from "./ops-session";
+import { opsRequestOptions, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge } from "./system-status";
 
 export type BadRowStatus = "detected_unhandled" | "approved_excluded" | "resolved_by_provider";
@@ -121,19 +121,18 @@ export function badRowQuery(filters: Filters): string {
   for (const [key, value] of Object.entries(filters)) if (value !== undefined && value !== "" && !(key === "page" && value === 1)) params.set(key, String(value));
   return params.toString();
 }
-const auth = (token: string) => ({ headers: opsAuthHeaders(token) });
 const withQuery = (path: string, filters: Filters) => `${path}?${badRowQuery(filters)}`;
 
 export const getBadRows = async (filters: Filters, signal?: AbortSignal) => decodeList(await apiGet<unknown>(withQuery(root, filters), { signal }));
 export const getBadRowSummary = async (filters: Filters, signal?: AbortSignal) => decodeSummary(await apiGet<unknown>(withQuery(`${root}/summary`, { ...filters, page: undefined }), { signal }));
 export const getBadRowNeighbors = async (id: string, signal?: AbortSignal) => decodeNeighbors(await apiGet<unknown>(`${root}/${id}/neighbors`, { signal }));
 export const getBadRowDetail = async (id: string, token: string = "", signal?: AbortSignal) =>
-  withOpsSession(async () => decodeDetail(await apiGet<unknown>(`${root}/${id}`, { ...auth(token), signal })), token);
+  withOpsSession(async () => decodeDetail(await apiGet<unknown>(`${root}/${id}`, opsRequestOptions(token, signal))), token);
 export const getBadRowHistory = async (id: string, token: string = "", signal?: AbortSignal) =>
-  withOpsSession(async () => decodeHistory(await apiGet<unknown>(`${root}/${id}/history`, { ...auth(token), signal })), token);
+  withOpsSession(async () => decodeHistory(await apiGet<unknown>(`${root}/${id}/history`, opsRequestOptions(token, signal))), token);
 /** Active-request status path (fixed API). Unit 2 defines the body; the UI only uses it as a "changed, reload the list" signal. 501 = not connected. */
 export const getRefetchStatus = (requestId: string, token: string = "", signal?: AbortSignal) =>
-  withOpsSession(() => apiGet<unknown>(`/api/system/ops/provider-bad-rows/refetch/${encodeURIComponent(requestId)}`, { ...auth(token), signal }), token);
+  withOpsSession(() => apiGet<unknown>(`/api/system/ops/provider-bad-rows/refetch/${encodeURIComponent(requestId)}`, opsRequestOptions(token, signal)), token);
 
 /** Nav badge: undefined means "unknown" (never rendered as zero). */
 export async function getUnhandledCount(signal?: AbortSignal): Promise<number | undefined> {
@@ -270,6 +269,6 @@ export async function changeBadRows(action: BadRowAction, token: string = "", it
     const challenge = await issueOperatorChallenge(token, binding);
     return apiMutate<MutationResult>(`/api/system/ops/provider-bad-rows/${action}`, "POST", {
       scope: binding.scope, idempotency_key: key, challenge_id: challenge.challenge_id, items: batch.items, reason: batch.reason,
-    }, auth(token));
+    }, opsRequestOptions(token));
   }, token);
 }

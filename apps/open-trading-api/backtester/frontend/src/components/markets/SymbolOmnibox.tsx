@@ -1,14 +1,14 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useOutsideClick } from "@/generated/frontend-shared/hooks/use-outside-click";
 import { searchTargetSymbols, type Market, type TargetView } from "@/lib/api/collection-targets";
 import { formatOperatorError, operatorErrorDetail } from "@/lib/api/system-status";
 import { ErrorNotice } from "./ErrorNotice";
 import { parseCodeList } from "./markets-format";
 import { SymbolResultRow } from "./SymbolResultRow";
+import { readMinuteOverride, type SearchMatch } from "./markets-format";
 import type { MutationOutcome } from "./useCollectionTargets";
-
-type SearchMatch = { code: string; name: string };
 
 export function SymbolOmnibox({
   market,
@@ -71,15 +71,7 @@ export function SymbolOmnibox({
     if (draftMode) inputRef.current?.focus();
   }, [draftMode]);
 
-  useEffect(() => {
-    function handleOutsideMouseDown(event: MouseEvent) {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setPanelOpen(false);
-      }
-    }
-    document.addEventListener("mousedown", handleOutsideMouseDown);
-    return () => document.removeEventListener("mousedown", handleOutsideMouseDown);
-  }, []);
+  useOutsideClick(containerRef, () => setPanelOpen(false));
 
   useEffect(() => {
     const showPanel = panelOpen && Boolean(trimmed);
@@ -134,7 +126,7 @@ export function SymbolOmnibox({
   const draftSet = useMemo(() => new Set(draftCodes), [draftCodes]);
   const overrides = targets?.symbol_minute_overrides ?? targets?.targets.symbol_minute_overrides;
   const minuteDefault = targets?.minute_collection_default ?? targets?.targets.minute_collection_default;
-  const minuteRaw = (code: string) => overrides && Object.prototype.hasOwnProperty.call(overrides, code) ? overrides[code] : minuteDefault;
+  const minuteRaw = (code: string) => readMinuteOverride(overrides, code, minuteDefault);
 
   const rowState = (item: SearchMatch) => {
     const inList = mode === "list" && listSet.has(item.code);

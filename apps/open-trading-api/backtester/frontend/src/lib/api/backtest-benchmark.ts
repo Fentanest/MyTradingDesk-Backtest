@@ -1,4 +1,5 @@
 import type { BacktestResult } from "@/types/backtest";
+import { MINUTE_STRATEGY_TIMEFRAMES } from "@/generated/frontend-shared/strategy/strategy-timeframes";
 
 /**
  * Sources verified at the result producers, not inferred from a curve's values.
@@ -32,7 +33,7 @@ const INDEX_IDS = {
   },
 } as const;
 
-const MINUTE_FRAMES = ["1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"];
+const MINUTE_FRAMES: readonly string[] = MINUTE_STRATEGY_TIMEFRAMES;
 
 /** Store timeframe of a result interval: `D`, a minute frame, or null (no benchmark frame). */
 function benchmarkTimeframe(interval: string | undefined): string | null {

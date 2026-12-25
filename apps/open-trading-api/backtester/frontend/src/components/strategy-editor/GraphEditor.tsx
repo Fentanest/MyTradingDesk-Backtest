@@ -10,19 +10,17 @@ import {
   getIndicatorById,
 } from "@/generated/frontend-shared/strategy/constants";
 import { GraphCanvas, autoLayout, BRANCH_LABELS } from "./GraphCanvas";
-import { computeFitCanvas } from "@/lib/strategy-editor/graph-fit";
+import { DEFAULT_GRAPH_VIEWPORT, NODE_KIND_LABELS, computeFitCanvas } from "@/lib/strategy-editor/graph-fit";
 import { summarizeGraphNodeTitle } from "@/lib/strategy-editor/graph-node-summary";
 import { paramLabelKo } from "@/lib/strategy-editor/paramLabels";
 import type { BuilderState, BuilderAlgorithmNode, BuilderAlgorithmNodeKind, BuilderAlgorithmEdgeBranch, IndicatorParam } from "@/generated/frontend-shared/strategy/builder-types";
 
-const kinds: Record<BuilderAlgorithmNodeKind, string> = { trigger: "평가 시점", indicator: "지표", condition: "조건·비교·연산", state: "상태 변수", action: "매매 행동", risk: "위험 관리", flow: "흐름 제어" };
 const titles: Record<string, string> = { "Entry Logic": "진입 조건 결합", "Trading Logic": "보유 중 조건 결합", "Exit Logic": "청산 조건 결합", "Risk Rules": "위험 규칙", "Bar Close Trigger": "봉 마감", "Buy Action": "매수", "Trading Action": "보유 중 행동", "Position State": "보유 상태", "Sell Action": "매도" };
 export const DEFAULT_NODE_DATA: Record<BuilderAlgorithmNodeKind, Record<string, unknown>> = {
   trigger: { trigger: "bar_close" }, indicator: { indicator_id: "sma", alias: "average", params: { period: 20 }, series_target: "self", series_timeframe: "context", candle_reference: "last_closed" },
   condition: { mode: "expression", expression: "close > open" }, state: { state_action: "write", variable: "anchor", write_mode: "overwrite", write_expression: "close" },
   action: { action: "buy" }, risk: { rule: "time_stop", max_bars: 10 }, flow: { flow: "if" },
 };
-const VIEWPORT = { width: 870, height: 440 };
 
 function PreservedOption({ value, known }: { value: string; known: readonly string[] }) {
   if (!value || known.includes(value)) return null;
@@ -229,10 +227,10 @@ export function GraphEditor({
     const nodes = next.graph.nodes.map(n => ({ ...n, title: titles[n.title] ?? n.title }));
     const positions = autoLayout(nodes, next.graph.edges);
     const layouted = nodes.map(n => ({ ...n, position: positions[n.id] ?? n.position }));
-    const canvas = computeFitCanvas(layouted, VIEWPORT.width, VIEWPORT.height);
+    const canvas = computeFitCanvas(layouted, DEFAULT_GRAPH_VIEWPORT.width, DEFAULT_GRAPH_VIEWPORT.height);
     onChange({ ...state, algorithm: { ...a, builderMode: "algorithm_graph", graph: { ...next.graph, nodes: layouted }, canvas } });
   }}>노드 편집으로 전환</button></div>;
-  const applyAutoLayout = (viewport = VIEWPORT) => {
+  const applyAutoLayout = (viewport: { width: number; height: number } = DEFAULT_GRAPH_VIEWPORT) => {
     const positions = autoLayout(g.nodes, g.edges);
     const layouted = g.nodes.map(n => ({ ...n, position: positions[n.id] ?? n.position }));
     const canvas = computeFitCanvas(layouted, viewport.width, viewport.height);
@@ -258,9 +256,9 @@ export function GraphEditor({
       setBackReasons([]); onChange({ ...state, indicators: result.indicators, entry: result.entry, trading: result.trading, exit: result.exit, algorithm: { ...a, builderMode: "stage_builder" } });
     }}>단계 편집(폼)으로 돌아가기</button></div>
     {backReasons.length > 0 && <div role="alert"><p>단계 편집으로 돌아갈 수 없습니다. 아래 항목을 정리하면 무손실로 전환할 수 있습니다.</p><ul>{backReasons.map((r, i) => <li key={i}>{r.nodeId ? `[노드 ${r.nodeId}] ` : ""}{r.edgeId ? `[연결 ${r.edgeId}] ` : ""}{r.message}</li>)}</ul></div>}
-    <div className="se-row"><label>추가할 노드 종류<select className="ds-select" value={kind} onChange={e => setKind(e.target.value as typeof kind)}>{Object.entries(kinds).map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select></label><button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => { const id = `node_${Date.now()}`; graph({ nodes: [...g.nodes, { id, kind, title: kinds[kind], position: { x: 60, y: 90 }, data: { ...DEFAULT_NODE_DATA[kind] } }] }); select(id); }}>노드 추가</button></div>
+    <div className="se-row"><label>추가할 노드 종류<select className="ds-select" value={kind} onChange={e => setKind(e.target.value as typeof kind)}>{Object.entries(NODE_KIND_LABELS).map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select></label><button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => { const id = `node_${Date.now()}`; graph({ nodes: [...g.nodes, { id, kind, title: NODE_KIND_LABELS[kind], position: { x: 60, y: 90 }, data: { ...DEFAULT_NODE_DATA[kind] } }] }); select(id); }}>노드 추가</button></div>
     <div className="se-row"><label>편집할 노드<select className="ds-select" value={selected} onChange={e => select(e.target.value)}><option value="">노드 선택</option>{g.nodes.map(n => <option key={n.id} value={n.id}>{nodeTitle(n)}</option>)}</select></label></div>
-    {node && <fieldset key={node.id} className="se-stack"><legend>선택 노드</legend><label>노드 이름<input className="ds-input" value={node.title} onChange={e => updateNode({ title: e.target.value })} /></label><label>노드 종류<select className="ds-select" value={node.kind} onChange={e => { const nextKind = e.target.value as BuilderAlgorithmNodeKind; updateNode(nextKind === node.kind ? { kind: nextKind } : { kind: nextKind, data: { ...DEFAULT_NODE_DATA[nextKind] } }); }}>{Object.entries(kinds).map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select></label>
+    {node && <fieldset key={node.id} className="se-stack"><legend>선택 노드</legend><label>노드 이름<input className="ds-input" value={node.title} onChange={e => updateNode({ title: e.target.value })} /></label><label>노드 종류<select className="ds-select" value={node.kind} onChange={e => { const nextKind = e.target.value as BuilderAlgorithmNodeKind; updateNode(nextKind === node.kind ? { kind: nextKind } : { kind: nextKind, data: { ...DEFAULT_NODE_DATA[nextKind] } }); }}>{Object.entries(NODE_KIND_LABELS).map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select></label>
       {node.kind === "condition" && <>
         <label>비교·논리·수학 조건식<input className="ds-input" value={String(nodeData.expression ?? "")} onChange={e => updateNode({ data: { ...node.data, mode: "expression", expression: e.target.value } })} placeholder="close > open && close / open > 1.02" /></label>
         <p className="ds-hint">예: <code>gap.value &lt;= 90</code>, <code>close &gt; sma_20.value &amp;&amp; rsi_1.value &lt; 70</code></p>

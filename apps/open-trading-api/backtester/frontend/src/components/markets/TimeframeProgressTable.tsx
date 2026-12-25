@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useVisiblePolling } from "@/generated/frontend-shared/hooks/use-visible-polling";
 import { SUMMARY_POLL_INTERVAL_MS } from "@/lib/api/ingestion-controls";
 import { lastSuccessLabel, useStablePoll } from "@/lib/api/ingestion-stability";
 import {
@@ -49,12 +50,8 @@ export function useTimeframeProgress(enabled = true): TimeframeProgressPoll {
     }
   }, [recordSuccess, recordFailure]);
 
-  useEffect(() => {
-    if (!enabled) return;
-    void load();
-    const timer = setInterval(() => { if (document.visibilityState !== "hidden") void load(); }, TIMEFRAME_PROGRESS_POLL_MS);
-    return () => { clearInterval(timer); inflight.current?.abort(); };
-  }, [enabled, load]);
+  useEffect(() => () => { inflight.current?.abort(); }, [enabled, load]);
+  useVisiblePolling(load, TIMEFRAME_PROGRESS_POLL_MS, { enabled, pollOnFocus: false });
 
   // 30초 배경 폴링 주기보다 짧은 15초 유예를 지키도록, 유예 중에는 같은 5초 주기로 재확인한다.
   useEffect(() => {

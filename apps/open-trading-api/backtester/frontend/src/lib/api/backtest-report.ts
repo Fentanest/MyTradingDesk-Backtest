@@ -1,7 +1,6 @@
 import type { BacktestResult, MonthlyReturnRow, YearlyReturnRow } from "@/types/backtest";
 import { formatCurrency as compactDeskCurrency } from "@/lib/markets/shared/desk-format";
-
-type Market = "kr" | "us";
+import type { MarketId as Market } from "@/generated/frontend-shared/api/common-types";
 
 export interface MarketMoneyOptions {
   /** USD 를 `$` 접두 대신 `1,234.00 USD` 접미로 표시한다. */

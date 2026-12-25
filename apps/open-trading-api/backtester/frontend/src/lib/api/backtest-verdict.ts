@@ -1,5 +1,6 @@
 import yaml from "js-yaml";
-import type { BacktestResult } from "@/types/backtest";
+import type { BacktestResult, PrerollDiagnostic } from "@/types/backtest";
+export type { PrerollDiagnostic } from "@/types/backtest";
 import { benchmarkSeriesForResult, resultMarketDisplay } from "./backtest-benchmark";
 import { totalFeesRecorded } from "./backtest-display";
 import { compareBacktestChartKeys } from "../backtest-time";
@@ -62,8 +63,6 @@ function finite(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-type PrerollDiagnostic = NonNullable<BacktestResult["preroll_diagnostics"]>[number];
-
 /** 엔진의 초 단위 시각(또는 밀리초)을 `YYYY-MM-DD`로 정규화한다. */
 function prerollDate(value: number | null | undefined): string | null {
   if (!finite(value)) return null;
@@ -82,8 +81,17 @@ function prerollUnit(timeframe: string | undefined): string {
   return "봉치";
 }
 
-function parsePrerollSpan(text: string): { from: string; to: string } | null {
-  const match = /\((\d{4}-\d{2}-\d{2})\s*~\s*(\d{4}-\d{2}-\d{2})\)/.exec(text);
+/** 엔진 진단 문구에서 `요구 N` 앞쪽 데이터 개수를 읽는다. */
+export function parsePrerollRequiredBars(text: string | null | undefined): number | null {
+  const match = /요구\s*(\d+)/.exec(text ?? "");
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? value : null;
+}
+
+/** 엔진 진단 문구에서 `(YYYY-MM-DD ~ YYYY-MM-DD)` 영향 구간을 읽는다. */
+export function parsePrerollSpan(text: string | null | undefined): { from: string; to: string } | null {
+  const match = /\((\d{4}-\d{2}-\d{2})\s*~\s*(\d{4}-\d{2}-\d{2})\)/.exec(text ?? "");
   return match ? { from: match[1], to: match[2] } : null;
 }
 
@@ -94,22 +102,21 @@ function parsePrerollSpan(text: string): { from: string; to: string } | null {
 export function humanizePrerollDiagnostic(item: PrerollDiagnostic | string): string {
   if (typeof item === "string") {
     const raw = item.trim();
-    const requiredMatch = /요구\s*(\d+)/.exec(raw);
+    const required = parsePrerollRequiredBars(raw);
     const timeframeCapture = /self\s+(\S+)/.exec(raw)?.[1]
       ?? /\b(1?d|1?w|1?mo|1?y|\d+m)\b/.exec(raw)?.[1]
       ?? "1d";
     const timeframeMatch = timeframeCapture.toLowerCase();
-    const required = requiredMatch ? Number(requiredMatch[1]) : null;
     const span = parsePrerollSpan(raw);
     const spanText = span ? ` (${span.from} ~ ${span.to})` : "";
-    if (required && Number.isFinite(required) && required > 0) {
+    if (required !== null && Number.isFinite(required) && required > 0) {
       return `지표 계산에 필요한 앞쪽 데이터 ${required}${prerollUnit(timeframeMatch)}가 없어요${spanText}`;
     }
     return `지표 계산에 필요한 앞쪽 데이터가 부족해요${spanText}`;
   }
   const required = finite(item.required_bars) && item.required_bars > 0
     ? item.required_bars
-    : Number(/요구\s*(\d+)/.exec(item.message ?? "")?.[1] ?? 0);
+    : parsePrerollRequiredBars(item.message ?? "") ?? 0;
   const timeframe = item.timeframe?.trim()
     ? prerollUnit(item.timeframe)
     : prerollUnit(/self\s+(\S+)/.exec(item.message ?? "")?.[1]);
