@@ -15,12 +15,16 @@ import { spawnSync } from "node:child_process";
 
 const GIT_OID = /^[a-f0-9]{40}$/;
 const EXCLUDED_NAMES = [".env*", ".next", "next-env.d.ts", "node_modules"];
+const GIT_REPOSITORY_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"];
+// 저장소 지정 환경 변수는 cwd 를 무시한다 — git 호출은 이를 물려받지 않는다.
+export const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !GIT_REPOSITORY_ENV.includes(key)));
 
 function runGit(root, args) {
   const result = spawnSync("git", args, {
     cwd: root,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
+    env: gitEnv(),
   });
   if (result.status !== 0) {
     throw new Error(result.stderr.trim() || `git ${args.join(" ")} 실패`);

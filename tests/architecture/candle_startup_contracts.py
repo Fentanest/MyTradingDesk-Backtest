@@ -299,6 +299,10 @@ def test_ops_session_nginx_is_exact_get_post_only_and_registered():
     block = nginx.split(route, 1)[1].split("\n        }", 1)[0]
     assert "limit_except GET POST { deny all; }" in block
     assert "proxy_pass $up_api$request_uri;" in block
+    assert "proxy_hide_header Set-Cookie;" in nginx
+    assert "proxy_next_upstream off;" in nginx
+    assert 'proxy_set_header X-MTD-Internal-Caller "";' in nginx
+    assert "proxy_pass_header Set-Cookie;" in block
     assert nginx.index(route) < nginx.index("location /api/ { return 404; }")
     allowed = _nginx_allows()
     for method in ("GET", "POST"):
