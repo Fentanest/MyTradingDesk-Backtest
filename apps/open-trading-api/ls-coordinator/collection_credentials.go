@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 )
 
 // U7: the candle coordinator owns only numbered LS collection files. Reuse
@@ -17,7 +19,7 @@ func loadCollectionCredentialFiles(root string) ([]lsWSKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if fsutil.RejectSymlink(root) != nil || !info.IsDir() {
 		return nil, fmt.Errorf("LS credential directory is not a real directory")
 	}
 	entries, err := os.ReadDir(root)

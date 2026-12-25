@@ -39,6 +39,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/symnorm"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -441,15 +442,7 @@ func bondSecurityRows(payload map[string]any) (string, []any) {
 }
 
 func validBondSecuritySymbol(symbol string) bool {
-	if len(symbol) < 10 || len(symbol) > 20 {
-		return false
-	}
-	for _, character := range symbol {
-		if (character < 'A' || character > 'Z') && (character < '0' || character > '9') {
-			return false
-		}
-	}
-	return true
+	return symnorm.ValidBondSecuritySymbol(symbol)
 }
 
 func RegisterCandleIngestion(g fiber.Router, d *Deps) {

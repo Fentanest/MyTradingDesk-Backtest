@@ -3,13 +3,13 @@ package main
 // MK-1: identity is the app key, never the configurable slot. This pool owns
 // credential health only; session budgets remain the feed's static contract.
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/hashutil"
 )
 
 type keyPolicy uint8
@@ -30,8 +30,7 @@ func policyForTR(tr string) keyPolicy {
 }
 
 func keyFingerprint(app string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(app)))
-	return hex.EncodeToString(sum[:])[:32]
+	return hashutil.SHA256String(strings.TrimSpace(app))[:32]
 }
 
 type poolCredential struct {

@@ -14,7 +14,6 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -32,6 +31,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/hashutil"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/randid"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -313,12 +315,12 @@ func (o *OperatorControl) sessionSigningKey() []byte {
 
 // issueSessionToken creates v1.<expiresUnixSeconds>.<nonceHex>.<hmacHex>.
 func (o *OperatorControl) issueSessionToken() (string, time.Time, error) {
-	nonce := make([]byte, 16)
-	if _, err := rand.Read(nonce); err != nil {
+	nonce, err := randid.Hex(16)
+	if err != nil {
 		return "", time.Time{}, fmt.Errorf("generate operator session nonce: %w", err)
 	}
 	expiresAt := o.now().UTC().Add(operatorSessionTTL)
-	payload := fmt.Sprintf("%s.%d.%s", operatorSessionVersion, expiresAt.Unix(), hex.EncodeToString(nonce))
+	payload := fmt.Sprintf("%s.%d.%s", operatorSessionVersion, expiresAt.Unix(), nonce)
 	mac := hmac.New(sha256.New, o.sessionSigningKey())
 	_, _ = mac.Write([]byte(payload))
 	return payload + "." + hex.EncodeToString(mac.Sum(nil)), expiresAt, nil
@@ -623,11 +625,10 @@ func (o *OperatorControl) IssueChallenge(principal string, binding OperatorBindi
 	if err != nil {
 		return OperatorChallenge{}, err
 	}
-	idBytes := make([]byte, 32)
-	if _, err := rand.Read(idBytes); err != nil {
+	id, err := randid.Hex(32)
+	if err != nil {
 		return OperatorChallenge{}, fmt.Errorf("generate operator challenge: %w", err)
 	}
-	id := hex.EncodeToString(idBytes)
 	now := o.now().UTC()
 	expiresAt := now.Add(operatorChallengeTTL)
 	o.mu.Lock()
@@ -712,8 +713,7 @@ func (o *OperatorControl) AllowOperation(principal, operationClass string) (time
 }
 
 func digestString(value string) string {
-	digest := sha256.Sum256([]byte(value))
-	return hex.EncodeToString(digest[:])
+	return hashutil.SHA256String(value)
 }
 
 func operatorLedgerKey(binding OperatorBinding) (string, error) {
@@ -754,7 +754,7 @@ func (o *OperatorControl) restoreLedger() error {
 		if err != nil {
 			return err
 		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		if fsutil.RejectSymlink(path) != nil || !info.Mode().IsRegular() {
 			return errors.New("operator ledger must be a regular non-symlink file")
 		}
 		file, err := os.Open(path)
@@ -917,14 +917,14 @@ func (o *OperatorControl) appendLedgerUnlocked(now time.Time, event OperatorLedg
 	if err := mkdirPrivateWithoutSymlinks(o.dataRoot, directory); err != nil {
 		return err
 	}
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("operator ledger must not be a symlink")
-		}
-		if !info.Mode().IsRegular() {
-			return errors.New("operator ledger must be a regular file")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if err := fsutil.RejectSymlink(path); errors.Is(err, fsutil.ErrSymlink) {
+		return errors.New("operator ledger must not be a symlink")
+	} else if err != nil {
+		return err
+	}
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return errors.New("operator ledger must be a regular file")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
@@ -955,41 +955,5 @@ func (o *OperatorControl) appendLedgerUnlocked(now time.Time, event OperatorLedg
 }
 
 func mkdirPrivateWithoutSymlinks(root, target string) error {
-	root = filepath.Clean(root)
-	target = filepath.Clean(target)
-	relative, err := filepath.Rel(root, target)
-	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
-		return errors.New("operator ledger escaped its private root")
-	}
-	if info, err := os.Lstat(root); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("operator ledger root must not be a symlink")
-	}
-	current := root
-	if err := os.MkdirAll(root, 0o750); err != nil {
-		return err
-	}
-	if err := os.Chmod(root, 0o750); err != nil {
-		return err
-	}
-	for _, part := range strings.Split(relative, string(os.PathSeparator)) {
-		if part == "" || part == "." {
-			continue
-		}
-		current = filepath.Join(current, part)
-		if info, err := os.Lstat(current); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-				return errors.New("operator ledger directory must not contain symlinks")
-			}
-		} else if errors.Is(err, os.ErrNotExist) {
-			if err := os.Mkdir(current, 0o750); err != nil {
-				return err
-			}
-		} else {
-			return err
-		}
-		if err := os.Chmod(current, 0o750); err != nil {
-			return err
-		}
-	}
-	return nil
+	return fsutil.EnsurePathNoSymlinks(root, target, 0o750)
 }

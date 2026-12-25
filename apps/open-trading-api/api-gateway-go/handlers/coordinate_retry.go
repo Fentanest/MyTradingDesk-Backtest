@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/jsonx"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -50,16 +51,11 @@ type internalCoordinateRetry struct {
 }
 
 func strictJSON(body []byte, target any) error {
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+	err := jsonx.DecodeStrict(body, target)
+	if errors.Is(err, jsonx.ErrTrailingData) {
 		return errors.New("trailing JSON value")
 	}
-	return nil
+	return err
 }
 
 func coordinateRetryTupleHash(action, owner, origin, coordinate, revision string) string {

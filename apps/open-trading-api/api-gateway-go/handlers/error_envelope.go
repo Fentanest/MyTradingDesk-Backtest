@@ -30,14 +30,29 @@ func errorMessage(details any, status int) string {
 }
 
 func writeErrorEnvelope(c *fiber.Ctx, status int, message string, details any) error {
+	return writeErrorEnvelopeWithCode(c, status, errorCodeForStatus(status), message, details)
+}
+
+// writeErrorEnvelopeWithCode writes the standard error envelope with an
+// explicit domain code while keeping the same {code,message,details} shape.
+func writeErrorEnvelopeWithCode(c *fiber.Ctx, status int, code, message string, details any) error {
 	if strings.TrimSpace(message) == "" {
 		message = errorMessage(details, status)
 	}
+	if strings.TrimSpace(code) == "" {
+		code = errorCodeForStatus(status)
+	}
 	return c.Status(status).JSON(httpErrorEnvelope{
-		Code:    errorCodeForStatus(status),
+		Code:    code,
 		Message: message,
 		Details: details,
 	})
+}
+
+// writeJSONStatus is the single status+JSON writer for legacy/domain error
+// envelopes that keep their existing wire shape.
+func writeJSONStatus(c *fiber.Ctx, status int, payload any) error {
+	return c.Status(status).JSON(payload)
 }
 
 func preserveBrokerError(c *fiber.Ctx) {

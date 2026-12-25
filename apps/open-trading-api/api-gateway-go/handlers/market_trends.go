@@ -2,9 +2,9 @@ package handlers
 
 import (
 	"strings"
-	"unicode"
 
 	"github.com/fentanest/mytradingdesk/pkg/svckit/atomicfile"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/sanitize"
 )
 
 // isNewYorkDST 는 삭제했다. 유일한 용도가 "KST 로 인코딩된 미장 시간표를 계절마다
@@ -13,21 +13,7 @@ import (
 // 분기 자체가 불필요하다 — 되살리지 말 것.
 
 func sanitizeTrendPathSegment(value string) string {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" || strings.Trim(trimmed, ".") == "" {
-		return "default"
-	}
-	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "..", "_")
-	cleaned := strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, replacer.Replace(trimmed))
-	if cleaned == "" || strings.Trim(cleaned, ".") == "" {
-		return "default"
-	}
-	return cleaned
+	return sanitize.TrendPathSegment(value)
 }
 
 func writeJSONAtomically(path string, payload any) error {

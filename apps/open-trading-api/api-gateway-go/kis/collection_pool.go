@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/fentanest/mytradingdesk/pkg/svckit/envx"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/retryutil"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
 )
 
@@ -158,14 +159,7 @@ func (p *collectionPool) release(key *collectionKey) {
 }
 
 func waitCollection(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return retryutil.SleepContext(ctx, delay)
 }
 
 // Use the caller's mock transport, but harden real transports against Go's

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/fentanest/mytradingdesk/pkg/svckit/envx"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/sliceutil"
 )
 
 const expectedFirewallPolicyFingerprint = "f063adf857bbe57c56291ba9db1e759f85b12013a72d44af5b215c3c5ba5a438"
@@ -100,16 +102,7 @@ func validSortedUniqueIPv4(values []string, minimum, maximum int) bool {
 }
 
 func addressSetsOverlap(left, right []string) bool {
-	seen := make(map[string]struct{}, len(left))
-	for _, address := range left {
-		seen[address] = struct{}{}
-	}
-	for _, address := range right {
-		if _, ok := seen[address]; ok {
-			return true
-		}
-	}
-	return false
+	return sliceutil.Intersects(left, right)
 }
 
 func addressSetContainsAll(allowed, observed []string) bool {
@@ -155,7 +148,7 @@ func (g *firewallStateGate) readyForWSIPv4(peer string) error {
 	if err != nil {
 		return fmt.Errorf("LS egress firewall state unavailable: %w", err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	if fsutil.RejectSymlink(g.path) != nil || !info.Mode().IsRegular() {
 		return errors.New("LS egress firewall state must be a regular non-symlink file")
 	}
 	payload, err := os.ReadFile(g.path)

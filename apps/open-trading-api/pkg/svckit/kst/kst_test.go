@@ -142,6 +142,30 @@ func TestDateBoundaries(t *testing.T) {
 	}
 }
 
+func TestParseHHMM(t *testing.T) {
+	cases := []struct {
+		in     string
+		hh, mm int
+		ok     bool
+	}{
+		{"07:55", 7, 55, true},
+		{"00:00", 0, 0, true},
+		{"23:59", 23, 59, true},
+		{" 9:05 ", 9, 5, true},
+		{"24:00", 0, 0, false},
+		{"07:60", 0, 0, false},
+		{"7", 0, 0, false},
+		{"", 0, 0, false},
+		{"ab:cd", 0, 0, false},
+	}
+	for _, c := range cases {
+		hh, mm, ok := ParseHHMM(c.in)
+		if ok != c.ok || (ok && (hh != c.hh || mm != c.mm)) {
+			t.Fatalf("ParseHHMM(%q) = (%d,%d,%v), want (%d,%d,%v)", c.in, hh, mm, ok, c.hh, c.mm, c.ok)
+		}
+	}
+}
+
 func TestInNowParse(t *testing.T) {
 	utc := time.Date(2026, 1, 15, 15, 0, 0, 0, time.UTC)
 	in := In(utc)

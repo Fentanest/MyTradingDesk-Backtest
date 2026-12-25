@@ -18,6 +18,7 @@ import (
 	"github.com/fentanest/mytradingdesk/pkg/svckit/atomicfile"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/kst"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
+	profilex "github.com/fentanest/mytradingdesk/pkg/svckit/profile"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/config"
 )
 
@@ -521,8 +522,5 @@ func tokenStillFresh(tk TokenResponse) bool {
 // normalizeMode는 prod만 승인한다. 비실전 의도를 prod로 바꾸면 실계좌로
 // 향할 수 있으므로 호출 경계에서 반드시 거부한다.
 func normalizeMode(mode string) (string, bool) {
-	if strings.EqualFold(strings.TrimSpace(mode), "prod") {
-		return "prod", true
-	}
-	return "", false
+	return profilex.NormalizeMode(mode)
 }

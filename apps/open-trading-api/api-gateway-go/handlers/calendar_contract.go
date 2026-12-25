@@ -4,7 +4,6 @@ package handlers
 // activity. Dual readers ship before writers. A hash mismatch or absent NXT
 // cutover is unavailable; falling back to ordinary hours/KRX was rejected.
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -15,6 +14,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/hashutil"
 )
 
 var MARKET_LEDGER_READ_VERSIONS = []int{1, 2, 3}
@@ -32,7 +33,7 @@ func calendarVersion(versions []int, v int) bool {
 	}
 	return false
 }
-func calendarHash(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)) }
+func calendarHash(raw []byte) string { return hashutil.SHA256Hex(raw) }
 
 type boundaryWindow struct {
 	WindowCode string `json:"window_code"`

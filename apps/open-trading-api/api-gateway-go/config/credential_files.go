@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 )
 
 type credentialSetter func(*Config, string)
@@ -91,7 +93,7 @@ func loadCredentialFiles(cfg *Config, root string, required []string) error {
 	if err != nil {
 		return fmt.Errorf("credential directory unavailable: %w", err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if fsutil.RejectSymlink(root) != nil || !info.IsDir() {
 		return fmt.Errorf("credential directory is not a real directory: %s", root)
 	}
 	entries, err := os.ReadDir(root)

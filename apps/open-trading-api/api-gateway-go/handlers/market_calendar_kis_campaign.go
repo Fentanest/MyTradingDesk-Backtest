@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -513,10 +514,5 @@ func (s *MarketCalendarService) kisWait(ctx context.Context, duration time.Durat
 func kisCampaignCursorKey(fk, nk string) string { return fk + "\x00" + nk }
 
 func containsString(values []string, target string) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(values, target)
 }

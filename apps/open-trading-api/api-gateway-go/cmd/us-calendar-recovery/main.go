@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/hashutil"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/jsonx"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/handlers"
 	lsbroker "github.com/koreainvestment/open-trading-api/api-gateway-go/ls"
 )
@@ -32,7 +34,7 @@ import (
 // It is deliberately separate from the running service's IMAGE_REVISION.
 var toolSourceSHA string
 
-func hashBytes(b []byte) string { d := sha256.Sum256(b); return hex.EncodeToString(d[:]) }
+func hashBytes(b []byte) string { return hashutil.SHA256Hex(b) }
 func hashFile(p string) (string, error) {
 	f, e := os.Open(p)
 	if e != nil {
@@ -65,13 +67,11 @@ func loadApproval(path, digest string, mutating bool) (handlers.USRecoveryApprov
 	if err != nil || hashBytes(raw) != digest {
 		return a, errors.New("approval SHA mismatch")
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&a); err != nil {
+	if err := jsonx.DecodeStrict(raw, &a); err != nil {
+		if errors.Is(err, jsonx.ErrTrailingData) {
+			return a, errors.New("approval trailing data")
+		}
 		return a, errors.New("approval schema invalid")
-	}
-	if dec.Decode(new(any)) != io.EOF {
-		return a, errors.New("approval trailing data")
 	}
 	return a, handlers.ValidateUSRecoveryApproval(a, digest)
 }

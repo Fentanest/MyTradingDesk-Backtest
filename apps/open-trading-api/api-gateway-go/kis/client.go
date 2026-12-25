@@ -25,8 +25,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/httperr"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
+	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/brokerauth"
 )
 
 type Client struct {
@@ -36,8 +38,7 @@ type Client struct {
 	http         *http.Client
 	calendarHTTP *http.Client
 	metrics      *metricsCollector
-	observerMu   sync.RWMutex
-	observer     func(logicalCredential, operationClass, resultClass string)
+	brokerauth.CredentialObserver
 }
 
 func NewClient(am *auth.Manager) *Client {
@@ -65,23 +66,11 @@ func (c *Client) Metrics() string {
 	return c.metrics.render()
 }
 
-// SetCredentialObserver extends the existing observeCall/observeFailure
-// boundary with the common five-field credential recorder. The observer never
-// receives a path, query, payload, raw error, token, or app key.
-func (c *Client) SetCredentialObserver(observer func(logicalCredential, operationClass, resultClass string)) {
-	c.observerMu.Lock()
-	defer c.observerMu.Unlock()
-	c.observer = observer
-}
-
+// SetCredentialObserver is promoted from the embedded brokerauth.CredentialObserver.
+// observeCredential adds metrics before emitting the shared credential outcome.
 func (c *Client) observeCredential(label, operationClass, resultClass string) {
 	c.metrics.observeCredential(label, operationClass, resultClass)
-	c.observerMu.RLock()
-	observer := c.observer
-	c.observerMu.RUnlock()
-	if observer != nil {
-		observer(label, operationClass, resultClass)
-	}
+	c.CredentialObserver.ObserveCredential(label, operationClass, resultClass)
 }
 
 func (c *Client) ObserveAuthOutbound(observation auth.OutboundObservation) {
@@ -132,6 +121,16 @@ func (c *Client) CallWithHeadersLimitBeforeSend(
 		maxAttempts = 4
 	}
 	return c.callWithHeadersLimitHook(ctx, user, mode, method, path, trID, query, body, extraHeaders, maxAttempts, beforeSend)
+}
+
+// StatusError marks a non-2xx HTTP response while preserving the compact
+// historical error text.
+type StatusError struct {
+	httperr.UpstreamStatusError
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("kis status %d", e.UpstreamStatusError.StatusCode)
 }
 
 // CalendarCallStage identifies the boundary actually reached by a calendar call.
@@ -388,7 +387,11 @@ func (c *Client) callWithHeadersLimitHook(ctx context.Context, user, mode, metho
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return respBody, responseHeaders, fmt.Errorf("kis status %d", resp.StatusCode)
+			return respBody, responseHeaders, &StatusError{UpstreamStatusError: httperr.UpstreamStatusError{
+				StatusCode: resp.StatusCode,
+				Body:       string(respBody),
+				Op:         "kis",
+			}}
 		}
 		if providerErr != nil {
 			return respBody, responseHeaders, providerErr

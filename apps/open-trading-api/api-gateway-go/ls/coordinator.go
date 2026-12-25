@@ -3,15 +3,14 @@ package ls
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/hmacauth"
 )
 
 type executeV2Request struct {
@@ -42,12 +41,10 @@ type executeV2Response struct {
 }
 
 func (c *Client) sign(body []byte) (string, error) {
-	if len(c.coordinatorSecret) < 32 {
+	if len(c.coordinatorSecret) < hmacauth.MinSecretLength {
 		return "", fmt.Errorf("LS coordinator auth secret is unavailable")
 	}
-	mac := hmac.New(sha256.New, c.coordinatorSecret)
-	_, _ = mac.Write(body)
-	return hex.EncodeToString(mac.Sum(nil)), nil
+	return hmacauth.SignHex(c.coordinatorSecret, body), nil
 }
 
 func (c *Client) executeV2(ctx context.Context, profile, tr, lane, cursor, continuationKey string, body map[string]any) (*executeV2Response, error) {

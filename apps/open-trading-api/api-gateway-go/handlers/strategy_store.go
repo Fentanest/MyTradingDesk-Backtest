@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/fentanest/mytradingdesk/pkg/svckit/atomicfile"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -34,7 +35,7 @@ func sendStrategyStoreError(c *fiber.Ctx, err error) error {
 	if !errors.As(err, &problem) {
 		problem = &strategyStoreError{status: 500, code: "STRATEGY_SAVE_FAILED", message: "전략을 저장하지 못했습니다. 다시 시도해 주세요."}
 	}
-	return c.Status(problem.status).JSON(fiber.Map{"success": false, "message": problem.message, "error_code": problem.code, "first_error": problem.detail})
+	return writeJSONStatus(c, problem.status, fiber.Map{"success": false, "message": problem.message, "error_code": problem.code, "first_error": problem.detail})
 }
 
 type strategySaveRequest struct {
@@ -84,7 +85,7 @@ func strategyWriteDir(d *Deps) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err = os.MkdirAll(root, 0755); err != nil {
+	if err = fsutil.EnsurePrivateDir(root, 0o755); err != nil {
 		return "", err
 	}
 	root, err = filepath.EvalSymlinks(root)
@@ -96,7 +97,7 @@ func strategyWriteDir(d *Deps) (string, error) {
 		dir = filepath.Join(dir, part)
 		info, err := os.Lstat(dir)
 		if os.IsNotExist(err) {
-			if err = os.Mkdir(dir, 0755); err != nil {
+			if err = fsutil.EnsurePrivateDir(dir, 0o755); err != nil {
 				return "", err
 			}
 			continue
@@ -104,7 +105,7 @@ func strategyWriteDir(d *Deps) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if !info.IsDir() || fsutil.RejectSymlink(dir) != nil {
 			return "", storeError(400, "STRATEGY_PATH_UNSAFE", "전략 저장 경로를 확인해 주세요.")
 		}
 	}
@@ -160,7 +161,7 @@ func saveStrategy(d *Deps, id, source string, expected *string) (savedStrategy, 
 	if err != nil && !os.IsNotExist(err) {
 		return savedStrategy{}, err
 	}
-	if exists && (!info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
+	if exists && (!info.Mode().IsRegular() || fsutil.RejectSymlink(path) != nil) {
 		return savedStrategy{}, storeError(400, "STRATEGY_PATH_UNSAFE", "전략 저장 경로를 확인해 주세요.")
 	}
 	if exists {

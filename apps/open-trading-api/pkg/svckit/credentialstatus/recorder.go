@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 )
 
 var safeLabel = regexp.MustCompile(`^[a-z0-9][a-z0-9._:-]{0,127}$`)
@@ -136,12 +138,12 @@ func (r *Recorder) Record(owner, logicalCredential, operationClass, resultClass 
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(r.path), 0o750); err != nil {
+	if err := fsutil.EnsurePrivateDir(filepath.Dir(r.path), 0o750); err != nil {
 		return err
 	}
-	if info, err := os.Lstat(r.path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+	if err := fsutil.RejectSymlink(r.path); errors.Is(err, fsutil.ErrSymlink) {
 		return errors.New(r.symlinkError)
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	} else if err != nil {
 		return err
 	}
 	file, err := os.OpenFile(r.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)

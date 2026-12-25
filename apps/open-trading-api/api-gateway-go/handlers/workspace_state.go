@@ -127,20 +127,28 @@ func loadWorkspaceStockFile(path string) (workspaceStockFile, error) {
 	return file, nil
 }
 
-func saveWorkspaceStockFile(path string, file workspaceStockFile) error {
+func saveWorkspaceJSONFile(path string, file any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
 	return writeJSONAtomically(path, file)
 }
 
-func backtesterStocksPath(d *Deps, userID, tradeMode string) string {
+func saveWorkspaceStockFile(path string, file workspaceStockFile) error {
+	return saveWorkspaceJSONFile(path, file)
+}
+
+func workspaceStatePath(d *Deps, state string, userID, tradeMode string) string {
 	return filepath.Join(
 		defaultDataRootValue(d.DataRoot),
 		"backtester",
 		"state",
-		"stocks",
+		state,
 		sanitizeTrendPathSegment(userID),
 		sanitizeTrendPathSegment(tradeMode)+".json",
 	)
+}
+
+func backtesterStocksPath(d *Deps, userID, tradeMode string) string {
+	return workspaceStatePath(d, "stocks", userID, tradeMode)
 }
