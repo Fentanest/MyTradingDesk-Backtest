@@ -3,9 +3,9 @@
  */
 
 import {
-  ApiHttpError,
-  type ApiErrorPayload,
+  ApiError,
   extractErrorMessage,
+  fetchWithTimeout,
   inferApiBase,
   mergeJsonHeaders,
   parseJsonResponse,
@@ -25,30 +25,13 @@ export interface ApiResponse<T> {
 
 export type ApiRequestOptions = SharedApiRequestOptions;
 
-export class ApiError extends Error {
-  public statusCode: number;
-  public payload?: ApiErrorPayload;
-
-  constructor(statusCode: number, message: string, payload?: ApiErrorPayload) {
-    super(message);
-    this.name = "ApiError";
-    this.statusCode = statusCode;
-    this.payload = payload;
-  }
-}
+export { ApiError };
 
 async function handleResponse<T>(response: Response): Promise<T> {
-  try {
-    return await parseJsonResponse<T>(response, {
-      fallbackMessage: `API Error: ${response.status}`,
-      useApiHttpError: true,
-    });
-  } catch (error) {
-    if (error instanceof ApiHttpError) {
-      throw new ApiError(error.statusCode, error.message, error.payload);
-    }
-    throw error;
-  }
+  return parseJsonResponse<T>(response, {
+    fallbackMessage: `API Error: ${response.status}`,
+    useApiHttpError: true,
+  });
 }
 
 function mergeHeaders(
@@ -96,30 +79,21 @@ export type ApiMutateOptions = ApiRequestOptions & { timeoutMs?: number };
 /** Operator endpoints also accept JSON on PUT and DELETE. */
 export async function apiMutate<T>(path: string, method: "POST" | "PUT" | "DELETE", body: unknown, options?: ApiMutateOptions): Promise<T> {
   const timeoutMs = options?.timeoutMs ?? MUTATE_TIMEOUT_MS;
-  const controller = new AbortController();
-  let timedOut = false;
-  const external = options?.signal;
-  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs) : undefined;
-  const forwardExternalAbort = () => controller.abort();
-  if (external) {
-    if (external.aborted) controller.abort();
-    else external.addEventListener("abort", forwardExternalAbort, { once: true });
-  }
-  try {
-    const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
-      method, headers: mergeHeaders(true, options), credentials: "same-origin", signal: controller.signal,
+  const res = await fetchWithTimeout(
+    `${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`,
+    {
+      method,
+      headers: mergeHeaders(true, options),
+      credentials: "same-origin",
       body: JSON.stringify(body),
-    });
-    return await handleResponse<T>(res);
-  } catch (cause) {
-    if (timedOut && !external?.aborted) {
-      throw new Error("서버 응답이 지연되고 있습니다. 잠시 후 다시 확인해 주세요.");
-    }
-    throw cause;
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    external?.removeEventListener("abort", forwardExternalAbort);
-  }
+    },
+    {
+      timeoutMs,
+      signal: options?.signal,
+      timeoutMessage: "서버 응답이 지연되고 있습니다. 잠시 후 다시 확인해 주세요.",
+    },
+  );
+  return handleResponse<T>(res);
 }
 
 export async function apiDelete<T>(

@@ -4,6 +4,7 @@
 
 import { apiGet, apiMutate } from "./client";
 import { strategyText } from "../display";
+import { isSha256Hex } from "@/generated/frontend-shared/utils/runtime-guards";
 import type {
   StrategyListResponse,
   Strategy,
@@ -110,7 +111,7 @@ export async function saveStrategyYaml(id: string, yaml: string, expectedSha256:
     `/api/strategies/${encodeURIComponent(id)}/yaml`, "PUT",
     { yaml_content: yaml, expected_sha256: expectedSha256 },
   );
-  if (!response.success || response.data?.yaml !== yaml || response.data?.storage_id !== id || !/^[a-f0-9]{64}$/.test(response.data?.source_sha256 ?? "")) {
+  if (!response.success || response.data?.yaml !== yaml || response.data?.storage_id !== id || !isSha256Hex(response.data?.source_sha256 ?? "")) {
     throw new Error("저장한 전략을 확인하지 못했습니다. 다시 불러온 뒤 확인해 주세요.");
   }
   return response;

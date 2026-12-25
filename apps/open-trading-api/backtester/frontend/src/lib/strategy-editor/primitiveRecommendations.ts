@@ -4,6 +4,7 @@ import type {
   BuilderConditionGroup,
   ConditionOperandType,
 } from "@/generated/frontend-shared/strategy/builder-types";
+import { CROSS_OPERATORS } from "@/generated/frontend-shared/strategy/builder-shared";
 
 export type PrimitiveRecommendationTarget =
   | "timing"
@@ -47,7 +48,6 @@ const RATIO_INDICATOR_IDS = new Set(["disparity", "roc"]);
 
 const UP_OPERATORS = new Set(["greater_than", "greater_equal", "cross_above"]);
 const DOWN_OPERATORS = new Set(["less_than", "less_equal", "cross_below"]);
-const CROSS_OPERATORS = new Set(["cross_above", "cross_below"]);
 
 function conditionRows(input: PrimitiveAnalysisInput) {
   return [
@@ -139,7 +139,7 @@ export function analyzePrimitiveStructure(
 
   if (
     rows.length > 0 &&
-    !operators.some((operator) => CROSS_OPERATORS.has(operator)) &&
+    !operators.some((operator) => CROSS_OPERATORS.some((value) => value === operator)) &&
     /(돌파|교차|크로스|breakout|cross|추세 전환)/.test(goal)
   ) {
     recommendations.push({

@@ -10,6 +10,7 @@ import { normalizeStrategyTimeframe } from "@/generated/frontend-shared/strategy
 import { seriesTimeframeLabel } from "@/generated/frontend-shared/strategy/constants";
 import { parseYamlToBuilderState } from "@/generated/frontend-shared/strategy/yamlImporter";
 import type { StrategyCheckResult } from "@/types/file";
+import { resolveRuntimeValue } from "./display-labels";
 
 export type SignalPreviewMarket = "kr" | "us";
 export type SignalPreviewKrVenue = "krx" | "nxt" | "unified";
@@ -159,15 +160,8 @@ export function resolveSignalPreviewSessionContext(
   return { venue: krVenue, session: krVenue === "nxt" ? "NX" : krVenue === "unified" ? "UN" : "J" };
 }
 
-function resolveSyncValue(value: unknown, runtimeParams: readonly BuilderRuntimeParam[]): unknown {
-  if (typeof value !== "string" || !value.startsWith("$")) return value;
-  const name = value.startsWith("$params.") ? value.slice("$params.".length) : value.slice(1);
-  const param = runtimeParams.find((candidate) => candidate.name === name);
-  return param?.defaultValue !== undefined ? param.defaultValue : value;
-}
-
 function isExternalSeriesTarget(value: unknown, runtimeParams: readonly BuilderRuntimeParam[]): boolean {
-  const resolved = resolveSyncValue(value, runtimeParams);
+  const resolved = resolveRuntimeValue(value, runtimeParams);
   return typeof resolved === "string" && resolved.trim() !== "" && resolved.trim() !== "self";
 }
 
@@ -177,7 +171,7 @@ function operandHasExternalTarget(operand: ConditionOperand | undefined, runtime
 
 function collectOperandTimeframes(operand: ConditionOperand | undefined, runtimeParams: readonly BuilderRuntimeParam[], out: string[]): void {
   if (!operand) return;
-  const resolved = resolveSyncValue(operand.seriesTimeframe, runtimeParams);
+  const resolved = resolveRuntimeValue(operand.seriesTimeframe, runtimeParams);
   if (typeof resolved === "string" && resolved !== "" && resolved !== "context") out.push(resolved);
 }
 
@@ -204,7 +198,7 @@ function groupHasExternalTimeframe(
 ): void {
   if (!group) return;
   for (const condition of group.conditions) {
-    const scopeTf = resolveSyncValue(condition.candleScope?.timeframe, runtimeParams);
+    const scopeTf = resolveRuntimeValue(condition.candleScope?.timeframe, runtimeParams);
     if (typeof scopeTf === "string" && scopeTf !== "" && scopeTf !== "context" && normalizeStrategyTimeframe(scopeTf) !== previewTf) {
       out.push(scopeTf);
     }
@@ -239,7 +233,7 @@ export function getExternalSeriesPreviewNotice(
   }
   const indicators = state.indicators ?? [];
   const usesBenchmark = indicators.some((indicator) => {
-    const id = String(resolveSyncValue(indicator.indicatorId, runtimeParams));
+    const id = String(resolveRuntimeValue(indicator.indicatorId, runtimeParams));
     return id === "beta" || id === "alpha" || Boolean(indicator.benchmarkTarget);
   });
   if (usesBenchmark) {
@@ -251,7 +245,7 @@ export function getExternalSeriesPreviewNotice(
     for (const group of groups) groupHasExternalTimeframe(group, runtimeParams, normalizedPreview, timeframes);
     for (const node of nodes) {
       for (const key of ["series_timeframe", "left_series_timeframe", "right_series_timeframe"]) {
-        const resolved = resolveSyncValue(node.data?.[key], runtimeParams);
+        const resolved = resolveRuntimeValue(node.data?.[key], runtimeParams);
         if (typeof resolved === "string" && resolved !== "" && resolved !== "context"
           && normalizeStrategyTimeframe(resolved) !== normalizedPreview) {
           timeframes.push(resolved);

@@ -8,46 +8,20 @@
 
 import { ApiError, apiPost, type ApiRequestOptions } from "./client";
 import { opsAuthHeaders, withOpsSession } from "./ops-session";
+import {
+  extractOperatorErrorDTO,
+  type OperatorBinding,
+  type OperatorChallenge,
+  type OperatorErrorDTO,
+  type OperatorScope,
+} from "@/generated/frontend-shared/api/operator-ops";
 
-export type OperatorScope = {
-  all?: boolean;
-  asset?: string;
-  symbol?: string;
-  request_id?: string;
-  coordinate_ref?: string;
-};
-
-
-export type OperatorBinding = {
-  operation_class: string;
-  scope: OperatorScope;
-  idempotency_key: string;
-};
-
-export type OperatorChallenge = {
-  challenge_id: string;
-  expires_at: string;
-  ttl_seconds: number;
-};
-
-
-type OperatorErrorDTO = {
-  code?: string;
-  category?: string;
-  message?: string;
-  resumable?: boolean;
-};
-
-function operatorErrorDTO(value: unknown): OperatorErrorDTO | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  return {
-    code: typeof record.code === "string" ? record.code : undefined,
-    category: typeof record.category === "string" ? record.category : undefined,
-    message: typeof record.message === "string" ? record.message : undefined,
-    resumable: typeof record.resumable === "boolean" ? record.resumable : undefined,
-  };
-}
+export type {
+  OperatorBinding,
+  OperatorChallenge,
+  OperatorErrorDTO,
+  OperatorScope,
+} from "@/generated/frontend-shared/api/operator-ops";
 
 const AUTH_SETUP_MESSAGE = "서버 관리 인증 설정이 아직 완료되지 않았어요. 현재 데이터는 그대로 유지됩니다. 관리 설정을 확인한 뒤 다시 시도해 주세요.";
 
@@ -56,9 +30,7 @@ export function formatOperatorError(cause: unknown): string {
   if (!(cause instanceof ApiError)) {
     return "요청을 완료하지 못했어요. 현재 설정은 그대로 유지됩니다. 입력값과 연결 상태를 확인한 뒤 다시 시도해 주세요.";
   }
-  const nested = operatorErrorDTO(cause.payload?.error);
-  const flattened = operatorErrorDTO(cause.payload);
-  const dto = nested ?? flattened;
+  const dto = extractOperatorErrorDTO(cause.payload);
   if (cause.statusCode === 503 && typeof dto?.message === "string" && /인증이 설정되지 않았습니다/.test(dto.message)) {
     return AUTH_SETUP_MESSAGE;
   }
@@ -79,9 +51,7 @@ export function formatOperatorError(cause: unknown): string {
 /** Diagnostic line for a collapsed "자세히" block; never includes raw server prose. */
 export function operatorErrorDetail(cause: unknown): string {
   if (!(cause instanceof ApiError)) return "연결 또는 응답 처리 오류";
-  const nested = operatorErrorDTO(cause.payload?.error);
-  const flattened = operatorErrorDTO(cause.payload);
-  const dto = nested ?? flattened;
+  const dto = extractOperatorErrorDTO(cause.payload);
   return [`HTTP ${cause.statusCode}`, dto?.code, dto?.category].filter(Boolean).join(" · ");
 }
 

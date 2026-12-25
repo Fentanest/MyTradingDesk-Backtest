@@ -1,7 +1,8 @@
 import yaml from "js-yaml";
 import { buildYamlStrategy, parseYamlToBuilderState, type BuilderState } from "./document";
+import { isPlainObject } from "@/generated/frontend-shared/utils/runtime-guards";
 
-const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const record = isPlainObject;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 // Apply only changes made by the form. Fields the form cannot represent remain
 // in the original document; the server still rejects unknown execution fields.

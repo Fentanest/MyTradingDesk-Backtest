@@ -16,7 +16,12 @@ import type {
 import { OPERATOR_OPTIONS, OPERATOR_SENTENCE_LABELS } from "@/generated/frontend-shared/strategy/builder-types";
 import { getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
 import { barsProblem } from "./conditionGroupHelpers";
-import { PRICE_FIELD_LABELS, compactIndicatorNameKo } from "./display-labels";
+import {
+  OPERATOR_SYMBOLS,
+  PRICE_FIELD_LABELS,
+  compactIndicatorNameKo,
+  conditionOperandLabel,
+} from "./display-labels";
 
 export const LEGACY_BREAKS_LABEL = "초과 (이전 호환 · >와 동일)";
 
@@ -33,64 +38,7 @@ export function getVisibleOperators(operator: ConditionOperator): { value: Condi
     .map((option) => ({ value: option.value, label: OPERATOR_SENTENCE_LABELS[option.value] }));
 }
 
-const OPERATOR_SYMBOLS: Record<ConditionOperator, string> = {
-  greater_than: ">",
-  less_than: "<",
-  greater_equal: "≥",
-  less_equal: "≤",
-  cross_above: "상향돌파",
-  cross_below: "하향돌파",
-  equals: "=",
-  not_equal: "≠",
-  breaks: ">",
-  between: "범위",
-  rising: "연속 상승",
-  falling: "연속 하락",
-};
-
-function resolveRuntimeValue(value: unknown, runtimeParams: readonly BuilderRuntimeParam[]): unknown {
-  if (typeof value !== "string" || !value.startsWith("$")) return value;
-  const name = value.startsWith("$params.") ? value.slice("$params.".length) : value.slice(1);
-  const param = runtimeParams.find((candidate) => candidate.name === name);
-  return param?.defaultValue !== undefined ? param.defaultValue : value;
-}
-
-/** 조건 피연산자를 수식 칩에 넣을 짧은 이름으로 바꾼다. 예: 20일선, 종가, 30 */
-export function conditionOperandLabel(
-  operand: ConditionOperand | undefined,
-  indicators: readonly BuilderIndicator[],
-  runtimeParams: readonly BuilderRuntimeParam[] = [],
-): string {
-  if (!operand) return "비교값";
-  if (operand.type === "price") {
-    return PRICE_FIELD_LABELS[operand.priceField ?? "close"] ?? "종가";
-  }
-  if (operand.type === "indicator") {
-    const alias = operand.indicatorAlias ?? "";
-    const found = indicators.find((indicator) => indicator.alias === alias);
-    if (found) {
-      const displayName = found.displayName?.trim();
-      if (displayName) return displayName;
-      const definition = getIndicatorById(String(resolveRuntimeValue(found.indicatorId, runtimeParams))) ?? getIndicatorById(found.indicatorId);
-      const base = definition?.nameKo ? compactIndicatorNameKo(definition.nameKo) : (found.alias || alias || "지표");
-      const period = resolveRuntimeValue(found.params?.period, runtimeParams);
-      return period !== undefined && period !== "" ? `${base} ${period}` : base;
-    }
-    const definition = getIndicatorById(alias);
-    return definition?.nameKo ? compactIndicatorNameKo(definition.nameKo) : (alias || "지표");
-  }
-  if (operand.type === "value") {
-    const value = resolveRuntimeValue(operand.value, runtimeParams);
-    if (value === undefined || value === null || value === "") return "비교값";
-    if (typeof value === "boolean") return value ? "참" : "거짓";
-    return String(value);
-  }
-  if (operand.type === "fundamental") return String(operand.fundamentalField ?? "펀더멘털");
-  if (operand.type === "session") return `당일 ${operand.sessionField ?? "고가"}`;
-  if (operand.type === "event") return String(operand.eventField ?? "체결");
-  if (operand.type === "calendar") return "거래 요일";
-  return "비교값";
-}
+export { conditionOperandLabel } from "./display-labels";
 
 // ── S2: 기울기 기간(봉) 실시간 수식 + 단위 불일치 1클릭 가드레일 ─────────────
 

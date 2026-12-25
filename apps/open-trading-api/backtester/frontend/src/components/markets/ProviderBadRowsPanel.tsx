@@ -13,7 +13,7 @@ import { ensureOpsSession } from "@/lib/api/ops-session";
 import { safeRandomUUID } from "@/lib/safe-crypto";
 import { formatOperatorError } from "@/lib/api/system-status";
 import { filtersFromSearch, keepSelection, refreshList, resolveOpen, symbolQueryFor } from "@/lib/api/provider-bad-rows-view";
-import { statusTimestamp as fullTimestamp } from "@/lib/display";
+import { formatKstTimestamp } from "@/lib/markets/shared/desk-format";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { KIND_LABEL, fmt, problemText } from "./provider-bad-rows-display";
@@ -40,7 +40,10 @@ const US_MINUTE_PERIODS = ["1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m",
 const isMinutePeriod = (period: string) => US_MINUTE_PERIODS.includes(period);
 const SESSION_LABEL: Record<string, string> = { J: "한국거래소", NX: "넥스트레이드", UN: "통합", regular: "정규장", premarket: "프리마켓", after: "애프터마켓", daytime: "주간거래" };
 /** `11/03 19:44` (KST) from the shared full timestamp; invalid values keep the shared fallback. */
-const statusTimestamp = (value: unknown, fallback = "미확인") => { const t = fullTimestamp(value, ""); return t ? `${t.slice(5, 7)}/${t.slice(8, 10)} ${t.slice(11, 16)}` : fallback; };
+const shortStatusTimestamp = (value: unknown, fallback = "미확인") => {
+  const t = formatKstTimestamp(typeof value === "string" ? value : null, { date: true, seconds: true, fallback: "" });
+  return t ? `${t.slice(5, 7)}/${t.slice(8, 10)} ${t.slice(11, 16)}` : fallback;
+};
 const venueLabel = (v: string) => v === "unified" ? "통합" : candleMarketLabel(v) === "시장 미확인" ? v : candleMarketLabel(v);
 
 export type BadRowSegment = "needs" | "auto" | "done";
@@ -319,16 +322,16 @@ export function ProviderBadRowsPanel() {
         ) : null}
         {r && !r.connected ? <p role="status" className="mr-status-line">자동 다시 받기가 서버에 연결되어 있지 않아요. 빈 날로 확정과 취소만 사용할 수 있습니다.</p> : null}
         {r && workerNotice(r, summary.checked_at) === "stopped" ? <p role="alert" className="ds-negative" title={`상태 값: ${r.worker_status}`}>자동 확인 작업이 동작 중이 아니에요.</p> : null}
-        {r && r.failure_count > 0 ? <p role="alert" className="ds-negative">자동 확인 실패 {r.failure_count}건 · 마지막 실패 {statusTimestamp(r.last_failure_at)}</p> : null}
+        {r && r.failure_count > 0 ? <p role="alert" className="ds-negative">자동 확인 실패 {r.failure_count}건 · 마지막 실패 {shortStatusTimestamp(r.last_failure_at)}</p> : null}
       </div>
     ) : null}
     {summary ? (
       <details className="mr-details">
         <summary>자동 다시 받기 현황 자세히</summary>
         <div className="mr-details-body">
-          <p className="mr-caption">확인 {statusTimestamp(summary.checked_at)} · 같은 빈칸에 여러 항목이 있을 수 있어 항목 수와 빈칸 수는 다릅니다.</p>
+          <p className="mr-caption">확인 {shortStatusTimestamp(summary.checked_at)} · 같은 빈칸에 여러 항목이 있을 수 있어 항목 수와 빈칸 수는 다릅니다.</p>
           {r && workerNotice(r, summary.checked_at) === "booting" ? <p role="status" className="mr-muted">자동 확인 작업이 기동 대기 중입니다. 첫 확인 주기(최대 약 1분) 전까지 정상일 수 있습니다.</p> : null}
-          {r ? <p className="ds-muted">확인 대기 {r.due_count} · 등록 {r.queued_count} · 진행 {r.running_count} · 지연 {r.delayed_count} · 마지막 시도 {statusTimestamp(r.last_attempt_at)}</p> : null}
+          {r ? <p className="ds-muted">확인 대기 {r.due_count} · 등록 {r.queued_count} · 진행 {r.running_count} · 지연 {r.delayed_count} · 마지막 시도 {shortStatusTimestamp(r.last_attempt_at)}</p> : null}
           <p className="mr-caption">미처리 빈칸 {summary.unhandled_gap_count.toLocaleString("ko-KR")}곳 · 확정 결손 {summary.approved_excluded_gap_count.toLocaleString("ko-KR")}곳 · 날짜 미확인 {summary.unknown_gap_count.toLocaleString("ko-KR")}건</p>
         </div>
       </details>
@@ -528,7 +531,7 @@ function DetailPanel({ item, name, detailRef }: { item: PublicItem; name: string
     <p><strong>{problemText(item)}</strong> — {impactText(item)}</p>
     {item.status === "detected_unhandled" && <p className="ds-muted"><small>미처리 상태여도 잘못된 가격은 백테스트에 반영되지 않으며, 이 날짜의 봉은 비어 있습니다.</small></p>}
     {item.correction && <p>정상값 저장 상태: {{ wal_pending: "저장 반영 중", finality_pending: "저장 완료", eligible_settled: "저장 완료" }[item.correction.state]}</p>}
-    <p className="ds-muted"><small>최근 확인 {statusTimestamp(item.last_checked_at, "확인 이력 없음")}</small></p>
+    <p className="ds-muted"><small>최근 확인 {shortStatusTimestamp(item.last_checked_at, "확인 이력 없음")}</small></p>
     <h3 className="mr-section-title">앞뒤 3봉 비교 <small className="ds-muted">(참고용 · 보정 값으로 쓰지 않음)</small></h3>
     {nErr && <p role="alert" className="ds-negative">{nErr}</p>}
     {!neighbors && !nErr && <div className="mr-skeleton-block" aria-busy="true" aria-label="앞뒤 봉을 준비하고 있어요"><span className="mr-skeleton-line mr-skeleton-line--wide" /><span className="mr-skeleton-line mr-skeleton-line--short" /></div>}
@@ -540,7 +543,7 @@ function DetailPanel({ item, name, detailRef }: { item: PublicItem; name: string
     <details className="mr-details">
       <summary>처리 이력 {history ? `(${history.length}건)` : ""}</summary>
       {history?.length === 0 && <p>이력이 없습니다.</p>}
-      <ul>{history?.map(e => <li key={e.sequence}>{statusTimestamp(e.at)} · {e.kind}{e.reason ? ` · ${e.reason}` : ""}</li>)}</ul>
+      <ul>{history?.map(e => <li key={e.sequence}>{shortStatusTimestamp(e.at)} · {e.kind}{e.reason ? ` · ${e.reason}` : ""}</li>)}</ul>
     </details>
     <details className="mr-details">
       <summary>기술 진단 원문 (개발자용)</summary>
@@ -551,7 +554,7 @@ function DetailPanel({ item, name, detailRef }: { item: PublicItem; name: string
           <p className="mr-break">응답 SHA-256: {detail.observation.response_sha256} · 쪽 {detail.observation.source_evidence.page_index}{detail.observation.row_index !== null ? ` · 행 ${detail.observation.row_index}` : ""}</p>
           <pre className="mr-pre">{JSON.stringify(detail.observation.raw_row, null, 2)}</pre>
           {detail.conflicting_observations.map(o => <pre key={o.raw_row_sha256} className="mr-pre">{JSON.stringify(o.raw_row, null, 2)}</pre>)}
-          {detail.decision && <p>현재 결정: {detail.decision.reason} ({statusTimestamp(detail.decision.at)})</p>}
+          {detail.decision && <p>현재 결정: {detail.decision.reason} ({shortStatusTimestamp(detail.decision.at)})</p>}
         </>}
       </div>
     </details>

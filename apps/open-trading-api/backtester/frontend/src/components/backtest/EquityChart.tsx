@@ -14,7 +14,8 @@ import {
   ReferenceDot,
 } from "recharts";
 import { formatTooltipLabel, formatXAxisLabel } from "@/lib/backtest-time";
-import { cn, formatCurrency as compactCurrency, formatPercent } from "@/lib/utils";
+import { cn, formatPercent } from "@/lib/utils";
+import { formatMarketMoney } from "@/lib/api/backtest-report";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -112,7 +113,10 @@ function EquityTooltipInner({
 }) {
   if (!active || !payload?.length) return null;
 
-  const formatCurrency = (value: number) => currency === "USD" ? `${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD` : `${compactCurrency(value)}원`;
+  const formatCurrency = (value: number) => formatMarketMoney(value, currency === "USD" ? "us" : "kr", {
+    suffix: currency === "USD",
+    compact: currency !== "USD",
+  });
   const data = payload[0].payload as ChartDataPoint;
   const trades = tradeMarkers.filter((t) => t.date === data.date);
   const excessReturn =

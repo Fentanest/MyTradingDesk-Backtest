@@ -91,14 +91,86 @@ export function apiErrorMessage(
   return payload?.message || raw || fallback;
 }
 
-export class ApiHttpError extends Error {
+/**
+ * Canonical HTTP API error. `ApiHttpError` is kept as an alias so existing
+ * importers and `instanceof ApiHttpError` checks continue to work.
+ */
+export class ApiError extends Error {
   constructor(
     public statusCode: number,
     message: string,
     public payload?: ApiErrorPayload,
   ) {
     super(message);
-    this.name = "ApiHttpError";
+    this.name = "ApiError";
+  }
+}
+
+export { ApiError as ApiHttpError };
+
+/** 최상위 `error` 객체 안의 사람용 message 만 꺼낸다. */
+export function extractNestedErrorMessage(
+  payload: ApiErrorPayload | undefined,
+): string | undefined {
+  const nested = payload?.error;
+  const inner = nested && typeof nested === "object" && !Array.isArray(nested)
+    ? (nested as Record<string, unknown>).message
+    : undefined;
+  return typeof inner === "string" && inner.trim() ? inner.trim() : undefined;
+}
+
+/** 비어 있지 않은 token 이 있을 때만 헤더에 자격 증명을 붙인다. */
+export function withOperatorHeader(
+  headers: Record<string, string> | undefined,
+  token?: string | null,
+  headerName = "Authorization",
+  scheme = "Bearer ",
+): Record<string, string> {
+  const next: Record<string, string> = { ...(headers ?? {}) };
+  const trimmed = token?.trim();
+  if (trimmed) next[headerName] = `${scheme}${trimmed}`;
+  return next;
+}
+
+export interface FetchWithTimeoutOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal | null;
+  timeoutMessage?: string;
+}
+
+/**
+ * `fetch` with a timeout composed with an optional external `AbortSignal`.
+ * The timer and external abort listener are always cleaned up.
+ */
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  options: FetchWithTimeoutOptions = {},
+): Promise<Response> {
+  const { timeoutMs = 0, signal: external = null, timeoutMessage = "요청 시간이 초과되었습니다." } = options;
+  const controller = new AbortController();
+  let timedOut = false;
+  const forwardExternalAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener("abort", forwardExternalAbort, { once: true });
+  }
+  const timer = timeoutMs > 0
+    ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
+    : undefined;
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (cause) {
+    if (timedOut && !external?.aborted) {
+      throw new Error(timeoutMessage);
+    }
+    throw cause;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    external?.removeEventListener("abort", forwardExternalAbort);
   }
 }
 
@@ -222,7 +294,7 @@ export async function parseJsonResponse<T>(
       fallbackMessage,
     );
     if (useApiHttpError) {
-      throw new ApiHttpError(response.status, message, parsed);
+      throw new ApiError(response.status, message, parsed);
     }
     throw new Error(message);
   }

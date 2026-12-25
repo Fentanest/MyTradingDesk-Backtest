@@ -35,6 +35,7 @@ import {
   CANDLESTICK_TEMPLATES,
   CANDLESTICK_SIGNAL_LABELS,
   CANDLESTICK_SIGNAL_OPTIONS,
+  CANDLESTICK_TEMPLATE_CATEGORY_LABELS,
 } from "@/generated/frontend-shared/strategy/builder-types";
 import { CANDLESTICK_PATTERNS } from "@/generated/frontend-shared/strategy/constants";
 import {
@@ -189,13 +190,6 @@ const TEMPLATE_CATEGORY_LABELS: Record<string, string> = {
   crossover: "이동평균 교차",
   band: "밴드 전략",
   trend: "추세",
-};
-
-const CANDLE_CATEGORY_LABELS: Record<string, string> = {
-  reversal: "반전 패턴",
-  single: "단일 캔들",
-  double: "이중 캔들",
-  triple: "삼중 캔들",
 };
 
 const DEFAULT_CANDLE_SCOPE: BuilderCandleScope = {
@@ -1172,7 +1166,7 @@ export function ConditionBuilder({
                 {Object.entries(candleTemplatesByCategory).map(([cat, templates]) => (
                   <div key={cat}>
                     <div className="px-2 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-                      {CANDLE_CATEGORY_LABELS[cat] || cat}
+                      {CANDLESTICK_TEMPLATE_CATEGORY_LABELS[cat as keyof typeof CANDLESTICK_TEMPLATE_CATEGORY_LABELS] || cat}
                     </div>
                     {templates.map((template) => (
                       <button

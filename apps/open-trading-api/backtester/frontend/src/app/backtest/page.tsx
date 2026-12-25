@@ -97,7 +97,6 @@ import {
 import { ApiError } from "@/lib/api/client";
 import { userMessage } from "@/lib/api/user-message";
 import { strategyText } from "@/lib/display";
-import { formatKstYmd } from "@/lib/markets/shared/desk-format";
 import { FileDropZone } from "@/components/file";
 import { RecentBacktests } from "@/components/backtest/RecentBacktests";
 import { StockInput } from "@/components/symbols";
@@ -127,7 +126,7 @@ import type {
 
 const fixed = (value: number | null | undefined, digits: number) => Number.isFinite(value) ? value!.toFixed(digits) : "미제공";
 const formatPercent = (value: number, sign = true) => Number.isFinite(value) ? rawPercent(value, sign) : "미제공";
-const dateInput = (date: Date) => formatKstYmd(date).replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+const dateInput = (date: Date) => formatKstIsoDate(date);
 const sessionLabel = (session: string) => ({ J: "한국거래소", NX: "넥스트레이드", UN: "통합", daytime: "주간거래", premarket: "프리마켓", regular: "정규장", after: "애프터마켓" }[session] ?? "거래 시간대 미확인");
 
 // The engine marks daily-or-longer bars "UTC-date-label": boundaries are the candle date itself, with no clock time.
@@ -1276,9 +1275,15 @@ export default function BacktestPage() {
 
   const resultDisplay = resultMarketDisplay(result);
   const resultBenchmark = benchmarkSeriesForResult(result);
-  const formatCurrency = (value: number) => !Number.isFinite(value) ? "미제공" : resultDisplay.currency === "USD"
-    ? `${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`
-    : `${compactCurrency(value)}원`;
+  const formatCurrency = (value: number) => formatMarketMoney(
+    value,
+    resultDisplay.currency === "USD" ? "us" : "kr",
+    {
+      suffix: resultDisplay.currency === "USD",
+      compact: resultDisplay.currency !== "USD",
+      invalid: "미제공",
+    },
+  );
   const hasBenchmark = resultBenchmark !== null;
   // 분봉 결과에는 일봉 지수를 대신 쓰지 않는다. 값은 "-", 사유는 화면에 밝힌다.
   const intradayNoBenchmark = Boolean(result) && !isDailyBacktestInterval(result?.interval) && !hasBenchmark;
@@ -2452,7 +2457,7 @@ export default function BacktestPage() {
                   ) : null}
                 </div>
 
-                <div className="ds-backtest-metrics-grid">
+                <div className="ds-backtest-metrics-grid ds-grid-3">
                   <MetricsGroup
                     title="위험 대비 성과"
                     icon={Shield}

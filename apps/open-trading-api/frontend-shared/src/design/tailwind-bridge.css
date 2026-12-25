@@ -1,0 +1,107 @@
+/* ============================================================================
+ * DESIGN.md Tailwind v4 bridge + shared legacy utility classes.
+ *
+ * Both WTS and BT consume the same DESIGN.md palette tokens through Tailwind
+ * palette utilities (`bg-white`, `text-slate-500`, …). Keep color sources in
+ * `tokens.css`; never duplicate raw colors here.
+ * ========================================================================== */
+
+@theme inline {
+  /* 중립 계열 — Notion 의 따뜻한 off-white 캔버스와 near-black 잉크 */
+  --color-white: var(--ds-surface);
+  --color-slate-50: var(--ds-canvas);
+  --color-slate-100: var(--ds-surface-sunken);
+  --color-slate-200: var(--ds-hairline);
+  --color-slate-300: var(--ds-hairline-strong);
+  --color-slate-400: var(--ds-ink-faint);
+  --color-slate-500: var(--ds-ink-muted);
+  --color-slate-600: var(--ds-ink-muted);
+  --color-slate-700: var(--ds-ink-secondary);
+  --color-slate-800: var(--ds-ink-secondary);
+  --color-slate-900: var(--ds-ink);
+  --color-slate-950: var(--ds-ink);
+
+  /* gray/zinc 를 섞어 쓰는 화면도 같은 톤을 보게 한다 */
+  --color-gray-50: var(--ds-canvas);
+  --color-gray-100: var(--ds-surface-sunken);
+  --color-gray-200: var(--ds-hairline);
+  --color-gray-300: var(--ds-hairline-strong);
+  --color-gray-400: var(--ds-ink-faint);
+  --color-gray-500: var(--ds-ink-muted);
+  --color-gray-600: var(--ds-ink-muted);
+  --color-gray-700: var(--ds-ink-secondary);
+  --color-gray-800: var(--ds-ink-secondary);
+  --color-gray-900: var(--ds-ink);
+
+  /* 강조 — DESIGN.md 의 단일 파랑 */
+  --color-blue-500: var(--ds-primary);
+  --color-blue-600: var(--ds-primary);
+  --color-blue-700: var(--ds-primary-active);
+  --color-indigo-500: var(--ds-primary);
+  --color-indigo-600: var(--ds-primary);
+
+  /* 방향색 — `data-market` 스코프가 국장/미장을 뒤집어 준다 */
+  --color-red-500: var(--ds-up);
+  --color-red-600: var(--ds-up);
+  --color-rose-500: var(--ds-up);
+  --color-blue-400: var(--ds-down);
+
+  /* 상태색 — DESIGN.md 스티커 팔레트 */
+  --color-emerald-500: var(--ds-success);
+  --color-emerald-600: var(--ds-success);
+  --color-green-500: var(--ds-success);
+  --color-green-600: var(--ds-success);
+  --color-amber-500: var(--ds-warning);
+  --color-amber-600: var(--ds-warning);
+  --color-yellow-500: var(--ds-warning);
+}
+
+/* 수익/손실 색상 */
+.text-profit { color: var(--profit); }
+.text-loss { color: var(--loss); }
+.text-neutral { color: var(--neutral); }
+
+/* 카드 기본 스타일 */
+.card {
+  border-radius: var(--ds-radius-lg);
+  border: 1px solid var(--ds-hairline);
+  background: var(--ds-surface);
+  padding: 1rem;
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+}
+
+/* KIS 버튼 */
+.btn-primary {
+  background: var(--ds-primary);
+  color: var(--ds-on-primary);
+  font-weight: 500;
+  padding: 0.5rem 1rem;
+  border-radius: var(--ds-radius-md);
+  transition: background-color 0.2s;
+}
+.btn-primary:hover { background: var(--ds-primary-active); }
+
+/* 스크롤바 커스텀 */
+.scrollbar-thin::-webkit-scrollbar { width: 6px; height: 6px; }
+.scrollbar-thin::-webkit-scrollbar-track { background: transparent; }
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background: var(--ds-hairline-strong);
+  border-radius: var(--ds-radius-full);
+}
+@media (prefers-color-scheme: dark) {
+  .scrollbar-thin::-webkit-scrollbar-thumb { background: var(--ds-ink-muted); }
+}
+[data-theme="dark"] .scrollbar-thin::-webkit-scrollbar-thumb {
+  background: var(--ds-ink-muted);
+}
+
+/* 숫자 고정폭 */
+.tabular-nums { font-variant-numeric: tabular-nums; }
+
+/* 접근성 포커스 링 */
+.focus-ring:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--ds-surface),
+    0 0 0 4px var(--ds-primary);
+}

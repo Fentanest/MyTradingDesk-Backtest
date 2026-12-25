@@ -342,10 +342,15 @@ export function formatPercentRatio(value: number, digits = 5): string {
 }
 
 /** 존이 명시된 ISO 시각을 KST로 표시한다. 존 없는 입력은 추측하지 않는다. */
-export function formatKstTimestamp(value: string, options: { date?: boolean; seconds?: boolean } = {}): string {
-  if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value.trim())) return "―";
+export function formatKstTimestamp(
+  value: string | null | undefined,
+  options: { date?: boolean; seconds?: boolean; fallback?: string } = {},
+): string {
+  const fallback = options.fallback ?? "―";
+  if (typeof value !== "string" || !value.trim()) return fallback;
+  if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value.trim())) return fallback;
   const instant = new Date(value);
-  if (!Number.isFinite(instant.getTime())) return "―";
+  if (!Number.isFinite(instant.getTime())) return fallback;
   const p = readKstDateTimeParts(instant);
   const pad = (n: number) => String(n).padStart(2, "0");
   const clock = `${pad(p.hour)}:${pad(p.minute)}${options.seconds ? `:${pad(p.second)}` : ""}`;

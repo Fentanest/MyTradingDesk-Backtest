@@ -21,16 +21,14 @@ import type {
   StrategyOrderConfig,
   YamlStrategy,
 } from "@/generated/frontend-shared/strategy/builder-types";
-import { getIndicatorById, CANDLESTICK_PATTERNS } from "@/generated/frontend-shared/strategy/constants";
+import { getIndicatorById, CANDLESTICK_IDS } from "@/generated/frontend-shared/strategy/constants";
+import { indicatorOperand as buildIndicatorOperand } from "@/lib/strategy-editor/display-labels";
 import { createInitialAlgorithmState, ensureAlgorithmState } from "@/generated/frontend-shared/strategy/algorithmGraph";
 import { setGraphTriggers as updateGraphTriggers } from "@/generated/frontend-shared/strategy/runtimeSupport";
 import { buildYamlStrategy, serializeYamlStrategy } from "@/generated/frontend-shared/strategy/yamlSerializer";
 import { movingAverageValidationErrors } from "@/generated/frontend-shared/strategy/movingAverageValidation";
 import { riskManagementErrors, strategyOrderErrors } from "@/generated/frontend-shared/strategy/riskValidation";
 import { applyConditionUpdate, filterConditionsDeep, hasAnyCondition, stripNestedStageActions } from "@/lib/strategy-editor/conditionGroupHelpers";
-
-// 캔들스틱 패턴 ID Set (빠른 lookup)
-const CANDLESTICK_IDS = new Set(CANDLESTICK_PATTERNS.map(p => p.id));
 
 // ── 지표 유형별 분류 Set (모듈 레벨 상수 — 매 호출마다 재생성 방지) ──
 const MA_OVERLAY = new Set([
@@ -178,11 +176,8 @@ export function generateAutoConditions(
     if (id === "ichimoku") return;
     if (SKIP_AUTO.has(id)) return; // 자동 조건 생성 불가 지표 (사용자가 직접 설정)
 
-    const indicatorOperand = (output = "value"): BuilderCondition["left"] => ({
-      type: "indicator",
-      indicatorAlias: ind.alias,
-      indicatorOutput: output,
-    });
+    const indicatorOperand = (output = "value"): BuilderCondition["left"] =>
+      buildIndicatorOperand(ind, output);
     const valueOperand = (value: number): BuilderCondition["left"] => ({ type: "value", value });
     const pushLevel = (
       entryOp: BuilderCondition["operator"],

@@ -16,7 +16,7 @@ import {
   type SignalPreviewUsSession,
 } from "@/lib/strategy-editor/signal-preview-sync";
 import { BACKTEST_INTERVAL_OPTIONS } from "@/lib/api/backtest-intervals";
-import { formatKstYmd } from "@/lib/markets/shared/desk-format";
+import { formatKstIsoDate } from "@/lib/markets/shared/desk-format";
 import { PriceSignalChart, type SignalChartFocusRange } from "./PriceSignalChart";
 
 export interface SignalPreviewQuickSymbol {
@@ -70,8 +70,7 @@ interface Props {
 const DEFAULT_EMPTY_PREVIEW_MESSAGE = "매수·매도 조건을 추가하면 여기에서 바로 차트 타점을 미리볼 수 있습니다.";
 
 function dateToYmd(date: Date): string {
-  const raw = formatKstYmd(date);
-  return `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}`;
+  return formatKstIsoDate(date);
 }
 
 function shiftMonthsYmd(anchorYmd: string, months: number): string {

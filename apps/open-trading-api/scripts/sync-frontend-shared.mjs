@@ -23,7 +23,7 @@ for (const targetDir of targets) {
   mkdirSync(path.dirname(targetDir), { recursive: true });
   cpSync(sourceDir, targetDir, {
     recursive: true,
-    filter: (source) => !source.endsWith(".test.ts"),
+    filter: (source) => !/\.test\.tsx?$/.test(source),
   });
 }
 

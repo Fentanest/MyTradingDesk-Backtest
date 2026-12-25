@@ -1,6 +1,7 @@
 /** 전략 버전 이력 · 줄 단위 비교 · CAS 복원 (BT #83-B2) */
 import { apiGet, apiPost } from "./client";
 import type { StrategyYamlArtifact } from "./strategies";
+import { isSha256Hex } from "@/generated/frontend-shared/utils/runtime-guards";
 
 export interface StrategyVersionMeta { version_id: string; saved_at: string; sha256: string; size_bytes: number }
 export interface StrategyVersionDetail extends StrategyVersionMeta { yaml: string }
@@ -22,7 +23,7 @@ export async function restoreStrategyVersion(id: string, versionId: string, expe
   const response = await apiPost<{ success: boolean; data: StrategyYamlArtifact }>(
     `${base(id)}/${encodeURIComponent(versionId)}/restore`, { expected_sha256: expectedSha256 },
   );
-  if (!response.success || response.data?.storage_id !== id || !/^[a-f0-9]{64}$/.test(response.data?.source_sha256 ?? "")) {
+  if (!response.success || response.data?.storage_id !== id || !isSha256Hex(response.data?.source_sha256 ?? "")) {
     throw new Error("복원한 전략을 확인하지 못했습니다. 다시 불러온 뒤 확인해 주세요.");
   }
   return response.data;

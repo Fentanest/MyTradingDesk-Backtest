@@ -16,9 +16,9 @@ import {
   type RiskManagement,
 } from "./builder-types";
 import { normalizeGraphEntrypoints } from "./runtimeSupport";
-import { CANDLESTICK_PATTERNS } from "./constants";
-
-const CANDLESTICK_IDS = new Set(CANDLESTICK_PATTERNS.map((pattern) => pattern.id));
+import { CANDLESTICK_IDS } from "./constants";
+import { conditionExtraData } from "./condition-metadata";
+import { groupHasContent } from "./condition-group";
 
 export interface AlgorithmLegacySeed {
   metadata: BuilderMetadata;
@@ -31,7 +31,7 @@ export interface AlgorithmLegacySeed {
 
 type StrategyStage = "entry" | "trading" | "exit";
 
-const PRICE_FIELD_LABELS: Record<NonNullable<BuilderCondition["left"]["priceField"]>, string> = {
+const ALGORITHM_PRICE_FIELD_LABELS: Record<NonNullable<BuilderCondition["left"]["priceField"]>, string> = {
   close: "close",
   open: "open",
   high: "high",
@@ -82,10 +82,6 @@ function buildRiskSummary(risk: RiskManagement): string {
   if (risk.reentryCooldown?.enabled) enabled.push(`재진입 대기 ${risk.reentryCooldown.bars}봉`);
   if (risk.maxScaleInCount != null) enabled.push(`추가매수 ${risk.maxScaleInCount}회 한도`);
   return enabled.length > 0 ? enabled.join(" · ") : "활성 리스크 규칙 없음";
-}
-
-function groupHasContent(group: BuilderConditionGroup | undefined): boolean {
-  return !!group && (group.conditions.length > 0 || (group.groups ?? []).some(groupHasContent));
 }
 
 function hasLegacyExecutionContent(seed: AlgorithmLegacySeed): boolean {
@@ -187,7 +183,7 @@ function summarizeOperand(condition: BuilderCondition["left"] | BuilderCondition
   }
 
   if (condition.type === "price") {
-    const base = condition.priceField ? PRICE_FIELD_LABELS[condition.priceField] : "price";
+    const base = condition.priceField ? ALGORITHM_PRICE_FIELD_LABELS[condition.priceField] : "price";
     if (
       (condition.seriesTarget && condition.seriesTarget !== "self") ||
       (condition.seriesTimeframe && condition.seriesTimeframe !== "context")
@@ -354,15 +350,6 @@ function buildConditionNode(
         ...conditionScopeData(condition),
       },
   );
-}
-
-function conditionExtraData(condition: BuilderCondition): Record<string, unknown> {
-  return {
-    ...(condition.negate !== undefined ? { negate: condition.negate } : {}),
-    ...(condition.temporal ? { temporal_kind: condition.temporal.kind, temporal_bars: condition.temporal.bars } : {}),
-    ...(condition.lookbackBars !== undefined ? { lookback_bars: condition.lookbackBars } : {}),
-    ...(condition.slopeBars !== undefined ? { slope_bars: condition.slopeBars } : {}),
-  };
 }
 
 function operandCalendarData(prefix: "left" | "right", operand: BuilderCondition["left"]): Record<string, unknown> {

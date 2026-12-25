@@ -1,4 +1,10 @@
-import type { KisStrategyFile, ParamValue } from "./file-types";
+import type {
+  KisStrategyFile,
+  KisStrategyParamDef,
+  ParamValue,
+  YamlConditionDef,
+  YamlConditionGroupDef,
+} from "./file-types";
 export * from "./builder-shared";
 import type { IndicatorOutput, ConditionOperator as SharedConditionOperator, BuilderMetadata, YamlCandlestick, ConditionTemplate } from "./builder-shared";
 
@@ -522,41 +528,13 @@ export interface YamlIndicator {
   benchmark_target?: string;
 }
 
-export interface YamlCondition {
-  indicator?: string;
-  operator?: string;
-  compare_to?: string | number | boolean;
-  value?: string | number | boolean;
-  compare_scalar?: number;
-  compare_operation?: "mul" | "div" | "add" | "sub";
-  output?: string;
-  compare_output?: string; // 오른쪽 지표의 출력 필드 (예: macd_1의 signal)
-  compare_low?: string | number | boolean;
-  compare_high?: string | number | boolean;
-  compare_low_output?: string;
-  compare_high_output?: string;
-  negate?: boolean;
-  temporal?: { kind: "within_bars" | "consecutive_bars"; bars: number | string };
-  lookback_bars?: number | string;
-  slope_bars?: number | string;
-  series_target?: string;
-  series_timeframe?: BuilderCandleTimeframe;
-  candle_reference?: BuilderCandleReference;
-  candle_offset_bars?: number | string | null;
-  action?: BuilderStageActionType;
-  sizing_basis?: BuilderStageSizingBasis;
-  sizing_value?: number | string;
-  // 캔들스틱 조건
-  candlestick?: string;
-  signal?: "bullish" | "bearish" | "detected";
-}
+export type YamlCondition = YamlConditionDef;
 
-export interface YamlConditionGroup {
+export type YamlConditionGroup = YamlConditionGroupDef & {
   logic: "AND" | "OR";
   conditions: YamlCondition[];
-  negate?: boolean;
   groups?: YamlConditionGroup[];
-}
+};
 
 export interface YamlPositionSizing {
   basis?: string;
@@ -630,19 +608,7 @@ export interface YamlParamGroupMapValue {
   description?: string;
 }
 
-export interface YamlRuntimeParam {
-  default?: ParamValue;
-  options?: Array<{ value: ParamValue; label?: string }>;
-  min?: number;
-  max?: number;
-  step?: number;
-  type?: BuilderRuntimeParamType;
-  title?: string;
-  label?: string;
-  description?: string;
-  runtime_input?: boolean;
-  group?: string;
-}
+export type YamlRuntimeParam = KisStrategyParamDef;
 
 export interface YamlStateVariable {
   id: string;

@@ -33,7 +33,8 @@ import {
   type IntentTarget,
 } from "@/lib/strategy-editor/intent-summary";
 import { STARTER_CARDS, buildStarterState, type StarterKind } from "@/lib/strategy-editor/strategy-starters";
-import { formatKstYmd } from "@/lib/markets/shared/desk-format";
+import { formatKstIsoDate } from "@/lib/markets/shared/desk-format";
+import { hasAnyCondition } from "@/generated/frontend-shared/strategy/condition-group";
 import { getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
 import {
   normalizeStrategyTimeframe,
@@ -76,8 +77,7 @@ function templateFilterGroup(category?: string): Exclude<TemplateFilter, "all"> 
   return "trend";
 }
 function ymd(date: Date): string {
-  const raw = formatKstYmd(date);
-  return `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}`;
+  return formatKstIsoDate(date);
 }
 const QUICK_TIMEFRAMES: readonly CanonicalStrategyTimeframe[] = ["1d", "1m", "3m", "5m", "15m", "30m", "60m", "1w"];
 function defaultPreviewInitial() {
@@ -87,9 +87,7 @@ function defaultPreviewInitial() {
   return { market: "kr" as const, symbol: "005930", timeframe: "1d", startDate: ymd(start), endDate: ymd(end) };
 }
 function hasAnyStageCondition(state: BuilderState): boolean {
-  const nonEmpty = (group: { conditions: unknown[]; groups?: unknown[] } | undefined) =>
-    Boolean(group && (group.conditions.length > 0 || (group.groups?.length ?? 0) > 0));
-  return nonEmpty(state.entry) || nonEmpty(state.exit) || nonEmpty(state.trading);
+  return hasAnyCondition(state.entry) || hasAnyCondition(state.exit) || hasAnyCondition(state.trading);
 }
 function advancedRiskCount(state: BuilderState): number {
   const risk = state.risk;

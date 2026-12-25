@@ -9,6 +9,10 @@ import type {
   ConditionOperand,
   ConditionOperator,
 } from "@/generated/frontend-shared/strategy/builder-types";
+import { PARAM_REF } from "@/generated/frontend-shared/strategy/constants";
+import { hasAnyCondition, walkConditionGroup } from "@/generated/frontend-shared/strategy/condition-group";
+
+export { hasAnyCondition };
 
 /** 루트=깊이 1, 최대 4(contracts: CONDITION_GROUP_DEPTH_EXCEEDED). */
 export const MAX_GROUP_DEPTH = 4;
@@ -34,11 +38,6 @@ export const CALENDAR_OPERATORS: readonly ConditionOperator[] = [
 ];
 
 export type GroupPath = number[];
-
-export function hasAnyCondition(group: BuilderConditionGroup | undefined | null): boolean {
-  if (!group) return false;
-  return group.conditions.length > 0 || (group.groups ?? []).some(hasAnyCondition);
-}
 
 export function getGroupAt(root: BuilderConditionGroup, path: GroupPath): BuilderConditionGroup | undefined {
   let node: BuilderConditionGroup | undefined = root;
@@ -203,10 +202,11 @@ export function filterConditionsDeep(
 }
 
 export function countConditionsDeep(group: BuilderConditionGroup): number {
-  return group.conditions.length + (group.groups ?? []).reduce((sum, child) => sum + countConditionsDeep(child), 0);
+  let count = 0;
+  walkConditionGroup(group, () => { count += 1; });
+  return count;
 }
 
-const PARAM_REF = /^\$(?:params\.)?[A-Za-z_][A-Za-z0-9_]*$/;
 export const MAX_BARS = 2000;
 
 /** 봉 수 입력 문자열 → 값. 정수면 숫자, `$이름` 이면 문자열, 비우면 undefined, 그 밖은 입력 그대로(검사에서 지적). */

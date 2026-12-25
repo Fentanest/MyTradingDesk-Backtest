@@ -9,7 +9,10 @@ import yaml from "js-yaml";
 import { builderYamlErrorText, parseYamlToBuilderState } from "./yamlImporter";
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const BACKTESTER_TEMPLATES_DIR = path.resolve(process.cwd(), "../templates");
+const BACKTESTER_TEMPLATES_DIR = [
+  path.resolve(process.cwd(), "../templates"),
+  path.resolve(process.cwd(), "../../backtester/templates"),
+].find((dir) => fs.existsSync(dir)) ?? path.resolve(process.cwd(), "../templates");
 
 test("parseYamlToBuilderState preserves strategy param references and extended risk fields", () => {
   const yaml = `

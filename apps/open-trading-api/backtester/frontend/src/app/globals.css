@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "../generated/frontend-shared/design/tailwind-bridge.css";
 
 :root {
   /* KIS Primary */
@@ -52,165 +53,6 @@ html, body {
 body {
   background: var(--background);
   color: var(--foreground);
-}
-
-/* BT-UI-07: 시장 등락색(--ds-up/--ds-down)과 무관한 상태 배지. KR/US 테마에서 같은 의미를 유지한다. */
-.ds-badge.ds-badge--success {
-  background: color-mix(in srgb, var(--ds-success) 12%, transparent);
-  color: var(--ds-success);
-  border-color: transparent;
-}
-.ds-badge.ds-badge--warning {
-  background: color-mix(in srgb, var(--ds-warning) 12%, transparent);
-  color: var(--ds-warning);
-  border-color: transparent;
-}
-.ds-badge.ds-badge--danger {
-  background: color-mix(in srgb, var(--ds-danger) 12%, transparent);
-  color: var(--ds-danger);
-  border-color: transparent;
-}
-
-/* 수익/손실 색상 */
-.text-profit {
-  color: var(--profit);
-}
-
-.text-loss {
-  color: var(--loss);
-}
-
-.text-neutral {
-  color: var(--neutral);
-}
-
-/* 카드 기본 스타일 */
-.card {
-  border-radius: 0.75rem;
-  border: 1px solid var(--ds-hairline);
-  background: var(--ds-surface);
-  padding: 1rem;
-  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
-}
-
-@media (prefers-color-scheme: dark) {
-  .card {
-    border-color: var(--ds-hairline-strong);
-    background: var(--ds-surface);
-  }
-}
-
-/* KIS 버튼 */
-.btn-primary {
-  background: var(--kis-blue);
-  color: var(--ds-on-primary);
-  font-weight: 500;
-  padding: 0.5rem 1rem;
-  border-radius: 0.5rem;
-  transition: background-color 0.2s;
-}
-
-.btn-primary:hover {
-  background: var(--kis-blue-dark);
-}
-
-/* 스크롤바 커스텀 */
-.scrollbar-thin::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-.scrollbar-thin::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.scrollbar-thin::-webkit-scrollbar-thumb {
-  background: var(--ds-hairline-strong);
-  border-radius: 9999px;
-}
-
-@media (prefers-color-scheme: dark) {
-  .scrollbar-thin::-webkit-scrollbar-thumb {
-    background: var(--ds-ink-muted);
-  }
-}
-
-/* 숫자 고정폭 */
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
-}
-
-/* 접근성 포커스 링 */
-.focus-ring:focus-visible {
-  outline: none;
-  box-shadow:
-    0 0 0 2px var(--ds-surface),
-    0 0 0 4px var(--color-primary);
-}
-
-/* ─────────────────────────────────────────────────────────────────────────
- * DESIGN.md 브릿지
- *
- * 실제 화면(212개 tsx 중 145개)은 `slate-*`/`emerald-*` 같은 Tailwind 기본
- * 팔레트를 직접 쓴다. 반면 디자인 토큰은 `.ds-*` 프리미티브에만 적용돼
- * **프리뷰만 DESIGN.md 를 따르고 실 화면은 종전 톤 그대로**였다.
- *
- * 145개 파일을 손으로 바꾸는 대신 팔레트 자체를 토큰 값으로 재정의한다.
- * `bg-white`, `text-slate-500`, `border-slate-200` 같은 기존 클래스가 그대로
- * DESIGN.md 색을 내므로, 화면을 건드리지 않고 톤이 일체화되고 다크 모드도
- * 함께 따라온다.
- *
- * 값은 `frontend-shared/src/design/tokens.css` 를 단일 출처로 참조한다 —
- * 여기에 색을 새로 적으면 그 순간 두 갈래가 된다.
- * ───────────────────────────────────────────────────────────────────────── */
-@theme inline {
-  /* 중립 계열 — Notion 의 따뜻한 off-white 캔버스와 near-black 잉크 */
-  --color-white: var(--ds-surface);
-  --color-slate-50: var(--ds-canvas);
-  --color-slate-100: var(--ds-surface-sunken);
-  --color-slate-200: var(--ds-hairline);
-  --color-slate-300: var(--ds-hairline-strong);
-  --color-slate-400: var(--ds-ink-faint);
-  --color-slate-500: var(--ds-ink-muted);
-  --color-slate-600: var(--ds-ink-muted);
-  --color-slate-700: var(--ds-ink-secondary);
-  --color-slate-800: var(--ds-ink-secondary);
-  --color-slate-900: var(--ds-ink);
-  --color-slate-950: var(--ds-ink);
-
-  /* gray/zinc 를 섞어 쓰는 화면도 같은 톤을 보게 한다 */
-  --color-gray-50: var(--ds-canvas);
-  --color-gray-100: var(--ds-surface-sunken);
-  --color-gray-200: var(--ds-hairline);
-  --color-gray-300: var(--ds-hairline-strong);
-  --color-gray-400: var(--ds-ink-faint);
-  --color-gray-500: var(--ds-ink-muted);
-  --color-gray-600: var(--ds-ink-muted);
-  --color-gray-700: var(--ds-ink-secondary);
-  --color-gray-800: var(--ds-ink-secondary);
-  --color-gray-900: var(--ds-ink);
-
-  /* 강조 — DESIGN.md 의 단일 파랑 */
-  --color-blue-500: var(--ds-primary);
-  --color-blue-600: var(--ds-primary);
-  --color-blue-700: var(--ds-primary-active);
-  --color-indigo-500: var(--ds-primary);
-  --color-indigo-600: var(--ds-primary);
-
-  /* 방향색 — `data-market` 스코프가 국장/미장을 뒤집어 준다 */
-  --color-red-500: var(--ds-up);
-  --color-red-600: var(--ds-up);
-  --color-rose-500: var(--ds-up);
-  --color-blue-400: var(--ds-down);
-
-  /* 상태색 — DESIGN.md 스티커 팔레트 */
-  --color-emerald-500: var(--ds-success);
-  --color-emerald-600: var(--ds-success);
-  --color-green-500: var(--ds-success);
-  --color-green-600: var(--ds-success);
-  --color-amber-500: var(--ds-warning);
-  --color-amber-600: var(--ds-warning);
-  --color-yellow-500: var(--ds-warning);
 }
 
 /* S4-4 백테스터 정식 워크벤치 — 공용 ds-* 프리미티브의 앱별 배치만 정의한다. */
@@ -599,12 +441,6 @@ body {
   gap: var(--ds-space-xs);
 }
 
-.ds-backtest-metrics-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--ds-space-md);
-}
-
 .ds-backtest-metrics-card .ds-prose-title {
   font-size: var(--ds-prose-sm-size);
 }
@@ -855,7 +691,7 @@ body {
 }
 
 @media (max-width: 1180px) {
-  .ds-backtest-metrics-grid {
+  .ds-backtest-metrics-grid.ds-grid-3 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
@@ -936,7 +772,7 @@ body {
   }
 
   .ds-backtester-shell .ds-backtest-summary-grid,
-  .ds-backtest-metrics-grid,
+  .ds-backtest-metrics-grid.ds-grid-3,
   .ds-backtest-page-head .ds-grid-2 {
     grid-template-columns: 1fr;
   }
@@ -1033,43 +869,6 @@ body {
 .ds-compat-issue details { display: inline-block; margin-left: 6px; font-size: var(--ds-data-sm-size); }
 .ds-compat-issue details summary { cursor: pointer; }
 .ds-compat-issue code { overflow-wrap: anywhere; }
-
-/* BT-UI-04: 모바일 하단 탐색 6개 항목이 390px 안에 모두 들어오도록 압축한다. */
-@media (max-width: 900px) {
-  .ds-backtester-shell .ds-backtester-mobile-nav {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    overflow-x: auto;
-    overflow-y: hidden;
-    column-gap: 2px;
-  }
-  .ds-backtester-shell .ds-backtester-mobile-nav .ds-m-nav-item {
-    min-width: 0;
-    padding: 2px;
-    gap: 2px;
-    font-size: clamp(9px, 2.4vw, 10.5px);
-    line-height: 1.15;
-    text-align: center;
-    white-space: normal;
-    word-break: keep-all;
-  }
-  .ds-backtester-shell .ds-backtester-mobile-nav .ds-m-nav-item > span:last-child {
-    max-width: 100%;
-    overflow-wrap: anywhere;
-  }
-  .ds-backtester-shell .ds-backtester-mobile-nav .ds-backtester-mobile-nav-badge {
-    top: -7px;
-    right: -12px;
-    padding: 1px 4px;
-    font-size: 9px;
-    line-height: 1.2;
-    white-space: nowrap;
-  }
-}
-@media (max-width: 359px) {
-  .ds-backtester-shell .ds-backtester-mobile-nav {
-    grid-template-columns: repeat(6, minmax(56px, 1fr));
-  }
-}
 
 /* BT-UI-10: 차트 신호 미리보기 입력 간격·테두리. */
 .ds-signal-preview .ds-signal-preview-fields { align-items: flex-end; flex-wrap: wrap; gap: 10px; }
