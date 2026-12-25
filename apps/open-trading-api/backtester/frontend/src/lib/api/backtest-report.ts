@@ -1,13 +1,32 @@
 import type { BacktestResult, MonthlyReturnRow, YearlyReturnRow } from "@/types/backtest";
+import { formatCurrency as compactDeskCurrency } from "@/lib/markets/shared/desk-format";
 
 type Market = "kr" | "us";
 
+export interface MarketMoneyOptions {
+  /** USD 를 `$` 접두 대신 `1,234.00 USD` 접미로 표시한다. */
+  suffix?: boolean;
+  /** KRW 를 공용 압축 표기(`1.2억원`) 대신 전체 자리로 표시한다. */
+  compact?: boolean;
+  /** 값이 없거나 유한하지 않을 때 표기. */
+  invalid?: string;
+}
+
 /** 시장 통화 표기: 국장 KRW 는 `원`, 미장 USD 는 `$`. 값이 없으면 "—". */
-export function formatMarketMoney(value: number | null | undefined, market: Market): string {
-  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-  return market === "us"
-    ? `${value < 0 ? "-" : ""}$${Math.abs(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-    : `${Math.round(value).toLocaleString("ko-KR")}원`;
+export function formatMarketMoney(
+  value: number | null | undefined,
+  market: Market,
+  options: MarketMoneyOptions = {},
+): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return options.invalid ?? "—";
+  if (market === "us") {
+    if (options.suffix) {
+      return `${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`;
+    }
+    return `${value < 0 ? "-" : ""}$${Math.abs(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+  if (options.compact) return `${compactDeskCurrency(value)}원`;
+  return `${Math.round(value).toLocaleString("ko-KR")}원`;
 }
 
 export function resultMarket(result: Pick<BacktestResult, "assumptions"> | null | undefined): Market {

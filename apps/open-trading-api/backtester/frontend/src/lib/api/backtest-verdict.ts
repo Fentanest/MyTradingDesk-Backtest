@@ -3,6 +3,7 @@ import type { BacktestResult } from "@/types/backtest";
 import { benchmarkSeriesForResult, resultMarketDisplay } from "./backtest-benchmark";
 import { totalFeesRecorded } from "./backtest-display";
 import { compareBacktestChartKeys } from "../backtest-time";
+import { isPlainObject } from "@/generated/frontend-shared/utils/runtime-guards";
 
 export type VerdictTone = "positive" | "negative" | "neutral" | "warning";
 
@@ -145,9 +146,7 @@ function resolveWarmupDiagnostic(result: BacktestResult): PrerollDiagnostic | nu
     ?? null;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
+const isRecord = isPlainObject;
 
 /** 0거래 YAML이 `risk_pct` 진입 크기인데 손절이 꺼져 있는지 본다. 잘못된 YAML은 조용히 무시한다. */
 function yamlHasRiskPctWithoutStopLoss(activeYaml: string): boolean {

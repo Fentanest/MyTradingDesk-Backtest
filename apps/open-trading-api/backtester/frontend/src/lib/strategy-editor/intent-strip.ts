@@ -15,7 +15,7 @@ import {
   type IntentTarget,
   type StrategyIntentSummary,
 } from "./intent-summary";
-import { WEEKDAY_FULL_LABELS } from "./conditionGroupHelpers";
+import { groupHasContent } from "@/generated/frontend-shared/strategy/condition-group";
 import {
   attachObjectParticle,
   attachSubjectParticle,
@@ -25,6 +25,7 @@ import {
   PRICE_FIELD_LABELS,
   candlestickPatternLabel,
   compactIndicatorNameKo,
+  formatWeekdayValue,
   getIndicatorOutputLabel,
 } from "./display-labels";
 
@@ -63,14 +64,6 @@ function indicatorText(
   return periodText ? `${name} ${periodText}` : name;
 }
 
-function weekdayText(value: unknown, runtimeParams: readonly BuilderRuntimeParam[]): string | null {
-  const resolved = resolveIntentValue(value, runtimeParams);
-  const number = typeof resolved === "number"
-    ? resolved
-    : typeof resolved === "string" && /^\d+$/.test(resolved) ? Number(resolved) : NaN;
-  return Number.isInteger(number) && number >= 1 && number <= 7 ? WEEKDAY_FULL_LABELS[number] ?? null : null;
-}
-
 function operandText(
   operand: ConditionOperand,
   indicators: readonly BuilderIndicator[],
@@ -88,7 +81,7 @@ function operandText(
   if (operand.type === "price") return PRICE_FIELD_LABELS[operand.priceField ?? "close"] ?? "가격";
   if (operand.type === "value") {
     if (calendarPeer) {
-      const weekday = weekdayText(operand.value, runtimeParams);
+      const weekday = formatWeekdayValue(operand.value, runtimeParams);
       if (weekday) return weekday;
     }
     const value = resolveIntentValue(operand.value, runtimeParams);
@@ -166,11 +159,6 @@ function conditionText(
   }
   const full = `${scopePrefix}${core}`;
   return condition.negate ? `NOT (${full})` : full;
-}
-
-function groupHasContent(group: BuilderConditionGroup | undefined): boolean {
-  if (!group) return false;
-  return group.conditions.length > 0 || (group.groups ?? []).some((child) => groupHasContent(child));
 }
 
 function compactGroupText(

@@ -1,7 +1,9 @@
 import type {
   BuilderAlgorithmNode,
+  BuilderCondition,
   BuilderIndicator,
   BuilderRuntimeParam,
+  ConditionOperand,
 } from "@/generated/frontend-shared/strategy/builder-types";
 import { GRAPH_TRIGGER_DEFINITIONS } from "@/generated/frontend-shared/strategy/runtimeSupport";
 import { ALL_INDICATORS, getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
@@ -10,8 +12,10 @@ import {
   attachSubjectParticle,
 } from "@/generated/frontend-shared/utils/korean-particles";
 import {
+  GRAPH_OPERATOR_TEXT,
   PRICE_FIELD_LABELS,
   compactIndicatorNameKo,
+  conditionOperandLabel as sharedConditionOperandLabel,
   getIndicatorOutputLabel,
 } from "./display-labels";
 
@@ -21,18 +25,6 @@ export interface GraphNodeTitleContext {
   indicators?: readonly BuilderIndicator[];
   runtimeParams?: readonly BuilderRuntimeParam[];
 }
-
-const OPERATOR_TEXT: Record<string, string> = {
-  greater_than: ">",
-  less_than: "<",
-  greater_equal: "≥",
-  less_equal: "≤",
-  equals: "=",
-  not_equal: "≠",
-  breaks: "돌파",
-  rising: "상승",
-  falling: "하락",
-};
 
 const ACTION_TEXT: Record<string, string> = {
   buy: "매수",
@@ -119,20 +111,42 @@ function conditionOperandLabel(
   runtimeParams: readonly BuilderRuntimeParam[],
   output: string,
 ): string {
-  if (type === "indicator") {
-    const alias = String(data[`${side}_indicator_alias`] ?? "");
-    return indicatorLabel(alias, indicators, runtimeParams, output);
-  }
-  if (type === "price") {
-    return PRICE_FIELD_LABELS[String(data[`${side}_price_field`] ?? "close")] ?? "가격";
-  }
-  if (type === "value") return String(data[`${side}_value`] ?? "");
-  return String(
-    data[`${side}_fundamental_field`] ??
-    data[`${side}_session_field`] ??
-    data[`${side}_event_field`] ??
-    "값",
-  );
+  const alias = String(data[`${side}_indicator_alias`] ?? "");
+  const priceField = String(data[`${side}_price_field`] ?? "close") as BuilderCondition["left"]["priceField"];
+  const value = data[`${side}_value`] as ConditionOperand["value"];
+  const operand: ConditionOperand = type === "indicator"
+    ? { type: "indicator", indicatorAlias: alias, indicatorOutput: output || undefined }
+    : type === "price"
+      ? { type: "price", priceField }
+      : type === "value"
+        ? { type: "value", value }
+        : type === "fundamental"
+          ? {
+              type: "fundamental",
+              fundamentalField: String(data[`${side}_fundamental_field`] ?? "") as ConditionOperand["fundamentalField"],
+            }
+          : type === "session"
+            ? {
+                type: "session",
+                sessionField: String(data[`${side}_session_field`] ?? "") as ConditionOperand["sessionField"],
+              }
+            : type === "event"
+              ? {
+                  type: "event",
+                  eventField: String(data[`${side}_event_field`] ?? "") as ConditionOperand["eventField"],
+                }
+              : { type: "value", value: "" };
+  return sharedConditionOperandLabel(operand, indicators, runtimeParams, {
+    includeOutput: true,
+    aliasPatternFallback: true,
+    booleanLabels: false,
+    valueMissing: "",
+    priceFallback: "가격",
+    indicatorFallback: "지표",
+    emptyFallback: "값",
+    maPeriodOnly: true,
+    descriptiveFields: false,
+  });
 }
 
 function parseExpressionCondition(
@@ -225,7 +239,7 @@ function conditionNodeSummary(node: BuilderAlgorithmNode, context: GraphNodeTitl
     if (operator === "cross_below") {
       return `${attachSubjectParticle(left)} ${attachObjectParticle(right)} 아래로 돌파`;
     }
-    const symbol = OPERATOR_TEXT[operator] ?? operator;
+    const symbol = GRAPH_OPERATOR_TEXT[operator] ?? operator;
     return `${left} ${symbol} ${right}`.trim();
   }
   if (typeof data.expression === "string") {

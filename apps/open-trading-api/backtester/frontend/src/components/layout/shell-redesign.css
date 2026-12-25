@@ -86,7 +86,7 @@
   font-size: var(--ds-prose-caption-size);
 }
 
-.mr-session-modal-actions {
+.mr-modal-actions {
   display: flex;
   justify-content: flex-end;
   gap: var(--ds-space-xs);

@@ -8,17 +8,10 @@ import {
   type IntentTarget,
 } from "@/lib/strategy-editor/intent-summary";
 import { buildStrategyIntentStrip } from "@/lib/strategy-editor/intent-strip";
-import { wtsCompatibilityView, type WtsCompatibilityTone } from "@/lib/strategy-editor/wts-compat";
+import { wtsCompatibilityView } from "@/lib/strategy-editor/wts-compat";
 import { strategyCheckErrorSummary } from "@/components/backtest/StrategyCheckDetails";
+import { COMPATIBILITY_BADGE_CLASS } from "@/lib/strategy-editor/display-labels";
 import { StrategyCompatibilityPanel } from "./StrategyCompatibilityPanel";
-
-const TONE_BADGE: Record<WtsCompatibilityTone, string> = {
-  compatible: "ds-badge--success",
-  warning: "ds-badge--warning",
-  incompatible: "ds-badge--danger",
-  unavailable: "ds-badge--danger",
-  unknown: "ds-badge--muted",
-};
 
 function targetForPath(path: string | undefined): IntentTarget {
   if (!path) return { stage: "entry" };
@@ -106,7 +99,7 @@ export function StrategyIntentSummaryCard({
         </p>
         <button
           type="button"
-          className={`ds-badge se-intent-wts-badge ${TONE_BADGE[compatibility.tone]}`}
+          className={`ds-badge se-intent-wts-badge ${COMPATIBILITY_BADGE_CLASS[compatibility.tone]}`}
           data-testid="strategy-intent-wts-badge"
           aria-expanded={expanded}
           aria-label={`실매매 호환성 ${compatibility.badge} 상세 ${expanded ? "접기" : "보기"}`}

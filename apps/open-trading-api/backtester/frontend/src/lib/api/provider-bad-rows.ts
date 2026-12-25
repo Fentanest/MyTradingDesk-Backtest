@@ -52,7 +52,13 @@ export type Filters = { market: "kr" | "us"; status?: string; venue?: string; se
 export type Selection = { id: string; revision: number; raw_row_sha256: string };
 export type BadRowAction = "approve" | "revoke" | "refetch";
 
-const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+import {
+  isFiniteNumber,
+  isOneOf,
+  isPlainObject,
+  isSafeNonNegInt,
+} from "@/generated/frontend-shared/utils/runtime-guards";
+const object = isPlainObject;
 const STATUSES = ["detected_unhandled", "approved_excluded", "resolved_by_provider"];
 const REFETCH_STATES = ["queued", "running", "completed", "failed", "deferred", "unconfirmed"];
 const OUTCOMES = ["still_invalid", "normal_stored_wal_pending", "normal_stored_finality_pending", "resolved_by_provider", "row_absent", "range_not_reached", "provider_retention_expired", "blocked", "failed"];
@@ -62,10 +68,10 @@ const CORRECTIONS = ["wal_pending", "finality_pending", "eligible_settled"];
 const FINALITY = ["pending", "confirmed", "not_required"];
 const str = (v: unknown) => typeof v === "string" && v !== "";
 const nstr = (v: unknown) => v === null || typeof v === "string";
-const num = (v: unknown) => typeof v === "number" && Number.isFinite(v);
-const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const num = (v: unknown) => isFiniteNumber(v);
+const count = (v: unknown) => isSafeNonNegInt(v);
 const nnum = (v: unknown) => v === null || num(v);
-const oneOf = (v: unknown, values: string[]) => typeof v === "string" && values.includes(v);
+const oneOf = (v: unknown, values: readonly string[]) => isOneOf(v, values);
 const validRefetch = (v: unknown) => v === null || (object(v) && count(v.observation_revision) && str(v.request_id) && oneOf(v.state, REFETCH_STATES) && str(v.queued_at)
   && ["started_at", "last_attempt_at", "completed_at", "next_retry_at"].every(k => nstr(v[k]))
   && (v.result === null || (object(v.result) && oneOf(v.result.outcome, OUTCOMES) && (v.result.reason === null || oneOf(v.result.reason, REASONS)))));

@@ -1837,3 +1837,22 @@ export function candleReferenceLabel(value?: string, offsetBars?: number | strin
   }
   return "가장 최근 완성된 봉";
 }
+
+/** `$name` / `$params.name` 매개변수 참조 정본 정규식. */
+export const PARAM_REF = /^\$(?:params\.)?[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** 조건 피연산자 가격 필드 한국어 라벨(표시 전용). */
+export const PRICE_FIELD_LABELS: Record<string, string> = {
+  close: "종가",
+  open: "시가",
+  high: "고가",
+  low: "저가",
+  price: "현재가",
+  volume: "거래량",
+};
+
+/** 캔들스틱 패턴 ID 빠른 조회용 단일 Set. */
+export const CANDLESTICK_IDS: ReadonlySet<string> = new Set(
+  CANDLESTICK_PATTERNS.map((pattern) => pattern.id),
+);
+export const CANDLESTICK_ID_SET = CANDLESTICK_IDS;

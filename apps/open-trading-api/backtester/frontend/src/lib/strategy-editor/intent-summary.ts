@@ -24,7 +24,11 @@ import {
   seriesTargetLabel,
   seriesTimeframeLabel,
 } from "@/generated/frontend-shared/strategy/constants";
-import { WEEKDAY_FULL_LABELS } from "./conditionGroupHelpers";
+import {
+  flattenConditionGroup,
+  hasAnyCondition,
+  type FlattenedCondition,
+} from "@/generated/frontend-shared/strategy/condition-group";
 import {
   GRAPH_TRIGGER_DEFINITIONS,
   graphHasLiveOnlyTrigger,
@@ -32,11 +36,16 @@ import {
 } from "@/generated/frontend-shared/strategy/runtimeSupport";
 import type { StrategyCheckResult } from "@/types/file";
 import {
+  OPERATOR_WORDS,
   PRICE_FIELD_LABELS,
   candlestickPatternLabel,
   compactIndicatorNameKo,
+  formatWeekdayValue,
   getIndicatorOutputLabel,
+  resolveRuntimeValue,
 } from "./display-labels";
+
+export const resolveIntentValue = resolveRuntimeValue;
 
 export type IntentStage = "entry" | "exit" | "trading" | "risk" | "timing" | "graph" | "params" | "metadata";
 
@@ -127,21 +136,6 @@ const EVENT_LABELS: Record<string, string> = {
   order_id: "증권사 주문번호",
 };
 
-const OPERATOR_WORDS: Record<ConditionOperator, string> = {
-  greater_than: ">",
-  less_than: "<",
-  greater_equal: "≥",
-  less_equal: "≤",
-  cross_above: "상향돌파",
-  cross_below: "하향돌파",
-  equals: "=",
-  not_equal: "≠",
-  breaks: "초과",
-  between: "범위",
-  rising: "연속 상승",
-  falling: "연속 하락",
-};
-
 const SIMPLE_OPERATORS: readonly ConditionOperator[] = [
   "greater_than",
   "less_than",
@@ -155,14 +149,6 @@ const LIVE_ONLY_CODES = new Set([
   "HISTORICAL_EVENT_UNSUPPORTED",
   "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE",
 ]);
-
-/** `$name`/`$params.name` 참조를 런타임 매개변수 기본값으로 치환한다. */
-export function resolveIntentValue(value: unknown, runtimeParams: readonly BuilderRuntimeParam[]): unknown {
-  if (typeof value !== "string" || !value.startsWith("$")) return value;
-  const name = value.startsWith("$params.") ? value.slice("$params.".length) : value.slice(1);
-  const param = runtimeParams.find((candidate) => candidate.name === name);
-  return param?.defaultValue !== undefined ? param.defaultValue : value;
-}
 
 function paramLabel(runtimeParams: readonly BuilderRuntimeParam[], name: string): string | null {
   const param = runtimeParams.find((candidate) => candidate.name === name);
@@ -236,14 +222,6 @@ export function formatConditionScopePrefix(
   return "";
 }
 
-function weekdayValueLabel(value: unknown, runtimeParams: readonly BuilderRuntimeParam[]): string | null {
-  const resolved = resolveIntentValue(value, runtimeParams);
-  const number = typeof resolved === "number"
-    ? resolved
-    : typeof resolved === "string" && /^\d+$/.test(resolved) ? Number(resolved) : NaN;
-  return Number.isInteger(number) && number >= 1 && number <= 7 ? WEEKDAY_FULL_LABELS[number] ?? null : null;
-}
-
 function operandLabel(
   operand: ConditionOperand,
   indicators: readonly BuilderIndicator[],
@@ -276,7 +254,7 @@ function operandLabel(
   }
   if (operand.type === "value") {
     if (calendarPeer) {
-      const weekday = weekdayValueLabel(operand.value, runtimeParams);
+      const weekday = formatWeekdayValue(operand.value, runtimeParams);
       if (weekday) return weekday;
     }
     return resolveDisplayValue(operand.value, runtimeParams);
@@ -349,41 +327,13 @@ export function formatIntentCondition(
   return `${condition.negate ? "NOT " : ""}${full}`;
 }
 
-interface FlattenedCondition {
-  condition: BuilderCondition;
-  groupLogic: "AND" | "OR";
-  negated: boolean;
-}
-
-function flattenGroup(
-  group: BuilderConditionGroup | undefined,
-  parentLogic: "AND" | "OR" = group?.logic ?? "AND",
-  negated = false,
-): FlattenedCondition[] {
-  if (!group) return [];
-  const rows: FlattenedCondition[] = [];
-  const groupNegated = negated || Boolean(group.negate);
-  for (const condition of group.conditions) {
-    rows.push({ condition, groupLogic: group.logic, negated: groupNegated });
-  }
-  for (const child of group.groups ?? []) {
-    rows.push(...flattenGroup(child, child.logic, groupNegated || child.logic !== parentLogic));
-  }
-  return rows;
-}
-
-function hasConditions(group: BuilderConditionGroup | undefined): boolean {
-  if (!group) return false;
-  return group.conditions.length > 0 || (group.groups ?? []).some(hasConditions);
-}
-
 function groupText(
   group: BuilderConditionGroup,
   indicators: readonly BuilderIndicator[],
   runtimeParams: readonly BuilderRuntimeParam[],
   conditionTarget: (conditionId: string) => IntentTarget,
 ): { text: string; chips: IntentChip[]; rows: FlattenedCondition[] } {
-  const rows = flattenGroup(group);
+  const rows = flattenConditionGroup(group);
   const chips: IntentChip[] = rows.map(({ condition }) => ({
     id: condition.id,
     label: formatIntentCondition(condition, indicators, runtimeParams),
@@ -1396,8 +1346,8 @@ export function summarizeStrategyIntent(
       comparisonsFromCondition(condition, "exit"),
     );
     entryOperators = entryConditions.map((condition) => condition.operator);
-    hasEntryRule = hasConditions(state.entry);
-    hasExitRule = hasConditions(state.exit);
+    hasEntryRule = hasAnyCondition(state.entry);
+    hasExitRule = hasAnyCondition(state.exit);
   }
 
   // Normalize comparison labels using the full indicator list for stage-based rules.

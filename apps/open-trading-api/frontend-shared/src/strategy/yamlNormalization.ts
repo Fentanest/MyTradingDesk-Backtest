@@ -1,11 +1,13 @@
 import { resolveParamRef } from "./resolveParamRef";
 import type { KisStrategyFile } from "./file-types";
+import { PARAM_REF } from "./constants";
+import { isPlainObject } from "../utils/runtime-guards";
 
 // Historical graph output selectors were not consumed; do not turn them into overrides.
 const LEGACY_BUILDER_DECORATION_KEYS: Record<string, string> = {"trigger": "strategy", "indicator": "display_name", "condition": "stage left_indicator_output right_indicator_output", "state": "scope", "action": "stage", "risk": "stop_loss take_profit trailing_stop time_stop entry_window adaptive_exit regime_guard"};
 
 type ObjectValue = Record<string, unknown>;
-const record = (v: unknown): v is ObjectValue => !!v && typeof v === "object" && !Array.isArray(v);
+const record = isPlainObject;
 
 export function legacy_normalization(doc: { version?: unknown }): void {
   if (doc.version !== undefined && doc.version !== "1.0" && doc.version !== "1.1" && doc.version !== "1.2") {
@@ -233,11 +235,14 @@ function normalizeStrategyOrder(strategy: ObjectValue): void {
   if (typeof order.time_in_force === "string") order.time_in_force = order.time_in_force.trim().toUpperCase();
 }
 
-/** S1 확장 기준(atr·r_multiple). 별칭 표(defaults.json) 밖이라 따로 본다. break_even 은 허용하지 않는다. */
-function extendedBasis(block: string, basis: unknown): "atr" | "r_multiple" | null {
+/** S1 확장 기준(atr·r_multiple) 정규화 공용 규칙. */
+export function normalizeExtendedBasis(
+  basis: unknown,
+  { block, allowRMultiple = true }: { block?: string; allowRMultiple?: boolean } = {},
+): "atr" | "r_multiple" | null {
   const key = typeof basis === "string" ? basis.trim().toLowerCase() : null;
   if (key === "atr" && block !== "break_even") return "atr";
-  if (key === "r_multiple" && block === "take_profit") return "r_multiple";
+  if (key === "r_multiple" && allowRMultiple && (block === undefined || block === "take_profit")) return "r_multiple";
   return null;
 }
 
@@ -250,7 +255,10 @@ export function riskBlockRequiredError(risk: unknown): string | null {
     if (config === undefined || config === null || !record(config)) continue;
     const fail = (field: string) => `RISK_FIELD_INVALID: risk.${block}.${field}`;
     if (typeof config.enabled !== "boolean") return fail("enabled");
-    const mode = extendedBasis(block, config.basis);
+    const mode = normalizeExtendedBasis(config.basis, {
+      block,
+      allowRMultiple: block === "take_profit",
+    });
     if (mode === null && !absent(config.basis) && canonicalStopLossBasis(config.basis) === null) return fail("basis");
     if (!config.enabled) continue;
     if (mode === "atr") {
@@ -361,7 +369,6 @@ export const NODE_DATA_KEYS_BY_KIND: Record<string, string> = {
 };
 
 const MAX_CONDITION_GROUP_DEPTH = 4;
-const PARAM_REF = /^\$(?:params\.)?[A-Za-z_][A-Za-z0-9_]*$/;
 const paramRef = (v: unknown): boolean => typeof v === "string" && PARAM_REF.test(v);
 const intInRange = (v: unknown, min: number): boolean => (integer(v) && (v as number) >= min && (v as number) <= 2000) || paramRef(v);
 const present = (v: unknown): boolean => v !== undefined && v !== null;

@@ -1008,13 +1008,6 @@
 
 .mr-modal-note p { margin: 0 0 var(--ds-space-xs); }
 
-.mr-modal-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: var(--ds-space-xs);
-}
-
 .mr-drawer-layer {
   position: fixed;
   inset: 0;

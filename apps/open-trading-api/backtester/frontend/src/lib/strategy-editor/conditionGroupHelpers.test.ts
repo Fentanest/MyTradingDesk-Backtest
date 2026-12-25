@@ -162,3 +162,18 @@ test("5축 조합을 헬퍼로 만들어 YAML 로 내보내고 다시 가져와�
   const entry = (yaml.load(first) as { strategy: { entry: { groups: unknown[] } } }).strategy.entry;
   assert.equal(entry.groups.length, 1);
 });
+
+test("hasAnyCondition은 중첩 빈 그룹을 비어 있다고 보고 깊은 실제 조건은 인식한다", () => {
+  const nestedEmpty: BuilderConditionGroup = {
+    logic: "AND",
+    conditions: [],
+    groups: [{ logic: "OR", conditions: [], groups: [{ logic: "AND", conditions: [] }] }],
+  };
+  assert.equal(hasAnyCondition(nestedEmpty), false);
+  const deeplyNested: BuilderConditionGroup = {
+    logic: "AND",
+    conditions: [],
+    groups: [{ logic: "OR", conditions: [], groups: [{ logic: "AND", conditions: [cond("deep")] }] }],
+  };
+  assert.equal(hasAnyCondition(deeplyNested), true);
+});

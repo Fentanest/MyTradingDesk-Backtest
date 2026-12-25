@@ -984,10 +984,18 @@ const stored = new Map(process.argv[1] ? [[process.argv[2], process.argv[1]]] : 
 const writes = [];
 const attrs = { "data-theme": "light" };
 const root = { getAttribute: name => attrs[name], setAttribute: (name, value) => { attrs[name] = value; } };
+const docAttrs = {};
+const docStyle = {};
+const documentElement = {
+  getAttribute: name => docAttrs[name],
+  setAttribute: (name, value) => { docAttrs[name] = value; },
+  style: docStyle,
+};
 const cards = [];
 let click = null;
 const button = { textContent: "", addEventListener: (type, handler) => { if (type === "click") click = handler; } };
 const document = {
+  documentElement,
   querySelector: selector => (selector === ".ds-root" ? root : null),
   getElementById: id => (id === "themeToggle" ? button : id === "grid" ? { appendChild: card => cards.push(card) } : null),
   createElement: () => ({}),
@@ -998,8 +1006,19 @@ const localStorage = {
 };
 new Function("document", "localStorage", script)(document, localStorage);
 const initial = attrs["data-theme"];
+const initialDocTheme = docAttrs["data-theme"];
+const initialColorScheme = docStyle.colorScheme;
 click();
-process.stdout.write(JSON.stringify({ initial, after: attrs["data-theme"], writes, cards: cards.map(card => card.innerHTML) }));
+process.stdout.write(JSON.stringify({
+  initial,
+  after: attrs["data-theme"],
+  initialDocTheme,
+  initialColorScheme,
+  afterDocTheme: docAttrs["data-theme"],
+  afterColorScheme: docStyle.colorScheme,
+  writes,
+  cards: cards.map(card => card.innerHTML),
+}));
 """
 
 
@@ -1030,13 +1049,23 @@ def test_entry_page_shares_backtester_theme_and_uses_user_wording():
 
     chosen = _run_entry_page_script(script, "", key)
     assert chosen["initial"] == "light"
+    assert chosen["initialDocTheme"] == "light"
+    assert chosen["initialColorScheme"] == "light"
     assert chosen["after"] == "dark"
+    assert chosen["afterDocTheme"] == "dark"
+    assert chosen["afterColorScheme"] == "dark"
     assert chosen["writes"] == [[key, "dark"]]
     restored = _run_entry_page_script(script, "dark", key)
     assert restored["initial"] == "dark"
+    assert restored["initialDocTheme"] == "dark"
+    assert restored["initialColorScheme"] == "dark"
 
     style = re.search(r"<style>(.*?)</style>", entry, re.S).group(1)
     assert "--ds-ink-faint" not in style
+    gateway_landing_css = (
+        ROOT / "apps/open-trading-api/frontend-shared/src/design/gateway-landing.css"
+    ).read_text(encoding="utf-8")
+    assert "--ds-ink-faint" not in gateway_landing_css
     markup = re.sub(r"<!--.*?-->|<script>.*?</script>|<style>.*?</style>", " ", entry, flags=re.S)
     visible = re.sub(r"<[^>]+>", " ", markup + " ".join(chosen["cards"]))
     for internal in ("LEAN", "API", "좌표", "등재", "적재", "/backtest"):

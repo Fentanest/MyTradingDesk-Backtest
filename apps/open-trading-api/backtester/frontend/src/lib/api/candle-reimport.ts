@@ -4,6 +4,7 @@ import { apiGet, apiPost } from "./client";
 import { opsAuthHeaders, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge, type OperatorBinding } from "./system-status";
 import { stablePresentationPerfNow } from "./ingestion-stability";
+import { isPlainObject, isSafeNonNegInt, isSha256Hex } from "@/generated/frontend-shared/utils/runtime-guards";
 export type ReimportFamily = "reimport" | "period-reset";
 export type ReimportCoordinate = { venue: string; period: string; code: string; start: string; target: string };
 export type MaintenanceRun = {
@@ -18,12 +19,12 @@ export type ReimportFailure = { coordinate: ReimportCoordinate; reason: string; 
 export type Collectors = { paused: boolean; drained: boolean; maintenance: boolean; observed_at: string };
 const auth = (token: string) => ({ headers: opsAuthHeaders(token) });
 const root = "/api/system/ops/candle-ingestion";
-const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const object = isPlainObject;
+const count = (v: unknown) => isSafeNonNegInt(v);
 export const resetPath = (c: ReimportCoordinate) => `candle-store/${c.venue}/${c.period}/${c.code}.csv`;
 export function decodeMaintenanceRun(raw: unknown): MaintenanceRun {
   if (!object(raw) || typeof raw.run_id !== "string" || !/^[\w-]{1,128}$/.test(raw.run_id) || !count(raw.coordinate_count) || !count(raw.settled_count) || !count(raw.unsettled_count) || typeof raw.applying !== "boolean") throw new Error("maintenance_protocol_error");
-  if (raw.artifact_sha256 != null && (typeof raw.artifact_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.artifact_sha256))) throw new Error("maintenance_protocol_error");
+  if (raw.artifact_sha256 != null && !isSha256Hex(raw.artifact_sha256)) throw new Error("maintenance_protocol_error");
   for (const key of ["eligible_count", "ineligible_count", "applied_count", "failed_count", "permanent_failure_count", "unreceived_count"]) if (raw[key] !== undefined && !count(raw[key])) throw new Error("maintenance_protocol_error");
   for (const key of ["inspecting", "stop_requested", "stopped"]) if (raw[key] !== undefined && typeof raw[key] !== "boolean") throw new Error("maintenance_protocol_error");
   for (const [key, field] of [["inspection_result", "inspection"], ["application_result", "application"]]) {

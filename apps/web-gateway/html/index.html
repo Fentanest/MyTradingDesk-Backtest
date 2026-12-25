@@ -10,33 +10,12 @@
   -->
   <link rel="stylesheet" href="/_gateway/design/tokens.css" />
   <link rel="stylesheet" href="/_gateway/design/primitives.css" />
+  <link rel="stylesheet" href="/_gateway/design/gateway-landing.css" />
   <style>
-    body { margin: 0; }
-    /* 다크에서 내용 아래가 흰 바탕으로 남지 않게 화면 높이를 채운다. */
-    .ds-root { min-height: 100vh; }
-    .lp-wrap { max-width: 1080px; margin: 0 auto; padding: 72px var(--ds-space-lg) 96px; }
     .lp-eyebrow { color: var(--ds-primary); font-weight: 700; letter-spacing: var(--ds-eyebrow-track);
                   font-size: var(--ds-eyebrow-size); text-transform: uppercase; }
-    .lp-title { font-size: 54px; font-weight: 700; line-height: 1.04; letter-spacing: -1.875px;
-                margin: 12px 0 8px; }
-    .lp-sub { color: var(--ds-ink-muted); font-size: var(--ds-data-lg-size); margin: 0 0 40px; max-width: 62ch; }
-    .lp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-               gap: var(--ds-space-md); }
-    .lp-card { display: flex; flex-direction: column; gap: 6px; padding: var(--ds-space-lg);
-               border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-lg);
-               background: var(--ds-surface); text-decoration: none; color: inherit;
-               transition: border-color .12s ease, transform .12s ease, box-shadow .12s ease; }
-    .lp-card:hover { border-color: var(--ds-primary); transform: translateY(-2px);
-                     box-shadow: 0 6px 20px rgb(0 0 0 / 7%); }
-    .lp-card-top { display: flex; align-items: center; gap: var(--ds-space-sm); }
-    .lp-card-name { font-size: 22px; font-weight: 700; letter-spacing: -0.25px; }
-    .lp-card-desc { color: var(--ds-ink-muted); font-size: var(--ds-data-md-size); line-height: 1.5; }
-    .lp-card--danger:hover { border-color: var(--ds-down); }
     .lp-foot { margin-top: 56px; padding-top: var(--ds-space-lg); border-top: 1px solid var(--ds-hairline);
                color: var(--ds-ink-muted); font-size: var(--ds-data-sm-size); line-height: 1.7; }
-    .lp-topbar { display: flex; align-items: center; gap: var(--ds-space-sm);
-                 padding: 0 var(--ds-space-lg); height: var(--ds-topbar-h);
-                 border-bottom: 1px solid var(--ds-hairline); background: var(--ds-surface); }
   </style>
 </head>
 <body>
@@ -95,16 +74,21 @@
     var btn = document.getElementById("themeToggle");
     var saved = null;
     try { saved = localStorage.getItem(THEME_KEY); } catch (e) {}
-    if (saved === "dark" || saved === "light") { root.setAttribute("data-theme", saved); }
-    function sync() {
-      btn.textContent = root.getAttribute("data-theme") === "light" ? "다크" : "라이트";
+    function apply(theme) {
+      root.setAttribute("data-theme", theme);
+      if (document.documentElement) {
+        document.documentElement.setAttribute("data-theme", theme);
+        if (document.documentElement.style) {
+          document.documentElement.style.colorScheme = theme;
+        }
+      }
+      btn.textContent = theme === "light" ? "다크" : "라이트";
     }
-    sync();
+    apply(saved === "dark" ? "dark" : "light");
     btn.addEventListener("click", function () {
       var next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
-      root.setAttribute("data-theme", next);
+      apply(next);
       try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
-      sync();
     });
   </script>
 </body>

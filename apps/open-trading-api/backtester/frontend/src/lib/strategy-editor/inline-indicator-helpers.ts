@@ -5,6 +5,8 @@ import type {
   ConditionOperand,
 } from "@/generated/frontend-shared/strategy/builder-types";
 import { getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
+import { walkConditionGroup } from "@/generated/frontend-shared/strategy/condition-group";
+import { indicatorOperand } from "./display-labels";
 
 export interface InlineIndicatorPreset {
   indicatorId: string;
@@ -58,14 +60,10 @@ export function findConditionIdsUsingIndicator(
   group: BuilderConditionGroup | undefined,
   alias: string,
 ): string[] {
-  if (!group) return [];
   const ids: string[] = [];
-  for (const condition of group.conditions ?? []) {
+  walkConditionGroup(group, (condition) => {
     if (conditionUsesIndicator(condition, alias)) ids.push(condition.id);
-  }
-  for (const child of group.groups ?? []) {
-    ids.push(...findConditionIdsUsingIndicator(child, alias));
-  }
+  });
   return ids;
 }
 
@@ -106,14 +104,6 @@ export function isPlaceholderCloseGtZeroCondition(condition: BuilderCondition): 
     }
   }
   return true;
-}
-
-function indicatorOperand(indicator: BuilderIndicator, output: string): ConditionOperand {
-  return {
-    type: "indicator",
-    indicatorAlias: indicator.alias,
-    indicatorOutput: output,
-  };
 }
 
 /** Builds a natural default condition for an indicator and strategy stage. */

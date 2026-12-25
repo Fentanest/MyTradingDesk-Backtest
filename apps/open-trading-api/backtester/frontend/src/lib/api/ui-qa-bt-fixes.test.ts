@@ -75,7 +75,7 @@ test("BT-UI-05: initial summary load shows calm loading state, while failures/un
 });
 
 test("BT-UI-07: semantic status badges use market-independent tokens, not direction colors", () => {
-  const css = fs.readFileSync(new URL("../../app/globals.css", import.meta.url), "utf8");
+  const css = fs.readFileSync(new URL("../../generated/frontend-shared/design/primitives.css", import.meta.url), "utf8");
   for (const [name, token] of [["success", "--ds-success"], ["warning", "--ds-warning"], ["danger", "--ds-danger"]] as const) {
     // primitives.css의 .ds-badge(0,1,0)를 이기려면 compound selector(0,2,0)여야 한다.
     assert.match(css, new RegExp(`\\.ds-badge\\.ds-badge--${name}\\s*\\{[^}]*var\\(${token}\\)`), name);
@@ -94,7 +94,7 @@ test("BT-UI-07: semantic status badges use market-independent tokens, not direct
     ["../../components/backtest/RecentBacktests.tsx", "ds-badge--warning"],
     ["../../components/layout/BacktesterShell.tsx", "ds-badge--muted"],
     ["../../components/markets/ProviderBadRowsPanel.tsx", "ds-badge--warning"],
-    ["../../components/strategy-editor/StrategyCompatibilityPanel.tsx", "ds-badge--success"],
+    ["../../components/strategy-editor/StrategyCompatibilityPanel.tsx", "COMPATIBILITY_BADGE_CLASS"],
     ["../../components/markets/IngestionObservationCards.tsx", "ds-badge--muted"],
   ] as const) {
     const text = read(rel);
@@ -102,6 +102,9 @@ test("BT-UI-07: semantic status badges use market-independent tokens, not direct
     assert.ok(!/ds-badge--up|ds-badge--down/.test(text), `${rel} has no direction badge misuse`);
   }
   assert.ok(!read("../../components/layout/BacktesterShell.tsx").includes("ds-badge--warning"));
+  const badgeLabels = read("../../lib/strategy-editor/display-labels.ts");
+  assert.ok(badgeLabels.includes('compatible: "ds-badge--success"'));
+  assert.ok(badgeLabels.includes('warning: "ds-badge--warning"'));
   const page = read("../../app/backtest/page.tsx");
   assert.match(page, /ds-badge--warning" data-testid="backtest-result-low-confidence"/);
 });

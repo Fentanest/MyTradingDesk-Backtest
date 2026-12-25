@@ -6,6 +6,8 @@
 // 같은 벽시계 시각 두 개(01:30-04:00 / 01:30-05:00)를 서로 다른 epoch 로 구분한다.
 // 오프셋이 없는 옛 키(`YYYY-MM-DDTHH:MM:SS`, `YYYY-MM-DD HH:MM`)는 시장 현지 시각으로 본다.
 
+import { zonedParts } from "@/generated/frontend-shared/utils/zoned-time";
+
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 const OFFSET_SUFFIX = /(Z|[+-]\d{2}:?\d{2})$/i;
 const NAIVE =
@@ -13,25 +15,6 @@ const NAIVE =
 
 export function marketTimezone(market?: string | null): string {
   return market?.trim().toLowerCase() === "us" ? "America/New_York" : "Asia/Seoul";
-}
-
-const formatters = new Map<string, Intl.DateTimeFormat>();
-function formatterFor(timeZone: string): Intl.DateTimeFormat {
-  let formatter = formatters.get(timeZone);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      hourCycle: "h23",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-    formatters.set(timeZone, formatter);
-  }
-  return formatter;
 }
 
 interface WallClock {
@@ -44,11 +27,16 @@ interface WallClock {
 }
 
 function wallClock(epochMs: number, timeZone: string): WallClock {
-  const out: Record<string, string> = {};
-  for (const part of formatterFor(timeZone).formatToParts(new Date(epochMs))) {
-    if (part.type !== "literal") out[part.type] = part.value;
-  }
-  return out as unknown as WallClock;
+  const parts = zonedParts(epochMs, timeZone);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return {
+    year: String(parts.year),
+    month: pad(parts.month),
+    day: pad(parts.day),
+    hour: pad(parts.hour),
+    minute: pad(parts.minute),
+    second: pad(parts.second),
+  };
 }
 
 function zoneOffsetMs(epochMs: number, timeZone: string): number {

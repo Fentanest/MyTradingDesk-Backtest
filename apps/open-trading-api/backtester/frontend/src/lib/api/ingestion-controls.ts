@@ -4,6 +4,7 @@
  * ingestion-observability.ts·n7s9-lrh.ts 가 소유하며 여기서 완화하지 않는다.
  */
 import { coordinateStateLabel, type DecodedAutoBasisReimportMaintenance, type ObservationView } from "./ingestion-observability";
+import { formatKstTimestamp as formatKstTimestampShared } from "@/lib/markets/shared/desk-format";
 
 export const INGESTION_TIMEFRAMES = ["D", "W", "M", "Y", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"] as const;
 /** 15초 신선도 창(`projection_age_ms + elapsed > 15_000`)보다 충분히 짧아야 한다. */
@@ -50,9 +51,11 @@ export function expectedAutoRefreshDelayMs(input: {
 export function formatKstTimestamp(iso: string): string {
   const parsed = Date.parse(iso);
   if (!Number.isFinite(parsed)) return iso;
-  const kst = new Date(parsed + 9 * 3600_000);
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${kst.getUTCFullYear()}-${pad(kst.getUTCMonth() + 1)}-${pad(kst.getUTCDate())} ${pad(kst.getUTCHours())}:${pad(kst.getUTCMinutes())}:${pad(kst.getUTCSeconds())} KST`;
+  return formatKstTimestampShared(new Date(parsed).toISOString(), {
+    date: true,
+    seconds: true,
+    fallback: iso,
+  });
 }
 export function autoBasisReimportMaintenanceText(
   decoded: DecodedAutoBasisReimportMaintenance | null | undefined,

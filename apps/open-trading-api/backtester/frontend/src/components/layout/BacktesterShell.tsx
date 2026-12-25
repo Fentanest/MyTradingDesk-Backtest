@@ -314,7 +314,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
               />
             </label>
             {passwordError ? <p role="alert" className="ds-negative">{passwordError}</p> : null}
-            <div className="mr-session-modal-actions">
+            <div className="mr-modal-actions">
               <button type="submit" className="ds-btn ds-btn--primary" disabled={passwordBusy || password.length === 0}>
                 {passwordBusy ? "확인 중…" : "확인"}
               </button>

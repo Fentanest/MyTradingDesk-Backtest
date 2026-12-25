@@ -7,7 +7,7 @@ import { operandForDisplay, resolveParamRef } from "./resolveParamRef";
  */
 
 import yaml from "js-yaml";
-import { STOP_LOSS_BASIS_DEFAULT, canonicalSizingBasis, canonicalStopLossBasis, legacy_normalization, legacy_risk_key_rejection, normalizeDocument, operator_normalization, timeframe_normalization, validateDocumentSemantics } from "./yamlNormalization";
+import { STOP_LOSS_BASIS_DEFAULT, canonicalSizingBasis, canonicalStopLossBasis, legacy_normalization, legacy_risk_key_rejection, normalizeDocument, normalizeExtendedBasis, operator_normalization, timeframe_normalization, validateDocumentSemantics } from "./yamlNormalization";
 import {
   DEFAULT_POSITION_SIZING,
   DEFAULT_RISK_MANAGEMENT,
@@ -36,12 +36,10 @@ import type { KisStrategyFile, KisStrategyParamDef, YamlConditionDef, YamlCondit
 
 type YamlGroupDef = YamlConditionGroupDef;
 import { ensureAlgorithmState } from "./algorithmGraph";
-import { getIndicatorById, CANDLESTICK_PATTERNS } from "./constants";
+import { getIndicatorById, CANDLESTICK_IDS } from "./constants";
 import { isBuilderGraphTrigger } from "./runtimeSupport";
 import { type DailyMovingAverageBarCounts, isDaily, legacyIndicatorTimeframe, movingAverageValidationErrors } from "./movingAverageValidation";
-
-// Candlestick pattern IDs for fast lookup
-const CANDLESTICK_IDS = new Set(CANDLESTICK_PATTERNS.map((p) => p.id));
+import { isPlainObject } from "../utils/runtime-guards";
 
 // Price fields recognized as price operands
 
@@ -50,9 +48,7 @@ const CANDLESTICK_IDS = new Set(CANDLESTICK_PATTERNS.map((p) => p.id));
  * Covers both abbreviated forms (gt, lt) and full names (greater_than, crosses_above).
  */
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+const isRecord = isPlainObject;
 
 /**
  * Parse a YAML string into a fully populated BuilderState.
@@ -778,14 +774,14 @@ function convertRisk(parsed: KisStrategyFile): RiskManagement {
       ...atrFields(risk?.stop_loss),
     },
     takeProfit: {
-      basis: extendedBasis(risk?.take_profit?.basis, true),
+      basis: normalizeExtendedBasis(risk?.take_profit?.basis, { allowRMultiple: true }) ?? risk?.take_profit?.basis,
       enabled: risk?.take_profit?.enabled ?? defaults.takeProfit.enabled,
       percent: risk?.take_profit?.percent ?? defaults.takeProfit.percent,
       ...atrFields(risk?.take_profit),
       ...(risk?.take_profit?.r_multiple != null ? { rMultiple: risk.take_profit.r_multiple } : {}),
     },
     trailingStop: {
-      basis: extendedBasis(risk?.trailing_stop?.basis, false),
+      basis: normalizeExtendedBasis(risk?.trailing_stop?.basis, { allowRMultiple: false }) ?? risk?.trailing_stop?.basis,
       enabled: risk?.trailing_stop?.enabled ?? defaults.trailingStop.enabled,
       percent: risk?.trailing_stop?.percent ?? defaults.trailingStop.percent,
       bullPercent: risk?.trailing_stop?.bull_percent ?? null,
@@ -845,13 +841,6 @@ function convertRisk(parsed: KisStrategyFile): RiskManagement {
       : {}),
     ...(risk?.max_scale_in_count != null ? { maxScaleInCount: risk.max_scale_in_count } : {}),
   };
-}
-
-/** S1 확장 기준(atr·r_multiple)은 공백·대소문자를 정규화한다(검증기와 같은 규칙). 그 밖의 값은 원문 그대로. */
-function extendedBasis<T extends string | undefined>(basis: T, allowRMultiple: boolean): T | "atr" | "r_multiple" {
-  const key = typeof basis === "string" ? basis.trim().toLowerCase() : undefined;
-  if (key === "atr" || (allowRMultiple && key === "r_multiple")) return key;
-  return basis;
 }
 
 /** S1 확장 ATR 필드. 없으면 키를 만들지 않아 기존 상태 모양이 그대로다. */

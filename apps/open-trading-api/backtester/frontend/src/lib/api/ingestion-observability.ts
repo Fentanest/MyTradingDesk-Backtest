@@ -53,11 +53,18 @@ export type ObservationView = Record<ObservationOwner, DecodedBlock> & {
   servedAt?: string | null; basisChanges?: DecodedBasisChanges | null;
   autoBasisReimportMaintenance?: DecodedAutoBasisReimportMaintenance;
 };
-const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-const nullableString = (v: unknown) => v === null || typeof v === "string";
-const nullableCount = (v: unknown) => v === null || typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-const nullableRate = (v: unknown) => v === null || typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100;
-const timestamp = (v: unknown) => v === null || typeof v === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(v) && Number.isFinite(Date.parse(v));
+import {
+  isFiniteNumber,
+  isIsoWithZone,
+  isNullableString,
+  isPlainObject,
+  isSafeNonNegInt,
+} from "@/generated/frontend-shared/utils/runtime-guards";
+const object = isPlainObject;
+const nullableString = isNullableString;
+const nullableCount = (v: unknown) => v === null || isSafeNonNegInt(v);
+const nullableRate = (v: unknown) => v === null || (isFiniteNumber(v) && v >= 0 && v <= 100);
+const timestamp = (v: unknown) => v === null || isIsoWithZone(v);
 const issueCounts = (v: unknown) => object(v) && Object.values(v).every(n => typeof n === "number" && nullableCount(n));
 export function decodeObservationBlock(raw: unknown): DecodedBlock {
   if (!object(raw)) return { status: "protocol_error" };

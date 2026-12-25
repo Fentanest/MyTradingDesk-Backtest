@@ -1,0 +1,70 @@
+/* ============================================================================
+ * Shared web-gateway landing page styles.
+ *
+ * Loaded by both WTS and BT entry pages via `/_gateway/design/`. Uses only
+ * DESIGN.md tokens; small text never uses the faint ink token.
+ * ========================================================================== */
+
+html, body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--ds-canvas);
+}
+
+.ds-root { min-height: 100vh; }
+
+.lp-topbar {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-sm);
+  padding: 0 var(--ds-space-lg);
+  height: var(--ds-topbar-h);
+  border-bottom: 1px solid var(--ds-hairline);
+  background: var(--ds-surface);
+}
+
+.lp-wrap { max-width: 1080px; margin: 0 auto; padding: 72px var(--ds-space-lg) 96px; }
+
+.lp-title {
+  font-size: 54px;
+  font-weight: 700;
+  line-height: 1.04;
+  letter-spacing: -1.875px;
+  margin: 12px 0 8px;
+}
+
+.lp-sub {
+  color: var(--ds-ink-muted);
+  font-size: var(--ds-data-lg-size);
+  margin: 0 0 40px;
+  max-width: 62ch;
+}
+
+.lp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: var(--ds-space-md);
+}
+
+.lp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--ds-space-lg);
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-lg);
+  background: var(--ds-surface);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color .12s ease, transform .12s ease, box-shadow .12s ease;
+}
+.lp-card:hover {
+  border-color: var(--ds-primary);
+  transform: translateY(-2px);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 7%);
+}
+
+.lp-card-top { display: flex; align-items: center; gap: var(--ds-space-sm); }
+.lp-card-name { font-size: 22px; font-weight: 700; letter-spacing: -0.25px; }
+.lp-card-desc { color: var(--ds-ink-muted); font-size: var(--ds-data-md-size); line-height: 1.5; }
+.lp-card--danger:hover { border-color: var(--ds-down); }

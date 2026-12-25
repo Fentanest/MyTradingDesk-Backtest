@@ -159,6 +159,23 @@
 .ds-badge--down { background: var(--ds-down-soft); color: var(--ds-down); border-color: transparent; }
 .ds-badge--muted { color: var(--ds-ink-muted); }
 
+/* BT-UI-07: 시장 등락색(--ds-up/--ds-down)과 무관한 상태 배지. KR/US 테마에서 같은 의미를 유지한다. */
+.ds-badge.ds-badge--success {
+  background: color-mix(in srgb, var(--ds-success) 12%, transparent);
+  color: var(--ds-success);
+  border-color: transparent;
+}
+.ds-badge.ds-badge--warning {
+  background: color-mix(in srgb, var(--ds-warning) 12%, transparent);
+  color: var(--ds-warning);
+  border-color: transparent;
+}
+.ds-badge.ds-badge--danger {
+  background: color-mix(in srgb, var(--ds-danger) 12%, transparent);
+  color: var(--ds-danger);
+  border-color: transparent;
+}
+
 /* 스티커 뱃지 — 장식 전용(카테고리 구분). 액션에 쓰지 말 것. */
 .ds-sticker { width: 10px; height: 10px; border-radius: 3px; display: inline-block; flex: none; }
 

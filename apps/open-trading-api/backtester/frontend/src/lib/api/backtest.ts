@@ -3,6 +3,7 @@
  */
 
 import { apiGet, apiGetBlob, apiPost } from "./client";
+import { abortError as sharedAbortError, abortableSleep as sharedAbortableSleep } from "@/generated/frontend-shared/utils/abort-signal";
 import type {
   BacktestJobStatus,
   BacktestRequest,
@@ -93,17 +94,13 @@ export async function cancelBacktestJob(jobId: string): Promise<BacktestCancelRe
   return apiPost(`/api/backtest/${encodeURIComponent(jobId)}/cancel`);
 }
 
+const ABORT_MESSAGE = "백테스트 대기가 취소되었습니다.";
 function abortError(): Error {
-  return new DOMException("백테스트 대기가 취소되었습니다.", "AbortError");
+  return sharedAbortError(ABORT_MESSAGE);
 }
 
 function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(abortError());
-    const onAbort = () => { clearTimeout(timer); reject(abortError()); };
-    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
+  return sharedAbortableSleep(ms, signal, ABORT_MESSAGE);
 }
 
 export async function waitForBacktestJobResult(

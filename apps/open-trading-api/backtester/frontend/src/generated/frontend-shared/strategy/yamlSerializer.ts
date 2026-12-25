@@ -18,23 +18,15 @@ import type {
   RiskManagement,
 } from "./builder-types";
 import { DEFAULT_RISK_MANAGEMENT } from "./builder-types";
-import { CANDLESTICK_PATTERNS } from "./constants";
-
-const CANDLESTICK_IDS = new Set(CANDLESTICK_PATTERNS.map((pattern) => pattern.id));
+import { CANDLESTICK_IDS } from "./constants";
+import { groupHasContent } from "./condition-group";
+import { serializeConditionExtras } from "./condition-metadata";
 
 function serializeParamValue(value: ParamValue): ParamValue {
   if (typeof value === "number") {
     return value;
   }
   return value;
-}
-
-function serializeConditionExtras(condition: BuilderCondition): Partial<YamlCondition> {
-  return {
-    ...(condition.negate !== undefined ? { negate: condition.negate } : {}),
-    ...(condition.temporal ? { temporal: { kind: condition.temporal.kind, bars: condition.temporal.bars } } : {}),
-    ...(condition.slopeBars !== undefined ? { slope_bars: condition.slopeBars } : {}),
-  };
 }
 
 function convertConditionToYaml(
@@ -176,10 +168,6 @@ function convertGroupToYaml(group: BuilderConditionGroup, candlestickAliases: Se
     conditions: group.conditions.map((condition) => convertConditionToYaml(condition, candlestickAliases)),
     ...(group.groups !== undefined ? { groups: group.groups.map((child) => convertGroupToYaml(child, candlestickAliases)) } : {}),
   };
-}
-
-function groupHasContent(group: BuilderConditionGroup | undefined): boolean {
-  return !!group && (group.conditions.length > 0 || (group.groups ?? []).some(groupHasContent));
 }
 
 export function buildYamlStrategy(state: BuilderState): YamlStrategy {
