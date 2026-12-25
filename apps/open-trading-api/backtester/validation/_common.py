@@ -11,6 +11,23 @@ def load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def load_manifest(path: Path) -> dict[str, Any]:
+    return load_json(path)
+
+
+def normalize_base_url(base_url: str) -> str:
+    return base_url.rstrip("/")
+
+
+def build_curl_command(url: str, payload: dict[str, Any]) -> str:
+    return (
+        "curl -sS -X POST "
+        f"'{url}' "
+        "-H 'Content-Type: application/json' "
+        f"--data '{json.dumps(payload, ensure_ascii=False)}'"
+    )
+
+
 def load_matrix(path: Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
         return json.load(handle)

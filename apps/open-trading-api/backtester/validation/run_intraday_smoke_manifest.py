@@ -23,7 +23,11 @@ if str(BACKTESTER_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKTESTER_ROOT))
 
 from lean_backend.schemas import BacktestRunRequest
-from validation._common import load_json as load_manifest  # type: ignore
+from validation._common import (  # type: ignore
+    build_curl_command,
+    load_manifest,
+    normalize_base_url,
+)
 from validation.build_intraday_execution_manifest import (  # type: ignore
     DEFAULT_MATRIX_PATH,
     DEFAULT_TEMPLATES_DIR,
@@ -32,10 +36,6 @@ from validation.build_intraday_execution_manifest import (  # type: ignore
 )
 
 DEFAULT_BASE_URL = f"http://127.0.0.1:{os.environ.get('API_GATEWAY_PORT', '3097')}"
-
-
-def normalize_base_url(base_url: str) -> str:
-    return base_url.rstrip("/")
 
 
 def run_url(base_url: str, mode: str) -> str:
@@ -76,15 +76,6 @@ def build_backtest_payload(
         mode=mode,
     )
     return request.model_dump(exclude_none=True)
-
-
-def build_curl_command(url: str, payload: dict[str, Any]) -> str:
-    return (
-        "curl -sS -X POST "
-        f"'{url}' "
-        "-H 'Content-Type: application/json' "
-        f"--data '{json.dumps(payload, ensure_ascii=False)}'"
-    )
 
 
 def build_smoke_plan(

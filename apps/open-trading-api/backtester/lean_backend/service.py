@@ -30,7 +30,6 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
@@ -49,6 +48,7 @@ from kis_backtest.models.market_data import Bar, IndexBar
 from pydantic import ValidationError
 
 from . import shared_metrics
+from .atomic_io import write_json_atomic
 from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_costs
 from .equity_data import INPUTS as EQUITY_INPUTS
 from .equity_data import project_minutes, project_periods
@@ -62,6 +62,7 @@ from .historical_store import (
 from .historical_support import validate_historical_sources, validate_session_source
 from .http_errors import reason_code, user_error, with_code
 from .jobs import JobStore
+from .market_clock import market_zone
 from .schemas import BacktestRunRequest
 from .strategy_support import (
     collect_lean_unsupported_strategy_features,
@@ -379,10 +380,6 @@ def _lean_order_epoch(raw: Any) -> float:
     """LEAN 주문 시각(UTC ISO-8601, 무오프셋이면 UTC)의 epoch 초."""
     parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
     return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).timestamp()
-
-
-def market_zone(market: str) -> ZoneInfo:
-    return ZoneInfo("America/New_York" if market == "us" else "Asia/Seoul")
 
 
 def format_market_time_key(value: datetime | int | float, interval: str, market: str) -> str:
@@ -1159,16 +1156,14 @@ class LeanBacktestService:
         ]:
             path.mkdir(parents=True, exist_ok=True)
         ensure_runtime_support_files(data_dir)
-        (root / "lean.json").write_text(
-            json.dumps(
-                {
-                    "data-folder": "./data",
-                    "results-destination-folder": "./results",
-                    "engine-type": "local",
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
+        write_json_atomic(
+            root / "lean.json",
+            {
+                "data-folder": "./data",
+                "results-destination-folder": "./results",
+                "engine-type": "local",
+            },
+            indent=2,
         )
         return JobWorkspace(
             root=root, data_dir=data_dir, project_dir=project_dir, output_dir=output_dir
@@ -1681,32 +1676,32 @@ class LeanBacktestService:
             strategy_yaml, encoding="utf-8"
         )
         (workspace.project_dir / "main.py").write_text(code, encoding="utf-8")
-        (workspace.project_dir / "request.json").write_text(
-            json.dumps(request.model_dump(mode="json"), indent=2, ensure_ascii=False),
-            encoding="utf-8",
+        write_json_atomic(
+            workspace.project_dir / "request.json",
+            request.model_dump(mode="json"),
+            indent=2,
+            ensure_ascii=False,
         )
-        (workspace.project_dir / "config.json").write_text(
-            json.dumps(
-                {
-                    "algorithm-language": "Python",
-                    "market_type": market,
-                    "currency": currency,
-                    "parameters": {
-                        "symbols": ",".join(request.symbols),
-                        "start_date": request.start_date,
-                        "end_date": request.end_date,
-                        "initial_capital": str(request.initial_capital),
-                        "commission_rates": json.dumps(costs.commission_rates),
-                        "sell_tax_schedule": json.dumps(costs.sell_tax_schedule),
-                        "us_sell_fees": json.dumps(costs.us_sell_fees),
-                        "slippage": str(costs.slippage),
-                        "interval": request.interval,
-                    },
+        write_json_atomic(
+            workspace.project_dir / "config.json",
+            {
+                "algorithm-language": "Python",
+                "market_type": market,
+                "currency": currency,
+                "parameters": {
+                    "symbols": ",".join(request.symbols),
+                    "start_date": request.start_date,
+                    "end_date": request.end_date,
+                    "initial_capital": str(request.initial_capital),
+                    "commission_rates": json.dumps(costs.commission_rates),
+                    "sell_tax_schedule": json.dumps(costs.sell_tax_schedule),
+                    "us_sell_fees": json.dumps(costs.us_sell_fees),
+                    "slippage": str(costs.slippage),
+                    "interval": request.interval,
                 },
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
+            },
+            indent=2,
+            ensure_ascii=False,
         )
         data_dir = (
             workspace.data_dir
