@@ -4,28 +4,20 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=lib/compose-isolation.sh
+source "${REPO_ROOT}/scripts/lib/compose-isolation.sh"
 smoke_root="$(mktemp -d /tmp/mtd-nxt-archiver-mounts.XXXXXX)"
 project_name="mtd-nxt-archiver-mounts-${BASHPID}"
 
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
-  case "${smoke_root}" in
-    /tmp/mtd-nxt-archiver-mounts.*)
-      docker run --rm --network none \
-        --volume "${smoke_root}:/cleanup" \
-        python:3.14-slim \
-        find /cleanup -mindepth 1 -depth -delete || status=1
-      rmdir "${smoke_root}" || status=1
-      ;;
-    *)
-      echo "unexpected smoke root; cleanup refused: ${smoke_root}" >&2
-      status=1
-      ;;
-  esac
+  mtd_remove_isolated_root "${smoke_root}" \
+    "/tmp/mtd-nxt-archiver-mounts.*" "python:3.14-slim" \
+    "unexpected smoke root; cleanup refused:" || status=1
   exit "${status}"
 }
-trap cleanup EXIT INT TERM
+mtd_isolation_trap cleanup
 
 install -d -m 0755 \
   "${smoke_root}/archiver" \

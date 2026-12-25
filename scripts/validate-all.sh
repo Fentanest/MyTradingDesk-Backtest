@@ -13,7 +13,32 @@
 # 대조하므로 시험을 추가하거나 제거할 때 목록도 함께 갱신한다.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -f "${SCRIPT_DIR}/lib/validate-common.sh" ]]; then
+  # shellcheck source=lib/validate-common.sh
+  source "${SCRIPT_DIR}/lib/validate-common.sh"
+else
+  prune_old_tz_evidence() {
+    local base="$1" entry name
+    [[ -d "${base}" && ! -L "${base}" ]] || return 0
+    while IFS= read -r entry; do
+      name="${entry##*/}"
+      [[ -d "${entry}" && ! -L "${entry}" ]] || continue
+      [[ "${name}" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || continue
+      rm -rf -- "${entry}"
+    done < <(find "${base}" -mindepth 1 -maxdepth 1 -type d -mtime +14 -print 2>/dev/null)
+  }
+  mtd_validate_init_cache() {
+    validation_tmp="$(mktemp -d "${TMPDIR:-/tmp}/validate-all.XXXXXX")"
+    trap 'rm -rf "${validation_tmp}"' EXIT
+    validation_go_cache="${MTD_GO_CACHE:-${validation_tmp}/go-build}"
+    mkdir -p "${validation_go_cache}"
+    export GOCACHE="${validation_go_cache}"
+  }
+  run_step() { local label="$1"; shift; echo; echo "════ ${label}"; "$@"; }
+  run_in_dir() { local label="$1" directory="$2"; shift 2; echo; echo "════ ${label}"; (cd "${ROOT}/${directory}" && "$@"); }
+fi
 TEST_PYTHON="${MTD_TEST_PYTHON:-${ROOT}/.venv-tests/bin/python}"
 BASELINE_MANIFEST="${ROOT}/scripts/validation-warning-baseline.json"
 
@@ -49,28 +74,7 @@ if [[ "${validation_mode}" == "full" ]] && ! command -v docker >/dev/null 2>&1; 
   exit 2
 fi
 
-validation_tmp="$(mktemp -d "${TMPDIR:-/tmp}/validate-all.XXXXXX")"
-trap 'rm -rf "${validation_tmp}"' EXIT
-validation_go_cache="${MTD_GO_CACHE:-${validation_tmp}/go-build}"
-mkdir -p "${validation_go_cache}"
-export GOCACHE="${validation_go_cache}"
-
-run_step() {
-  local label="$1"
-  shift
-  echo
-  echo "════ ${label}"
-  "$@"
-}
-
-run_in_dir() {
-  local label="$1"
-  local directory="$2"
-  shift 2
-  echo
-  echo "════ ${label}"
-  (cd "${ROOT}/${directory}" && "$@")
-}
+mtd_validate_init_cache
 
 run_step "저장소 계약 정본" env MTD_TEST_PYTHON="${TEST_PYTHON}" \
   "${ROOT}/scripts/verify-repository-contracts.sh"

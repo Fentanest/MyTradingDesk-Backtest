@@ -2,15 +2,18 @@
 # P8 runtime gate: project-scoped owner mount metadata; never read secret values.
 set -euo pipefail
 PROJECT_ROOT="${LS_EGRESS_PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# shellcheck source=lib/docker-runtime-gate.sh
+source "${PROJECT_ROOT}/scripts/lib/docker-runtime-gate.sh"
+PROJECT_NAME="$(mtd_runtime_project_name "${PROJECT_ROOT}" "mtd-backtest")"
 EXPECTED_REVISION="${1:-}"
 cd "$PROJECT_ROOT"
-coordinator_container="$(docker compose -p mtd-backtest ps -q ls-coordinator)"
-[ -n "$coordinator_container" ] && [ "$(wc -w <<<"$coordinator_container")" -eq 1 ] || {
-  echo "runtime gate: expected exactly one active ls-coordinator container" >&2
-  exit 5
-}
+coordinator_container="$(mtd_runtime_single_container "${PROJECT_NAME}" ls-coordinator)" || exit 5
 coordinator_id="$(docker inspect -f '{{.Id}}' "$coordinator_container")"
-mapfile -t running_containers < <(docker ps -q --filter label=com.docker.compose.project=mtd-backtest)
+if declare -F mtd_runtime_list_running_containers >/dev/null 2>&1; then
+  mapfile -t running_containers < <(mtd_runtime_list_running_containers "${PROJECT_NAME}")
+else
+  mapfile -t running_containers < <(docker ps -q --filter label=com.docker.compose.project=mtd-backtest)
+fi
 owners=0
 for container in "${running_containers[@]}"; do
   container_id="$(docker inspect -f '{{.Id}}' "$container")"

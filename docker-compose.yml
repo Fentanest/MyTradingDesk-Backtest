@@ -66,8 +66,26 @@ x-source-images:
   nxt-archiver: &source-image-nxt-archiver fentanest/mytradingdesk-backtest-nxt-archiver:${IMAGE_TAG:-latest}
   web-gateway: &source-image-web-gateway fentanest/mytradingdesk-backtest-web-gateway:${IMAGE_TAG:-latest}
 
+x-app-user: &app-user "${APP_UID:-1000}:${APP_GID:-1000}"
+
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
+# 순수 단일 UID 비루트 서비스 전용 하드닝(컨테이너 내부 USER 가 비루트).
+x-hardened-nonroot: &hardened-nonroot
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
 services:
   backtester-ui:
+    <<: [*service-defaults, *hardened-nonroot]
     image: *source-image-backtester-ui
     pull_policy: missing
     build:
@@ -90,10 +108,10 @@ services:
     healthcheck:
       <<: *healthcheck-ui
       test: [ "CMD", "wget", "-qO-", "http://127.0.0.1:3000/backtest" ]
-    restart: unless-stopped
 
   lean-backtester:
-    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    <<: *service-defaults
+    user: *app-user
     # docker.sock 소유 그룹. 소켓 접근은 호스트 root 와 사실상 동등(런북 참고).
     group_add:
       - "${DOCKER_GID:-984}"
@@ -141,10 +159,10 @@ services:
       <<: *healthcheck-http
       test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health/ready', timeout=5)" ]
       start_period: 20s
-    restart: unless-stopped
 
   ls-coordinator:
-    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    <<: [*service-defaults, *hardened-nonroot]
+    user: *app-user
     image: *source-image-ls-coordinator
     pull_policy: missing
     labels:
@@ -181,10 +199,10 @@ services:
       # Cold start loads the transport/rate tables and waits for the host
       # firewall source-set refresh; Track 12 measured readiness at 51s.
       start_period: 60s
-    restart: unless-stopped
 
   api-gateway:
-    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    <<: [*service-defaults, *hardened-nonroot]
+    user: *app-user
     image: *source-image-api-gateway
     pull_policy: missing
     labels:
@@ -240,10 +258,10 @@ services:
       # Three sequential upstream probes allow 4s each, plus local calendar checks.
       timeout: 15s
       interval: 20s
-    restart: unless-stopped
 
   core-engine:
-    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    <<: [*service-defaults, *hardened-nonroot]
+    user: *app-user
     stop_grace_period: 30s
     image: *source-image-core-engine
     pull_policy: missing
@@ -345,7 +363,6 @@ services:
     healthcheck:
       <<: *healthcheck-core
       test: [ "CMD-SHELL", "wget -qO- http://127.0.0.1:2998/health/ready || exit 1" ]
-    restart: unless-stopped
 
   # NXT 일일 증분 파이프(A4): 매일 20:35 KST 이후 ① 거래소 공개 일별 원천 아카이브
   # 증분(신규 거래일당 1콜, 정직 UA) ② candle-store/nxt/_roster.json 재생성(코어엔진
@@ -357,7 +374,8 @@ services:
   # `_roster.json` 원자 교체를 허용하고, 실제 캔들 소유권은 core에만 남도록 5개 CSV
   # 버킷을 RO로 재-overlay한다. nxt 전체를 RW로만 두는 구성은 CSV 불가침을 깨므로 기각한다.
   nxt-archiver:
-    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    <<: [*service-defaults, *hardened-nonroot]
+    user: *app-user
     init: true
     stop_grace_period: 15s
     image: *source-image-nxt-archiver
@@ -383,9 +401,9 @@ services:
       - ${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/Y:/app/data/candle-store/nxt/Y:ro
       - ${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}/nxt-archiver:/app/data/diagnostics/nxt-archiver
     command: ["python3", "/app/scripts/nxt-archive-daily.py", "--archive-root", "/app/data/archive", "--candle-root", "/app/data/candle-store", "--diagnostics-root", "/app/data/diagnostics/nxt-archiver"]
-    restart: unless-stopped
 
   web-gateway:
+    <<: [*service-defaults, *hardened-nonroot]
     image: *source-image-web-gateway
     pull_policy: missing
     build:
@@ -405,7 +423,6 @@ services:
       <<: *healthcheck-http
       test: [ "CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/" ]
       start_period: 10s
-    restart: unless-stopped
 
 secrets:
   ls_coordinator_api_gateway:

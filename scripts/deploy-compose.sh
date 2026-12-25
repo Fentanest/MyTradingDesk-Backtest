@@ -7,6 +7,33 @@
 # state를 보고 실패한다. 일회성 namespace/tag 변경은 아래 명시적 CLI와 임시
 # Compose override만 쓴다.
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/lib/common.sh" ]]; then
+  # shellcheck source=lib/common.sh
+  source "${SCRIPT_DIR}/lib/common.sh"
+else
+  mtd_sanitize_git_env() { unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX; }
+fi
+if [[ -f "${SCRIPT_DIR}/lib/docker-images.sh" ]]; then
+  # shellcheck source=lib/docker-images.sh
+  source "${SCRIPT_DIR}/lib/docker-images.sh"
+else
+  mtd_validate_image_namespace() { if [[ ! "${1}" =~ ^[A-Za-z0-9._/-]+$ || "${1}" == /* || "${1}" == */ || "${1}" == *//* ]]; then echo "잘못된 이미지 namespace입니다: ${1}" >&2; return 2; fi; }
+  mtd_validate_image_tag() { if [[ -n "${1}" && ! "${1}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then echo "잘못된 이미지 tag입니다: ${1}" >&2; return 2; fi; }
+  mtd_validate_bake_with_latest() { if [[ "${1}" == "1" && ( "${2}" != "1" || -z "${3}" || "${3}" == "latest" || "${3}" == "dev" ) ]]; then echo "--with-latest는 --multi-arch와 버전 --tag(latest·dev 제외)가 함께 필요합니다" >&2; return 2; fi; }
+  mtd_reject_legacy_image_envs() { local k; for k in IMAGE_NAMESPACE IMAGE_TAG IMAGE_PULL_POLICY NO_CACHE; do if [[ -n "${!k:-}" ]]; then echo "${k} 환경변수 override는 지원하지 않습니다. 명시적 CLI 인자를 사용하세요." >&2; return 2; fi; done; }
+fi
+if [[ -f "${SCRIPT_DIR}/lib/deploy-common.sh" ]]; then
+  # shellcheck source=lib/deploy-common.sh
+  source "${SCRIPT_DIR}/lib/deploy-common.sh"
+else
+  mtd_deploy_set_mode() { if [[ "${MODE_WAS_SET:-0}" == "1" ]]; then echo "실행 모드는 하나만 지정할 수 있습니다" >&2; usage; exit 2; fi; MODE="$1"; MODE_WAS_SET=1; }
+  mtd_deploy_cleanup_override_file() { if [[ -n "${OVERRIDE_FILE:-}" && -f "${OVERRIDE_FILE}" ]]; then rm -f -- "${OVERRIDE_FILE}"; fi; }
+  mtd_deploy_verify_images() { local image label; for image in "${!UNIQUE_IMAGES[@]}"; do label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${image}")"; if [[ "${label}" != "${EXPECTED_REVISION}" ]]; then echo "source image revision 불일치: ${image}: ${label:-<empty>} != ${EXPECTED_REVISION}" >&2; exit 1; fi; done; }
+  mtd_deploy_verify_running_containers() { local service container_id label state; for service in "${BUILD_SERVICES[@]}"; do container_id="$(compose ps --all --quiet "${service}")"; if [[ -z "${container_id}" || "${container_id}" == *$'\n'* ]]; then echo "실행 source container를 하나로 확정할 수 없습니다: ${service}" >&2; exit 1; fi; state="$(docker inspect --format '{{.State.Status}}' "${container_id}")"; label="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${container_id}")"; if [[ "${state}" != "running" || "${label}" != "${EXPECTED_REVISION}" ]]; then echo "실행 source container 검증 실패: ${service}: state=${state} revision=${label:-<empty>}" >&2; exit 1; fi; done; }
+  mtd_deploy_wait_for_coordinator_ready() { local timeout="$1" ready_message="$2" exited_message="$3" timeout_message="$4" container_id health deadline; deadline=$((SECONDS + timeout)); while (( SECONDS < deadline )); do container_id="$(compose ps --all --quiet ls-coordinator)"; if [[ -n "${container_id}" && "${container_id}" != *$'\n'* ]]; then health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${container_id}")"; if [[ "${health}" == "healthy" ]]; then printf '%s container=%s\n' "${ready_message}" "${container_id:0:12}"; return 0; fi; if [[ "${health}" == "exited" || "${health}" == "dead" ]]; then printf '%s state=%s\n' "${exited_message}" "${health}" >&2; return 1; fi; fi; sleep 2; done; echo "${timeout_message}" >&2; return 1; }
+fi
+
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ALLOWLIST_PATH="${REPO_ROOT}/scripts/source-build-images.tsv"
@@ -16,22 +43,17 @@ IMAGE_NAMESPACE_OVERRIDE=""
 IMAGE_TAG_OVERRIDE=""
 NO_CACHE_REQUESTED=0
 MULTI_ARCH=0
+WITH_LATEST=0
 OVERRIDE_FILE=""
 MANIFEST_PATH=""
 MANIFEST_REQUESTED=0
 
 usage() {
-  echo "사용법: $0 [--check|--build-only|--verify|--list-images] [--namespace NAME] [--tag TAG|--dev] [--no-cache] [--multi-arch] [--manifest PATH]" >&2
+  echo "사용법: $0 [--check|--build-only|--verify|--list-images] [--namespace NAME] [--tag TAG|--dev] [--no-cache] [--multi-arch [--with-latest]] [--manifest PATH]" >&2
 }
 
 set_mode() {
-  if [[ "${MODE_WAS_SET}" == "1" ]]; then
-    echo "실행 모드는 하나만 지정할 수 있습니다" >&2
-    usage
-    exit 2
-  fi
-  MODE="$1"
-  MODE_WAS_SET=1
+  mtd_deploy_set_mode "$@"
 }
 
 while [[ "$#" -gt 0 ]]; do
@@ -64,6 +86,7 @@ while [[ "$#" -gt 0 ]]; do
       ;;
     --no-cache) NO_CACHE_REQUESTED=1; shift ;;
     --multi-arch) MULTI_ARCH=1; shift ;;
+    --with-latest) WITH_LATEST=1; shift ;;
     *) usage; exit 2 ;;
   esac
 done
@@ -78,14 +101,10 @@ if [[ "${MANIFEST_REQUESTED}" == "1" ]]; then
 fi
 
 if [[ -n "${IMAGE_NAMESPACE_OVERRIDE}" ]]; then
-  if [[ ! "${IMAGE_NAMESPACE_OVERRIDE}" =~ ^[A-Za-z0-9._/-]+$ || "${IMAGE_NAMESPACE_OVERRIDE}" == /* || "${IMAGE_NAMESPACE_OVERRIDE}" == */ || "${IMAGE_NAMESPACE_OVERRIDE}" == *//* ]]; then
-    echo "잘못된 이미지 namespace입니다: ${IMAGE_NAMESPACE_OVERRIDE}" >&2
-    exit 2
-  fi
+  mtd_validate_image_namespace "${IMAGE_NAMESPACE_OVERRIDE}" || exit 2
 fi
-if [[ -n "${IMAGE_TAG_OVERRIDE}" && ! "${IMAGE_TAG_OVERRIDE}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
-  echo "잘못된 이미지 tag입니다: ${IMAGE_TAG_OVERRIDE}" >&2
-  exit 2
+if [[ -n "${IMAGE_TAG_OVERRIDE}" ]]; then
+  mtd_validate_image_tag "${IMAGE_TAG_OVERRIDE}" || exit 2
 fi
 if [[ "${NO_CACHE_REQUESTED}" == "1" && "${MODE}" != "build" && "${MODE}" != "deploy" ]]; then
   echo "--no-cache는 build/deploy 모드에서만 쓸 수 있습니다" >&2
@@ -96,13 +115,8 @@ if [[ "${MULTI_ARCH}" == "1" && "${MODE}" != "build" ]]; then
   echo "--multi-arch는 --build-only 모드에서만 쓸 수 있습니다" >&2
   exit 2
 fi
-
-for legacy_key in IMAGE_NAMESPACE IMAGE_TAG IMAGE_PULL_POLICY NO_CACHE; do
-  if [[ -n "${!legacy_key:-}" ]]; then
-    echo "${legacy_key} 환경변수 override는 지원하지 않습니다. 명시적 CLI 인자를 사용하세요." >&2
-    exit 2
-  fi
-done
+mtd_validate_bake_with_latest "${WITH_LATEST}" "${MULTI_ARCH}" "${IMAGE_TAG_OVERRIDE}" || exit 2
+mtd_reject_legacy_image_envs || exit 2
 
 for command_name in git docker jq; do
   if ! command -v "${command_name}" >/dev/null 2>&1; then
@@ -116,13 +130,13 @@ if [[ ! -f "${ALLOWLIST_PATH}" ]]; then
 fi
 
 cleanup() {
-  if [[ -n "${OVERRIDE_FILE}" && -f "${OVERRIDE_FILE}" ]]; then
-    rm -f -- "${OVERRIDE_FILE}"
-  fi
+  mtd_deploy_cleanup_override_file
 }
 trap cleanup EXIT
 
 cd "${REPO_ROOT}"
+# 호출 환경의 저장소 지정 변수는 cwd/-C 를 무시한다 — 아래 git 판정이 이 저장소만 보게 한다.
+mtd_sanitize_git_env
 EXPECTED_REVISION="$(git rev-parse --verify HEAD)"
 git cat-file -e "${EXPECTED_REVISION}^{commit}"
 if [[ -n "${IMAGE_REVISION:-}" && "${IMAGE_REVISION}" != "${EXPECTED_REVISION}" ]]; then
@@ -287,31 +301,11 @@ require_clean_build_inputs() {
 }
 
 verify_images() {
-  local image label
-  for image in "${!UNIQUE_IMAGES[@]}"; do
-    label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${image}")"
-    if [[ "${label}" != "${EXPECTED_REVISION}" ]]; then
-      echo "source image revision 불일치: ${image}: ${label:-<empty>} != ${EXPECTED_REVISION}" >&2
-      exit 1
-    fi
-  done
+  mtd_deploy_verify_images
 }
 
 verify_running_containers() {
-  local service container_id label state
-  for service in "${BUILD_SERVICES[@]}"; do
-    container_id="$(compose ps --all --quiet "${service}")"
-    if [[ -z "${container_id}" || "${container_id}" == *$'\n'* ]]; then
-      echo "실행 source container를 하나로 확정할 수 없습니다: ${service}" >&2
-      exit 1
-    fi
-    state="$(docker inspect --format '{{.State.Status}}' "${container_id}")"
-    label="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${container_id}")"
-    if [[ "${state}" != "running" || "${label}" != "${EXPECTED_REVISION}" ]]; then
-      echo "실행 source container 검증 실패: ${service}: state=${state} revision=${label:-<empty>}" >&2
-      exit 1
-    fi
-  done
+  mtd_deploy_verify_running_containers
 }
 
 # 선언된 bind 마운트가 실제 컨테이너에 같은 모드로 붙어 있는지 확인한다.
@@ -429,25 +423,10 @@ verify_manifest() {
 }
 
 wait_for_coordinator_firewall_ready() {
-  local container_id health deadline
-  deadline=$((SECONDS + ${COMPOSE_WAIT_TIMEOUT:-3600}))
-  while (( SECONDS < deadline )); do
-    container_id="$(compose ps --all --quiet ls-coordinator)"
-    if [[ -n "${container_id}" && "${container_id}" != *$'\n'* ]]; then
-      health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${container_id}")"
-      if [[ "${health}" == "healthy" ]]; then
-        echo "LS coordinator firewall identity 확인 완료: container=${container_id:0:12}"
-        return 0
-      fi
-      if [[ "${health}" == "exited" || "${health}" == "dead" ]]; then
-        echo "LS coordinator가 firewall ready 전 종료됐습니다: state=${health}" >&2
-        return 1
-      fi
-    fi
-    sleep 2
-  done
-  echo "LS coordinator firewall identity ready 대기가 제한 시간을 넘었습니다" >&2
-  return 1
+  mtd_deploy_wait_for_coordinator_ready "${COMPOSE_WAIT_TIMEOUT:-3600}" \
+    "LS coordinator firewall identity 확인 완료:" \
+    "LS coordinator가 firewall ready 전 종료됐습니다:" \
+    "LS coordinator firewall identity ready 대기가 제한 시간을 넘었습니다"
 }
 
 case "${MODE}" in
@@ -467,6 +446,7 @@ case "${MODE}" in
       bake_args=(buildx bake -f docker-compose.yml --set '*.platform=linux/amd64,linux/arm64')
       for service in "${BUILD_SERVICES[@]}"; do
         bake_args+=(--set "${service}.tags=${RESOLVED_IMAGES[${service}]}")
+        [[ "${WITH_LATEST}" == "0" ]] || bake_args+=(--set "${service}.tags=${RESOLVED_IMAGES[${service}]%:*}:latest")
       done
       [[ "${NO_CACHE_REQUESTED}" == "0" ]] || bake_args+=(--no-cache)
       docker "${bake_args[@]}" "${BUILD_SERVICES[@]}"

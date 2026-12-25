@@ -5,8 +5,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=lib/compose-isolation.sh
+source "${REPO_ROOT}/scripts/lib/compose-isolation.sh"
 COMPOSE_FILE="${REPO_ROOT}/tests/compose/track-d-container-paths.yml"
-P3_ISOLATION_ROOT="$(mktemp -d /tmp/mtd-p3-container-paths.XXXXXX)"
+P3_ISOLATION_ROOT="$(mtd_isolation_mktemp /tmp/mtd-p3-container-paths.XXXXXX)"
 PROJECT_NAME="mtd-p3-path-audit-$(date +%s)-${BASHPID}"
 BUILDX_CONFIG="${P3_ISOLATION_ROOT}/buildx"
 export P3_ISOLATION_ROOT
@@ -29,22 +31,12 @@ cleanup() {
     "${compose[@]}" logs --no-color --tail 200 || true
   fi
   "${compose[@]}" down --volumes --remove-orphans || true
-  case "${P3_ISOLATION_ROOT}" in
-    /tmp/mtd-p3-container-paths.*)
-      docker run --rm --network none \
-        --volume "${P3_ISOLATION_ROOT}:/cleanup" \
-        alpine:3.20 \
-        find /cleanup -mindepth 1 -depth -delete || status=1
-      rmdir "${P3_ISOLATION_ROOT}" || status=1
-      ;;
-    *)
-      echo "refusing to remove unexpected isolation root: ${P3_ISOLATION_ROOT}" >&2
-      status=1
-      ;;
-  esac
+  mtd_remove_isolated_root "${P3_ISOLATION_ROOT}" \
+    "/tmp/mtd-p3-container-paths.*" "alpine:3.20" \
+    "refusing to remove unexpected isolation root:" || status=1
   exit "${status}"
 }
-trap cleanup EXIT INT TERM
+mtd_isolation_trap cleanup
 
 install -d -m 0775 \
   "${BUILDX_CONFIG}" \
@@ -61,19 +53,7 @@ install -d -m 0775 \
   "${P3_ISOLATION_ROOT}/toss-exports"
 
 "${compose[@]}" config --quiet
-"${compose[@]}" config --format json | python3 -c '
-import json
-import sys
-
-config = json.load(sys.stdin)
-services = config["services"]
-assert set(services) == {
-    "api-entrypoint", "core-entrypoint", "postgres"
-}
-for name, service in services.items():
-    assert not service.get("ports"), f"{name}: host port publication is forbidden"
-    assert service.get("read_only") is True, f"{name}: read_only rootfs is required"
-'
+"${compose[@]}" config --format json | mtd_compose_assert_services api-entrypoint core-entrypoint postgres
 
 echo "isolated project=${PROJECT_NAME} root=${P3_ISOLATION_ROOT} ports=none"
 "${compose[@]}" up --detach --build --wait --wait-timeout 300

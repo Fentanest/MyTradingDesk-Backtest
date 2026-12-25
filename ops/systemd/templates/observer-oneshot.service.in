@@ -1,0 +1,19 @@
+# 공용 observer oneshot systemd 템플릿.
+# 설치 스크립트(scripts/install-systemd-units.sh)는 ops/systemd/*.service·*.timer 만 렌더링하며
+# 이 파일은 각 observer unit 이 공유하는 샌드박싱 기준을 한곳에 기록한다.
+# 새 observer unit 은 아래 공통 [Service] 하드닝을 그대로 복제한다(@PROJECT_ROOT@ 만 치환).
+[Unit]
+Description=@DESCRIPTION@
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+SuccessExitStatus=75
+User=%i
+WorkingDirectory=@PROJECT_ROOT@
+ExecStart=/usr/bin/python3 scripts/observe-ls-live-gates.py @ARGS@
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=@PROJECT_ROOT@/data/diagnostics/operations

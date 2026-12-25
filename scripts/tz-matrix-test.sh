@@ -99,190 +99,28 @@ run_suite() {
 FAST=(gateway backtester nxt-calendar)
 SLOW=(engine)
 
-# 실패 발췌 — 존·대조군 공통. Rust panic 메시지 본문은 위 `head -8` 에서 잘리고, 그
-# 안에 들어 있는 자식 Go 시험 실패 위치(`_test.go:NN: …`)도 따로 남긴다(#47). 대조군만
-# 실패했을 때 어느 시험이 깨졌는지 로그에서 사라지던 문제(#90)도 같은 이유다.
-print_failure_excerpt() {
-	echo "$1" | grep -E "^(---|\s+---) FAIL|^FAIL|panicked at|^E   |assert" | head -8 | sed 's/^/        /'
-	echo "$1" | grep -E "_test\.go:[0-9]+:" | head -20 | sed 's/^/        /'
-}
-
-# 존별 결과 비교용 실패 시그니처. Go 하위 테스트 실패는 `    --- FAIL: TestX/sub`
-# 처럼 들여쓰여 출력되므로 줄 머리 앵커만으로는 잡히지 않았다(#100).
-failure_signature() {
-	echo "$1" | grep -E "^FAILED|^[[:space:]]*--- FAIL:" | sort | tr '\n' ';'
-}
-
-# 실행된 테스트가 0건인데 종료 코드만 0인 경우를 통과로 읽지 않는다. 러너가
-# 명시적으로 남기는 0건 마커만 거부하고(지연 기록만 출력하는 목과 구분), Go 의
-# `running 0 tests` 는 실제 실행 표시(`test result: ok. N`)가 없을 때만 0건이다.
-zero_test_run() {
-	if echo "$1" | grep -qE "\[no tests to run\]|collected 0 items|Ran 0 tests"; then
-		return 0
-	fi
-	if echo "$1" | grep -q "running 0 tests" && ! echo "$1" | grep -qE "test result: ok\. [1-9]"; then
-		return 0
-	fi
-	return 1
-}
-
-STRICT=0
-REQUESTED=()
-for arg in "$@"; do
-	case "$arg" in
-	--strict) STRICT=1 ;;
-	--help|-h)
-		echo "사용법: scripts/tz-matrix-test.sh [all|SUITE ...] [--strict]"
-		exit 0
-		;;
-	--*)
-		echo "알 수 없는 옵션: $arg" >&2
-		exit 2
-		;;
-	*) REQUESTED+=("$arg") ;;
-	esac
-done
-
-case "${REQUESTED[0]:-}" in
-"")    SUITES=("${FAST[@]}") ;;
-all)   SUITES=("${FAST[@]}" "${SLOW[@]}") ;;
-*)     SUITES=("${REQUESTED[@]}") ;;
-esac
-
-echo "타임존 계약 검사 — TZ 를 바꿔도 결과가 같아야 한다"
-echo "  대상: ${SUITES[*]}"
-echo "  존:   ${ZONES[*]}"
-echo
-
-# **판정은 "실패했는가" 가 아니라 "존마다 다른가" 다.**
-#
-# 네 존에서 **똑같이** 실패하는 스위트는 시간대 문제가 아니다(환경 누출·불안정
-# 테스트 등). 종전 로직은 실패 개수만 세어 그런 경우까지 "TZ 에 따라 달라진다" 고
-# 판정했다 — 실측으로 걸렸다: context-full 이 네 존 전부 같은 이유로 실패하는데
-# 스크립트가 시간대 결함이라고 말했다. 그 오판은 없는 버그를 쫓게 만든다.
-fail=0        # 존마다 결과가 갈린 스위트 (= 진짜 시간대 결함)
-uniform=0     # 네 존에서 똑같이 실패한 스위트 (= 시간대 무관, 별개 문제)
-flaky=0       # 대조군도 흔들린 스위트 (= 비결정적, 시간대 판정 불가)
-skip=0
+# 백테스트 LEAN 준비는 호스트 바이너리가 필요하다 — suite 시작 전 한 번만 빌드한다.
 backtester_prepare_bin="${CORE_ENGINE_PREPARE_BIN:-}"
-for suite in "${SUITES[@]}"; do
-	echo "════ $suite"
-	if [ "$suite" = backtester ] && [ -z "$backtester_prepare_bin" ]; then
-		core_dir="$ROOT/apps/open-trading-api/core-engine-rust"
-		# Cargo test builds a test harness. LEAN preparation needs the host binary.
-		if ! (cd "$core_dir" && cargo build --locked --bin core-engine-rust --target-dir "$core_dir/target"); then
-			echo "   ⏭  미실행 — 백테스트 프리롤 바이너리 빌드 실패" >&2
-			skip=1
-			continue
-		fi
-		# Use this build even if another profile has an older binary.
-		backtester_prepare_bin="$core_dir/target/debug/core-engine-rust"
+tz_matrix_before_suite() {
+	if [ "$1" != backtester ] || [ -n "$backtester_prepare_bin" ]; then
+		return 0
 	fi
-	suite_results=""
-	for tz in "${ZONES[@]}"; do
-		# TZ 는 호스트 프로세스와 컨테이너 양쪽에 걸어야 한다(docker 스위트용).
-		out=$(TZ="$tz" TZ_MATRIX_ZONE="$tz" run_suite "$suite" 2>&1)
-		rc=$?
-		# 지연 상한 초과는 비차단 기록이다(사용자 결정 2026-11-04). 통과·실패와
-		# 무관하게 그 줄을 그대로 남긴다 — 기록이 검사 로그에서 사라지면 안 된다.
-		echo "$out" | grep -F "LATENCY-BUDGET-EXCEEDED" | sed 's/^/        /'
-		# **실행 불가를 통과로 읽지 않는다.** 러너가 없거나 수집이 깨지면 아무 검사도
-		# 하지 않은 것인데, 침묵을 성공으로 표시하면 "덮었다" 는 착각만 남는다.
-		if echo "$out" | grep -qE "No module named (pytest|cargo)|command not found|errors during collection"; then
-			skip=1
-			printf "   %-20s ⏭  미실행 — 러너/의존 없음(검사 안 됨)\n" "TZ=$tz"
-			continue
-		fi
-		if zero_test_run "$out"; then
-			skip=1
-			printf "   %-20s ⏭  미실행 — 테스트 0건(검사 안 됨)\n" "TZ=$tz"
-			continue
-		fi
-		# 존별 결과를 모은다 — 실패한 테스트 이름 집합으로 비교해야 "같은 실패" 를
-		# 판별할 수 있다(개수만 보면 불안정 테스트에 흔들린다).
-		signature=$(failure_signature "$out")
-		suite_results="${suite_results}[${rc}:${signature}]"
-		if [ $rc -eq 0 ]; then
-			printf "   %-20s ✅ 통과\n" "TZ=$tz"
-		else
-			printf "   %-20s ❌ 실패 (exit %d)\n" "TZ=$tz" "$rc"
-			# 실패한 테스트 이름만 추려 보여준다 — 전문은 직접 돌려서 본다.
-			print_failure_excerpt "$out"
-		fi
-	done
-	# 네 존 모두 실행 자체가 없었으면(러너 없음·0건) `suite_results` 가 비어 있다.
-	# 이를 "네 존에서 똑같이 실패"(uniform)로 읽으면 미실행이 시간대 무관 실패로
-	# 둔갑한다. 미실행은 skip 으로 남기고 대조군도 돌리지 않는다.
-	if [ -z "$suite_results" ]; then
-		echo "   ⟹ 실행된 테스트가 없다(미실행·0건) — 시간대 판정 대상이 아니다."
-		echo
-		continue
+	core_dir="$ROOT/apps/open-trading-api/core-engine-rust"
+	# Cargo test builds a test harness. LEAN preparation needs the host binary.
+	if ! (cd "$core_dir" && cargo build --locked --bin core-engine-rust --target-dir "$core_dir/target"); then
+		echo "   ⏭  미실행 — 백테스트 프리롤 바이너리 빌드 실패" >&2
+		return 1
 	fi
-	# **대조군: 같은 존을 한 번 더 돌린다.**
-	#
-	# 존마다 결과가 다르다고 바로 "시간대 결함" 이라 판정하면 안 된다 — 스위트 자체가
-	# 비결정적이면 존과 무관하게 매 실행이 달라진다. 실측으로 밟았다: context-full 이
-	# **같은 UTC 에서** 5 failed → 2 failed 로 갈렸고(망 지연에 흔들리는 budget/timeout
-	# 테스트), 그런데도 스크립트는 "시간대 결함" 이라고 말했다. 없는 버그를 쫓게 만든다.
-	#
-	# 그래서 첫 존을 한 번 더 돌려 **같은 결과가 나오는지** 먼저 본다. 대조군이 흔들리면
-	# 그 스위트로는 시간대를 판정할 수 없다.
-	control_tz="${ZONES[0]}"
-	control_out=$(TZ="$control_tz" TZ_MATRIX_ZONE="$control_tz" run_suite "$suite" 2>&1)
-	control_rc=$?
-	# 대조군 실행의 기록 줄도 같은 이유로 남긴다.
-	echo "$control_out" | grep -F "LATENCY-BUDGET-EXCEEDED" | sed 's/^/        /'
-	control_zero=0
-	if zero_test_run "$control_out"; then
-		# 대조군이 0건이면 판정 근거가 없다 — 통과로도 실패로도 읽지 않는다.
-		skip=1
-		control_zero=1
-		printf "   대조군 TZ=%s ⏭  미실행 — 테스트 0건(검사 안 됨)\n" "$control_tz"
-	fi
-	control_sig="[${control_rc}:$(failure_signature "$control_out")]"
-	first_sig=$(echo "$suite_results" | grep -o '^\[[^]]*\]')
-	nondeterministic=0
-	if [ "$control_zero" -eq 0 ] && [ -n "$first_sig" ] && [ "$control_sig" != "$first_sig" ]; then
-		nondeterministic=1
-	fi
+	# Use this build even if another profile has an older binary.
+	backtester_prepare_bin="$core_dir/target/debug/core-engine-rust"
+	return 0
+}
 
-	# 대조군 결과가 실패이거나 첫 존 결과와 다르면 그 출력의 실패 발췌도 남긴다 —
-	# #90·#47: 네 존 통과 뒤 대조군만 실패했을 때 판정만 남고 어느 시험이 깨졌는지
-	# 로그에서 알 수 없었다. 실행 불가(러너·의존 없음)는 실패가 아니므로 제외한다.
-	if [ "$control_zero" -eq 0 ] && ! echo "$control_out" | grep -qE "No module named (pytest|cargo)|command not found|errors during collection"; then
-		if [ "$control_rc" -ne 0 ]; then
-			printf "   대조군 TZ=%s ❌ 실패 (exit %d)\n" "$control_tz" "$control_rc"
-			print_failure_excerpt "$control_out"
-		elif [ -n "$first_sig" ] && [ "$control_sig" != "$first_sig" ]; then
-			printf "   대조군 TZ=%s 🔄 첫 존과 결과가 다름\n" "$control_tz"
-			print_failure_excerpt "$control_out"
-		fi
-	fi
+TZ_MATRIX_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/tz-matrix-core.sh
+source "${TZ_MATRIX_SCRIPT_DIR}/lib/tz-matrix-core.sh"
 
-	# 존별 결과가 전부 같은가?
-	first=""; differs=0
-	for r in $(echo "$suite_results" | grep -o '\[[^]]*\]'); do
-		[ -z "$first" ] && first="$r"
-		[ "$r" != "$first" ] && differs=1
-	done
-	case "$suite_results" in
-	*"[0:"*) : ;;
-	esac
-	if [ $differs -eq 1 ] && [ $nondeterministic -eq 1 ]; then
-		flaky=1
-		echo "   ⟹ 존마다 다르지만 **대조군(같은 존 재실행)도 달랐다** — 스위트가"
-		echo "      비결정적이라 시간대를 판정할 수 없다. 시간대 결함으로 읽지 말 것."
-	elif [ $differs -eq 1 ]; then
-		fail=1
-		echo "   ⟹ **존마다 결과가 다르고 대조군은 동일하다 — 시간대 결함이다.**"
-	elif echo "$suite_results" | grep -q "\[0:"; then
-		: # 전부 통과
-	else
-		uniform=1
-		echo "   ⟹ 네 존에서 **똑같이** 실패 — 시간대 무관(환경·불안정 등 별개 문제)."
-	fi
-	echo
-done
+tz_matrix_main "$@"
 
 if [ $fail -ne 0 ]; then
 	echo "❌ **시간대 결함**: 존마다 결과가 달라지는 스위트가 있다 — 존을 코드에 명시하지 않았다"

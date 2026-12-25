@@ -5,10 +5,18 @@
 #   scripts/package-public.sh --onto <기존 미러 경로>          # 기존 미러의 내용을 교체하고 그 위에 커밋
 # 받은 사람은 미러를 클론·pull 하므로 deploy-compose.sh 의 HEAD/revision 검사가 그대로 성립한다.
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/lib/common.sh" ]]; then
+  # shellcheck source=lib/common.sh
+  source "${SCRIPT_DIR}/lib/common.sh"
+else
+  # 단일 파일 미러에서도 Git 환경 격리를 유지하는 최소 대체 구현.
+  mtd_sanitize_git_env() { unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX; }
+fi
 # 호출 환경의 저장소 지정 변수가 -C/경로 인자를 무시하고 다른 저장소에 쓰는 것을 막는다.
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX
+mtd_sanitize_git_env
 
-SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SOURCE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MODE=new
 if [[ "${1:-}" == "--onto" ]]; then MODE=onto; shift; fi
 OUT="${1:-}"

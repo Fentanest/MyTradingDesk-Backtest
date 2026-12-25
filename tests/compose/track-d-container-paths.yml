@@ -1,6 +1,16 @@
 # Track D isolated path proof. This file intentionally has no ports, env_file,
 # live bind roots, broker credentials, or service dependencies. Removing
 # read_only root filesystems to make an entrypoint pass is not an accepted fix.
+x-track-d-readonly: &track-d-readonly
+  read_only: true
+  tmpfs:
+    - /tmp:mode=1777
+
+x-track-d-healthcheck-fast: &track-d-healthcheck-fast
+  interval: 2s
+  timeout: 1s
+  retries: 20
+
 services:
 
   api-entrypoint:
@@ -25,9 +35,7 @@ services:
         test -d /app/data/shared/strategies
         touch /tmp/entrypoint-ready
         exec tail -f /dev/null
-    read_only: true
-    tmpfs:
-      - /tmp:mode=1777
+    <<: *track-d-readonly
     volumes:
       - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/api-gateway:/app/data
       - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/candle-store/equity:/app/data/candle-store:ro
@@ -37,9 +45,7 @@ services:
       - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/backtester:/app/data/backtester
     healthcheck:
       test: ["CMD-SHELL", "test -f /tmp/entrypoint-ready"]
-      interval: 2s
-      timeout: 1s
-      retries: 20
+      <<: *track-d-healthcheck-fast
 
   core-entrypoint:
     image: mytradingdesk-track-d-path-audit-core:local
@@ -68,9 +74,7 @@ services:
         test -d /app/data/shared/strategies
         touch /tmp/entrypoint-ready
         exec tail -f /dev/null
-    read_only: true
-    tmpfs:
-      - /tmp:mode=1777
+    <<: *track-d-readonly
     volumes:
       - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/core-engine:/app/data
       - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/candle-store/equity:/app/data/candle-store
@@ -81,9 +85,7 @@ services:
       - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/operations:/app/data/operations:ro
     healthcheck:
       test: ["CMD-SHELL", "test -f /tmp/entrypoint-ready"]
-      interval: 2s
-      timeout: 1s
-      retries: 20
+      <<: *track-d-healthcheck-fast
 
   postgres:
     image: postgres:16-alpine
