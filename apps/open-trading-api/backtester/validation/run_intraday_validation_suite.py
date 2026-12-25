@@ -15,10 +15,9 @@ combined summary under one report directory.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +27,7 @@ if str(BACKTESTER_ROOT) not in sys.path:
 
 import validation.run_intraday_smoke_manifest as backtest_runner  # type: ignore
 import validation.summarize_intraday_smoke_results as summary_runner  # type: ignore
+from validation._common import write_json, write_json_cli  # type: ignore
 from validation.build_intraday_execution_manifest import (  # type: ignore
     DEFAULT_MATRIX_PATH,
     DEFAULT_TEMPLATES_DIR,
@@ -40,16 +40,12 @@ DEFAULT_REPORTS_DIR = BACKTESTER_ROOT / "validation" / "reports"
 
 
 def utc_stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
 def ensure_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     return path
-
-
-def write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def run_suite(
@@ -162,11 +158,7 @@ def main() -> int:
         strategy_ids={item.strip() for item in args.strategy_id if item and item.strip()} or None,
     )
 
-    output = json.dumps(payload, ensure_ascii=False, indent=2 if args.pretty else None)
-    if args.output == "-":
-        print(output)
-    else:
-        Path(args.output).write_text(output + ("\n" if not output.endswith("\n") else ""), encoding="utf-8")
+    write_json_cli(payload, output=args.output, pretty=args.pretty)
     return 0
 
 

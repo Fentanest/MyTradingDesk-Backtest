@@ -277,6 +277,14 @@ def resolve_runtime_benchmark_targets(
     return resolved
 
 
+def _iter_conditions(cond):
+    if isinstance(cond, CompositeConditionSchema):
+        for sub in cond.conditions:
+            yield from _iter_conditions(sub)
+    elif isinstance(cond, ConditionSchema):
+        yield cond
+
+
 def collect_series_refs(schema) -> list[tuple[str, str]]:
     """전략이 참조하는 (계열 대상, 주기) 조합.
 
@@ -288,21 +296,18 @@ def collect_series_refs(schema) -> list[tuple[str, str]]:
     반환은 정렬된 목록이라 코드 생성이 결정적이다.
     """
     refs: set[tuple[str, str]] = set()
-
-    def walk(cond) -> None:
-        if isinstance(cond, CompositeConditionSchema):
-            for sub in cond.conditions:
-                walk(sub)
-        elif isinstance(cond, ConditionSchema):
+    for root in (
+        getattr(schema, "entry", None),
+        getattr(schema, "exit", None),
+        getattr(schema, "trading", None),
+    ):
+        if root is None:
+            continue
+        for cond in _iter_conditions(root):
             target = (cond.series_target or "self").strip() or "self"
             timeframe = (cond.series_timeframe or "context").strip()
             if timeframe:
                 refs.add((target, timeframe))
-
-    for root in (getattr(schema, "entry", None), getattr(schema, "exit", None),
-                 getattr(schema, "trading", None)):
-        if root is not None:
-            walk(root)
     return sorted(refs)
 
 
@@ -844,24 +849,7 @@ class LeanCodeGenerator:
         반환은 정렬된 목록이라 코드 생성이 결정적이다 — 순서가 흔들리면
         같은 전략인데 매번 다른 코드가 나온다.
         """
-        refs: set[tuple[str, str]] = set()
-
-        def walk(cond) -> None:
-            if isinstance(cond, CompositeConditionSchema):
-                for sub in cond.conditions:
-                    walk(sub)
-            elif isinstance(cond, ConditionSchema):
-                target = (cond.series_target or "self").strip() or "self"
-                timeframe = (cond.series_timeframe or "context").strip()
-                if timeframe:
-                    refs.add((target, timeframe))
-
-        walk(self.schema.entry)
-        walk(self.schema.exit)
-        trading = getattr(self.schema, "trading", None)
-        if trading is not None:
-            walk(trading)
-        return sorted(refs)
+        return collect_series_refs(self.schema)
 
     def _max_candle_offset(self) -> int:
         """조건이 참조하는 가장 먼 과거 봉(N봉 전).

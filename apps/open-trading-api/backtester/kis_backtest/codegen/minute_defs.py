@@ -153,7 +153,7 @@ def mtd_stochastic_d(highs, lows, closes, k_period, d_period):
     return d
 
 
-def _pivot_low(values, index, span):
+def _pivot_extreme(values, index, span, mode):
     if index < span or index + span >= len(values):
         return False
     center = values[index]
@@ -163,24 +163,17 @@ def _pivot_low(values, index, span):
         if offset == index:
             continue
         value = values[offset]
-        if value != value or value <= center:
+        if value != value or (value <= center if mode == "low" else value >= center):
             return False
     return True
+
+
+def _pivot_low(values, index, span):
+    return _pivot_extreme(values, index, span, "low")
 
 
 def _pivot_high(values, index, span):
-    if index < span or index + span >= len(values):
-        return False
-    center = values[index]
-    if center != center:
-        return False
-    for offset in range(index - span, index + span + 1):
-        if offset == index:
-            continue
-        value = values[offset]
-        if value != value or value >= center:
-            return False
-    return True
+    return _pivot_extreme(values, index, span, "high")
 
 
 def mtd_divergence(prices, line, pivot_span, lookback, require_finite_line):

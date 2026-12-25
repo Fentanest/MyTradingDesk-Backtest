@@ -13,21 +13,7 @@ if str(BACKTESTER_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKTESTER_ROOT))
 
 import validation.index_intraday_validation_baselines as baselines_index  # type: ignore
-
-
-def _status(value: Any) -> str:
-    normalized = str(value or "").strip().lower()
-    if normalized == "passed":
-        return "PASS"
-    if normalized == "failed":
-        return "FAIL"
-    if normalized == "partial":
-        return "PARTIAL"
-    if normalized == "planned":
-        return "PLANNED"
-    if normalized in {"", "missing"}:
-        return "-"
-    return str(value)
+from validation._common import render_status as _status  # type: ignore
 
 
 def build_markdown(*, baselines_dir: Path, index_payload: dict[str, Any]) -> str:

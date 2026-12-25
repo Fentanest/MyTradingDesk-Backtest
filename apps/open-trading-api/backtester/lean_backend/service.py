@@ -457,15 +457,7 @@ def interval_to_minutes(interval: str) -> int:
     raise LeanBacktestError("지원하지 않는 분봉 주기입니다. 주기를 다시 선택해 주세요.")
 
 
-def resample_daily_bars(bars: list[Bar], interval: str) -> list[Bar]:
-    normalized = normalize_interval(interval)
-    if normalized == "1d":
-        return sorted(bars, key=lambda item: item.time)
-    if not bars:
-        return []
-    rule = DAILY_INTERVAL_RULES.get(normalized)
-    if not rule:
-        raise LeanBacktestError("지원하지 않는 기간봉 주기입니다. 주기를 다시 선택해 주세요.")
+def _resample_bars(bars: list[Bar], rule: str) -> list[Bar]:
     frame = pd.DataFrame(
         [
             {
@@ -508,53 +500,25 @@ def resample_daily_bars(bars: list[Bar], interval: str) -> list[Bar]:
     return aggregated
 
 
+def resample_daily_bars(bars: list[Bar], interval: str) -> list[Bar]:
+    normalized = normalize_interval(interval)
+    if normalized == "1d":
+        return sorted(bars, key=lambda item: item.time)
+    if not bars:
+        return []
+    rule = DAILY_INTERVAL_RULES.get(normalized)
+    if not rule:
+        raise LeanBacktestError("지원하지 않는 기간봉 주기입니다. 주기를 다시 선택해 주세요.")
+    return _resample_bars(bars, rule)
+
+
 def resample_bars(bars: list[Bar], interval: str) -> list[Bar]:
     normalized = normalize_interval(interval)
     if normalized == "1m":
         return sorted(bars, key=lambda item: item.time)
     if not bars:
         return []
-    freq = f"{interval_to_minutes(normalized)}min"
-    frame = pd.DataFrame(
-        [
-            {
-                "time": bar.time,
-                "open": bar.open,
-                "high": bar.high,
-                "low": bar.low,
-                "close": bar.close,
-                "volume": bar.volume,
-            }
-            for bar in bars
-        ]
-    ).set_index("time")
-    resampled = (
-        frame.sort_index()
-        .resample(freq, label="right", closed="right")
-        .agg(
-            {
-                "open": "first",
-                "high": "max",
-                "low": "min",
-                "close": "last",
-                "volume": "sum",
-            }
-        )
-        .dropna(subset=["open", "high", "low", "close"])
-    )
-    aggregated: list[Bar] = []
-    for timestamp, row in resampled.iterrows():
-        aggregated.append(
-            Bar(
-                time=timestamp.to_pydatetime(),
-                open=float(row["open"]),
-                high=float(row["high"]),
-                low=float(row["low"]),
-                close=float(row["close"]),
-                volume=int(row["volume"]),
-            )
-        )
-    return aggregated
+    return _resample_bars(bars, f"{interval_to_minutes(normalized)}min")
 
 
 def write_equity_csv(
@@ -599,19 +563,27 @@ def write_index_csv(index_bars: list[IndexBar], destination: Path) -> None:
             handle.write(bar.to_lean_csv_line() + "\n")
 
 
-def read_cached_daily_equity(path: Path) -> list[Bar]:
+def _read_cached_series(
+    path: Path,
+    bar_type: type[Bar | IndexBar],
+    time_format: str,
+    *,
+    spaced_time_format: str | None = None,
+) -> list[Any]:
     if not path.exists():
         return []
-    bars: list[Bar] = []
+    bars: list[Any] = []
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         columns = line.split(",")
         if len(columns) < 6:
             continue
+        stamp = columns[0]
+        fmt = spaced_time_format if spaced_time_format and " " in stamp else time_format
         bars.append(
-            Bar(
-                time=datetime.strptime(columns[0], "%Y%m%d %H:%M:%S" if " " in columns[0] else "%Y%m%d"),
+            bar_type(
+                time=datetime.strptime(stamp, fmt),
                 open=float(columns[1]),
                 high=float(columns[2]),
                 low=float(columns[3]),
@@ -620,52 +592,23 @@ def read_cached_daily_equity(path: Path) -> list[Bar]:
             )
         )
     return bars
+
+
+def read_cached_daily_equity(path: Path) -> list[Bar]:
+    return _read_cached_series(
+        path,
+        Bar,
+        "%Y%m%d",
+        spaced_time_format="%Y%m%d %H:%M:%S",
+    )
 
 
 def read_cached_minute_equity(path: Path) -> list[Bar]:
-    if not path.exists():
-        return []
-    bars: list[Bar] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        columns = line.split(",")
-        if len(columns) < 6:
-            continue
-        bars.append(
-            Bar(
-                time=datetime.strptime(columns[0], "%Y%m%d %H:%M"),
-                open=float(columns[1]),
-                high=float(columns[2]),
-                low=float(columns[3]),
-                close=float(columns[4]),
-                volume=int(float(columns[5])),
-            )
-        )
-    return bars
+    return _read_cached_series(path, Bar, "%Y%m%d %H:%M")
 
 
 def read_cached_daily_index(path: Path) -> list[IndexBar]:
-    if not path.exists():
-        return []
-    bars: list[IndexBar] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        columns = line.split(",")
-        if len(columns) < 6:
-            continue
-        bars.append(
-            IndexBar(
-                time=datetime.strptime(columns[0], "%Y%m%d"),
-                open=float(columns[1]),
-                high=float(columns[2]),
-                low=float(columns[3]),
-                close=float(columns[4]),
-                volume=int(float(columns[5])),
-            )
-        )
-    return bars
+    return _read_cached_series(path, IndexBar, "%Y%m%d")
 
 
 def extract_zip_first_member(content: bytes) -> bytes:
@@ -1267,14 +1210,24 @@ class LeanBacktestService:
         )
         ensure_runtime_support_files(workspace.data_dir)
 
-    async def _download_if_missing(self, destination: Path, url: str) -> None:
+    async def _download_cache(
+        self,
+        destination: Path,
+        url: str,
+        *,
+        read_existing: bool = True,
+    ) -> bytes:
         if destination.exists() and destination.stat().st_size > 0:
-            return
+            return destination.read_bytes() if read_existing else b""
         destination.parent.mkdir(parents=True, exist_ok=True)
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.get(url)
             response.raise_for_status()
             _atomic_write(destination, response.content)
+            return response.content
+
+    async def _download_if_missing(self, destination: Path, url: str) -> None:
+        await self._download_cache(destination, url, read_existing=False)
 
     async def _augment_krx_symbol_properties(self, symbol_props_path: Path) -> None:
         symbol_props_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1288,14 +1241,7 @@ class LeanBacktestService:
             append_krx_symbol_properties(symbol_props_path, symbols)
 
     async def _download_bytes(self, destination: Path, url: str) -> bytes:
-        if destination.exists() and destination.stat().st_size > 0:
-            return destination.read_bytes()
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            _atomic_write(destination, response.content)
-            return response.content
+        return await self._download_cache(destination, url)
 
     async def _prepare_krx_data(
         self,

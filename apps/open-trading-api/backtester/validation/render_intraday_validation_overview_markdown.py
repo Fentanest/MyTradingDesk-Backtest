@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
 BACKTESTER_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKTESTER_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKTESTER_ROOT))
@@ -16,21 +15,7 @@ if str(BACKTESTER_ROOT) not in sys.path:
 import validation.index_intraday_validation_baselines as baselines_index  # type: ignore
 import validation.index_intraday_validation_reports as reports_index  # type: ignore
 import validation.render_intraday_validation_comparisons_markdown as comparisons_dashboard  # type: ignore
-
-
-def _status(value: Any) -> str:
-    normalized = str(value or "").strip().lower()
-    if normalized == "passed":
-        return "PASS"
-    if normalized == "failed":
-        return "FAIL"
-    if normalized == "partial":
-        return "PARTIAL"
-    if normalized == "planned":
-        return "PLANNED"
-    if normalized in {"", "missing"}:
-        return "-"
-    return str(value)
+from validation._common import render_status as _status  # type: ignore
 
 
 def build_markdown(

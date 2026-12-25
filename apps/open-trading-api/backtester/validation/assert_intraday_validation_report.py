@@ -5,20 +5,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
+_VALIDATION_DIR = Path(__file__).resolve().parent
+if str(_VALIDATION_DIR) not in sys.path:
+    sys.path.insert(0, str(_VALIDATION_DIR))
 
-def load_summary(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+from _common import load_json as load_summary
+from _common import resolve_summary_argument
 
 
 def resolve_summary_path(*, summary_path: str | None, report_dir: str | None) -> Path:
-    if summary_path:
-        return Path(summary_path)
-    if report_dir:
-        return Path(report_dir) / "summary.json"
-    raise ValueError("summary_path or report_dir is required")
+    return resolve_summary_argument(summary_path=summary_path, report_dir=report_dir)
 
 
 def build_assertion(

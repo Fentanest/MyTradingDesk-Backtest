@@ -5,9 +5,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
+_VALIDATION_DIR = Path(__file__).resolve().parent
+if str(_VALIDATION_DIR) not in sys.path:
+    sys.path.insert(0, str(_VALIDATION_DIR))
+
+from _common import load_json, resolve_summary_path
 
 STATUS_ORDER = {
     "missing": 0,
@@ -16,16 +22,6 @@ STATUS_ORDER = {
     "partial": 3,
     "passed": 4,
 }
-
-
-def load_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def resolve_summary_path(path: Path) -> Path:
-    if path.is_dir():
-        return path / "summary.json"
-    return path
 
 
 def extract_summary(payload: dict[str, Any]) -> dict[str, Any]:

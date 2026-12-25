@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime, timezone
+import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+_VALIDATION_DIR = Path(__file__).resolve().parent
+if str(_VALIDATION_DIR) not in sys.path:
+    sys.path.insert(0, str(_VALIDATION_DIR))
 
-def load_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+from _common import load_json
 
 
 def has_key(payload: dict[str, Any], key: str) -> bool:
@@ -101,7 +104,7 @@ def build_summary(
 ) -> dict[str, Any]:
     backtest = summarize_backtest_payload(backtest_payload or {})
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "backtest": backtest,
         "overall_status": backtest["overall_status"],
     }

@@ -23,6 +23,7 @@ if str(BACKTESTER_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKTESTER_ROOT))
 
 from lean_backend.schemas import BacktestRunRequest
+from validation._common import load_json as load_manifest  # type: ignore
 from validation.build_intraday_execution_manifest import (  # type: ignore
     DEFAULT_MATRIX_PATH,
     DEFAULT_TEMPLATES_DIR,
@@ -31,10 +32,6 @@ from validation.build_intraday_execution_manifest import (  # type: ignore
 )
 
 DEFAULT_BASE_URL = f"http://127.0.0.1:{os.environ.get('API_GATEWAY_PORT', '3097')}"
-
-
-def load_manifest(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def normalize_base_url(base_url: str) -> str:
