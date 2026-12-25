@@ -462,7 +462,7 @@ pub fn us_point_in_time_membership_evidence(
     };
     let mut evidence = Vec::with_capacity(symbols.len());
     for symbol in symbols {
-        let normalized = crate::us_candle_store::normalize_symbol(symbol);
+        let normalized = crate::us_ticker_identity::normalize_symbol(symbol);
         let mut source = None;
         let mut first_observed_date = None;
         let mut last_observed_date = None;
@@ -1540,4 +1540,34 @@ mod us_membership_tests {
         let dr = root.0.to_string_lossy().to_string();
         assert_eq!(one(&dr, "AAPL", "warn")[0].status, "unverified");
     }
+}
+
+pub(crate) struct LoadedSymbols {
+    pub(crate) symbols: Vec<Symbol>,
+    pub(crate) proof_id: String,
+}
+
+/// Checked loader used by the incremental updater. Missing, unreadable, malformed,
+/// and empty masters all block the scope before the first provider call.
+pub(crate) fn load_symbols_checked(data_root: &str) -> Result<LoadedSymbols> {
+    let path = Path::new(data_root).join("shared/catalog/kr/symbols.json");
+    let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    let symbols = serde_json::from_slice::<Vec<Symbol>>(&bytes)
+        .with_context(|| format!("parse {}", path.display()))?;
+    if symbols.is_empty() {
+        return Err(anyhow::anyhow!("domestic symbol master contains zero symbols"));
+    }
+    Ok(LoadedSymbols {
+        symbols,
+        proof_id: crate::util::sha256_hex(&bytes),
+    })
+}
+
+/// Compatibility projection for read/backfill consumers. The incremental updater
+/// uses [`load_symbols_checked`] and therefore never turns this fallback into a
+/// successful zero-task campaign.
+pub(crate) fn load_symbols(data_root: &str) -> Vec<Symbol> {
+    load_symbols_checked(data_root)
+        .map(|loaded| loaded.symbols)
+        .unwrap_or_default()
 }

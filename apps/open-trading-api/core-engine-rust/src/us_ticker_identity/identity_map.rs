@@ -10,7 +10,7 @@
 
 use super::security_key::{digits, valid_exchange, UsSecurityKey};
 use super::{registry, storage, Rule, Status};
-use crate::us_candle_store::normalize_symbol;
+use crate::us_ticker_identity::normalize_symbol;
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};

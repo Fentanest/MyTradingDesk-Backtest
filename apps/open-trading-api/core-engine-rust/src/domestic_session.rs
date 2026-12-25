@@ -1,32 +1,8 @@
 //! 국장 캔들 소비자와 주문 라우팅이 공유하는 계약 경계.
 
-use std::sync::OnceLock;
-
-pub(crate) struct DomesticSessionProjection {
-    pub(crate) boundaries: std::collections::HashMap<String, i32>,
-}
-
-pub(crate) fn domestic_projection() -> &'static DomesticSessionProjection {
-    static PROJECTION: OnceLock<DomesticSessionProjection> = OnceLock::new();
-    PROJECTION.get_or_init(|| {
-        let value: serde_json::Value = serde_json::from_str(include_str!(
-            "../../contracts/domestic-session-contract.json"
-        ))
-        .expect("domestic session contract must parse");
-        let boundaries = serde_json::from_value(value["boundaries"].clone())
-            .expect("domestic session boundaries must parse");
-        DomesticSessionProjection {
-            boundaries,
-        }
-    })
-}
-
-pub(crate) fn boundary(name: &str) -> i32 {
-    *domestic_projection()
-        .boundaries
-        .get(name)
-        .unwrap_or_else(|| panic!("missing domestic boundary {name}"))
-}
+#[cfg(test)]
+pub(crate) use crate::domestic_session_contract::contract_fixture;
+pub(crate) use crate::domestic_session_contract::boundary;
 
 /// 그 축(krx|nxt|unified)에서 **하루 첫 체결이 가능한 가장 이른 시각**(자정 기준 분, KST).
 ///
@@ -52,108 +28,6 @@ pub fn venue_first_trade_minute(venue: &str) -> i32 {
 pub fn is_weekend_kst(date: chrono::NaiveDate) -> bool {
     use chrono::Datelike;
     matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
-}
-
-// Preserve typed deserialization of the full contract; order projection fields have no runtime consumer.
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) mod contract_fixture {
-    pub(crate) const DOMESTIC_SESSION_CONTRACT_PATH: &str = "../contracts/domestic-session-contract.json";
-
-    #[derive(serde::Deserialize)]
-    pub(crate) struct ContractPhaseWindow {
-        pub(crate) phase: String,
-        pub(crate) start_boundary: String,
-        pub(crate) end_boundary: String,
-    }
-
-    #[derive(serde::Deserialize)]
-    pub(crate) struct ContractVenueWindows {
-        pub(crate) krx: Vec<ContractPhaseWindow>,
-        pub(crate) nxt: Vec<ContractPhaseWindow>,
-    }
-
-    #[derive(serde::Deserialize)]
-    pub(crate) struct ContractPreOffhoursWindow {
-        pub(crate) start_boundary: String,
-        pub(crate) end_boundary: String,
-    }
-
-    #[derive(serde::Deserialize)]
-    pub(crate) struct ContractDeskWindow {
-        pub(crate) start_boundary: String,
-        pub(crate) end_boundary: String,
-        pub(crate) regular_open: bool,
-        pub(crate) tradeable: bool,
-        pub(crate) order_entry_only: bool,
-        pub(crate) execution_open: bool,
-    }
-
-    #[derive(serde::Deserialize)]
-    pub(crate) struct ContractProjections {
-        pub(crate) venue_phase_windows: ContractVenueWindows,
-        pub(crate) krx_pre_offhours_window: ContractPreOffhoursWindow,
-        pub(crate) desk_windows: Vec<ContractDeskWindow>,
-    }
-
-    #[derive(serde::Deserialize)]
-    pub(crate) struct ContractOfficialWindows {
-        pub(crate) krx: Vec<serde_json::Value>,
-        pub(crate) nxt: Vec<serde_json::Value>,
-    }
-
-    #[derive(serde::Deserialize)]
-    pub(crate) struct ContractSelectorRule {
-        pub(crate) effective_from: String,
-        }
-
-    #[derive(serde::Deserialize)]
-    pub(crate) struct ContractLegacyOverrides {
-        pub(crate) boundaries: std::collections::HashMap<String, i32>,
-        pub(crate) krx_phase: ContractPhaseWindow,
-    }
-
-    #[derive(serde::Deserialize)]
-    pub(crate) struct ContractEffectiveSelector {
-        pub(crate) rules: Vec<ContractSelectorRule>,
-        pub(crate) legacy_overrides: ContractLegacyOverrides,
-    }
-
-    #[derive(serde::Deserialize)]
-    pub(crate) struct DomesticSessionContract {
-        pub(crate) version: u32,
-        pub(crate) timezone: String,
-        pub(crate) boundaries: std::collections::HashMap<String, i32>,
-        pub(crate) effective_selector: ContractEffectiveSelector,
-        pub(crate) official_windows: ContractOfficialWindows,
-        pub(crate) projections: ContractProjections,
-        pub(crate) required_boundary_probes: Vec<String>,
-    }
-
-    pub(crate) fn load_domestic_session_contract() -> DomesticSessionContract {
-        let raw = std::fs::read_to_string(DOMESTIC_SESSION_CONTRACT_PATH).unwrap_or_else(|error| {
-            panic!("국장 계약본을 읽을 수 없다 ({DOMESTIC_SESSION_CONTRACT_PATH}): {error}")
-        });
-        let contract: DomesticSessionContract =
-            serde_json::from_str(&raw).expect("국장 계약본 JSON 파싱 실패");
-        assert_eq!(contract.version, 3);
-        assert!(!contract.boundaries.is_empty());
-        assert!(!contract.official_windows.krx.is_empty());
-        assert!(!contract.official_windows.nxt.is_empty());
-        assert!(!contract.projections.venue_phase_windows.krx.is_empty());
-        assert!(!contract.projections.venue_phase_windows.nxt.is_empty());
-        assert!(!contract.projections.desk_windows.is_empty());
-        assert!(!contract.required_boundary_probes.is_empty());
-        contract
-    }
-
-    pub(crate) fn contract_boundary(contract: &DomesticSessionContract, name: &str) -> i32 {
-        *contract
-            .boundaries
-            .get(name)
-            .unwrap_or_else(|| panic!("계약 경계 {name:?}가 없다"))
-    }
-
 }
 
 #[cfg(test)]

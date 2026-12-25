@@ -1014,7 +1014,7 @@ fn normalize_kr_code(raw: &str) -> Option<String> {
 pub(crate) fn normalize_code(market: Market, raw: &str) -> Option<String> {
     match market {
         Market::Kr => normalize_kr_code(raw),
-        Market::Us => crate::us_candle_store::normalize_symbol(raw),
+        Market::Us => crate::us_ticker_identity::normalize_symbol(raw),
     }
 }
 

@@ -16,59 +16,18 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use chrono::{DateTime, Duration, NaiveDate};
-use chrono_tz::America::New_York;
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, NaiveDate};
+#[cfg(test)]
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::json;
 
 // Consumed only by the test-preserved desk_context chain (validation-warning-baseline BT-P2-F5).
 #[allow(dead_code)]
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub(crate) struct Authority {
-    pub schema_version: u8,
-    pub market: String,
-    pub exchange: String,
-    pub state: String,
-    pub reason: String,
-    pub as_of: i64,
-    pub valid_until: i64,
-    pub active_session: Option<String>,
-    pub trading_date: Option<String>,
-    pub session_start_ts: Option<i64>,
-    pub calendar_state: Option<CalendarState>,
-    pub basis: Option<String>,
-    pub slot_generation: Option<String>,
-    pub calendar_generation: Option<String>,
-    pub authority_generation: Option<String>,
-}
-impl Authority {
-    #[allow(dead_code)]
-    pub(crate) fn empty(exchange: &str, at: i64, state: &str, reason: &str) -> Self {
-        Self {
-            schema_version: 1,
-            market: "us".into(),
-            exchange: exchange.into(),
-            state: state.into(),
-            reason: reason.into(),
-            as_of: at,
-            valid_until: at.saturating_add(30),
-            active_session: None,
-            trading_date: None,
-            session_start_ts: None,
-            calendar_state: None,
-            basis: None,
-            slot_generation: None,
-            calendar_generation: None,
-            authority_generation: None,
-        }
-    }
-}
+use crate::session_authority_core::{local_epoch, session, Authority, Window};
 #[cfg(test)]
-#[derive(Clone)]
-struct AuthorityState {
-    root: String,
-    clock: fn() -> i64,
-}
+use crate::session_authority_core::AuthorityState;
+
 #[cfg(test)]
 #[derive(Deserialize)]
 struct AuthorityQuery {
@@ -109,14 +68,6 @@ async fn handler(
         Json(json!(answer)),
     )
 }
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-struct Window {
-    code: String,
-    start: i64,
-    end: i64,
-}
-
 /// N15 chart binding for one calendar-derived US session window.  The chart
 /// route serializes these values into `desk_chart.windows`; consumers must not
 /// reconstruct them from a browser clock.
@@ -139,28 +90,6 @@ pub(crate) struct DeskAuthorityContext {
     pub windows: Vec<DeskSessionWindow>,
     pub calendar_generation: String,
     pub slot_generation: String,
-}
-#[allow(dead_code)]
-fn local_epoch(date: NaiveDate, seconds: i64) -> Result<i64> {
-    let days = seconds.div_euclid(86_400);
-    let day_seconds = seconds.rem_euclid(86_400);
-    let shifted = if days == 0 && seconds >= 0 {
-        date
-    } else {
-        date.checked_add_signed(Duration::days(days))
-            .context("boundary_overflow")?
-    };
-    let seconds = u32::try_from(day_seconds).context("boundary_overflow")?;
-    crate::util::local_epoch(shifted, seconds, New_York)
-        .context("ambiguous_or_nonexistent_boundary")
-}
-#[allow(dead_code)]
-fn session(code: &str) -> Result<&str> {
-    match code {
-        "daytime_previous" | "daytime_current" => Ok("daytime"),
-        "premarket" | "regular" | "after" => Ok(code),
-        _ => bail!("unknown_session_window"),
-    }
 }
 #[allow(dead_code)]
 fn unknown_import_window(

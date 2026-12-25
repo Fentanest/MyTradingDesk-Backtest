@@ -589,6 +589,7 @@ fn make_entry(material: Value, generation: &str) -> Result<MarketCalendarEntry> 
         boundary_overrides,
         holiday_observation: None,
         proof: CalendarProof {
+            import: None,
             kind: text(&material["kind"]).into(),
             proof_id: sha(&material),
             official: Some(OfficialEvidence {

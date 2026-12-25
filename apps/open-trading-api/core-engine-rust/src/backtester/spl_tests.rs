@@ -452,7 +452,7 @@ risk: {stop_loss: {enabled: true, percent: 5}}
     assert_eq!(stats.trades[0].quantity, 10);
     println!("B2 graph risk nodes=0, prices=100→90: Buy 10, no Sell");
     // The same stop-loss predicate retains the user-selected anchor.
-    let row = crate::strategy_runtime_types::WatchBotStockRuntime {
+    let row = crate::strategy_runtime_stock::WatchBotStockRuntime {
         graph_state: BTreeMap::from([
             ("position_state".into(), json!("in_position")),
             ("entry_price".into(), json!(100)),

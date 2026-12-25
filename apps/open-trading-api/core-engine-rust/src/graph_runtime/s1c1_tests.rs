@@ -5,7 +5,7 @@ use crate::graph_runtime::model::{
 };
 use crate::graph_runtime::state::{seed_graph_state_defaults, sync_builtin_state_from_price};
 use crate::strategy::Action;
-use crate::strategy_runtime_types::WatchBotStockRuntime;
+use crate::strategy_runtime_stock::WatchBotStockRuntime;
 use serde_json::json;
 
 const DAY: i64 = 86_400;

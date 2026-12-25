@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::strategy_runtime_types::Side;
-use crate::strategy_runtime_types::WatchBotStockRuntime;
+use crate::strategy_runtime_stock::WatchBotStockRuntime;
 
 /// 현재 보유 수량. `equity_pct` 손절이 "손실 **금액**" 을 재려면 필요하다.
 pub const STATE_POSITION_QTY: &str = "position_qty";

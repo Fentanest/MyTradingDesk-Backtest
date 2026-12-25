@@ -214,7 +214,7 @@ fn extract_payload_tickers_and_exchanges(
             continue;
         };
         let upper = raw.trim().to_ascii_uppercase();
-        let Some(symbol) = crate::us_candle_store::normalize_symbol(&upper) else {
+        let Some(symbol) = crate::us_ticker_identity::normalize_symbol(&upper) else {
             continue;
         };
         if symbol != upper {
@@ -1359,7 +1359,7 @@ fn extract_explicit_labeled_ticker(text: &str) -> Option<String> {
             if is_blacklisted_ticker_token(token) {
                 continue;
             }
-            if let Some(normalized) = crate::us_candle_store::normalize_symbol(token) {
+            if let Some(normalized) = crate::us_ticker_identity::normalize_symbol(token) {
                 if normalized == token {
                     found.insert(normalized);
                 }
@@ -2027,7 +2027,7 @@ pub(crate) fn extract_ixbrl_cover_ticker(
         {
             return Err(IxbrlCoverReject::ParseOrCik);
         }
-        let Some(normalized) = crate::us_candle_store::normalize_symbol(trimmed) else {
+        let Some(normalized) = crate::us_ticker_identity::normalize_symbol(trimmed) else {
             return Err(IxbrlCoverReject::ParseOrCik);
         };
         if normalized != trimmed {

@@ -3,17 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// KST 벽시계(연·월·일·시·분·초)를 **진짜 UTC epoch** 로 바꾼다.
-///
-/// KIS/LS 가 주는 `20260504` / `153000` 은 KST 벽시계다. 이를 `NaiveDateTime`
-/// 으로 파싱해 `and_utc()` 하면 "이 값이 UTC 였다" 고 선언하는 셈이라 실제보다
-/// 9시간 앞선 epoch 가 나온다. 그렇게 저장된 값은 `now()` 와 비교하는 순간
-/// 어긋나고, 미장(ET + DST)을 같은 저장소에 넣으면 규약 자체가 성립하지 않는다.
-///
-/// 저장·비교·전달에 쓰는 모든 캔들 ts 는 이 함수를 거쳐 절대 시각이 되어야 한다.
-pub fn kst_naive_to_epoch(naive: chrono::NaiveDateTime) -> i64 {
-    naive.and_utc().timestamp() - crate::util::KST_OFFSET_SECS
-}
+#[cfg(test)]
+use crate::candle_time::kst_naive_to_epoch;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Candle {

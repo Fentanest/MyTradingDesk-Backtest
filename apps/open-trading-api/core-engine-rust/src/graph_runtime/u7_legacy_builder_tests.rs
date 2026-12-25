@@ -1,5 +1,5 @@
 use super::{model::*, interpreter::evaluate_graph_plan_with_context, state::*};
-use crate::{candle::Candle, parser, strategy_runtime_types::WatchBotStockRuntime};
+use crate::{candle::Candle, parser, strategy_runtime_stock::WatchBotStockRuntime};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 

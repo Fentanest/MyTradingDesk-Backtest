@@ -192,7 +192,7 @@ fn u8_f1_wts_policy_boundary() {
     let mut wts_doc=doc.clone();
     wts_doc.watch_bot=serde_json::from_value(json!({"signal_timeframe":"1m","time_window":{"force_exit_at_hhmm":"15:20","allow_overnight":false}})).ok();
     let wts_plan=crate::graph_runtime::model::build_plan_from_strategy(&wts_doc,&BTreeMap::new()).unwrap().unwrap();
-    let row=crate::strategy_runtime_types::WatchBotStockRuntime::default();
+    let row=crate::strategy_runtime_stock::WatchBotStockRuntime::default();
     let wts_result=crate::graph_runtime::interpreter::evaluate_graph_plan(&wts_plan,&row,&candles).unwrap();
     let mut old_behavior=wts_plan.clone();
     old_behavior.risk.policy=Default::default();

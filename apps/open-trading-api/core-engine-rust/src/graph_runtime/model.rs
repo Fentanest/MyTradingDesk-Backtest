@@ -3007,7 +3007,7 @@ mod tests {
     use super::*;
     use crate::{
         candle::Candle, graph_runtime::interpreter::evaluate_graph_plan, parser::parse_yaml_str,
-        strategy::Action, strategy_runtime_types::WatchBotStockRuntime,
+        strategy::Action, strategy_runtime_stock::WatchBotStockRuntime,
     };
 
     #[test]

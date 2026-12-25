@@ -20,6 +20,7 @@
 //! N13-F1 gates the legacy `/api/candles` raw-store conversion behind the same
 //! authority snapshot and canonical reader; unavailable proof is a typed 503.
 
+use crate::us_master::UsMasterCollectQuery;
 pub(crate) mod today;
 #[cfg(test)]
 mod today_tests;
@@ -1147,13 +1148,6 @@ pub(crate) async fn us_candle_deepen_start(
     }))
 }
 
-#[derive(serde::Deserialize)]
-pub(crate) struct UsMasterCollectQuery {
-    /// `If-Modified-Since` 를 건너뛰고 무조건 다시 받는다. 파싱 규칙을 바꿨거나
-    /// 카탈로그를 잃었을 때의 탈출구다.
-    force: Option<bool>,
-}
-
 /// POST /api/us-symbols/collect — KIS 미장 마스터(NAS/NYS/AMS) 수집 → 카탈로그
 /// 갱신 → `us-symbols.json` 승격. 국장 `/api/symbols/collect` 의 미장 대응물이다.
 ///
@@ -1561,7 +1555,7 @@ async fn candles_read_legacy(
                 let (hh, mm, ss) = if end_of_day { (23, 59, 59) } else { (0, 0, 0) };
                 chrono::NaiveDate::from_ymd_opt(y, m, d)?
                     .and_hms_opt(hh, mm, ss)
-                    .map(crate::candle::kst_naive_to_epoch)
+                    .map(crate::candle_time::kst_naive_to_epoch)
             })
     };
     let from_ts = parse_bound(&query.from, false);
@@ -1870,9 +1864,9 @@ async fn candles_read_legacy(
         let day_start = now_kst
             .date()
             .and_hms_opt(0, 0, 0)
-            .map(crate::candle::kst_naive_to_epoch)
+            .map(crate::candle_time::kst_naive_to_epoch)
             .unwrap_or_else(|| state_now.timestamp());
-        let now_ts = crate::candle::kst_naive_to_epoch(now_kst);
+        let now_ts = crate::candle_time::kst_naive_to_epoch(now_kst);
         let step = i64::from(minutes) * 60;
         Some(day_start + (now_ts - day_start).div_euclid(step) * step)
     } else {
@@ -3584,7 +3578,7 @@ mod tests {
 
     /// 분봉 ts 규약(절대 시각). KST 벽시계 분 → UTC epoch.
     fn minute_ts(y: i32, m: u32, d: u32, hh: u32, mi: u32) -> i64 {
-        crate::candle::kst_naive_to_epoch(kst(y, m, d, hh, mi))
+        crate::candle_time::kst_naive_to_epoch(kst(y, m, d, hh, mi))
     }
 
     /// **일봉 규칙을 분봉에 쓰면 안 된다.** 09:00~15:20 한 분 버킷에서는 두 축이

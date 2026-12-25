@@ -15,7 +15,7 @@ mod tests {
         let naive = NaiveDate::from_ymd_opt(year, month, day)
             .and_then(|date| date.and_hms_opt(hour, minute, 0))
             .expect("valid KST wall clock");
-        crate::candle::kst_naive_to_epoch(naive)
+        crate::candle_time::kst_naive_to_epoch(naive)
     }
 
     #[test]
@@ -1163,7 +1163,7 @@ kc20[19]={:.12}/{:.12}/{:.12} kc20[39]={:.12}/{:.12}/{:.12} vol10[10]={:.12} vol
     #[test]
     fn investor_flow_indicators_match_golden_and_never_see_the_future() {
         let rows = investor_flow_golden_rows();
-        let kst = |d: &str, hhmm: &str| crate::candle::kst_naive_to_epoch(
+        let kst = |d: &str, hhmm: &str| crate::candle_time::kst_naive_to_epoch(
             chrono::NaiveDateTime::parse_from_str(&format!("{d}{hhmm}"), "%Y%m%d%H%M").unwrap());
         // Production daily/period labels are 00:00 UTC of the bar's date.
         let utc = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y%m%d").unwrap()

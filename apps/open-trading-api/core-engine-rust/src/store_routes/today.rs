@@ -441,7 +441,7 @@ pub async fn read_sources(
         }
     };
     let date = as_of.with_timezone(&chrono_tz::Asia::Seoul).date_naive();
-    let from = crate::candle::kst_naive_to_epoch(date.and_hms_opt(0, 0, 0).unwrap());
+    let from = crate::candle_time::kst_naive_to_epoch(date.and_hms_opt(0, 0, 0).unwrap());
     crate::intraday_adapter::kr_phase(data_root, "raw_read");
     // BT #126: the bounded CSV read does blocking candle_wal readability/file I/O;
     // keep it off the async worker thread.

@@ -1788,7 +1788,7 @@ fn parse_market_datetime(date: &str, time: &str, clock: MarketClock) -> i64 {
         return 0;
     };
     match clock {
-        MarketClock::Kst => crate::candle::kst_naive_to_epoch(naive),
+        MarketClock::Kst => crate::candle_time::kst_naive_to_epoch(naive),
         MarketClock::NewYork => New_York
             .from_local_datetime(&naive)
             .single()

@@ -1,7 +1,7 @@
 //! The persisted v1 key grammar. The key records issuance facts, which may
 //! differ from the current ticker, exchange or SEC identifiers.
 
-use crate::us_candle_store::normalize_symbol;
+use crate::us_ticker_identity::normalize_symbol;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;

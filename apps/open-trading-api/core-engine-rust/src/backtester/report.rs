@@ -888,7 +888,7 @@ mod n13_tests {
     }
 
     fn kst_epoch(h: u32, m: u32) -> i64 {
-        crate::candle::kst_naive_to_epoch(
+        crate::candle_time::kst_naive_to_epoch(
             chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap().and_hms_opt(h, m, 0).unwrap(),
         )
     }

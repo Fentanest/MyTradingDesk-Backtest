@@ -97,7 +97,7 @@ pub(crate) fn validate_coordinate(c: &str) -> Result<()> {
         !venue.is_empty()
             && matches!(period, "W" | "M" | "Y")
             && !symbol.is_empty()
-            && (venue != "us" || crate::us_candle_store::normalize_symbol(symbol).as_deref() == Some(symbol))
+            && (venue != "us" || crate::us_ticker_identity::normalize_symbol(symbol).as_deref() == Some(symbol))
             && symbol
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || venue == "us" && b == b'.'),

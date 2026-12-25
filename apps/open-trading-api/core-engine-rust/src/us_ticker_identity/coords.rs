@@ -236,7 +236,7 @@ pub(crate) fn parse_us_coordinate(coordinate: &str) -> Option<ParsedUsCoordinate
         }
         ["candle-store", "us", period, file] if *period != "by-id" && valid_period(period) => {
             let symbol = file.strip_suffix(".csv")?;
-            if crate::us_candle_store::normalize_symbol(symbol).as_deref() != Some(symbol) {
+            if crate::us_ticker_identity::normalize_symbol(symbol).as_deref() != Some(symbol) {
                 return None;
             }
             Some(ParsedUsCoordinate::Legacy {
@@ -395,7 +395,7 @@ pub(crate) fn resolve_in_map(
             format!("{start_date} > {end_date}"),
         ));
     }
-    let Some(symbol) = crate::us_candle_store::normalize_symbol(symbol) else {
+    let Some(symbol) = crate::us_ticker_identity::normalize_symbol(symbol) else {
         return Err(ResolveError::unavailable("invalid_symbol"));
     };
     let candidates: Vec<&IdentityRecord> = map
@@ -451,7 +451,7 @@ pub(crate) fn resolve_in_index(
             format!("{start_date} > {end_date}"),
         ));
     }
-    let Some(symbol) = crate::us_candle_store::normalize_symbol(symbol) else {
+    let Some(symbol) = crate::us_ticker_identity::normalize_symbol(symbol) else {
         return Err(ResolveError::unavailable("invalid_symbol"));
     };
     let candidates: Vec<&IdentityRecord> = index
@@ -708,7 +708,7 @@ pub(crate) fn register_or_observe_symbol(
         matches!(detect_layout(data_root)?, UsStoreLayout::ByIdV1 { .. }),
         "{MIGRATION_REQUIRED}"
     );
-    let symbol = crate::us_candle_store::normalize_symbol(symbol)
+    let symbol = crate::us_ticker_identity::normalize_symbol(symbol)
         .context("invalid US writer symbol")?;
     ensure!(
         super::security_key::valid_exchange(exchange),
@@ -762,7 +762,7 @@ pub(crate) fn register_or_observe_symbols(
         let mut changed = false;
         for item in pending {
             let outcome = (|| -> Result<(UsSecurityKey, bool)> {
-                let symbol = crate::us_candle_store::normalize_symbol(item.symbol)
+                let symbol = crate::us_ticker_identity::normalize_symbol(item.symbol)
                     .context("invalid US writer symbol")?;
                 ensure!(
                     super::security_key::valid_exchange(item.exchange),

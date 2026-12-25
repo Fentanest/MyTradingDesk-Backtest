@@ -19,7 +19,7 @@ use crate::{
     indicator_map::resolve_indicator,
     indicators,
     strategy::Action,
-    strategy_runtime_types::WatchBotStockRuntime,
+    strategy_runtime_stock::WatchBotStockRuntime,
 };
 
 use super::{

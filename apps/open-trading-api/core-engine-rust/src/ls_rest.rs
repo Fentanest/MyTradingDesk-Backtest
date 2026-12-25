@@ -2278,7 +2278,7 @@ fn parse_yyyymmdd_hhmmss(date: &str, time: &str) -> i64 {
     // LS 가 주는 날짜·시각은 KST 벽시계다 — 절대 시각으로 바꿔 저장한다.
     chrono::NaiveDate::from_ymd_opt(y, m, d)
         .and_then(|nd| nd.and_hms_opt(hh.min(23), mi.min(59), ss.min(59)))
-        .map(crate::candle::kst_naive_to_epoch)
+        .map(crate::candle_time::kst_naive_to_epoch)
         .unwrap_or(0)
 }
 

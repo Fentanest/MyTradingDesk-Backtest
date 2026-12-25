@@ -69,7 +69,9 @@ use std::time::SystemTime;
 use anyhow::{anyhow, Context, Result};
 #[cfg(test)]
 use chrono::TimeZone;
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc, Weekday};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
+#[cfg(test)]
+use chrono::Weekday;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -400,15 +402,6 @@ pub(crate) async fn manual_retry_one(
 // and the atomic write-then-rename now live in `crate::backfill_util`, shared
 // with the investor-flow store so its crawl has the same hardening.
 
-/// Normalize a venue string to one of krx|nxt|unified (default krx).
-pub fn normalize_venue(venue: &str) -> &'static str {
-    match venue.trim().to_lowercase().as_str() {
-        "nxt" | "nx" => "nxt",
-        "unified" | "un" | "통합" => "unified",
-        _ => "krx",
-    }
-}
-
 /// Map a venue to the LS 통합차트 `exchgubun` (K:KRX / N:NXT / U:통합). Used by the
 /// unified-chart TRs (t8451 일주월년 / t8452 N분) so KRX and NXT come from LS.
 pub fn ls_exchgubun_for_venue(venue: &str) -> &'static str {
@@ -443,17 +436,6 @@ pub fn default_update_venues() -> Vec<String> {
 /// 과거 이력은 보존하되 새 스토어 쓰기를 금지한 종목인가.
 pub(crate) fn is_ingestion_excluded(code: &str) -> bool {
     INGESTION_EXCLUDED_SYMBOLS.contains(&code.trim())
-}
-
-/// Parse a minute period token ("15m","5m",…) → interval minutes, or None when the
-/// token is not a minute period (so daily "D"/"W"/"M"/"Y"/"1mo" stay daily).
-pub fn minute_ncnt(period: &str) -> Option<u32> {
-    period
-        .trim()
-        .to_lowercase()
-        .strip_suffix('m')
-        .and_then(|d| d.parse::<u32>().ok())
-        .filter(|n| *n > 0)
 }
 
 /// Minute periods persisted alongside D/W/M/Y (env `CANDLE_MINUTE_PERIODS`, default
@@ -2155,26 +2137,7 @@ async fn backfill_symbol_period(
     }
 }
 
-struct LoadedSymbols {
-    symbols: Vec<Symbol>,
-    proof_id: String,
-}
-
-/// Checked loader used by the incremental updater. Missing, unreadable, malformed,
-/// and empty masters all block the scope before the first provider call.
-fn load_symbols_checked(data_root: &str) -> Result<LoadedSymbols> {
-    let path = Path::new(data_root).join("shared/catalog/kr/symbols.json");
-    let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-    let symbols = serde_json::from_slice::<Vec<Symbol>>(&bytes)
-        .with_context(|| format!("parse {}", path.display()))?;
-    if symbols.is_empty() {
-        return Err(anyhow!("domestic symbol master contains zero symbols"));
-    }
-    Ok(LoadedSymbols {
-        symbols,
-        proof_id: crate::util::sha256_hex(&bytes),
-    })
-}
+pub(crate) use crate::master::{load_symbols, load_symbols_checked, LoadedSymbols};
 
 /// 정기 갱신·백필의 작업 집합(C3, PLAN-v0.3 §3.3) = 수집 대상 실효 집합(전체 = 마스터,
 /// 목록 = 목록 ∩ 마스터, 수집 제외·휴지통 제외). `proof_id` 는 실효 집합 해시라 목록을
@@ -2200,14 +2163,6 @@ fn kr_leg_removed(data_root: &str, code: &str) -> Option<String> {
     )
 }
 
-/// Compatibility projection for read/backfill consumers. The incremental updater
-/// uses [`load_symbols_checked`] and therefore never turns this fallback into a
-/// successful zero-task campaign.
-pub(crate) fn load_symbols(data_root: &str) -> Vec<Symbol> {
-    load_symbols_checked(data_root)
-        .map(|loaded| loaded.symbols)
-        .unwrap_or_default()
-}
 
 /// Bars a full LS minute-history fetch is expected to hold: LS retains ~1 year and
 /// a KRX regular session has ~385 one-minute bars (≈250 trading days × 385 / ncnt).
@@ -8093,66 +8048,6 @@ pub fn update_is_running() -> bool {
     <CandleProgressStore as crate::backfill_util::ProgressStore>::is_running(&UPDATE_RUNNING)
 }
 
-/// The last weekday (Mon–Fri) on/before the last calendar day of `date`'s month.
-/// KRX/NXT trade Mon–Fri; weekends roll back to Friday. Holiday-agnostic — a period
-/// bar is already finalized by its last calendar weekday, so fetching on that day
-/// (even a holiday) returns the final W/M/Y bar.
-fn last_weekday_of_month(date: NaiveDate) -> NaiveDate {
-    let first_next = if date.month() == 12 {
-        NaiveDate::from_ymd_opt(date.year() + 1, 1, 1)
-    } else {
-        NaiveDate::from_ymd_opt(date.year(), date.month() + 1, 1)
-    }
-    .unwrap();
-    let mut last = first_next - Duration::days(1);
-    while matches!(last.weekday(), Weekday::Sat | Weekday::Sun) {
-        last -= Duration::days(1);
-    }
-    last
-}
-
-/// `period`(D/W/M/Y) 버킷이 **확정되는 날**(그 버킷의 마지막 거래일).
-///
-/// 버킷 동일성 판정에도 그대로 쓴다 — 같은 버킷 ⟺ 같은 마지막 거래일이라,
-/// 별도의 버킷 키 없이 이 한 함수로 "같은 버킷인가 / 그 버킷이 끝났는가"를 모두 답한다.
-/// Legacy reader partition helper only; updater due decisions use N2.
-pub fn bucket_final_trading_day(date: NaiveDate, period: &str) -> NaiveDate {
-    match period.trim().to_ascii_uppercase().as_str() {
-        // ISO 주(월~금)의 금요일.
-        "W" => {
-            let monday = date - Duration::days(date.weekday().num_days_from_monday() as i64);
-            monday + Duration::days(4)
-        }
-        "M" => last_weekday_of_month(date),
-        // 그 해 12월의 마지막 거래일.
-        "Y" => NaiveDate::from_ymd_opt(date.year(), 12, 1)
-            .map(last_weekday_of_month)
-            .unwrap_or(date),
-        // D는 그 날 자체가 버킷이다.
-        _ => date,
-    }
-}
-
-/// venue의 일봉 **정산 시각**(KST `(hh, mm)`). 그 시각이 지나야 그날 봉이 굳는다.
-///
-/// `unified`는 KRX/NXT 중 **늦은 쪽**이다 — 통합봉은 NXT 애프터마켓(~20:00)까지 끝나야
-/// 그날 값이 더 이상 변하지 않는다. `venue_update_time("unified")`는 `_` 분기로 떨어져
-/// KRX 시각(20:10)을 주므로 그대로 쓰면 20:10~20:30 사이 통합봉을 확정으로 오판한다.
-///
-/// KRX 일봉은 가격 = 정규장(15:30), 거래량 = 하루 전체(애프터마켓 16:00~20:00 포함)다
-/// (2026-10-22 사용자 최종 결정). 그래서 KRX 도 [`KR_DAILY_SETTLE_FLOOR`](20:10) 전에는
-/// 그날 봉(거래량)이 형성 중이다.
-pub fn venue_settle_hhmm(venue: &str) -> (u32, u32) {
-    let v = normalize_venue(venue);
-    if v == "unified" {
-        return std::cmp::max(
-            parse_hhmm(&venue_update_time("krx")),
-            parse_hhmm(&venue_update_time("nxt")),
-        );
-    }
-    parse_hhmm(&venue_update_time(v))
-}
-
 /// 이 일/주/월/년봉이 **미확정(진행 중)** 인가 — 날짜가 아니라 **정산 기준**으로 판정한다.
 ///
 /// 이전 PostgreSQL candle-cache helper는 `봉 날짜 < 오늘`이라는 순수 날짜 비교라
@@ -8204,12 +8099,12 @@ fn scheduled_periods() -> Vec<String> {
     periods
 }
 
-/// 국장 일봉 확정·저장 하한(KST). 2026-09-14 KRX 애프터마켓(16:00~20:00) 시행 뒤 KRX
-/// 일봉 거래량은 하루 전체 누적(한투 `acml_vol`, 애프터 포함)이고 가격은 정규장 값이다
-/// (2026-10-22 사용자 최종 결정 — 「그날 거래가 끝난 뒤 확정」). NXT 애프터도 20:00 에 끝난다. 어느 국장 venue 도 이 시각 전에는 그날 봉을 확정·저장하지
-/// 않는다. 옛 설정(`.env.example` 에 있던 `CANDLE_UPDATE_AT_KRX=16:10` 등)이 남아 있어도
-/// [`venue_update_time`] 이 이 시각으로 올려 쓴다.
-pub const KR_DAILY_SETTLE_FLOOR: (u32, u32) = (20, 10);
+pub use crate::candle_time::{
+    bucket_final_trading_day, minute_ncnt, normalize_venue, venue_settle_hhmm,
+    KR_DAILY_SETTLE_FLOOR,
+};
+#[cfg(test)]
+pub(crate) use crate::candle_time::last_weekday_of_month;
 
 /// Parse "HH:MM" (KST) → (hour, minute), defaulting to 20:10 on any malformed input.
 fn parse_hhmm(s: &str) -> (u32, u32) {
@@ -8217,9 +8112,8 @@ fn parse_hhmm(s: &str) -> (u32, u32) {
 }
 
 /// Per-venue daily update time (KST "HH:MM"), never earlier than
-/// [`KR_DAILY_SETTLE_FLOOR`]. `CANDLE_UPDATE_AT_{VENUE}` wins; otherwise krx falls
-/// back to `CANDLE_UPDATE_AT` (default 20:10, after the KRX 애프터마켓 20:00 close)
-/// and nxt defaults to 20:30 (after the NXT 애프터마켓 ~20:00 close).
+/// [`KR_DAILY_SETTLE_FLOOR`]. Delegates formatting/defaults to the shared
+/// `candle_time` helper and preserves the stored daily schedule floor.
 pub fn venue_update_time(venue: &str) -> String {
     let configured = configured_venue_update_time(venue);
     if parse_hhmm(&configured) < KR_DAILY_SETTLE_FLOOR {
@@ -8231,22 +8125,7 @@ pub fn venue_update_time(venue: &str) -> String {
 
 /// The raw configured value (env or default) before the [`KR_DAILY_SETTLE_FLOOR`] clamp.
 fn configured_venue_update_time(venue: &str) -> String {
-    let v = normalize_venue(venue);
-    let key = format!("CANDLE_UPDATE_AT_{}", v.to_uppercase());
-    if let Ok(t) = std::env::var(&key) {
-        let t = t.trim();
-        if !t.is_empty() {
-            return t.to_string();
-        }
-    }
-    match v {
-        "nxt" => "20:30".to_string(),
-        _ => std::env::var("CANDLE_UPDATE_AT")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "20:10".to_string()),
-    }
+    crate::candle_time::venue_update_time(venue)
 }
 
 /// BT #68: a backfill that stopped on a collector pause keeps `paused_resume_pending`.
@@ -11714,7 +11593,7 @@ mod live_leg_tests {
 
     /// 분봉 ts 규약 = 절대 시각(KST 벽시계 → epoch).
     fn minute_ts(y: i32, m: u32, d: u32, hh: u32, mi: u32) -> i64 {
-        crate::candle::kst_naive_to_epoch(kst(y, m, d, hh, mi))
+        crate::candle_time::kst_naive_to_epoch(kst(y, m, d, hh, mi))
     }
 
     /// **회귀 고정: 오늘 봉이 존재할 수 없는 구간엔 LS 일봉 콜이 0이다.**

@@ -2619,6 +2619,7 @@ mod tests {
                     state: crate::data_integrity_ledger::CalendarState::ConfirmedOpen,
                     source: "fixture".into(),
                     proof: crate::data_integrity_ledger::CalendarProof {
+                        import: None,
                         official: None,
                         proof_id: format!("calendar-{date}"),
                         kind: "fixture".into(),

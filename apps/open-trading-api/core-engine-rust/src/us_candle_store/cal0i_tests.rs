@@ -37,6 +37,7 @@ fn fixture(symbols: usize) -> (Fixture, UpdatePlan) {
             },
             source: "cal0i-offline".into(),
             proof: CalendarProof {
+                import: None,
                 official: None,
                 proof_id: format!("cal0i:{day}"),
                 kind: "fixture".into(),
@@ -679,6 +680,7 @@ fn bt149_fixture_with_layout(
             },
             source: "bt149-offline".into(),
             proof: CalendarProof {
+                import: None,
                 official: None,
                 proof_id: format!("bt149:{day}"),
                 kind: "fixture".into(),

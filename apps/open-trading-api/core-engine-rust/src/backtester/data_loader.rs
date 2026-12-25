@@ -1202,7 +1202,7 @@ fn parse_date_time(date: &str, time: &str) -> Result<i64> {
     let naive = chrono::NaiveDateTime::parse_from_str(&combined, "%Y%m%d%H%M%S")
         .with_context(|| format!("invalid date/time: {date} {time}"))?;
     // 국내 분봉 날짜·시각은 KST 벽시계다 — 저장 ts 와 같은 절대 시각 기준으로.
-    Ok(crate::candle::kst_naive_to_epoch(naive))
+    Ok(crate::candle_time::kst_naive_to_epoch(naive))
 }
 
 #[cfg(test)]

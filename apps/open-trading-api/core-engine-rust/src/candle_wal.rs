@@ -51,7 +51,7 @@ pub mod write_admission {
     //! This is a closed set of input types, not a source-string allowlist.
     use crate::{
         candle::Candle, candle_csv::Row,
-        us_candle_store::session_display_candle::SessionDisplayCandle,
+        session_display_candle::SessionDisplayCandle,
     };
     use anyhow::{bail, Result};
     use std::borrow::Cow;

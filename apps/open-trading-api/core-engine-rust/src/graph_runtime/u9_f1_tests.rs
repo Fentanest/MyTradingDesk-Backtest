@@ -102,7 +102,7 @@ fn u9_f1_reviewer_future_suffix_changes_past_aux_signal() {
     ]);
     let edges=[("t","manage"),("manage","stamp"),("t","gate"),("gate","buy")].into_iter().map(|(a,b)|crate::graph_runtime::model::RuntimeGraphEdge{source:a.into(),target:b.into(),branch:if a=="gate"{Some("true".into())}else{None}}).collect();
     let graph=crate::graph_runtime::model::build_plan("bar_close".into(),BTreeMap::new(),BTreeMap::new(),Default::default(),nodes,edges).unwrap();
-    let mut row=crate::strategy_runtime_types::WatchBotStockRuntime::default();
+    let mut row=crate::strategy_runtime_stock::WatchBotStockRuntime::default();
     row.graph_state.insert("__historical_replay".into(),json!(true));
     let sa=evaluate_graph_plan_with_context(&graph,&row,&base,Some(&prefix),&BTreeMap::new()).unwrap();
     let sb=evaluate_graph_plan_with_context(&graph,&row,&base,Some(&full),&BTreeMap::new()).unwrap();
