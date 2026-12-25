@@ -1259,6 +1259,7 @@ fn sync_parent(path: &Path) -> Result<()> {
     crate::backfill_util::sync_parent(path)
 }
 
+#[cfg(test)]
 pub fn write_synced_with(path: &Path, body: &[u8], private: bool) -> Result<()> {
     create_parent(path)?;
     let mut options = OpenOptions::new();

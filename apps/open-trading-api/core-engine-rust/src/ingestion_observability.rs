@@ -1603,7 +1603,7 @@ fn campaign_with_stamps(
         )?;
         let denominator: crate::candle_due::Denominator =
             serde_json::from_value(raw["denominator"].clone()).map_err(|_| invalid())?;
-        if !crate::util::is_valid_sha256_hex(&reference)
+        if !crate::util::is_valid_sha256_hex(reference)
             || denominator.coordinates_count as u64 != total
         {
             return Err(invalid());
