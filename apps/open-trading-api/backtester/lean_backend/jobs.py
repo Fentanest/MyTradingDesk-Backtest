@@ -3,17 +3,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from .atomic_io import write_json_atomic
+from .market_clock import utc_now
 
 logger = logging.getLogger(__name__)
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return utc_now().isoformat()
 
 
 @dataclass
@@ -127,16 +128,12 @@ class JobStore:
         path = self._path(job.job_id)
         if path is None:
             return
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        try:
-            tmp.write_text(
-                json.dumps(job.to_dict(), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            os.replace(tmp, path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        write_json_atomic(
+            path,
+            job.to_dict(),
+            ensure_ascii=False,
+            indent=2,
+        )
 
     def _mark_incomplete_jobs_interrupted(self) -> None:
         for job in self._items.values():

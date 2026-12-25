@@ -23,7 +23,15 @@ from zoneinfo import ZoneInfo
 import httpx
 from kis_backtest.models.market_data import Bar, IndexBar
 
+from .candle_store_common import (
+    DAILY_TIMEFRAMES,
+    CandleStoreDataError,
+    CandleStoreError,
+    normalize_timeframe,
+    safe_component,
+)
 from .canonical_read import read_canonical_text
+from .market_clock import ET, KST
 from .us_identity import (
     WARNING_HISTORICAL_LIFECYCLE_SELECTED,
     ResolveError,
@@ -35,9 +43,6 @@ from .us_identity import (
 
 logger = logging.getLogger(__name__)
 
-DAILY_TIMEFRAMES = {"D", "W", "M", "Y"}
-KST = ZoneInfo("Asia/Seoul")
-ET = ZoneInfo("America/New_York")
 INDEX_SYMBOLS = {
     ("krx", "kospi"): "001",
     ("krx", "0001"): "001",
@@ -49,10 +54,6 @@ INDEX_SYMBOLS = {
     ("us", "comp"): "NAS@IXIC",
     ("us", "dji"): "DJI@DJI",
 }
-
-
-class CandleStoreError(RuntimeError):
-    """Base error for checked historical reads."""
 
 
 @dataclass
@@ -79,8 +80,7 @@ class CandleStoreRangeError(CandleStoreError):
         )
 
 
-class CandleStoreDataError(CandleStoreError):
-    """Raised when a canonical file violates the six-column integrity contract."""
+_safe_component = safe_component
 
 
 def _source_metadata(path):
@@ -95,41 +95,12 @@ def _source_metadata(path):
     return metadata
 
 
-def _safe_component(raw: str) -> str:
-    value = raw.strip()
-    if (
-        not value
-        or ".." in value
-        or any(
-            not (char.isascii() and (char.isalnum() or char in "-_@."))
-            for char in value
-        )
-    ):
-        raise CandleStoreDataError(f"unsafe candle-store component: {raw!r}")
-    return value
-
-
 def is_trashed(data_root: Path, market: str, symbol: str) -> bool:
     from .candle_trash import is_trashed as predicate
     try:
         return predicate(data_root, market, symbol)
     except ValueError as exc:
         raise CandleStoreDataError(str(exc)) from exc
-
-
-def normalize_timeframe(raw: str) -> str:
-    value = raw.strip()
-    lowered = value.lower()
-    return {
-        "d": "D",
-        "1d": "D",
-        "w": "W",
-        "1w": "W",
-        "m": "M",
-        "1mo": "M",
-        "y": "Y",
-        "1y": "Y",
-    }.get(lowered, lowered)
 
 
 def period_label_bounds(label, timeframe):

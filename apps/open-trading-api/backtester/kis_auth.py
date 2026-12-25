@@ -7,6 +7,7 @@ import copy
 import json
 import logging
 import os
+import tempfile
 import time
 from base64 import b64decode
 from collections import namedtuple
@@ -81,13 +82,23 @@ token_tmp = os.path.join(
 )  # 토큰 로컬저장시 파일명 년월일
 
 
+def _ensure_token_dir(path):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    return directory
+
+
 def _ensure_token_file(path=None):
     """토큰 파일은 import 시점이 아니라 실제 저장 시점에 만든다."""
     target = token_tmp if path is None else path
-    os.makedirs(os.path.dirname(target), exist_ok=True)
+    _ensure_token_dir(target)
     if not os.path.exists(target):
-        with open(target, "w", encoding="utf-8"):
-            pass
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(descriptor)
 
 
 # 앱키, 앱시크리트, 계좌번호 등은 루트 `.env` 또는 현재 셸 환경변수에서 읽습니다.
@@ -140,10 +151,23 @@ def save_token(my_token, my_expired, svr=None):
     # print('Save token date: ', valid_date)
     svr = svr or _last_svr
     path = _token_path(svr) if svr else token_tmp
-    _ensure_token_file(path)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(f"token: {my_token}\n")
-        f.write(f"valid-date: {valid_date}\n")
+    directory = _ensure_token_dir(path)
+    descriptor, temp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(f"token: {my_token}\n")
+            handle.write(f"valid-date: {valid_date}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+    finally:
+        try:
+            os.unlink(temp_path)
+        except FileNotFoundError:
+            pass
 
 
 # 토큰 확인 (토큰값, 토큰 유효시간_1일, 6시간 이내 발급신청시는 기존 토큰값과 동일, 발급시 알림톡 발송)
