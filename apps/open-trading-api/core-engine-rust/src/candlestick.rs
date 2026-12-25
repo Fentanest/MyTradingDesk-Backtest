@@ -130,6 +130,9 @@ const NEAR: Setting = DEFAULTS[8];
 fn body(c: &DecimalBar) -> Decimal {
     (c.close - c.open).abs()
 }
+fn upper(c: &DecimalBar) -> Decimal {
+    c.high - c.open.max(c.close)
+}
 pub(super) fn color(c: &DecimalBar) -> f64 {
     if c.close >= c.open {
         1.0
@@ -149,9 +152,6 @@ pub(super) fn hi(c: &DecimalBar) -> Decimal {
 }
 pub(super) fn lo(c: &DecimalBar) -> Decimal {
     c.open.min(c.close)
-}
-fn upper(c: &DecimalBar) -> Decimal {
-    c.high - c.open.max(c.close)
 }
 fn lower_shadow(c: &DecimalBar) -> Decimal {
     c.open.min(c.close) - c.low
