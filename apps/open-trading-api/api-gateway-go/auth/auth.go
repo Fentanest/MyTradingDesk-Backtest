@@ -15,9 +15,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/atomicfile"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/kst"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/config"
-	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/atomicfile"
-	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/kst"
 )
 
 // TokenResponse mirrors the KIS /oauth2/tokenP response.
@@ -157,7 +158,7 @@ func newManager(cfg *config.Config, cacheDir string) *Manager {
 		cfg:             cfg,
 		credentialLabel: "kis:prod",
 		generation:      make(map[string]uint64),
-		client:          &http.Client{Timeout: 10 * time.Second},
+		client:          &http.Client{Timeout: 10 * time.Second, Transport: netdial.IPv4Transport()},
 		cacheDir:        strings.TrimSpace(cacheDir),
 		cache:           make(map[cacheKey]TokenResponse),
 		pending:         make(map[string]*tokenFlight),

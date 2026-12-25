@@ -1,7 +1,7 @@
 package handlers
 
 import (
-	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/kst"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/kst"
 )
 
 // 국장 벽시계 존과 그 위에서 만드는 거래일.
@@ -27,6 +27,6 @@ import (
 // 판정은 `scripts/tz-matrix-test.sh` 로 옮겼다. 여러 `TZ` 에서 같은 결과가 나오는지
 // 기계가 검사한다.
 //
-// KST 존은 internal/kst 공용 패키지에서 한 번만 정의하고, handlers는 기존
+// KST 존은 pkg/svckit/kst 공용 패키지에서 한 번만 정의하고, handlers는 기존
 // kstZone 이름을 그대로 유지해 호출부 호환성을 보존한다.
 var kstZone = kst.Location()

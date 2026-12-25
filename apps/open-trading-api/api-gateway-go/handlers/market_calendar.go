@@ -47,9 +47,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/atomicfile"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/et"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/kst"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/config"
-	"github.com/koreainvestment/open-trading-api/api-gateway-go/internal/atomicfile"
 )
 
 const (
@@ -235,7 +239,8 @@ func NewMarketCalendarService(deps *Deps) *MarketCalendarService {
 
 func newFinnhubCalendarHTTPClient() *http.Client {
 	return &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:   10 * time.Second,
+		Transport: netdial.IPv4Transport(),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -298,21 +303,13 @@ func (s *MarketCalendarService) CollectDue(ctx context.Context, now time.Time) e
 }
 
 func finnhubCalendarCollectionDate(now time.Time) string {
-	location, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		panic(err)
-	}
-	return now.In(location).Format("20060102")
+	return et.DateYYYYMMDD(now)
 }
 
 func usCalendarSettledDate(now time.Time) string {
-	location, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		panic(err)
-	}
-	et := now.In(location)
-	date := time.Date(et.Year(), et.Month(), et.Day(), 0, 0, 0, 0, location)
-	if et.Hour() < 20 || (et.Hour() == 20 && et.Minute() < 10) {
+	local := et.In(now)
+	date := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, et.Location())
+	if local.Hour() < 20 || (local.Hour() == 20 && local.Minute() < 10) {
 		date = date.AddDate(0, 0, -1)
 	}
 	return date.Format("20060102")
@@ -904,7 +901,7 @@ func (s *MarketCalendarService) claim(provider, date string, now time.Time) (boo
 	if err := file.Close(); err != nil {
 		return false, err
 	}
-	if err := syncCalendarDirectory(directory); err != nil {
+	if err := fsutil.SyncDir(directory); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -1178,13 +1175,9 @@ func (s *MarketCalendarService) marketLedgerGeneration() (g *marketLedgerGenerat
 	now := time.Now()
 	for _, e := range ledger.Entries {
 		if e.Proof.Kind == calendarImport && !importPast(e.Market, e.Date, now) {
-			zone := "Asia/Seoul"
+			loc := kst.Location()
 			if e.Market == "us" {
-				zone = "America/New_York"
-			}
-			loc, err := time.LoadLocation(zone)
-			if err != nil {
-				return nil, err
+				loc = et.Location()
 			}
 			local := now.In(loc)
 			expiry := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, loc)
@@ -1324,15 +1317,5 @@ func writeCalendarAtomic(path string, value any) error {
 }
 
 func writeCalendarBytesAtomic(path string, raw []byte) error {
-	return atomicfile.WriteFile(path, raw, atomicfile.Options{
-		MkdirAll:    true,
-		DirMode:     0o750,
-		Mode:        0o640,
-		TempPattern: ".calendar-*.tmp",
-		SyncDir:     true,
-	})
-}
-
-func syncCalendarDirectory(directory string) error {
-	return atomicfile.SyncDir(directory)
+	return atomicfile.WriteFile(path, raw, atomicfile.ExactFileOptions(0o640, ".calendar-*.tmp"))
 }

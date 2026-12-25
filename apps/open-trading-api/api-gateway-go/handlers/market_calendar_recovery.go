@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 	lsbroker "github.com/koreainvestment/open-trading-api/api-gateway-go/ls"
 )
 
@@ -573,7 +574,7 @@ func RunUSCalendarRecovery(ctx context.Context, a USRecoveryApproval, digest, mo
 		if closeErr != nil {
 			return result, closeErr
 		}
-		if err := syncCalendarDirectory(runDir); err != nil {
+		if err := fsutil.SyncDir(runDir); err != nil {
 			return result, err
 		}
 	}

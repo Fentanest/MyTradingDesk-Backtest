@@ -225,3 +225,83 @@ func TestStandardizeHTTPErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestHTTPErrorEnvelopeFixtures(t *testing.T) {
+	for status, code := range map[int]string{
+		400: "invalid_request", 404: "not_found", 409: "conflict",
+		422: "validation_error", 500: "internal_error",
+	} {
+		handler := StandardizeHTTPErrors(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "fixture message"})
+		}))
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/fixture", nil))
+		payload := decodeEnvelope(t, response.Body.Bytes())
+		if payload["code"] != code || payload["message"] != "fixture message" || payload["details"] == nil {
+			t.Fatalf("status=%d payload=%#v", status, payload)
+		}
+	}
+}
+
+func TestCodeForStatusFallback(t *testing.T) {
+	if got := CodeForStatus(418); got != "http_error" {
+		t.Fatalf("CodeForStatus(418) = %q, want http_error", got)
+	}
+	if got := CodeForStatus(404); got != "not_found" {
+		t.Fatalf("CodeForStatus(404) = %q, want not_found", got)
+	}
+	for _, status := range []int{0, 200, 301, 418, 599} {
+		if got := ErrorCode(status); got != "" {
+			t.Fatalf("ErrorCode(%d) = %q, want empty", status, got)
+		}
+	}
+}
+
+func TestMessageExtraction(t *testing.T) {
+	cases := []struct {
+		name    string
+		details any
+		status  int
+		want    string
+	}{
+		{"string trimmed", "  hello  ", 400, "hello"},
+		{"flat message", map[string]any{"message": " m "}, 400, "m"},
+		{"flat detail", map[string]any{"detail": " d "}, 400, "d"},
+		{"flat error", map[string]any{"error": " e "}, 400, "e"},
+		{"nested message", map[string]any{"error": map[string]any{"message": " nested msg "}}, 400, "nested msg"},
+		{"nested detail", map[string]any{"error": map[string]any{"detail": " nested detail "}}, 400, "nested detail"},
+		{"nested code", map[string]any{"error": map[string]any{"code": " invalid_query "}}, 400, "invalid_query"},
+		{"422 fallback", map[string]any{}, 422, "request validation failed"},
+		{"status text", map[string]any{}, 400, "Bad Request"},
+		{"no status text", map[string]any{}, 599, "HTTP error"},
+		{"nil details", nil, 503, "Service Unavailable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Message(tc.details, tc.status); got != tc.want {
+				t.Fatalf("Message(%#v, %d) = %q, want %q", tc.details, tc.status, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeTrimsCodeAndHandlesNestedError(t *testing.T) {
+	raw := []byte(`{"code":"   ","message":"x","details":{}}`)
+	payload := decodeEnvelope(t, Normalize(400, raw))
+	if payload["code"] != "invalid_request" || payload["message"] != "x" {
+		t.Fatalf("payload = %#v", payload)
+	}
+
+	nested := []byte(`{"error":{"code":"invalid_query","message":"bad query"}}`)
+	payload = decodeEnvelope(t, Normalize(400, nested))
+	if payload["message"] != "bad query" || payload["code"] != "invalid_request" {
+		t.Fatalf("nested payload = %#v", payload)
+	}
+
+	unmapped := decodeEnvelope(t, Normalize(599, nil))
+	if unmapped["code"] != "http_error" || unmapped["message"] != "HTTP error" {
+		t.Fatalf("unmapped payload = %#v", unmapped)
+	}
+}

@@ -51,14 +51,51 @@ func ErrorCode(status int) string {
 	}[status]
 }
 
+// CodeForStatus maps an HTTP status to the common envelope error code,
+// falling back to "http_error" for unmapped statuses.
+func CodeForStatus(status int) string {
+	if code := ErrorCode(status); code != "" {
+		return code
+	}
+	return "http_error"
+}
+
+// Message extracts the human-readable message from an arbitrary error body
+// value. It checks string details, the common message/detail/error keys, and
+// the nested error object (message/detail/code). Status 422 has a validation
+// fallback; other statuses use http.StatusText and finally "HTTP error".
+func Message(details any, status int) string {
+	if message, ok := details.(string); ok && strings.TrimSpace(message) != "" {
+		return strings.TrimSpace(message)
+	}
+	if payload, ok := details.(map[string]any); ok {
+		for _, key := range []string{"message", "detail", "error"} {
+			if message, ok := payload[key].(string); ok && strings.TrimSpace(message) != "" {
+				return strings.TrimSpace(message)
+			}
+		}
+		if nested, ok := payload["error"].(map[string]any); ok {
+			for _, key := range []string{"message", "detail", "code"} {
+				if message, ok := nested[key].(string); ok && strings.TrimSpace(message) != "" {
+					return strings.TrimSpace(message)
+				}
+			}
+		}
+	}
+	if status == http.StatusUnprocessableEntity {
+		return "request validation failed"
+	}
+	if message := http.StatusText(status); message != "" {
+		return message
+	}
+	return "HTTP error"
+}
+
 // Normalize converts an arbitrary error body into the common
 // {code, message, details} envelope. An already valid envelope is preserved
 // byte-for-byte.
 func Normalize(status int, raw []byte) []byte {
-	code := ErrorCode(status)
-	if code == "" {
-		code = "http_error"
-	}
+	code := CodeForStatus(status)
 	var details any
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &details); err != nil {
@@ -67,32 +104,14 @@ func Normalize(status int, raw []byte) []byte {
 	}
 	if payload, ok := details.(map[string]any); ok {
 		_, hasDetails := payload["details"]
-		if _, codeOK := payload["code"].(string); codeOK && hasDetails {
-			if message, messageOK := payload["message"].(string); messageOK && strings.TrimSpace(message) != "" {
+		if code, codeOK := payload["code"].(string); codeOK && strings.TrimSpace(code) != "" {
+			if message, messageOK := payload["message"].(string); messageOK && strings.TrimSpace(message) != "" && hasDetails {
 				return raw
 			}
 		}
 	}
-	message := ""
-	if payload, ok := details.(map[string]any); ok {
-		for _, key := range []string{"message", "detail", "error"} {
-			if candidate, ok := payload[key].(string); ok && strings.TrimSpace(candidate) != "" {
-				message = strings.TrimSpace(candidate)
-				break
-			}
-		}
-	} else if candidate, ok := details.(string); ok {
-		message = strings.TrimSpace(candidate)
-	}
-	if message == "" {
-		if status == http.StatusUnprocessableEntity {
-			message = "request validation failed"
-		} else {
-			message = http.StatusText(status)
-		}
-	}
 	normalized, _ := json.Marshal(map[string]any{
-		"code": code, "message": message, "details": details,
+		"code": code, "message": Message(details, status), "details": details,
 	})
 	return normalized
 }

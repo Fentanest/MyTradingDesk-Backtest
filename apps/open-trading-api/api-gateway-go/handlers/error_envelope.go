@@ -1,11 +1,10 @@
 package handlers
 
 import (
-	"encoding/json"
 	"errors"
-	"net/http"
 	"strings"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/httperr"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -23,61 +22,11 @@ type httpErrorEnvelope struct {
 }
 
 func errorCodeForStatus(status int) string {
-	switch status {
-	case fiber.StatusBadRequest:
-		return "invalid_request"
-	case fiber.StatusUnauthorized:
-		return "unauthorized"
-	case fiber.StatusForbidden:
-		return "forbidden"
-	case fiber.StatusNotFound:
-		return "not_found"
-	case fiber.StatusMethodNotAllowed:
-		return "method_not_allowed"
-	case fiber.StatusConflict:
-		return "conflict"
-	case fiber.StatusUnprocessableEntity:
-		return "validation_error"
-	case fiber.StatusTooManyRequests:
-		return "rate_limited"
-	case fiber.StatusInternalServerError:
-		return "internal_error"
-	case fiber.StatusBadGateway:
-		return "upstream_error"
-	case fiber.StatusServiceUnavailable:
-		return "service_unavailable"
-	case fiber.StatusGatewayTimeout:
-		return "upstream_timeout"
-	default:
-		return "http_error"
-	}
+	return httperr.CodeForStatus(status)
 }
 
 func errorMessage(details any, status int) string {
-	if message, ok := details.(string); ok && strings.TrimSpace(message) != "" {
-		return strings.TrimSpace(message)
-	}
-	if payload, ok := details.(map[string]any); ok {
-		for _, key := range []string{"message", "detail", "error"} {
-			if message, ok := payload[key].(string); ok && strings.TrimSpace(message) != "" {
-				return strings.TrimSpace(message)
-			}
-		}
-		if nested, ok := payload["error"].(map[string]any); ok {
-			for _, key := range []string{"message", "detail", "code"} {
-				if message, ok := nested[key].(string); ok && strings.TrimSpace(message) != "" {
-					return strings.TrimSpace(message)
-				}
-			}
-		}
-	}
-	if status == fiber.StatusUnprocessableEntity {
-		return "request validation failed"
-	}
-	if message := http.StatusText(status); message != "" {
-		return message
-	}
-	return "HTTP error"
+	return httperr.Message(details, status)
 }
 
 func writeErrorEnvelope(c *fiber.Ctx, status int, message string, details any) error {
@@ -96,25 +45,7 @@ func preserveBrokerError(c *fiber.Ctx) {
 }
 
 func normalizeErrorBody(status int, body []byte) ([]byte, error) {
-	var details any
-	if len(body) > 0 {
-		if err := json.Unmarshal(body, &details); err != nil {
-			details = strings.TrimSpace(string(body))
-		}
-	}
-	if payload, ok := details.(map[string]any); ok {
-		_, hasDetails := payload["details"]
-		if code, codeOK := payload["code"].(string); codeOK && strings.TrimSpace(code) != "" {
-			if message, messageOK := payload["message"].(string); messageOK && strings.TrimSpace(message) != "" && hasDetails {
-				return body, nil
-			}
-		}
-	}
-	return json.Marshal(httpErrorEnvelope{
-		Code:    errorCodeForStatus(status),
-		Message: errorMessage(details, status),
-		Details: details,
-	})
+	return httperr.Normalize(status, body), nil
 }
 
 func StandardizeHTTPErrors(c *fiber.Ctx) error {

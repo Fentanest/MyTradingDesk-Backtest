@@ -43,6 +43,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 )
 
 const (
@@ -294,7 +296,7 @@ func (s *MarketCalendarService) claimUSRequery(provider, date string, attempt in
 	if err := file.Close(); err != nil {
 		return false, err
 	}
-	return true, syncCalendarDirectory(directory)
+	return true, fsutil.SyncDir(directory)
 }
 
 // usLedgerConfirmed returns dates the canonical ledger already confirms. A
@@ -486,5 +488,5 @@ func writeCalendarBytesExclusive(path string, raw []byte) error {
 		}
 		return err
 	}
-	return syncCalendarDirectory(directory)
+	return fsutil.SyncDir(directory)
 }

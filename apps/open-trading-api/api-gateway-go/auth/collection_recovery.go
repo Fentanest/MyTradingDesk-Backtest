@@ -9,8 +9,9 @@ import (
 	"time"
 )
 
-// CredentialLabel is an owner-assigned, secret-free identity. PROD aliases
-// share the PROD owner; a distinct collection-only owner is key number 2.
+// CredentialLabel is the owner-assigned, secret-free PROD identity. Aliases
+// that share an owner also share recovery; a distinct collection-only owner is
+// numbered separately (key 2).
 func (m *Manager) CredentialLabel() string { return m.credentialLabel }
 
 // TokenWithGeneration binds a physical request to the cached token generation.

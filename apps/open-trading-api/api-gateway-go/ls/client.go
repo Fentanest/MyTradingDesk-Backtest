@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/config"
 )
 
@@ -49,7 +50,7 @@ func NewClient(cfg *config.Config) *Client {
 	return &Client{
 		cfg:               cfg,
 		coordinatorURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("LS_COORDINATOR_URL")), "/"),
-		coordinatorHTTP:   &http.Client{Timeout: 5 * time.Minute},
+		coordinatorHTTP:   &http.Client{Timeout: 5 * time.Minute, Transport: netdial.IPv4Transport()},
 		coordinatorSecret: bytes.TrimSpace(secret),
 	}
 }

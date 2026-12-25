@@ -10,21 +10,26 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/et"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/kst"
 )
 
 const calendarImport = "market-calendar-import-v1"
 const calendarFrozen = "market-calendar-frozen-v1"
 
 func importPast(market, day string, now time.Time) bool {
-	zone := "Asia/Seoul"
-	if market == "us" {
-		zone = "America/New_York"
-	} else if market != "kr" {
+	var loc *time.Location
+	switch market {
+	case "kr":
+		loc = kst.Location()
+	case "us":
+		loc = et.Location()
+	default:
 		return false
 	}
-	loc, err := time.LoadLocation(zone)
 	d, de := time.Parse("20060102", day)
-	return err == nil && de == nil && d.Format("20060102") == day && day < now.In(loc).Format("20060102")
+	return de == nil && d.Format("20060102") == day && day < now.In(loc).Format("20060102")
 }
 
 // A': compare calendar days in the market zone, including across DST.
@@ -32,12 +37,11 @@ func importPastCovered(market, day string, now, checked time.Time) bool {
 	if !importPast(market, day, now) {
 		return false
 	}
-	zone := "Asia/Seoul"
+	loc := kst.Location()
 	if market == "us" {
-		zone = "America/New_York"
+		loc = et.Location()
 	}
-	loc, err := time.LoadLocation(zone)
-	return err == nil && day <= checked.In(loc).AddDate(0, 0, 7).Format("20060102")
+	return day <= checked.In(loc).AddDate(0, 0, 7).Format("20060102")
 }
 
 func importTagged(e marketCalendarLedgerEntry) bool {
@@ -728,23 +732,21 @@ func (snap *importReadinessSnapshot) countRows(ledger *marketCalendarLedger) {
 		if e.Proof.Kind == calendarImport && p != nil {
 			parsed, err := time.Parse(time.RFC3339Nano, osText(p.Entry["last_valid_checked_at"]))
 			if err == nil {
-				zone := "Asia/Seoul"
+				loc := kst.Location()
 				if e.Market == "us" {
-					zone = "America/New_York"
+					loc = et.Location()
 				}
-				if loc, err := time.LoadLocation(zone); err == nil {
-					if day, err := time.ParseInLocation("20060102", e.Date, loc); err == nil {
-						at, midnight, covered, importAtOK = parsed, time.Date(day.Year(), day.Month(), day.Day()+1, 0, 0, 0, 0, loc).Unix(), e.Date <= parsed.In(loc).AddDate(0, 0, 7).Format("20060102"), true
-						// Warnings are admission-independent: the old health
-						// counted stale import proofs even when unverified.
-						warnStart := at.Unix() + 48*3600 + 1
-						if covered {
-							if warnStart < midnight {
-								snap.pushWarning(warnStart, midnight)
-							}
-						} else {
-							snap.pushWarning(warnStart, readinessMaxTime)
+				if day, err := time.ParseInLocation("20060102", e.Date, loc); err == nil {
+					at, midnight, covered, importAtOK = parsed, time.Date(day.Year(), day.Month(), day.Day()+1, 0, 0, 0, 0, loc).Unix(), e.Date <= parsed.In(loc).AddDate(0, 0, 7).Format("20060102"), true
+					// Warnings are admission-independent: the old health
+					// counted stale import proofs even when unverified.
+					warnStart := at.Unix() + 48*3600 + 1
+					if covered {
+						if warnStart < midnight {
+							snap.pushWarning(warnStart, midnight)
 						}
+					} else {
+						snap.pushWarning(warnStart, readinessMaxTime)
 					}
 				}
 			}
