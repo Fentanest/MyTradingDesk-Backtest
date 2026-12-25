@@ -6,38 +6,31 @@ list_presets, get_preset_yaml, validate_yaml, list_indicators
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any, Dict, List, Optional
 
 import requests
 
-from kis_mcp.schemas import success_response, error_response
+from kis_mcp.schemas import error_response, success_response
 from kis_mcp.strategy_runtime import (
     list_preset_summaries,
     render_preset_yaml,
     validate_yaml_content,
 )
+from kis_mcp.tools._api import api_base_url, api_timeout, trade_mode
 
 logger = logging.getLogger(__name__)
 
 
 def _api_base_url() -> str:
-    return os.environ.get(
-        "TRADING_API_GATEWAY_URL",
-        os.environ.get("KIS_API_BASE_URL", f"http://127.0.0.1:{os.environ.get('API_GATEWAY_PORT', '3097')}"),
-    ).rstrip("/")
+    return api_base_url()
 
 
 def _trade_mode() -> str:
-    return "prod"
+    return trade_mode()
 
 
 def _api_timeout() -> float:
-    raw = os.environ.get("KIS_API_TIMEOUT", "30")
-    try:
-        return float(raw)
-    except ValueError:
-        return 30.0
+    return api_timeout(default=30.0)
 
 
 def list_presets() -> dict:

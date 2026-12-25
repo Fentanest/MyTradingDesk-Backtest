@@ -12,6 +12,7 @@ from typing import Any, ClassVar, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..core.schema_utils import validate_strategy_id
 from .normalization import (
     boolean_fields,
     known_keys,
@@ -329,11 +330,7 @@ class StrategyConfig(ExecutionModel):
     @classmethod
     def validate_strategy_id(cls, value: str) -> str:
         """전략 ID를 코드·경로에 안전한 식별자로 제한한다."""
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value):
-            raise ValueError(
-                "strategy.id must be 1-64 characters using letters, numbers, '_' or '-'"
-            )
-        return value
+        return validate_strategy_id(value)
     _INDICATOR_ID_ALIASES: ClassVar[dict[str, str]] = {
         "max": "maximum",
         "max.": "maximum",

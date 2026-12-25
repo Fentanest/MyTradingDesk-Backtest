@@ -21,7 +21,12 @@ logger = logging.getLogger(__name__)
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from kis_backtest.file.normalization import POSITION_SIZING_ALIASES, canonical_sizing_basis
+from kis_backtest.file.normalization import (
+    POSITION_SIZING_ALIASES,
+    canonical_sizing_basis,
+)
+
+from .schema_utils import validate_strategy_id
 
 
 class OperatorType(str, Enum):
@@ -407,7 +412,8 @@ def _normalize_stop_loss_basis(raw: Any) -> str:
     떨어뜨리지 않고 거절한다 — 오타가 다른 손절 기준으로 바뀌면 손실 폭이 달라진다.
     """
     from kis_backtest.file.normalization import (
-        STOP_LOSS_BASIS_DEFAULT, canonical_stop_loss_basis,
+        STOP_LOSS_BASIS_DEFAULT,
+        canonical_stop_loss_basis,
     )
 
     if raw is None:
@@ -481,11 +487,7 @@ class StrategySchema(BaseModel):
     @classmethod
     def validate_strategy_id(cls, value: str) -> str:
         """전략 ID를 코드·경로에 안전한 식별자로 제한한다."""
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value):
-            raise ValueError(
-                "strategy.id must be 1-64 characters using letters, numbers, '_' or '-'"
-            )
-        return value
+        return validate_strategy_id(value)
 
     @model_validator(mode='after')
     def auto_populate_candlesticks(self) -> 'StrategySchema':
@@ -498,6 +500,7 @@ class StrategySchema(BaseModel):
         candlesticks: [{id: gravestone_doji, alias: gravestone_doji_1}] 자동 추가
         """
         import re
+
         from kis_backtest.core.candlestick import CANDLESTICK_REGISTRY
 
         # 기존 캔들스틱 alias 수집

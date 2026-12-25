@@ -3,48 +3,35 @@
 한국 주식시장의 호가단위, 거래시간 등 처리.
 """
 
+from __future__ import annotations
+
 import math
 from typing import Literal
+
+from ..codegen.krx_ticks import krx_tick_size
+
+_KRX_TICK_DATE = "2023-01-25"
 
 
 def get_tick_size(price: float) -> int:
     """가격에 따른 호가단위 반환
-    
-    한국 주식시장 호가단위 (2023년 기준):
-    - ~2,000원: 1원
-    - 2,000~5,000원: 5원
-    - 5,000~20,000원: 10원
-    - 20,000~50,000원: 50원
-    - 50,000~200,000원: 100원
-    - 200,000~500,000원: 500원
-    - 500,000원~: 1,000원
-    
+
+    canonical 구현은 ``kis_backtest.codegen.krx_ticks.krx_tick_size``(2023-01-25
+    통합 표)에 위임한다. KOSPI/KOSDAQ 이 같은 호가표를 쓴다.
+
     Args:
         price: 현재가
-    
+
     Returns:
         호가단위 (원)
-    
+
     Example:
         >>> get_tick_size(50000)
         100
         >>> get_tick_size(1500)
         1
     """
-    if price < 2000:
-        return 1
-    elif price < 5000:
-        return 5
-    elif price < 20000:
-        return 10
-    elif price < 50000:
-        return 50
-    elif price < 200000:
-        return 100
-    elif price < 500000:
-        return 500
-    else:
-        return 1000
+    return krx_tick_size(price, _KRX_TICK_DATE, "KOSPI", "STOCK")
 
 
 def round_to_tick(
@@ -77,6 +64,3 @@ def round_to_tick(
         return int(math.floor(price / tick) * tick)
     else:
         return int(round(price / tick) * tick)
-
-
-
