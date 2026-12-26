@@ -40,8 +40,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,6 +51,7 @@ import (
 	"github.com/fentanest/mytradingdesk/pkg/svckit/kst"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/lsproto"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/officialcal"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/sanitize"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/config"
@@ -78,52 +77,11 @@ const (
 	finnhubHolidayMaxBytes       = 1 << 20
 )
 
-type holidayCoverage struct {
-	CoverageKind  string `json:"coverage_kind"`
-	ObservedYears []int  `json:"observed_years"`
-	CoverageYears []int  `json:"coverage_years"`
-	ObservedAt    string `json:"observed_at"`
-}
-
-type holidayObservationProof struct {
-	ProofID             string `json:"proof_id"`
-	RawResponseRef      string `json:"raw_response_ref"`
-	RawResponseHash     string `json:"raw_response_hash"`
-	SemanticRequestHash string `json:"semantic_request_hash"`
-}
-
-type holidayObservation struct {
-	Kind              string                  `json:"kind"`
-	RegularCloseLocal *string                 `json:"regular_close_local"`
-	Timezone          string                  `json:"timezone"`
-	AfterCloseLocal   *string                 `json:"after_close_local"`
-	Source            string                  `json:"source"`
-	Proof             holidayObservationProof `json:"proof"`
-	Coverage          holidayCoverage         `json:"coverage"`
-}
-
-type holidayObservationProofMaterial struct {
-	Domain              string          `json:"domain"`
-	Market              string          `json:"market"`
-	Venue               string          `json:"venue"`
-	Date                string          `json:"date"`
-	Kind                string          `json:"kind"`
-	RegularCloseLocal   *string         `json:"regular_close_local"`
-	Timezone            string          `json:"timezone"`
-	AfterCloseLocal     *string         `json:"after_close_local"`
-	Source              string          `json:"source"`
-	RawResponseRef      string          `json:"raw_response_ref"`
-	RawResponseHash     string          `json:"raw_response_hash"`
-	SemanticRequestHash string          `json:"semantic_request_hash"`
-	Coverage            holidayCoverage `json:"coverage"`
-}
-
-type calendarDayEvidence struct {
-	Date    string `json:"date"`
-	OpenYN  string `json:"opnd_yn"`
-	Source  string `json:"source,omitempty"`
-	ProofID string `json:"proof_id,omitempty"`
-}
+type holidayCoverage = officialcal.HolidayCoverage
+type holidayObservationProof = officialcal.HolidayObservationProof
+type holidayObservation = officialcal.HolidayObservation
+type holidayObservationProofMaterial = officialcal.HolidayObservationProofMaterial
+type calendarDayEvidence = officialcal.CalendarDayEvidence
 
 type marketCalendarLedger struct {
 	SchemaVersion  int                         `json:"schema_version"`
@@ -132,69 +90,9 @@ type marketCalendarLedger struct {
 	Entries        []marketCalendarLedgerEntry `json:"entries"`
 }
 
-type marketCalendarProof struct {
-	Official           *officialEvidence `json:"official,omitempty"`
-	ProofID            string            `json:"proof_id"`
-	Kind               string            `json:"kind"`
-	ProviderRecordRefs []string          `json:"provider_record_refs"`
-	RawResponseRefs    []string          `json:"raw_response_refs"`
-	RequestHashes      []string          `json:"request_hashes"`
-	ResponseHashes     []string          `json:"response_hashes"`
-	EndProofs          []string          `json:"end_proofs"`
-	SourceRefs         []string          `json:"source_refs"`
-	SourceRowHashes    []string          `json:"source_row_hashes"`
-}
-
-type marketCalendarLedgerEntry struct {
-	Basis              string              `json:"basis,omitempty"`
-	Market             string              `json:"market"`
-	Venue              string              `json:"venue"`
-	Date               string              `json:"date"`
-	State              string              `json:"state"`
-	Source             string              `json:"source"`
-	Proof              marketCalendarProof `json:"proof"`
-	BoundaryOverrides  *boundaryOverrides  `json:"boundary_overrides,omitempty"`
-	HolidayObservation *holidayObservation `json:"holiday_observation,omitempty"`
-}
-
-type calendarProviderRecord struct {
-	BoundaryOverrides   *boundaryOverrides            `json:"boundary_overrides,omitempty"`
-	SchemaVersion       int                           `json:"schema_version"`
-	Provider            string                        `json:"provider"`
-	Market              string                        `json:"market"`
-	Venue               string                        `json:"venue"`
-	Date                string                        `json:"date"`
-	Endpoint            string                        `json:"endpoint"`
-	TR                  string                        `json:"tr"`
-	Request             map[string]string             `json:"request"`
-	RequestHash         string                        `json:"request_hash"`
-	AttemptedAt         string                        `json:"attempted_at"`
-	HTTPStatus          int                           `json:"http_status"`
-	ProviderCode        string                        `json:"provider_code"`
-	ProviderMessage     string                        `json:"provider_message"`
-	TRCont              string                        `json:"tr_cont"`
-	TRContKey           string                        `json:"tr_cont_key"`
-	ExpectedOutBlocks   []string                      `json:"expected_out_blocks"`
-	ObservedOutBlocks   []string                      `json:"observed_out_blocks"`
-	SchemaOK            bool                          `json:"schema_ok"`
-	Completed           bool                          `json:"completed"`
-	EndProof            string                        `json:"end_proof,omitempty"`
-	RowsTotal           int                           `json:"rows_total"`
-	ExactPositiveRows   int                           `json:"exact_positive_rows"`
-	Days                []calendarDayEvidence         `json:"days,omitempty"`
-	HolidayObservations map[string]holidayObservation `json:"holiday_observations,omitempty"`
-	Coverage            *holidayCoverage              `json:"coverage,omitempty"`
-	PageRequestHashes   []string                      `json:"page_request_hashes,omitempty"`
-	PageResponseHashes  []string                      `json:"page_response_hashes,omitempty"`
-	PageRawResponseRefs []string                      `json:"page_raw_response_refs,omitempty"`
-	ResponseHash        string                        `json:"response_hash,omitempty"`
-	RawResponseRef      string                        `json:"raw_response_ref,omitempty"`
-	ErrorClass          string                        `json:"error_class,omitempty"`
-	Error               string                        `json:"error,omitempty"`
-	// RequeryRound retains the attempt identifier for stored-record compatibility.
-	// First ET 20:10 records leave it empty; LS closure needs no paired round.
-	RequeryRound string `json:"requery_round,omitempty"`
-}
+type marketCalendarProof = officialcal.CalendarProof[struct{}, officialEvidence]
+type marketCalendarLedgerEntry = officialcal.CalendarLedgerEntry[struct{}, officialEvidence]
+type calendarProviderRecord = officialcal.CalendarProviderRecord
 
 type MarketCalendarService struct {
 	ledgerMu        sync.Mutex
@@ -308,14 +206,7 @@ func finnhubCalendarCollectionDate(now time.Time) string {
 	return et.DateYYYYMMDD(now)
 }
 
-func usCalendarSettledDate(now time.Time) string {
-	local := et.In(now)
-	date := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, et.Location())
-	if local.Hour() < 20 || (local.Hour() == 20 && local.Minute() < 10) {
-		date = date.AddDate(0, 0, -1)
-	}
-	return date.Format("20060102")
-}
+var usCalendarSettledDate = officialcal.USCalendarSettledDate
 
 func (s *MarketCalendarService) collectKR(ctx context.Context, now time.Time) error {
 	// The reviewed source confirms continuation wiring but not the finite set of
@@ -483,97 +374,14 @@ func (s *MarketCalendarService) collectFinnhubHoliday(ctx context.Context, now t
 	return nil
 }
 
-func parseFinnhubHolidayResponse(
-	raw []byte,
-	now time.Time,
-	rawRef, responseHash, requestHash string,
-) (map[string]holidayObservation, holidayCoverage, error) {
-	emptyCoverage := holidayCoverage{
-		CoverageKind: "explicit_dates_only", ObservedYears: []int{}, CoverageYears: []int{},
-		ObservedAt: now.UTC().Format(time.RFC3339Nano),
-	}
-	var payload finnhubHolidayEnvelope
-	if len(raw) == 0 || json.Unmarshal(raw, &payload) != nil {
-		return nil, emptyCoverage, fmt.Errorf("Finnhub holiday response is not a JSON object")
-	}
-	if payload.Exchange != "US" || payload.Timezone != "America/New_York" || len(payload.Data) == 0 || len(payload.Data) > 1000 {
-		return nil, emptyCoverage, fmt.Errorf("Finnhub holiday response identity/coverage mismatch")
-	}
-	rows := make(map[string]finnhubHolidayRow, len(payload.Data))
-	years := map[int]bool{}
-	for _, row := range payload.Data {
-		day, err := time.Parse("2006-01-02", row.AtDate)
-		if err != nil || day.Format("2006-01-02") != row.AtDate || strings.TrimSpace(row.EventName) == "" {
-			return nil, emptyCoverage, fmt.Errorf("Finnhub holiday row has an invalid date/name")
-		}
-		if previous, exists := rows[row.AtDate]; exists {
-			if previous != row {
-				return nil, emptyCoverage, fmt.Errorf("Finnhub holiday response has a conflicting duplicate date")
-			}
-			continue
-		}
-		if row.TradingHour != "" {
-			parts := strings.Split(row.TradingHour, "-")
-			if len(parts) != 2 || !validHolidayClock(parts[0]) || !validHolidayClock(parts[1]) || parts[0] >= parts[1] {
-				return nil, emptyCoverage, fmt.Errorf("Finnhub holiday row has an invalid tradingHour")
-			}
-		}
-		rows[row.AtDate] = row
-		years[day.Year()] = true
-	}
-	observedYears := make([]int, 0, len(years))
-	for year := range years {
-		observedYears = append(observedYears, year)
-	}
-	sort.Ints(observedYears)
-	coverage := holidayCoverage{
-		CoverageKind: "explicit_dates_only", ObservedYears: observedYears, CoverageYears: []int{},
-		ObservedAt: now.UTC().Format(time.RFC3339Nano),
-	}
-	observations := make(map[string]holidayObservation, len(rows))
-	for atDate, row := range rows {
-		date := strings.ReplaceAll(atDate, "-", "")
-		kind := "full_close"
-		var regularClose *string
-		if row.TradingHour != "" {
-			kind = "early_close"
-			closeValue := strings.Split(row.TradingHour, "-")[1]
-			regularClose = &closeValue
-		}
-		observation := holidayObservation{
-			Kind: kind, RegularCloseLocal: regularClose, Timezone: payload.Timezone,
-			AfterCloseLocal: nil, Source: "finnhub:market-holiday", Coverage: coverage,
-			Proof: holidayObservationProof{
-				RawResponseRef: rawRef, RawResponseHash: responseHash, SemanticRequestHash: requestHash,
-			},
-		}
-		observation.Proof.ProofID = holidayObservationProofID("us", "regular", date, observation)
-		observations[date] = observation
-	}
-	return observations, coverage, nil
-}
-
-func validHolidayClock(value string) bool {
-	parsed, err := time.Parse("15:04", value)
-	return err == nil && parsed.Format("15:04") == value
-}
+var (
+	parseFinnhubHolidayResponse = officialcal.ParseFinnhubHolidayResponse
+	holidayObservationProofID   = officialcal.HolidayObservationProofID
+	validHolidayClock           = officialcal.ValidHolidayClock
+)
 
 func finnhubHolidaySemanticRequestHash() string {
 	return calendarHash([]byte("GET\x00/api/v1/stock/market-holiday\x00exchange=US"))
-}
-
-func holidayObservationProofID(market, venue, date string, observation holidayObservation) string {
-	material := holidayObservationProofMaterial{
-		Domain: finnhubHolidayProofDomain, Market: market, Venue: venue, Date: date,
-		Kind: observation.Kind, RegularCloseLocal: observation.RegularCloseLocal,
-		Timezone: observation.Timezone, AfterCloseLocal: observation.AfterCloseLocal,
-		Source: observation.Source, RawResponseRef: observation.Proof.RawResponseRef,
-		RawResponseHash:     observation.Proof.RawResponseHash,
-		SemanticRequestHash: observation.Proof.SemanticRequestHash,
-		Coverage:            observation.Coverage,
-	}
-	encoded, _ := json.Marshal(material)
-	return calendarHash(encoded)
 }
 
 func (s *MarketCalendarService) persistProviderStatus(status calendarProviderStatus) error {
@@ -649,128 +457,18 @@ func (s *MarketCalendarService) requestUSProvider(
 	}
 }
 
-func stringMapAny(values map[string]string) map[string]any {
-	out := make(map[string]any, len(values))
-	for key, value := range values {
-		out[key] = value
-	}
-	return out
-}
-
-func newCalendarProviderRecord(provider, market, venue, date, endpoint, tr string, request map[string]string, now time.Time) calendarProviderRecord {
-	requestBytes, _ := json.Marshal(request)
-	requestHash := sha256.Sum256(requestBytes)
-	return calendarProviderRecord{
-		SchemaVersion: PROVIDER_CACHE_WRITE_VERSION, Provider: provider, Market: market, Venue: venue, Date: date,
-		Endpoint: endpoint, TR: tr, Request: request, RequestHash: hex.EncodeToString(requestHash[:]),
-		AttemptedAt: now.UTC().Format(time.RFC3339Nano),
-	}
-}
-
-func fillKISRecord(record *calendarProviderRecord, raw []byte, headers http.Header, callErr error) {
-	record.HTTPStatus, _ = strconv.Atoi(headers.Get("X-MTD-HTTP-Status"))
-	record.TRCont = strings.TrimSpace(headers.Get("tr_cont"))
-	record.TRContKey = strings.TrimSpace(headers.Get("tr_cont_key"))
-	var payload map[string]any
-	_ = json.Unmarshal(raw, &payload)
-	record.ProviderCode = mapString(payload, "rt_cd")
-	record.ProviderMessage = mapString(payload, "msg1")
-	if callErr != nil {
-		record.ErrorClass = "provider_or_transport"
-		record.Error = sanitizeCalendarError(callErr)
-		if len(raw) == 0 {
-			record.HTTPStatus = 0
-		}
-	}
-}
-
-func fillLSRecord(record *calendarProviderRecord, raw []byte, parsed map[string]any, callErr error) {
-	record.ProviderCode = mapString(parsed, "rsp_cd")
-	record.ProviderMessage = mapString(parsed, "rsp_msg", "message")
-	transport := asMap(parsed["_ls_transport"])
-	record.HTTPStatus = int(parseFloat64Loose(transport["http_status"]))
-	record.TRCont = mapString(transport, "tr_cont")
-	record.TRContKey = mapString(transport, "tr_cont_key")
-	if callErr != nil {
-		record.ErrorClass = "provider_or_transport"
-		record.Error = sanitizeCalendarError(callErr)
-		if len(raw) == 0 {
-			record.HTTPStatus = 0
-		}
-	}
-}
+var (
+	stringMapAny              = officialcal.StringMapAny
+	newCalendarProviderRecord = officialcal.NewCalendarProviderRecord
+	fillKISRecord             = officialcal.FillKISRecord
+	fillLSRecord              = officialcal.FillLSRecord
+	parseUSKISResponse        = officialcal.ParseUSKISResponse
+)
 
 // CAL-0f: completion is scoped to BASS_DT, not the provider's forward calendar.
 // A first-page exact-date observation needs no continuation or extra daily call.
 func parseKRCalendarResponse(record *calendarProviderRecord, raw []byte) {
-	record.SchemaOK, record.Completed = false, false
-	record.Days = nil
-	days, err := parseKRCalendarPage(raw)
-	if err != nil {
-		record.ErrorClass, record.Error = "schema", err.Error()
-		return
-	}
-	record.ExpectedOutBlocks, record.ObservedOutBlocks = []string{"output"}, []string{"output"}
-	record.RowsTotal = len(days)
-	for _, day := range days {
-		if day.Date == record.Date {
-			record.Days = append(record.Days, day)
-		}
-	}
-	if len(record.Days) == 0 {
-		record.ErrorClass, record.Error = "schema", "KIS KR calendar lacks requested date"
-		return
-	}
-	record.SchemaOK, record.Completed = true, true
-	record.ErrorClass, record.Error = "", ""
-	record.EndProof = "exact_date_first_page"
-}
-
-func parseUSKISResponse(record *calendarProviderRecord, raw []byte) {
-	var payload map[string]any
-	if json.Unmarshal(raw, &payload) != nil || mapString(payload, "rt_cd") != "0" {
-		record.ErrorClass = "schema"
-		record.Error = "KIS US calendar response is not a successful object"
-		return
-	}
-	record.ExpectedOutBlocks = []string{"output1", "output2"}
-	for _, block := range record.ExpectedOutBlocks {
-		if _, ok := payload[block]; ok {
-			record.ObservedOutBlocks = append(record.ObservedOutBlocks, block)
-		}
-	}
-	if len(record.ObservedOutBlocks) != len(record.ExpectedOutBlocks) {
-		record.ErrorClass = "schema"
-		record.Error = "KIS US calendar expected output1/output2"
-		return
-	}
-	rows := asArray(payload["output2"])
-	if rows == nil {
-		record.ErrorClass = "schema"
-		record.Error = "KIS US calendar output2 is not an array"
-		return
-	}
-	record.RowsTotal = len(rows)
-	for _, rawRow := range rows {
-		row := asMap(rawRow)
-		date := mapString(row, "xymd", "stck_bsop_date", "date")
-		if date != record.Date {
-			record.ErrorClass = "schema"
-			record.Error = "KIS US calendar returned a row outside the exact date"
-			return
-		}
-		if calendarPositivePrice(row, "clos", "close", "ovrs_nmix_prpr") {
-			record.ExactPositiveRows++
-		}
-	}
-	if kisHasMore(record.TRCont) {
-		record.ErrorClass = "incomplete_continuation"
-		record.Error = "KIS US exact-date response advertised another page"
-		return
-	}
-	record.SchemaOK = true
-	record.Completed = true
-	record.EndProof = "exact_date_single_page"
+	officialcal.ParseKRCalendarResponse(record, raw, parseKRCalendarPage)
 }
 
 func parseUSLSResponse(record *calendarProviderRecord, payload map[string]any) {
@@ -830,27 +528,10 @@ func kisHasMore(value string) bool {
 	return strings.EqualFold(strings.TrimSpace(value), "M") || strings.EqualFold(strings.TrimSpace(value), "F")
 }
 
-func cursorAllNines(value string) bool {
-	trimmed := strings.TrimSpace(value)
-	if len(trimmed) < 6 {
-		return false
-	}
-	for _, char := range trimmed {
-		if char != '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func calendarPositivePrice(row map[string]any, keys ...string) bool {
-	for _, key := range keys {
-		if value, ok := row[key]; ok && parseFloat64Loose(value) > 0 {
-			return true
-		}
-	}
-	return false
-}
+var (
+	cursorAllNines        = officialcal.CursorAllNines
+	calendarPositivePrice = officialcal.CalendarPositivePrice
+)
 
 func classifyUSCalendar(ls, kis *calendarProviderRecord) string {
 	for _, proof := range []*calendarProviderRecord{ls, kis} {
@@ -1273,14 +954,7 @@ func (s *MarketCalendarService) validateHolidayObservation(market, venue, date s
 	return nil
 }
 
-func strictSortedYears(years []int) bool {
-	for index, year := range years {
-		if year < 1900 || year > 9999 || index > 0 && years[index-1] >= year {
-			return false
-		}
-	}
-	return true
-}
+var strictSortedYears = officialcal.StrictSortedYears
 
 func sanitizeCalendarError(err error) string {
 	return sanitize.CalendarError(err)

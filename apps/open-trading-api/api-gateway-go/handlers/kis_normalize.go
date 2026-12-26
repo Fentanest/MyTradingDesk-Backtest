@@ -1,10 +1,6 @@
 package handlers
 
 import (
-	"encoding/json"
-	"fmt"
-	"strings"
-
 	"github.com/fentanest/mytradingdesk/pkg/svckit/convutil"
 	"github.com/gofiber/fiber/v2"
 )
@@ -19,81 +15,14 @@ func successEnvelope(trID string, data any) fiber.Map {
 }
 
 func describeKISError(err error, raw []byte) string {
-	base := strings.TrimSpace(err.Error())
-	if len(raw) == 0 {
-		return base
-	}
-
-	doc, parseErr := parseKISBody(raw)
-	if parseErr != nil {
-		return base
-	}
-
-	// 자유 형식 msg1/message는 응답에 싣지 않는다. 정형 코드(msg_cd/rt_cd)만 남긴다.
-	if asString(doc["msg1"]) == "" && asString(doc["message"]) == "" {
-		return base
-	}
-	message := "KIS request failed"
-
-	details := make([]string, 0, 3)
-	if strings.HasPrefix(base, "kis status ") {
-		details = append(details, "HTTP "+strings.TrimPrefix(base, "kis status "))
-	} else if base != "" && !strings.EqualFold(base, message) {
-		details = append(details, base)
-	}
-
-	if msgCode := asString(doc["msg_cd"]); msgCode != "" {
-		details = append(details, "msg_cd="+msgCode)
-	}
-	if rtCode := asString(doc["rt_cd"]); rtCode != "" {
-		details = append(details, "rt_cd="+rtCode)
-	}
-
-	if len(details) == 0 {
-		return message
-	}
-
-	return fmt.Sprintf("%s (%s)", message, strings.Join(details, ", "))
+	return convutil.DescribeKISError(err, raw, false)
 }
 
-func parseKISBody(raw []byte) (map[string]any, error) {
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, err
-	}
-	return doc, nil
-}
+func parseKISBody(raw []byte) (map[string]any, error) { return convutil.ParseKISBody(raw) }
 
-func asMap(v any) map[string]any {
-	if m, ok := v.(map[string]any); ok {
-		return m
-	}
-	if m, ok := v.(fiber.Map); ok {
-		return map[string]any(m)
-	}
-	return nil
-}
+func asMap(v any) map[string]any { return convutil.AsMap(v) }
 
-func asArray(v any) []any {
-	if arr, ok := v.([]any); ok {
-		return arr
-	}
-	if arr, ok := v.([]fiber.Map); ok {
-		out := make([]any, 0, len(arr))
-		for _, item := range arr {
-			out = append(out, item)
-		}
-		return out
-	}
-	if arr, ok := v.([]map[string]any); ok {
-		out := make([]any, 0, len(arr))
-		for _, item := range arr {
-			out = append(out, item)
-		}
-		return out
-	}
-	return nil
-}
+func asArray(v any) []any { return convutil.AsArray(v) }
 
 func asString(v any) string { return convutil.StringValue(v) }
 

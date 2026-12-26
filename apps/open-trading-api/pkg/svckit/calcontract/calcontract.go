@@ -475,3 +475,65 @@ func (c SlotContract) ValidateBoundary(e BoundaryEntry) error {
 	}
 	return nil
 }
+
+// ValidateBoundaryFields validates boundary overrides from flat entry fields.
+func (c SlotContract) ValidateBoundaryFields(market, venue, date, state string, overrides *BoundaryOverrides, sourceRefs, sourceRowHashes []string) error {
+	return c.ValidateBoundary(BoundaryEntry{
+		Market:            market,
+		Venue:             venue,
+		Date:              date,
+		State:             state,
+		BoundaryOverrides: overrides,
+		SourceRefs:        sourceRefs,
+		SourceRowHashes:   sourceRowHashes,
+	})
+}
+
+// DefaultSlotContractDir resolves the candle-slot contract directory from
+// CANDLE_SLOT_CONTRACT_DIR or standard container/workspace relative paths.
+func DefaultSlotContractDir() string {
+	if dir := os.Getenv("CANDLE_SLOT_CONTRACT_DIR"); dir != "" {
+		return dir
+	}
+	for _, dir := range []string{"/app/contracts", "../contracts", "../../contracts"} {
+		if _, e := os.Stat(filepath.Join(dir, "candle-slot-contract.json")); e == nil {
+			return dir
+		}
+	}
+	return "/app/contracts"
+}
+
+// NXTCutover represents the verified NXT calendar cutover metadata.
+type NXTCutover struct {
+	Watermark       string   `json:"watermark"`
+	VerifiedAt      string   `json:"verified_at"`
+	WalkIDs         []string `json:"walk_ids"`
+	SchemaVersion   int      `json:"schema_version"`
+	ContractSHA256  string   `json:"candle_slot_contract_sha256"`
+	ReaderRevisions struct {
+		Rust string `json:"rust"`
+		Go   string `json:"go"`
+	} `json:"reader_revisions"`
+}
+
+// ReadNXTCutover loads and validates nxt-cutover.json under root against
+// IMAGE_REVISION and the active slot contract hash provided by loadContractHash.
+func ReadNXTCutover(root string, loadContractHash func() (string, error)) (*NXTCutover, error) {
+	raw, e := os.ReadFile(filepath.Join(root, "nxt-cutover.json"))
+	if e != nil {
+		return nil, e
+	}
+	var c NXTCutover
+	if e = json.Unmarshal(raw, &c); e != nil {
+		return nil, e
+	}
+	rev := os.Getenv("IMAGE_REVISION")
+	contractHash, contractErr := "", fmt.Errorf("missing contract loader")
+	if loadContractHash != nil {
+		contractHash, contractErr = loadContractHash()
+	}
+	if _, e = time.Parse("20060102", c.Watermark); e != nil || c.Watermark < "20250304" || rev == "" || rev == "unversioned" || c.SchemaVersion != 3 || contractErr != nil || len(c.ContractSHA256) != 64 || c.ContractSHA256 != contractHash || c.ReaderRevisions.Rust != rev || c.ReaderRevisions.Go != rev || len(c.WalkIDs) == 0 || c.VerifiedAt == "" {
+		return nil, fmt.Errorf("nxt_calendar_unready")
+	}
+	return &c, nil
+}

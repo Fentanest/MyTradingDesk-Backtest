@@ -4,7 +4,6 @@ package handlers
 // activity. Dual readers ship before writers. A hash mismatch or absent NXT
 // cutover is unavailable; falling back to ordinary hours/KRX was rejected.
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,18 +39,12 @@ type slotContract struct {
 	hash string
 }
 
-func slotContractDir() string {
-	if dir := os.Getenv("CANDLE_SLOT_CONTRACT_DIR"); dir != "" {
-		return dir
-	}
-	for _, dir := range []string{"/app/contracts", "../contracts", "../../contracts"} {
-		if _, e := os.Stat(filepath.Join(dir, "candle-slot-contract.json")); e == nil {
-			return dir
-		}
-	}
-	return "/app/contracts"
-}
+func slotContractDir() string                 { return calcontract.DefaultSlotContractDir() }
 func loadSlotContract() (slotContract, error) { return readSlotContract(slotContractDir()) }
+func loadSlotContractHash() (string, error) {
+	c, e := loadSlotContract()
+	return c.hash, e
+}
 
 type slotContractDep struct {
 	path string
@@ -133,44 +126,13 @@ func boundaryProofID(market, venue, date string, b *boundaryOverrides, refs, has
 	return calcontract.BoundaryProofID(market, venue, date, b, refs, hashes)
 }
 func (c slotContract) validate(e marketCalendarLedgerEntry) error {
-	return c.SlotContract.ValidateBoundary(calcontract.BoundaryEntry{
-		Market:            e.Market,
-		Venue:             e.Venue,
-		Date:              e.Date,
-		State:             e.State,
-		BoundaryOverrides: e.BoundaryOverrides,
-		SourceRefs:        e.Proof.SourceRefs,
-		SourceRowHashes:   e.Proof.SourceRowHashes,
-	})
+	return c.SlotContract.ValidateBoundaryFields(e.Market, e.Venue, e.Date, e.State, e.BoundaryOverrides, e.Proof.SourceRefs, e.Proof.SourceRowHashes)
 }
 
-type nxtCutover struct {
-	Watermark       string   `json:"watermark"`
-	VerifiedAt      string   `json:"verified_at"`
-	WalkIDs         []string `json:"walk_ids"`
-	SchemaVersion   int      `json:"schema_version"`
-	ContractSHA256  string   `json:"candle_slot_contract_sha256"`
-	ReaderRevisions struct {
-		Rust string `json:"rust"`
-		Go   string `json:"go"`
-	} `json:"reader_revisions"`
-}
+type nxtCutover = calcontract.NXTCutover
 
 func readNxtCutover(root string) (*nxtCutover, error) {
-	raw, e := os.ReadFile(filepath.Join(root, "nxt-cutover.json"))
-	if e != nil {
-		return nil, e
-	}
-	var c nxtCutover
-	if e = json.Unmarshal(raw, &c); e != nil {
-		return nil, e
-	}
-	rev := os.Getenv("IMAGE_REVISION")
-	contract, contractErr := loadSlotContract()
-	if _, e = time.Parse("20060102", c.Watermark); e != nil || c.Watermark < "20250304" || rev == "" || rev == "unversioned" || c.SchemaVersion != 3 || contractErr != nil || len(c.ContractSHA256) != 64 || c.ContractSHA256 != contract.hash || c.ReaderRevisions.Rust != rev || c.ReaderRevisions.Go != rev || len(c.WalkIDs) == 0 || c.VerifiedAt == "" {
-		return nil, fmt.Errorf("nxt_calendar_unready")
-	}
-	return &c, nil
+	return calcontract.ReadNXTCutover(root, loadSlotContractHash)
 }
 
 // Health readiness reuses one validated calendar generation per data root.

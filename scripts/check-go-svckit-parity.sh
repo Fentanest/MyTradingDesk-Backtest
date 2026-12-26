@@ -3,8 +3,8 @@
 #
 # Usage: bash scripts/check-go-svckit-parity.sh <sibling-root> [--ref <git-ref>]
 #
-# Verifies every file under apps/open-trading-api/pkg/svckit plus the four
-# GO-037 shared Go files. In --ref mode only `git -C <sibling-root> ls-tree`
+# Verifies every file under apps/open-trading-api/pkg/svckit plus the shared
+# Go files. In --ref mode only `git -C <sibling-root> ls-tree`
 # and `git -C <sibling-root> show` are used (never `git archive`, R2-OBJ-03).
 # A sibling mirror that has no pkg/svckit exits 0 with guidance.
 set -euo pipefail
@@ -49,6 +49,7 @@ shared_rels=(
   "apps/open-trading-api/api-gateway-go/handlers/market_calendar_kr_exact.go"
   "apps/open-trading-api/api-gateway-go/auth/collection_recovery.go"
   "apps/open-trading-api/ls-coordinator/response_spacing.go"
+  "apps/open-trading-api/api-gateway-go/internal/brokerauth/observer.go"
 )
 
 guidance() {
