@@ -1588,16 +1588,7 @@ pub fn from_store_candle(c: &Candle, minute: bool) -> OverseasCandle {
 
 /// 공식 정규장 D가 닫힌 최신 거래일. ET 16:00부터 당일이며 주말은 금요일로 소급한다.
 pub fn regular_daily_date(now_ts: i64) -> String {
-    let local = us_session::local_naive_from_epoch(now_ts);
-    let minute_of_day = local.time().hour() as i32 * 60 + local.time().minute() as i32;
-    let date = if minute_of_day >= 16 * 60 {
-        local.date()
-    } else {
-        local.date() - Duration::days(1)
-    };
-    last_weekday_on_or_before(date)
-        .format("%Y-%m-%d")
-        .to_string()
+    us_session::settled_date_at_et_cutoff(now_ts, 16 * 60)
 }
 
 /// LS g3204 미국 주식 기간봉(D/W/M/Y) 저장 확정 경계의 ET 시각.

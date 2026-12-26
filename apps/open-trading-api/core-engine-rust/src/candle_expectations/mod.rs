@@ -23,7 +23,7 @@ pub use calendar::{
 pub(crate) use periods::{domestic_period, logical_date};
 pub use periods::{DateRange, FormingReason, PeriodKey, PeriodOutcome, PeriodState, Timeframe};
 
-use crate::calendar_contract::{clock_seconds, hash, Contract, Window};
+use crate::calendar_contract::{hash, Contract, Window};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use chrono_tz::{America::New_York, Asia::Seoul, Tz};
@@ -426,50 +426,11 @@ impl<C> ExpectationEngine<C> {
 
 impl<C: Calendar> ExpectationEngine<C> {
     fn effective_windows(&self, entry: &MarketCalendarEntry) -> Result<Vec<Window>> {
-        if crate::official_calendar::tagged(entry) {
-            return crate::official_calendar::windows(entry, &self.contract);
-        }
-        let axis = if entry.market == "us" {
-            "us"
-        } else {
-            &entry.venue
-        };
-        let defaults = self
-            .contract
-            .axes
-            .get(axis)
-            .context("unknown window axis")?;
-        let Some(overrides) = &entry.boundary_overrides else {
-            return Ok(defaults.clone());
-        };
-        overrides
-            .windows
-            .iter()
-            .map(|w| {
-                let declared = defaults
-                    .iter()
-                    .find(|d| d.code == w.window_code)
-                    .context("unknown override code")?;
-                let offset = declared.start.div_euclid(86400) * 86400;
-                let start = clock_seconds(&w.start)? + offset;
-                let end = clock_seconds(&w.end)? + offset;
-                // N1 replacement windows are half-open intervals. An auction's
-                // end is its print boundary, just as source_window_ref declares.
-                // A one-second interval explicitly represents the point itself.
-                let (start, end) = if declared.emission == "SinglePrintAtBoundary" {
-                    let point = if end - start == 1 { start } else { end };
-                    (point, point + 1)
-                } else {
-                    (start, end)
-                };
-                Ok(Window {
-                    code: w.window_code.clone(),
-                    start,
-                    end,
-                    emission: declared.emission.clone(),
-                })
-            })
-            .collect()
+        crate::domestic_session_contract::effective_windows(
+            &self.contract,
+            entry,
+            crate::official_calendar::windows,
+        )
     }
 }
 

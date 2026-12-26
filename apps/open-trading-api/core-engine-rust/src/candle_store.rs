@@ -4660,18 +4660,7 @@ impl UpdateTiming {
 }
 
 fn update_bucket_id(target_date: &str, period: &str) -> String {
-    let Ok(date) = NaiveDate::parse_from_str(target_date, "%Y-%m-%d") else {
-        return target_date.to_string();
-    };
-    match period {
-        "W" => {
-            let iso = date.iso_week();
-            format!("{}-W{:02}", iso.year(), iso.week())
-        }
-        "M" => date.format("%Y-%m").to_string(),
-        "Y" => date.format("%Y").to_string(),
-        _ => date.format("%Y-%m-%d").to_string(),
-    }
+    crate::weekend_period_queue::logical_bucket_id(period, target_date)
 }
 
 /// CAL-0c: D/minute coordinates are bucketed at the venue's D target; W/M/Y
