@@ -337,7 +337,7 @@ test("BT #166 실제 패널 경로: TTL 적응형 갱신 중 파동·단발 stal
   const makePage = (age: number, stale = false): ExpectedPage => ({ projection_age_ms: age, projection_stale: stale });
   let state = initialStablePoll<ExpectedPage>();
   let now = 0;
-  let expectedActionError = "";
+  const expectedActionError = "";
   const guardsFor = () => new Function("expected", "expectedPoll", "clock", "performance", "stablePresentationPerfNow", "expectedSnapshotExpired", "expectedActionError", js)(
     state.data, state, 0, { now: () => now }, stablePresentationPerfNow, expectedSnapshotExpired, expectedActionError,
   ) as { expectedAgeExpired: boolean; expectedUntrusted: boolean };

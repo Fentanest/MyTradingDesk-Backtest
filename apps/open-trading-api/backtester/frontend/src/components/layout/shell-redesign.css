@@ -56,11 +56,11 @@
 .mr-session-modal-layer {
   position: fixed;
   inset: 0;
-  z-index: 200;
+  z-index: 300;
   display: grid;
   place-items: center;
   padding: var(--ds-space-md);
-  background: color-mix(in srgb, var(--ds-ink) 42%, transparent);
+  background: var(--ds-scrim);
 }
 
 .mr-session-modal {
@@ -119,8 +119,10 @@
     white-space: nowrap;
   }
   .ds-backtester-shell .ds-backtester-mobile-nav .ds-backtester-mobile-nav-badge {
+    position: absolute;
     top: -7px;
     right: -12px;
+    transform: translate(6px, -2px);
     padding: 1px 4px;
     font-size: 9px;
     line-height: 1.2;

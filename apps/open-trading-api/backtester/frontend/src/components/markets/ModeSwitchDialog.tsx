@@ -32,8 +32,11 @@ export function ModeSwitchDialog({
   const switchingToList = fromMode === "all" && toMode === "list";
   const switchingToAll = fromMode === "list" && toMode === "all";
   const preselected = selectedCount ?? 0;
+  const handleCancel = () => {
+    if (!busy) onCancel();
+  };
   return (
-    <ModalDialog open={open && switchingToList || open && switchingToAll} onClose={onCancel} labelledBy={titleId}>
+    <ModalDialog open={open && switchingToList || open && switchingToAll} onClose={handleCancel} dismissible={!busy} labelledBy={titleId}>
       {switchingToList && listCount === 0 ? (
         <>
           <h2 id={titleId} className="mr-modal-title">먼저 받을 종목을 골라 주세요.</h2>

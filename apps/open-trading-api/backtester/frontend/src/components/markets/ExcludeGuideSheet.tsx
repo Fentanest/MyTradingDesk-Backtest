@@ -24,11 +24,14 @@ export function ExcludeGuideSheet({
 }) {
   const titleId = useId();
   const name = label ?? code ?? "이 종목";
+  const handleClose = () => {
+    if (!busy) onClose();
+  };
   return (
-    <ModalDialog open={open} onClose={onClose} labelledBy={titleId}>
-      <h2 id={titleId} className="mr-modal-title">'{name}'를 받지 않으려면</h2>
+    <ModalDialog open={open} onClose={handleClose} dismissible={!busy} labelledBy={titleId}>
+      <h2 id={titleId} className="mr-modal-title">&lsquo;{name}&rsquo;를 받지 않으려면</h2>
       <p className="mr-modal-note">
-        지금은 '전 종목 자동'이라 종목을 하나씩 뺄 수 없어요. 원하는 쪽을 고르세요.
+        지금은 &lsquo;전 종목 자동&rsquo;이라 종목을 하나씩 뺄 수 없어요. 원하는 쪽을 고르세요.
       </p>
       <div className="mr-stack">
         <section className="mr-option-card">

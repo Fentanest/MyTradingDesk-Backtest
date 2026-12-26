@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useListboxNavigation } from "@/generated/frontend-shared/hooks/use-listbox-navigation";
 import { useOutsideClick } from "@/generated/frontend-shared/hooks/use-outside-click";
 import { searchTargetSymbols, type Market, type TargetView } from "@/lib/api/collection-targets";
 import { formatOperatorError, operatorErrorDetail } from "@/lib/api/system-status";
@@ -43,7 +44,6 @@ export function SymbolOmnibox({
   const [matches, setMatches] = useState<SearchMatch[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<{ message: string; detail: string } | null>(null);
-  const [activeIndex, setActiveIndex] = useState(0);
   const [panelOpen, setPanelOpen] = useState(false);
   const searchSequence = useRef(0);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -79,6 +79,7 @@ export function SymbolOmnibox({
     function handleEscape(event: KeyboardEvent) {
       if (event.key !== "Escape") return;
       if (document.querySelector(".mr-modal-layer, .mr-drawer-layer")) return;
+      if (document.querySelector(".mr-session-modal-layer")) return;
       event.preventDefault();
       suppressNextFocusOpenRef.current = true;
       inputRef.current?.focus();
@@ -105,7 +106,6 @@ export function SymbolOmnibox({
         const next = await searchTargetSymbols(market, trimmed);
         if (sequence !== searchSequence.current) return;
         setMatches(next);
-        setActiveIndex(0);
       } catch (cause) {
         if (sequence !== searchSequence.current) return;
         setMatches([]);
@@ -120,8 +120,10 @@ export function SymbolOmnibox({
   const effectiveList = targets?.effective_symbols;
   const effectiveSet = useMemo(() => new Set((effectiveList ?? []).map(item => item.code)), [effectiveList]);
   const effectiveKnown = Array.isArray(effectiveList);
-  const excludedList = targets?.excluded_symbols ?? targets?.targets.excluded_symbols ?? [];
-  const excludedSet = useMemo(() => new Set(excludedList.map(item => item.code)), [excludedList]);
+  const excludedSet = useMemo(() => {
+    const excludedList = targets?.excluded_symbols ?? targets?.targets.excluded_symbols ?? [];
+    return new Set(excludedList.map(item => item.code));
+  }, [targets]);
   const listSet = useMemo(() => new Set((targets?.targets.symbols ?? []).map(item => item.code)), [targets]);
   const draftSet = useMemo(() => new Set(draftCodes), [draftCodes]);
   const overrides = targets?.symbol_minute_overrides ?? targets?.targets.symbol_minute_overrides;
@@ -155,7 +157,7 @@ export function SymbolOmnibox({
     if (clearOnDone && (!result || result.ok || result.unsupported)) {
       setQuery("");
       setMatches([]);
-      setActiveIndex(0);
+      listbox.setActiveIndex(0);
       setPanelOpen(false);
     }
   }
@@ -175,6 +177,27 @@ export function SymbolOmnibox({
     if (state.excluded && !state.inEffective) void runResultAction(() => onInclude(item.code, item.name));
     else if (state.inEffective) void runResultAction(() => onExclude([item.code], item.name));
   }
+
+  const listbox = useListboxNavigation({
+    itemCount: bulkMode ? 0 : shown.length,
+    open: showPanel && !bulkMode,
+    listboxId: "symbol-omnibox-listbox",
+    initialIndex: 0,
+    wrap: false,
+    onSelect: (index) => {
+      if (searching || busy) return;
+      const target = shown[index];
+      if (target) primaryAction(target);
+    },
+    onClose: () => {
+      if (!query) return;
+      searchSequence.current += 1;
+      setQuery("");
+      setMatches([]);
+      setSearching(false);
+      setPanelOpen(false);
+    },
+  });
 
   function renderGroup(items: SearchMatch[], title: string) {
     if (items.length === 0) return null;
@@ -197,7 +220,7 @@ export function SymbolOmnibox({
               excluded={state.excluded}
               minuteKnown={state.minuteKnown}
               minuteEnabled={state.minuteEnabled}
-              selected={index === activeIndex}
+              selected={index === listbox.activeIndex}
               busy={busy}
               onAdd={() => { void runResultAction(() => onAdd([item.code], item.name)); }}
               onRemove={() => { void runResultAction(() => onRemove(item.code, item.name)); }}
@@ -224,8 +247,8 @@ export function SymbolOmnibox({
         aria-expanded={showPanel}
         aria-controls="symbol-omnibox-listbox"
         aria-autocomplete="list"
-        aria-activedescendant={showPanel && shown[activeIndex] ? `symbol-option-${shown[activeIndex].code}` : undefined}
-        placeholder="종목명·코드를 입력해 추가하거나 제외하세요 (여러 개는 쉼표·줄바꿈)"
+        aria-activedescendant={showPanel && !bulkMode && listbox.activeIndex >= 0 && shown[listbox.activeIndex] ? `symbol-option-${shown[listbox.activeIndex].code}` : undefined}
+        placeholder="종목명·코드 입력 (추가/제외)"
         autoComplete="off"
         value={query}
         onFocus={() => { if (trimmed) setPanelOpen(true); }}
@@ -236,37 +259,36 @@ export function SymbolOmnibox({
         }}
         onChange={event => {
           const val = event.target.value;
+          if (val.trim() !== trimmed) {
+            setMatches([]);
+            setSearchError(null);
+          }
           setQuery(val);
-          setActiveIndex(0);
+          listbox.setActiveIndex(0);
           setPanelOpen(Boolean(val.trim()));
         }}
         onKeyDown={event => {
-          if (event.key === "ArrowDown") {
-            if (!showPanel || shown.length === 0) return;
-            event.preventDefault();
-            setActiveIndex(index => Math.min(shown.length - 1, index + 1));
-          } else if (event.key === "ArrowUp") {
-            if (!showPanel || shown.length === 0) return;
-            event.preventDefault();
-            setActiveIndex(index => Math.max(0, index - 1));
-          } else if (event.key === "Enter") {
+          if (event.key === "Enter") {
+            if (searching || busy) {
+              event.preventDefault();
+              return;
+            }
             if (draftMode && bulkMode && bulkCodes.length > 0) {
               event.preventDefault();
               onAddDraftCodes(bulkCodes);
               return;
             }
-            if (!showPanel || bulkMode || shown.length === 0) return;
-            event.preventDefault();
-            primaryAction(shown[Math.min(activeIndex, shown.length - 1)]);
-          } else if (event.key === "Escape") {
-            if (!query) return;
+          }
+          if (event.key === "Escape" && bulkMode && query) {
             event.preventDefault();
             searchSequence.current += 1;
             setQuery("");
             setMatches([]);
             setSearching(false);
             setPanelOpen(false);
+            return;
           }
+          listbox.onKeyDown(event);
         }}
       />
       {searchError ? <ErrorNotice message={searchError.message} detail={searchError.detail} /> : null}

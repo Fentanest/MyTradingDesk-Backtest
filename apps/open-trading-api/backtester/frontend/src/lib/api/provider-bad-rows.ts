@@ -8,6 +8,7 @@ import { opsRequestOptions, withOpsSession } from "./ops-session";
 import { issueOperatorChallenge } from "./system-status";
 
 export type BadRowStatus = "detected_unhandled" | "approved_excluded" | "resolved_by_provider";
+export type BadRowSegment = "needs" | "auto" | "done";
 export type ParsedOhlcv = { open: number | null; high: number | null; low: number | null; close: number | null; volume: number | null };
 export type RefetchResult = { outcome: "still_invalid" | "normal_stored_wal_pending" | "normal_stored_finality_pending" | "resolved_by_provider" | "row_absent" | "range_not_reached" | "provider_retention_expired" | "blocked" | "failed"; reason: string | null; result_ref: unknown; response_sha256: string | null; provider_document_id: string | null };
 export type Refetch = {
@@ -48,7 +49,7 @@ export type Detail = { item: PublicItem; observation: Observation; conflicting_o
 export type HistoryEvent = { sequence: number; kind: string; at: string; actor: string; reason: string | null };
 export type Neighbor = { candle: { ts: number; open: number; high: number; low: number; close: number; volume: number }; source: string; price_basis: string };
 export type Neighbors = { id: string; before: Neighbor[]; after: Neighbor[] };
-export type Filters = { market: "kr" | "us"; status?: string; venue?: string; session?: string; symbol?: string; period?: string; violation_kind?: string; date_from?: string; date_to?: string; page?: number };
+export type Filters = { market: "kr" | "us"; status?: string; segment?: BadRowSegment; venue?: string; session?: string; symbol?: string; period?: string; violation_kind?: string; date_from?: string; date_to?: string; page?: number };
 export type Selection = { id: string; revision: number; raw_row_sha256: string };
 export type BadRowAction = "approve" | "revoke" | "refetch";
 
@@ -124,7 +125,7 @@ export function badRowQuery(filters: Filters): string {
 const withQuery = (path: string, filters: Filters) => `${path}?${badRowQuery(filters)}`;
 
 export const getBadRows = async (filters: Filters, signal?: AbortSignal) => decodeList(await apiGet<unknown>(withQuery(root, filters), { signal }));
-export const getBadRowSummary = async (filters: Filters, signal?: AbortSignal) => decodeSummary(await apiGet<unknown>(withQuery(`${root}/summary`, { ...filters, page: undefined }), { signal }));
+export const getBadRowSummary = async (filters: Filters, signal?: AbortSignal) => decodeSummary(await apiGet<unknown>(withQuery(`${root}/summary`, { ...filters, page: undefined, segment: undefined }), { signal }));
 export const getBadRowNeighbors = async (id: string, signal?: AbortSignal) => decodeNeighbors(await apiGet<unknown>(`${root}/${id}/neighbors`, { signal }));
 export const getBadRowDetail = async (id: string, token: string = "", signal?: AbortSignal) =>
   withOpsSession(async () => decodeDetail(await apiGet<unknown>(`${root}/${id}`, opsRequestOptions(token, signal))), token);
@@ -138,6 +139,19 @@ export const getRefetchStatus = (requestId: string, token: string = "", signal?:
 export async function getUnhandledCount(signal?: AbortSignal): Promise<number | undefined> {
   try { return (await getBadRowSummary({ market: "kr" }, signal)).unhandled_count + (await getBadRowSummary({ market: "us" }, signal)).unhandled_count; }
   catch { return undefined; }
+}
+
+/** Tab badge: KR+US old_unhandled_count sum; undefined means "unknown" (never rendered as zero). */
+export async function getOldUnhandledCount(signal?: AbortSignal): Promise<number | undefined> {
+  try {
+    const [kr, us] = await Promise.all([
+      getBadRowSummary({ market: "kr" }, signal),
+      getBadRowSummary({ market: "us" }, signal),
+    ]);
+    return kr.old_unhandled_count + us.old_unhandled_count;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Go encoding/json parity for the challenge digest: <,>,&,U+2028/9 escaped, rest UTF-8. */
@@ -182,6 +196,7 @@ export type BadRowChunkProgress = {
   totalChunks: number;
   processedItems: number;
   totalItems: number;
+  completedIds?: string[];
   failedChunk?: number;
 };
 
@@ -223,13 +238,19 @@ export async function changeBadRowsInChunks(
   const chunks = chunkBadRowSelections(items, BAD_ROW_CHUNK_SIZE);
   if (chunks.length === 0) throw new BadRowBatchError("한 번에 1~20건까지 처리할 수 있습니다.");
   const totalItems = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const completedIds: string[] = [];
+  const emitProgress = (snapshot: BadRowChunkProgress) => {
+    if (!onProgress) return;
+    Object.defineProperty(snapshot, "completedIds", { value: [...completedIds], enumerable: false, configurable: true });
+    onProgress(snapshot);
+  };
   const progress: BadRowChunkProgress = {
     completedChunks: 0,
     totalChunks: chunks.length,
     processedItems: 0,
     totalItems,
   };
-  onProgress?.({ ...progress });
+  emitProgress({ ...progress });
   const results: MutationResult[] = [];
   for (let index = 0; index < chunks.length; index += 1) {
     const chunk = chunks[index];
@@ -238,9 +259,10 @@ export async function changeBadRowsInChunks(
       results.push(result);
       progress.completedChunks += 1;
       progress.processedItems += chunk.length;
-      onProgress?.({ ...progress });
+      completedIds.push(...chunk.map(item => item.id));
+      emitProgress({ ...progress });
     } catch (error) {
-      onProgress?.({ ...progress, failedChunk: index + 1 });
+      emitProgress({ ...progress, failedChunk: index + 1 });
       throw error;
     }
   }

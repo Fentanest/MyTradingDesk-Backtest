@@ -20,4 +20,4 @@ export interface Symbol {
   exchange_name: string;
 }
 
-export interface SymbolSearchResponse extends SharedSymbolSearchResponse<Symbol> {}
+export type SymbolSearchResponse = SharedSymbolSearchResponse<Symbol>;

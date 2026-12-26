@@ -7,6 +7,7 @@ import { useFocusTrap } from "@/generated/frontend-shared/hooks/use-focus-trap";
 export function ModalDialog({
   open,
   onClose,
+  dismissible = true,
   labelledBy,
   className,
   variant = "center",
@@ -14,19 +15,26 @@ export function ModalDialog({
 }: {
   open: boolean;
   onClose: () => void;
+  dismissible?: boolean;
   labelledBy?: string;
   className?: string;
   variant?: "center" | "drawer";
   children: ReactNode;
 }) {
-  const panelRef = useFocusTrap<HTMLDivElement>(open, onClose);
+  const handleClose = () => {
+    if (dismissible) onClose();
+  };
+  const panelRef = useFocusTrap<HTMLDivElement>(open, handleClose, undefined, {
+    lockBodyScroll: true,
+    closeOnEscape: dismissible,
+  });
 
   if (!open) return null;
   return (
     <div
       className={variant === "drawer" ? "mr-drawer-layer" : "mr-modal-layer"}
       onMouseDown={event => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget && dismissible) onClose();
       }}
     >
       <div

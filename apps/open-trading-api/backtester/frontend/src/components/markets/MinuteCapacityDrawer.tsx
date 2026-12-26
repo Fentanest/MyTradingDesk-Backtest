@@ -71,12 +71,16 @@ export function MinuteCapacityDrawer({
   const unchanged = periods.length === savedPeriods.length && periods.every(period => savedPeriods.includes(period));
   const supportedPeriods = targets?.minute_supported_periods ?? [];
 
+  const handleClose = () => {
+    if (!busy) onClose();
+  };
+
   return (
     <>
-      <ModalDialog open={open} onClose={onClose} labelledBy={titleId} variant="drawer">
+      <ModalDialog open={open} onClose={handleClose} dismissible={!busy} labelledBy={titleId} variant="drawer">
         <div className="mr-drawer-head">
           <h2 id={titleId}>분봉·용량 설정</h2>
-          <button type="button" className="ds-icon-btn" aria-label="분봉·용량 설정 닫기" onClick={onClose}>
+          <button type="button" className="ds-icon-btn" aria-label="분봉·용량 설정 닫기" disabled={busy} onClick={handleClose}>
             <X className="ds-icon ds-icon--sm" />
           </button>
         </div>
@@ -176,7 +180,7 @@ export function MinuteCapacityDrawer({
       </ModalDialog>
 
       <ConfirmDialog
-        open={pendingBulk !== null}
+        open={open && pendingBulk !== null}
         title="모든 종목의 분봉 설정을 바꿀까요?"
         description={`모든 종목에 ${pendingBulk ? "분봉 받기" : "일봉만"}를 한꺼번에 적용합니다. 종목별로 따로 정한 ${overrideCount}개 설정이 사라집니다.`}
         confirmLabel={pendingBulk ? "전부 분봉 받기" : "전부 일봉만"}

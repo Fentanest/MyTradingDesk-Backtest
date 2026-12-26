@@ -13,7 +13,7 @@ import {
   type SymbolDetailResponse as SharedSymbolDetailResponse,
 } from "@/generated/frontend-shared/api/symbol-types";
 
-interface SymbolDetailResponse extends SharedSymbolDetailResponse<Symbol> {}
+type SymbolDetailResponse = SharedSymbolDetailResponse<Symbol>;
 
 function normalizeExchange(value?: string): Symbol["exchange"] {
   const key = value?.toLowerCase() ?? "";

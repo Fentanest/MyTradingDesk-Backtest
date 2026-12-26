@@ -14,6 +14,7 @@ export function RosterTable({
   targetsLoaded,
   selected,
   busy,
+  draftMode = false,
   filter,
   progress,
   minuteRaw,
@@ -30,6 +31,7 @@ export function RosterTable({
   targetsLoaded: boolean;
   selected: string[];
   busy: boolean;
+  draftMode?: boolean;
   filter: RosterFilter;
   progress?: TargetView["progress"];
   minuteRaw: (code: string) => boolean | undefined;
@@ -42,6 +44,8 @@ export function RosterTable({
   const names = useSymbolNames(rows.map(row => ({ market, code: row.code })));
   const excludedView = filter === "excluded";
   const showSkeleton = loading && !targetsLoaded;
+  const selectableCodes = excludedView ? [] : rows.filter(row => !row.excluded).map(row => row.code);
+  const allSelected = selectableCodes.length > 0 && selectableCodes.every(code => selected.includes(code));
 
   if (showSkeleton) {
     return (
@@ -99,7 +103,22 @@ export function RosterTable({
       <table className="ds-table mr-roster-table" aria-busy={loading}>
         <thead>
           <tr>
-            <th className="mr-col-check" aria-label="선택" />
+            <th className="mr-col-check" aria-label="선택">
+              {selectableCodes.length > 0 ? (
+                <label className="mr-checkbox-hit">
+                  <input
+                    type="checkbox"
+                    aria-label="현재 페이지 전체 선택"
+                    checked={allSelected}
+                    disabled={busy}
+                    onChange={event => {
+                      const checked = event.target.checked;
+                      for (const code of selectableCodes) onSelect(code, checked);
+                    }}
+                  />
+                </label>
+              ) : null}
+            </th>
             <th>종목명·코드</th>
             <th>분봉 스위치</th>
             <th>상태</th>
@@ -158,7 +177,19 @@ export function RosterTable({
                     <span className="mr-caption">확인 중</span>
                   )}
                 </td>
-                <td className="mr-col-status">{progressText}</td>
+                <td className="mr-col-status">
+                  {progressText ? (
+                    <span className="ds-badge ds-badge--primary">{progressText}</span>
+                  ) : excluded ? (
+                    <span className="ds-badge ds-badge--muted">제외됨</span>
+                  ) : draftMode ? (
+                    selected.includes(row.code)
+                      ? <span className="ds-badge ds-badge--primary">초안 추가</span>
+                      : <span className="ds-badge ds-badge--muted">수집 대상</span>
+                  ) : (
+                    <span className="ds-badge ds-badge--success">수집 대상</span>
+                  )}
+                </td>
                 <td className="mr-col-action">
                   {excluded ? (
                     <button

@@ -64,17 +64,26 @@ export function CandleReimportPanel() {
     // 수집기 상태는 작업 목록 조회와 독립적으로 2초마다 확인한다.
     const controller = new AbortController(); let timer: ReturnType<typeof setTimeout>;
     const load = async () => {
-      try {
-        const c = await getCollectors("", controller.signal);
-        if (controller.signal.aborted) return;
-        recordCollectorsSuccess(c);
-      } catch (cause) {
-        if (!controller.signal.aborted) recordCollectorsFailure(formatOperatorError(cause));
+      if (document.visibilityState === "visible") {
+        try {
+          const c = await getCollectors("", controller.signal);
+          if (controller.signal.aborted) return;
+          recordCollectorsSuccess(c);
+        } catch (cause) {
+          if (!controller.signal.aborted) recordCollectorsFailure(formatOperatorError(cause));
+        }
       }
       if (!controller.signal.aborted) timer = setTimeout(load, 2000);
     };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && !controller.signal.aborted) {
+        clearTimeout(timer);
+        void load();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     void load();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => { controller.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", onVisibility); };
   }, [collectorTick, recordCollectorsSuccess, recordCollectorsFailure]);
   useEffect(() => {
     const revision = ++epoch.current; const controller = new AbortController(); let timer: ReturnType<typeof setTimeout>;
@@ -83,17 +92,26 @@ export function CandleReimportPanel() {
     if (scope !== loadedScope.current) resetRunsPoll();
     loadedScope.current = scope;
     const load = async () => {
-      try {
-        const [h, r] = await Promise.all([getMaintenanceRuns(chosenFamily, "", controller.signal), active ? getMaintenanceRun(active.family, active.id, "", controller.signal) : Promise.resolve(null)]);
-        if (controller.signal.aborted || revision !== epoch.current) return;
-        recordRunsSuccess({ history: h, run: r });
-        if (r?.target_coordinates) restorePlan(r.target_coordinates);
-        setError("");
-      } catch (cause) { if (!controller.signal.aborted && revision === epoch.current) recordRunsFailure(formatOperatorError(cause)); }
+      if (document.visibilityState === "visible") {
+        try {
+          const [h, r] = await Promise.all([getMaintenanceRuns(chosenFamily, "", controller.signal), active ? getMaintenanceRun(active.family, active.id, "", controller.signal) : Promise.resolve(null)]);
+          if (controller.signal.aborted || revision !== epoch.current) return;
+          recordRunsSuccess({ history: h, run: r });
+          if (r?.target_coordinates) restorePlan(r.target_coordinates);
+          setError("");
+        } catch (cause) { if (!controller.signal.aborted && revision === epoch.current) recordRunsFailure(formatOperatorError(cause)); }
+      }
       if (!controller.signal.aborted && revision === epoch.current) timer = setTimeout(load, 2000);
     };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && !controller.signal.aborted && revision === epoch.current) {
+        clearTimeout(timer);
+        void load();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     void load();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => { controller.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", onVisibility); };
   }, [chosenFamily, active, tick, recordRunsSuccess, recordRunsFailure, resetRunsPoll]);
   const livePerfNow = performance.now();
   const collectors = collectorsPoll.data;
@@ -275,7 +293,7 @@ export function CandleReimportPanel() {
                 <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={frozen || !symbolQuery.trim()} onClick={() => { addCode(symbolQuery); setSymbolQuery(""); setSymbolMatches([]); }}>코드로 추가</button>
               </form>
               {symbolSearching ? <span className="mr-caption">찾는 중…</span> : null}
-              {symbolMatches.length > 0 ? <div className="mr-chip-row" role="group" aria-label="종목 검색 결과">{symbolMatches.map(match => <button key={match.code} type="button" className="mr-chip" onClick={() => { addCode(match.code); setSymbolQuery(""); setSymbolMatches([]); }}>{match.name} {match.code}</button>)}</div> : null}
+              {symbolMatches.length > 0 ? <div className="mr-chip-row" role="group" aria-label="종목 검색 결과">{symbolMatches.map(match => <button key={match.code} type="button" className="mr-chip" disabled={frozen} onClick={() => { addCode(match.code); setSymbolQuery(""); setSymbolMatches([]); }}>{match.name} {match.code}</button>)}</div> : null}
             </div>
             <small className="ds-muted">주봉은 월요일, 월봉은 1일, 연봉은 1월 1일 기준입니다. 미국 주식 날짜는 뉴욕 현지 날짜이며, 1분봉은 전 세션 이력입니다. 닫히지 않은 기간은 서버가 보류할 수 있습니다.</small>
             <div className="mr-row"><button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={frozen} onClick={preview}>대상 확인</button>{active && <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy || running || unknown} onClick={() => { setActive(null); setPlan([]); setManual([false, false, false]); }}>새 대상 준비</button>}</div>

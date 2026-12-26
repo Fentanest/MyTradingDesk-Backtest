@@ -84,7 +84,7 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
     : (targets?.effective_minute_count ?? (effectiveList ? rosterItems.filter(item => minuteRaw(item.code) === true).length : null));
 
   const [filter, setFilter] = useState<RosterFilter>("all");
-  const [targetOffset, setTargetOffset] = useState(0);
+  const [offsetState, setOffsetState] = useState({ key: "", offset: 0 });
   const [draftMode, setDraftMode] = useState(false);
   const [draftView, setDraftView] = useState<"all" | "picked">("all");
   const [draftCodes, setDraftCodes] = useState<string[]>([]);
@@ -95,15 +95,25 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
   const draftItems = draftCodes.map(code => ({ code, name: draftNames(market, code) }));
 
   const showExcluded = mode === "all" || excludedSymbols.length > 0;
+  const activeFilter: RosterFilter = !showExcluded && filter === "excluded" ? "all" : filter;
+  const activeDraftView: "all" | "picked" = draftMode ? draftView : "all";
   const filteredRows: RosterRow[] = draftMode
     ? (draftView === "picked"
       ? draftCodes.map(code => ({ code }))
       : rosterItems.map(item => ({ code: item.code })))
-    : filter === "excluded"
+    : activeFilter === "excluded"
       ? excludedSymbols.map(item => ({ code: item.code, excluded: true }))
-      : (filter === "all"
+      : (activeFilter === "all"
         ? rosterItems.map(item => ({ code: item.code }))
-        : rosterItems.filter(item => minuteRaw(item.code) === (filter === "minute")).map(item => ({ code: item.code })));
+        : rosterItems.filter(item => minuteRaw(item.code) === (activeFilter === "minute")).map(item => ({ code: item.code })));
+  const offsetKey = `${activeFilter}|${mode}|${market}|${draftMode}|${activeDraftView}`;
+  const rawOffset = offsetState.key === offsetKey ? offsetState.offset : 0;
+  const targetOffset = filteredRows.length === 0
+    ? 0
+    : rawOffset >= filteredRows.length
+      ? Math.floor((filteredRows.length - 1) / 50) * 50
+      : rawOffset;
+  const setTargetOffset = (next: number) => setOffsetState({ key: offsetKey, offset: next });
   const visibleRows = filteredRows.slice(targetOffset, targetOffset + 50);
   const counts = {
     all: rosterItems.length,
@@ -116,39 +126,16 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
   const overrideCount = Object.keys(overrides ?? {}).length;
   const policyBlocked = !targets || state.loading || state.busy || Boolean(state.uncertain);
 
-  useEffect(() => {
-    setTargetOffset(0);
-  }, [filter, mode, market, draftMode, draftView]);
+  const refreshTitle = `수집 대상 변경: ${statusTimestamp(targets?.targets.updated_at)} · 이번 조회: ${statusTimestamp(targets?.observed_at)}`;
 
-  useEffect(() => {
-    setDraftView("all");
-  }, [filter, mode, market]);
-
-  useEffect(() => {
-    if (!draftMode) setDraftView("all");
-  }, [draftMode]);
-
-  useEffect(() => {
-    if (!showExcluded && filter === "excluded") setFilter("all");
-  }, [showExcluded, filter]);
-
-  useEffect(() => {
-    if (filteredRows.length === 0) {
-      if (targetOffset > 0) setTargetOffset(0);
-    } else if (targetOffset >= filteredRows.length) {
-      setTargetOffset(Math.floor((filteredRows.length - 1) / 50) * 50);
-    }
-  }, [filteredRows.length, targetOffset]);
-
-  useEffect(() => {
-    if (tab !== "targets") {
+  function changeTab(nextTab: CollectionTab) {
+    setTab(nextTab);
+    if (nextTab !== "targets") {
       setDraftMode(false);
       setDraftView("all");
       setDrawerOpen(false);
     }
-  }, [tab]);
-
-  const refreshTitle = `수집 대상 변경: ${statusTimestamp(targets?.targets.updated_at)} · 이번 조회: ${statusTimestamp(targets?.observed_at)}`;
+  }
 
   function handleRequestMode(nextMode: "all" | "list") {
     if (nextMode === mode) return;
@@ -182,7 +169,7 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
           role="tab"
           aria-selected={tab === "targets"}
           className={`mr-underline-tab${tab === "targets" ? " is-active" : ""}`}
-          onClick={() => setTab("targets")}
+          onClick={() => changeTab("targets")}
         >
           받는 종목 {rosterCount === null ? "—" : rosterCount.toLocaleString("ko-KR")}
         </button>
@@ -191,7 +178,7 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
           role="tab"
           aria-selected={tab === "data"}
           className={`mr-underline-tab${tab === "data" ? " is-active" : ""}`}
-          onClick={() => setTab("data")}
+          onClick={() => changeTab("data")}
         >
           저장 공간
         </button>
@@ -199,6 +186,7 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
 
       <ActivityStrip
         busy={state.busy}
+        loading={state.loading}
         error={state.error}
         toast={state.toast}
         partial={state.partial}
@@ -249,8 +237,11 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
           />
 
           <RosterToolbar
-            filter={filter}
-            onFilterChange={setFilter}
+            filter={activeFilter}
+            onFilterChange={next => {
+              setFilter(next);
+              setDraftView("all");
+            }}
             counts={counts}
             showExcluded={showExcluded}
             selectedCount={state.selected.length}
@@ -260,7 +251,7 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
             onClearSelection={() => state.selected.forEach(code => state.selectCode(code, false))}
             mode={mode}
             draftMode={draftMode}
-            draftView={draftView}
+            draftView={activeDraftView}
             draftCount={draftCodes.length}
             onDraftViewChange={view => setDraftView(view)}
             onPickSelectedForDraft={() => {
@@ -278,7 +269,8 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
             targetsLoaded={targets !== null}
             selected={draftMode ? draftCodes : state.selected}
             busy={state.busy}
-            filter={draftMode ? "all" : filter}
+            draftMode={draftMode}
+            filter={draftMode ? "all" : activeFilter}
             progress={state.progress}
             minuteRaw={minuteRaw}
             onSelect={draftMode
@@ -378,7 +370,7 @@ function CollectionTargetsWorkspace({ market }: { market: Market }) {
         }}
         onOpenStorage={() => {
           state.closeExcludeGuide();
-          setTab("data");
+          changeTab("data");
         }}
       />
 

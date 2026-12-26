@@ -6,6 +6,7 @@ import { ErrorNotice } from "./ErrorNotice";
 
 export function ActivityStrip({
   busy,
+  loading = false,
   error,
   toast,
   partial,
@@ -18,6 +19,7 @@ export function ActivityStrip({
   onClearToast,
 }: {
   busy: boolean;
+  loading?: boolean;
   error: UiError | null;
   toast: ToastPayload | null;
   partial: PartialBatch | null;
@@ -27,7 +29,7 @@ export function ActivityStrip({
   onRetryUncertain: () => void;
   onReloadUncertain: () => void;
   onRetryPending: () => void;
-  onClearToast: () => void;
+  onClearToast: (target?: ToastPayload) => void;
 }) {
   const partialResult = partial?.result.partial ? partial : null;
   const completed = partialResult
@@ -57,9 +59,19 @@ export function ActivityStrip({
             <button
               type="button"
               className="ds-btn ds-btn--ghost ds-btn--sm"
+              disabled={busy || loading}
               onClick={() => {
-                toast.onAction?.();
-                onClearToast();
+                if (busy || loading) return;
+                const clickedToast = toast;
+                const result = clickedToast.onAction?.();
+                if (result === false) return;
+                if (result && typeof (result as Promise<unknown>).then === "function") {
+                  void (result as Promise<boolean | void>).then(executed => {
+                    if (executed !== false) onClearToast(clickedToast);
+                  });
+                  return;
+                }
+                onClearToast(clickedToast);
               }}
             >
               {toast.actionLabel}

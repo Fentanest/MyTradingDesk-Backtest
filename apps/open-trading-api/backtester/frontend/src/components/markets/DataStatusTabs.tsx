@@ -1,6 +1,8 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import Link from "next/link";
+import { getOldUnhandledCount } from "@/lib/api/provider-bad-rows";
 
 export type DataStatusTab = "overview" | "bad-rows" | "reimport";
 
@@ -11,12 +13,24 @@ const TABS: Array<{ key: DataStatusTab; href: string; label: string }> = [
 ];
 
 export function DataStatusTabs({ active, badRowsCount }: { active: DataStatusTab; badRowsCount?: number | null }) {
+  const [fetchedCount, setFetchedCount] = useState<number | null>(null);
+  useEffect(() => {
+    if (badRowsCount !== undefined) return;
+    const controller = new AbortController();
+    void getOldUnhandledCount(controller.signal).then(count => {
+      if (!controller.signal.aborted && count !== undefined) setFetchedCount(count);
+    });
+    return () => controller.abort();
+  }, [badRowsCount]);
+
+  const effectiveCount = badRowsCount !== undefined ? badRowsCount : fetchedCount;
+
   return (
     <nav className="mr-underline-tabs" role="tablist" aria-label="데이터 상태 보기">
       {TABS.map(tab => {
         const isActive = tab.key === active;
-        const label = tab.key === "bad-rows" && badRowsCount !== undefined && badRowsCount !== null
-          ? `${tab.label} ${badRowsCount.toLocaleString("ko-KR")}`
+        const label = tab.key === "bad-rows" && effectiveCount !== undefined && effectiveCount !== null
+          ? `${tab.label} ${effectiveCount.toLocaleString("ko-KR")}`
           : tab.label;
         return (
           <Link

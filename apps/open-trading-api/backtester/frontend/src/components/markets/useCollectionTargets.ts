@@ -22,7 +22,7 @@ import { withObjectParticle } from "./markets-format";
 
 export type CollectionTab = "targets" | "data";
 export type UiError = { message: string; detail: string };
-export type ToastPayload = { message: string; actionLabel?: string; onAction?: () => void };
+export type ToastPayload = { message: string; actionLabel?: string; onAction?: () => Promise<boolean> | boolean | void };
 export type PartialBatch = { kind: Action["kind"]; requested: string[]; result: BatchResult };
 export type UncertainRequest = { action: Action; key: string };
 export type BatchProgress = { total: number; done: number };
@@ -41,6 +41,7 @@ type MutateOptions = {
   excludeFallback?: boolean;
   policyConflict?: boolean;
   skipReload?: boolean;
+  holdLock?: boolean;
 };
 
 const EXCLUDE_UNSUPPORTED_CODES = new Set([404, 405, 501]);
@@ -159,10 +160,12 @@ export function useCollectionTargets(market: Market, tab: CollectionTab) {
   }, [market, trashOpen, trashOffset, revision]);
 
   async function mutate(action: Action, retry?: UncertainRequest, options?: MutateOptions): Promise<MutationOutcome> {
-    if (mutationLock.current || loading) return { ok: false };
-    if (uncertain && !retry) return { ok: false };
-    mutationLock.current = true;
-    setBusy(true);
+    if (!options?.holdLock) {
+      if (mutationLock.current || loading) return { ok: false };
+      if (uncertain && !retry) return { ok: false };
+      mutationLock.current = true;
+      setBusy(true);
+    }
     setError(null);
     if (!retry) {
       setToast(null);
@@ -200,8 +203,10 @@ export function useCollectionTargets(market: Market, tab: CollectionTab) {
       if (request && (!(cause instanceof ApiError) || cause.statusCode >= 500)) setUncertain(request);
       return { ok: false, cause };
     } finally {
-      mutationLock.current = false;
-      if (mounted.current) setBusy(false);
+      if (!options?.holdLock) {
+        mutationLock.current = false;
+        if (mounted.current) setBusy(false);
+      }
     }
   }
 
@@ -268,8 +273,10 @@ export function useCollectionTargets(market: Market, tab: CollectionTab) {
       return { ok: !failed && !partialResult, partial: Boolean(partialResult) };
     } finally {
       mutationLock.current = false;
-      setBatchProgress(null);
-      if (mounted.current) setBusy(false);
+      if (mounted.current) {
+        setBatchProgress(null);
+        setBusy(false);
+      }
     }
   }
 
@@ -280,7 +287,7 @@ export function useCollectionTargets(market: Market, tab: CollectionTab) {
       toast: {
         message: `${withObjectParticle(first, "을", "를")} 제외했어요. 저장된 봉은 그대로 있습니다.`,
         actionLabel: "되돌리기",
-        onAction: () => { void addCodes(codes, label); },
+        onAction: () => addCodes(codes, label).then(outcome => outcome.ok),
       },
     });
   }
@@ -303,7 +310,7 @@ export function useCollectionTargets(market: Market, tab: CollectionTab) {
       toast: {
         message,
         actionLabel: codes.length === 1 ? "되돌리기" : undefined,
-        onAction: codes.length === 1 ? () => { void includeCode(codes[0], label, true); } : undefined,
+        onAction: codes.length === 1 ? () => includeCode(codes[0], label, true).then(result => result.ok) : undefined,
       },
     });
     if (outcome.unsupported) {
@@ -341,39 +348,51 @@ export function useCollectionTargets(market: Market, tab: CollectionTab) {
   async function confirmDraftSwitch(codes: string[]): Promise<{ ok: boolean }> {
     if (!codes.length) return { ok: false };
     if (mutationLock.current || loading || uncertain) return { ok: false };
+    mutationLock.current = true;
+    setBusy(true);
     const existingList = (targets?.targets.symbols ?? []).map(item => item.code);
     const existing = new Set(existingList);
     const desired = new Set(codes);
     const toAdd = codes.filter(code => !existing.has(code));
     const toRemove = existingList.filter(code => !desired.has(code));
     let listChanged = false;
-    if (toAdd.length > 0) {
-      const added = await mutate({ kind: "add", codes: toAdd }, undefined, { skipReload: true });
-      if (!added.ok) return { ok: false };
-      if (added.partial) {
-        setToast({ message: "일부 종목만 추가되어 받는 범위는 전 종목 자동 그대로예요. 남은 종목을 다시 확인해 주세요." });
-        setRevision(value => value + 1);
+    try {
+      if (toAdd.length > 0) {
+        const added = await mutate({ kind: "add", codes: toAdd }, undefined, { skipReload: true, holdLock: true });
+        if (!added.ok) return { ok: false };
+        if (added.partial) {
+          if (mounted.current) {
+            setToast({ message: "일부 종목만 추가되어 받는 범위는 전 종목 자동 그대로예요. 남은 종목을 다시 확인해 주세요." });
+            setRevision(value => value + 1);
+          }
+          return { ok: false };
+        }
+        listChanged = true;
+      }
+      for (const code of toRemove) {
+        const removed = await mutate({ kind: "remove", codes: [code] }, undefined, { skipReload: true, holdLock: true });
+        if (!removed.ok) {
+          if (listChanged && mounted.current) setRevision(value => value + 1);
+          return { ok: false };
+        }
+        listChanged = true;
+      }
+      const switched = await mutate({ kind: "mode", mode: "list" }, undefined, {
+        holdLock: true,
+        toast: { message: `고른 ${codes.length}종목만 받도록 바꿨어요.` },
+      });
+      if (!switched.ok) {
+        if (mounted.current) {
+          if (listChanged) setRevision(value => value + 1);
+          setToast({ message: "목록 변경은 반영됐지만 받는 범위는 전 종목 자동 그대로예요. 다시 시도해 주세요." });
+        }
         return { ok: false };
       }
-      listChanged = true;
+      return { ok: true };
+    } finally {
+      mutationLock.current = false;
+      if (mounted.current) setBusy(false);
     }
-    for (const code of toRemove) {
-      const removed = await mutate({ kind: "remove", codes: [code] }, undefined, { skipReload: true });
-      if (!removed.ok) {
-        if (listChanged) setRevision(value => value + 1);
-        return { ok: false };
-      }
-      listChanged = true;
-    }
-    const switched = await mutate({ kind: "mode", mode: "list" }, undefined, {
-      toast: { message: `고른 ${codes.length}종목만 받도록 바꿨어요.` },
-    });
-    if (!switched.ok) {
-      if (listChanged) setRevision(value => value + 1);
-      setToast({ message: "목록 변경은 반영됐지만 받는 범위는 전 종목 자동 그대로예요. 다시 시도해 주세요." });
-      return { ok: false };
-    }
-    return { ok: true };
   }
 
   function retryUncertain() {
@@ -440,7 +459,7 @@ export function useCollectionTargets(market: Market, tab: CollectionTab) {
     progressDelayed,
     excludeGuide,
     closeExcludeGuide: () => setExcludeGuide(null),
-    clearToast: () => setToast(null),
+    clearToast: (target?: ToastPayload) => setToast(current => (!target || current === target ? null : current)),
     setTrashOpen,
     selectCode,
     changePage,
