@@ -132,7 +132,7 @@ else
   fi
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
-    if ! printf '%s\n' "$sibling_common" | grep -Fxq "$rel"; then
+    if ! grep -Fxq "$rel" <<< "$sibling_common"; then
       fail_msg "sibling missing '$rel'${sibling_ref:+ (ref '$sibling_ref')}"
       continue
     fi
@@ -140,7 +140,7 @@ else
   done <<< "$local_common"
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
-    if ! printf '%s\n' "$local_common" | grep -Fxq "$rel"; then
+    if ! grep -Fxq "$rel" <<< "$local_common"; then
       fail_msg "sibling has extra '$rel'${sibling_ref:+ (ref '$sibling_ref')}"
     fi
   done <<< "$sibling_common"
@@ -161,7 +161,7 @@ else
   fi
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
-    if ! printf '%s\n' "$sibling_lib" | grep -Fxq "$rel"; then
+    if ! grep -Fxq "$rel" <<< "$sibling_lib"; then
       fail_msg "sibling missing '$rel'${sibling_ref:+ (ref '$sibling_ref')}"
       continue
     fi
@@ -169,7 +169,7 @@ else
   done <<< "$local_lib"
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
-    if ! printf '%s\n' "$local_lib" | grep -Fxq "$rel"; then
+    if ! grep -Fxq "$rel" <<< "$local_lib"; then
       fail_msg "sibling has extra '$rel'${sibling_ref:+ (ref '$sibling_ref')}"
     fi
   done <<< "$sibling_lib"
