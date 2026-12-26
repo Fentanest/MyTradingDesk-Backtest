@@ -5,11 +5,8 @@
 // independently well-typed fields were insufficient to reject stale curves.
 package handlers
 
+import "slices"
+
 func oneOf(value string, allowed ...string) bool {
-	for _, a := range allowed {
-		if value == a {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(allowed, value)
 }
