@@ -22,7 +22,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from _common.utils import atomic_write_json, sha256_bytes, sha256_file  # noqa: E402
+from _mtd_common.utils import atomic_write_json, sha256_bytes, sha256_file  # noqa: E402
 
 REPO_ROOT = _REPO_ROOT
 TMP_ROOT = Path("/tmp")

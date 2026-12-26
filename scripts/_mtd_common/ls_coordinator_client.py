@@ -38,7 +38,7 @@ def _default_secret_path() -> Path:
     container = Path("/run/secrets/ls_coordinator_repair_operator")
     if container.exists():
         return container
-    # This module lives in <repo>/scripts/_common; keep the historical path.
+    # This module lives in <repo>/scripts/_mtd_common; keep the historical path.
     return (
         Path(__file__).resolve().parents[2]
         / "data"

@@ -117,8 +117,8 @@ compare_file() {
   fi
 }
 
-# 1. Shared scripts/_common/*.py (dynamic both-direction inventory).
-common_rel="scripts/_common"
+# 1. Shared scripts/_mtd_common/*.py (dynamic both-direction inventory).
+common_rel="scripts/_mtd_common"
 if [ ! -d "$repo_root/$common_rel" ]; then
   fail_msg "local directory missing '$common_rel'"
 else

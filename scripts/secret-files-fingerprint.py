@@ -12,7 +12,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 try:
-    from _common.secret_materializer import (  # noqa: E402
+    from _mtd_common.secret_materializer import (  # noqa: E402
         secret_files_fingerprint,
     )
 except ModuleNotFoundError:  # standalone copy (deploy fixture)

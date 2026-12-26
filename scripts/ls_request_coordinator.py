@@ -16,7 +16,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from _common.ls_coordinator_client import (  # noqa: E402
+from _mtd_common.ls_coordinator_client import (  # noqa: E402
     Coordinator as _SharedCoordinator,
     LSCoordinatedHTTPError,
     _default_secret_path,

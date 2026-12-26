@@ -25,7 +25,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from _candle_repair_common import atomic_bytes as _atomic_bytes_common, build_parser, load_scanner  # noqa: E402
-from _common.utils import sha256_bytes  # noqa: E402
+from _mtd_common.utils import sha256_bytes  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]

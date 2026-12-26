@@ -12,7 +12,7 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from _common.utils import load_script_module  # noqa: E402
+from _mtd_common.utils import load_script_module  # noqa: E402
 
 SCRIPT = SCRIPTS_DIR / "scan-candle-integrity.py"
 REPAIR = SCRIPTS_DIR / "repair-candle-integrity.py"

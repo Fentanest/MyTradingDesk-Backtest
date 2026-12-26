@@ -30,7 +30,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from _common.utils import atomic_write_json  # noqa: E402
+from _mtd_common.utils import atomic_write_json  # noqa: E402
 
 from typing import Any
 
