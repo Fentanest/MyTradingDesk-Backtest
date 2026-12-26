@@ -126,11 +126,12 @@ const {
   onBlockedWrite: async ({ url, entry, route }) => {
     if (guardState.allowSignalPreviewFixture && url.includes("/api/strategy/signal-preview")) {
       entry.handled = "local-fixture";
-      return route.fulfill({
+      await route.fulfill({
         status: 200,
         contentType: "application/json",
         body: JSON.stringify(makeSignalPreviewFixture()),
       });
+      return true;
     }
     return null;
   },
