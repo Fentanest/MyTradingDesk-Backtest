@@ -9,15 +9,22 @@ worktree HEAD identifies only the tool/report revision.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+import sys
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from _mtd_common.utils import atomic_write_json, sha256_bytes, sha256_file  # noqa: E402
+
+REPO_ROOT = _REPO_ROOT
 TMP_ROOT = Path("/tmp")
 OPERATION_ROOT = REPO_ROOT / "data" / "core-engine" / "candle-ingestion"
 PROFILE = "m1-a-v2"
@@ -35,18 +42,6 @@ class SafetyError(RuntimeError):
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def sha256_bytes(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while block := handle.read(64 * 1024):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _absolute_without_resolve(path: Path) -> Path:
@@ -143,21 +138,14 @@ def write_json_new(path: Path, value: object) -> None:
 
 
 def write_json_atomic(path: Path, value: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+    atomic_write_json(
+        path,
+        value,
+        indent=2,
+        sort_keys=True,
+        ensure_ascii=False,
+        newline="\n",
+    )
 
 
 def append_jsonl(path: Path, value: object) -> None:

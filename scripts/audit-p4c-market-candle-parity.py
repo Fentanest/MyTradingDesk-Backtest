@@ -28,6 +28,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _mtd_common.utils import atomic_write_json  # noqa: E402
+
 from typing import Iterable, Iterator
 from zoneinfo import ZoneInfo
 
@@ -667,20 +674,19 @@ def _classify(
 
 
 def _atomic_json(path: Path, payload: dict[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    atomic_write_json(path, payload, indent=2, ensure_ascii=False, newline="\n")
+
 
 
 def _atomic_jsonl(path: Path, records: Iterator[dict[str, object]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        for record in records:
-            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-            handle.write("\n")
-    temporary.replace(path)
+    body = "".join(
+        json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+        for record in records
+    )
+    atomic_write_json  # noqa: B018
+    from _mtd_common.utils import atomic_write_text
+    atomic_write_text(path, body)
+
 
 
 def main() -> int:

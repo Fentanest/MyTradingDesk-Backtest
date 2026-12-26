@@ -17,6 +17,13 @@ import re
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import build_opener, HTTPCookieProcessor, HTTPRedirectHandler, Request
+import sys
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import _calendar_transport  # noqa: E402
 
 import nxt_calendar as c
 import krx_calendar as k
@@ -124,35 +131,33 @@ def semantic(raw: bytes, parser: str) -> bytes:
     return raw
 
 
-class Transport:
+class Transport(_calendar_transport.Transport):
     """Public GET/read-only POST only. No credentials, redirects or token logs."""
-    def __init__(self):
-        class NoRedirect(HTTPRedirectHandler):
-            def redirect_request(self, *args):
-                raise ValueError('official redirect refused')
-        self.opener = build_opener(HTTPCookieProcessor(CookieJar()), NoRedirect())
+    timeout = 20
+    max_bytes = 8_000_000
+    redirect_message = "official redirect refused"
+    size_message = "official response size cap"
+    _ALLOWED_HOSTS = frozenset({
+        "www.nextrade.co.kr", "open.krx.co.kr", "rule.krx.co.kr",
+        "data.krx.co.kr", "astro.kasi.re.kr", "www.kasi.re.kr", "www.law.go.kr",
+    })
 
-    def __call__(self, url: str, form: dict | None = None) -> bytes:
+    def _validate(self, url: str) -> None:
+        if urlsplit(url).hostname not in self._ALLOWED_HOSTS:
+            raise ValueError("nonofficial endpoint")
+
+    def _prepare(self, url: str, form, headers: dict):
         host = urlsplit(url).hostname
-        if host not in {'www.nextrade.co.kr', 'open.krx.co.kr', 'rule.krx.co.kr',
-                        'data.krx.co.kr', 'astro.kasi.re.kr', 'www.kasi.re.kr', 'www.law.go.kr'}:
-            raise ValueError('nonofficial endpoint')
-        headers = {'User-Agent': 'Mozilla/5.0'}
         if url == k.RULE_URL:
-            page = self('https://rule.krx.co.kr/out/index.do').decode()
+            page = self("https://rule.krx.co.kr/out/index.do").decode()
             token = re.search(r'<meta[^>]*name="_csrf"[^>]*content="([^"]+)', page)
             if not token:
-                raise ValueError('KRX public form unavailable')
-            form = {**form, '_csrf': token[1]}
-        if host == 'data.krx.co.kr':
-            headers.update({'Referer': 'https://data.krx.co.kr/contents/MDC/COMS/board/MDCCOMS010_S1.cmd?boardId=MDCINFO004',
-                            'X-Requested-With': 'XMLHttpRequest'})
-        data = None if form is None else urlencode(form).encode()
-        with self.opener.open(Request(url, data, headers), timeout=20) as response:
-            raw = response.read(8_000_001)
-        if len(raw) > 8_000_000:
-            raise ValueError('official response size cap')
-        return raw
+                raise ValueError("KRX public form unavailable")
+            form = {**form, "_csrf": token[1]}
+        if host == "data.krx.co.kr":
+            headers.update({"Referer": "https://data.krx.co.kr/contents/MDC/COMS/board/MDCCOMS010_S1.cmd?boardId=MDCINFO004",
+                            "X-Requested-With": "XMLHttpRequest"})
+        return url, form, headers
 
 
 def source_record(root: Path, spec: dict, raw: bytes, at: str) -> dict:

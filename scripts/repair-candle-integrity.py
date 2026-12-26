@@ -11,7 +11,6 @@ uses a sibling temp plus rename. Run without `--apply` to produce a plan.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import sys
 from collections import Counter
@@ -19,18 +18,19 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _candle_repair_common import atomic_bytes as _atomic_bytes_common, build_parser, load_scanner  # noqa: E402
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCANNER = ROOT / "scripts/scan-candle-integrity.py"
 
 
 def _load_scanner():
-    spec = importlib.util.spec_from_file_location("candle_integrity_scanner", SCANNER)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_scanner(SCANNER, "candle_integrity_scanner")
 
 
 SCANNER_MODULE = _load_scanner()
@@ -47,16 +47,16 @@ class RejectedRow:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--root", type=Path, default=ROOT / "data/candle-store")
-    parser.add_argument("--requery-dir", type=Path)
-    parser.add_argument("--scan-report", type=Path)
-    parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--restore-quarantine", type=Path)
-    parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--families", default="equity,index,derivatives,bonds")
-    parser.add_argument("--require-us-requery", action="store_true")
-    return parser
+    def add_arguments(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--root", type=Path, default=ROOT / "data/candle-store")
+        parser.add_argument("--requery-dir", type=Path)
+        parser.add_argument("--scan-report", type=Path)
+        parser.add_argument("--report", type=Path, required=True)
+        parser.add_argument("--restore-quarantine", type=Path)
+        parser.add_argument("--apply", action="store_true")
+        parser.add_argument("--families", default="equity,index,derivatives,bonds")
+        parser.add_argument("--require-us-requery", action="store_true")
+    return build_parser(add_arguments)
 
 
 def _read(path: Path) -> list[bytes]:
@@ -151,9 +151,7 @@ def _requery_rows(path: Path | None) -> tuple[dict[int, bytes], dict[int, str], 
 
 
 def _atomic_bytes(path: Path, body: bytes) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_bytes(body)
-    temporary.replace(path)
+    _atomic_bytes_common(path, body)
 
 
 def _sample(rows: list[bytes], limit: int = 3) -> list[str]:

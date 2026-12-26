@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import importlib.util
+from intraday_validation_test_support import load_validation_module
+
 from pathlib import Path
 
 
@@ -9,11 +10,7 @@ SCRIPT = BACKTESTER_ROOT / "validation" / "summarize_intraday_smoke_results.py"
 
 
 def _load_module():
-    spec = importlib.util.spec_from_file_location("intraday_smoke_summary", SCRIPT)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_validation_module(SCRIPT, "intraday_smoke_summary")
 
 
 def test_summary_marks_completed_backtest_as_passed() -> None:

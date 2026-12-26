@@ -2,6 +2,8 @@ import re
 import unittest
 from pathlib import Path
 
+from ._helpers import scan_code_patterns
+
 ROOT = Path(__file__).resolve().parents[2]
 THIS_TEST = Path(__file__).resolve().relative_to(ROOT)
 SOURCE_SUFFIXES = {".go", ".rs", ".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".sh"}
@@ -24,23 +26,7 @@ class N18AftermarketCodeContracts(unittest.TestCase):
             },
         }
         allow = {name: set(entries) for name, entries in allow_with_purpose.items()}
-        found = {name: set() for name in patterns}
-        for path in ROOT.rglob("*"):
-            relative_path = path.relative_to(ROOT)
-            if (
-                not path.is_file()
-                # The scanner's own regex literals and multiline fixtures are
-                # evidence for coverage, not production code candidates.
-                or relative_path == THIS_TEST
-                or path.suffix not in SOURCE_SUFFIXES
-                or SKIP_PARTS.intersection(relative_path.parts)
-            ):
-                continue
-            relative = relative_path.as_posix()
-            text = path.read_text(encoding="utf-8", errors="ignore")
-            for name, pattern in patterns.items():
-                if pattern.search(text):
-                    found[name].add(relative)
+        found = scan_code_patterns(ROOT, THIS_TEST, SOURCE_SUFFIXES, SKIP_PARTS, patterns)
         self.assertEqual(found, allow)
 
 

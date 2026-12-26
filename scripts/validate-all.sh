@@ -169,6 +169,12 @@ if [[ -f "${WTS_ROOT}/apps/open-trading-api/contracts/ls-coordinator-shared-cont
 else
   echo "⏭️ ls-coordinator-shared-contract cross-repo drift: 형제 WTS 계약 파일 없음 — 건너뜀"
 fi
+if [[ -d "${WTS_ROOT}" ]]; then
+  run_step "cross-repo parity (svckit/Rust/shared scripts)" \
+    bash "${ROOT}/scripts/check-cross-repo-parity.sh" "${WTS_ROOT}" ${wts_drift_args[@]+"${wts_drift_args[@]}"}
+else
+  echo "⏭️ cross-repo parity: 형제 WTS 경로 없음 — 건너뜀"
+fi
 
 if [[ "${validation_mode}" == "baseline" ]]; then
   run_step "시간대 행렬 (FAST, 기존 기본 판정)" \

@@ -11,10 +11,17 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _u10_common import HTTP as _HTTPBase, recovered_reset_application, save as _save_common  # noqa: E402
 
 PREFIX = "open_trading_api_kis_business_send_"
 RESULTS = ("success", "transport_failure", "read_failure", "http_failure", "broker_failure", "schema_failure")
@@ -96,14 +103,10 @@ def flow(previous, current):
                 idle_observed=idle_observed)
 
 
-class HTTP:
-    def __init__(self, base, config):
-        self.base = base.rstrip("/")
-        self.config = config
-        if not re.fullmatch(r"https?://[^/?#@]+", self.base):
-            raise Unavailable("invalid_gateway_origin")
-        if config and Path(config).stat().st_mode & 0o077:
-            raise Unavailable("auth_config_permissions")
+class HTTP(_HTTPBase):
+    error_cls = Unavailable
+    origin_error = "invalid_gateway_origin"
+    permission_error = "auth_config_permissions"
 
     def get(self, path, deadline, authenticated=False):
         started = time.monotonic()
@@ -160,32 +163,6 @@ def calendar_targets(document):
             raise Unavailable("invalid_calendar_axis")
         targets.update((axis, date, period) for axis in axes)
     return sorted(targets)
-
-
-def recovered_reset_application(status, batch):
-    """Only bound current receipts can classify a reset failure as history.
-
-    Kept identical in the two standalone operator scripts; neither imports a
-    deployed copy of the other. This never changes the server failure result.
-    """
-    coordinates = batch.get("coordinates")
-    artifact = batch.get("artifact_sha256")
-    inspection = status.get("inspection_result") or {}
-    application = status.get("application_result") or {}
-    return (isinstance(coordinates, list) and len(coordinates) > 0
-            and all(isinstance(c, str) and c for c in coordinates)
-            and len(set(coordinates)) == len(coordinates)
-            and isinstance(batch.get("run_id"), str) and bool(batch["run_id"])
-            and status.get("run_id") == batch["run_id"]
-            and isinstance(artifact, str) and re.fullmatch(r"[a-f0-9]{64}", artifact) is not None
-            and status.get("artifact_sha256") == artifact
-            and all(type(status.get(k)) is int for k in ("coordinate_count", "settled_count", "unsettled_count"))
-            and status["coordinate_count"] == status["settled_count"] == len(coordinates)
-            and status["unsettled_count"] == 0 and status.get("failed_count", 0) == 0
-            and status.get("unsettled") == [] and status.get("unsettled_omitted") is False
-            and status.get("applying") is False
-            and inspection.get("inspection") == "complete" and not inspection.get("error")
-            and application.get("application") in ("failed", "interrupted"))
 
 
 def run_alarms(status, batch, family):
@@ -304,23 +281,7 @@ def observe(http, previous, input_path, state_path):
 
 
 def save(path, sample):
-    path = Path(path)
-    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as stream:
-            json.dump(sample, stream, allow_nan=False, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    _save_common(path, sample, allow_nan=False, ensure_ascii=True)
 
 
 def main():

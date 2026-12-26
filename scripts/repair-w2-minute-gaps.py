@@ -26,6 +26,18 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _mtd_common.utils import (  # noqa: E402
+    atomic_write_bytes,
+    atomic_write_json as _atomic_write_json,
+    sha256_bytes as _sha256_bytes,
+    sha256_file as _sha256_file,
+)
+
+
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 if str(SCRIPT_DIRECTORY) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIRECTORY))
@@ -67,11 +79,13 @@ class LSNoData(RuntimeError):
 
 
 def sha256_bytes(payload: bytes) -> str:
-    return hashlib.sha256(payload).hexdigest()
+    return _sha256_bytes(payload)
+
 
 
 def sha256_file(path: Path) -> str:
-    return sha256_bytes(path.read_bytes())
+    return _sha256_file(path)
+
 
 
 def load_env(path: Path) -> dict[str, str]:
@@ -109,47 +123,24 @@ def plan_tasks(plan: dict[str, object]) -> list[dict[str, str]]:
 
 
 def atomic_json(path: Path, payload: dict[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        os.fchmod(fd, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2, allow_nan=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    _atomic_write_json(
+        path,
+        payload,
+        indent=2,
+        ensure_ascii=False,
+        allow_nan=False,
+        newline="\n",
+        mode=0o644,
+    )
+
 
 
 def atomic_lines(path: Path, lines: list[str], *, preserve_mode: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = (path.stat().st_mode & 0o777) if preserve_mode and path.exists() else 0o644
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            for line in lines:
-                handle.write(line.rstrip("\n"))
-                handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    body = "".join(line.rstrip("\n") + "\n" for line in lines).encode("utf-8")
+    atomic_write_bytes(path, body, mode=mode)
+
 
 
 def day_range(day: str) -> tuple[int, int]:

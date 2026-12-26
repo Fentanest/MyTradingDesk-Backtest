@@ -14,12 +14,18 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import sys
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _candle_repair_common import atomic_bytes as _atomic_bytes_common, build_parser, load_scanner  # noqa: E402
+from _mtd_common.utils import sha256_bytes  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,12 +34,7 @@ OPERATION = "n0-bucket-duplicates-20260904"
 
 
 def _load_scanner():
-    spec = importlib.util.spec_from_file_location("n0_candle_integrity_scanner", SCANNER)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_scanner(SCANNER, "n0_candle_integrity_scanner")
 
 
 SCANNER_MODULE = _load_scanner()
@@ -50,23 +51,20 @@ class RejectedBucketRow:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--root", type=Path, default=ROOT / "data/candle-store")
-    parser.add_argument("--scan-report", type=Path, required=True)
-    parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--apply", action="store_true")
-    return parser
+    def add_arguments(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--root", type=Path, default=ROOT / "data/candle-store")
+        parser.add_argument("--scan-report", type=Path, required=True)
+        parser.add_argument("--report", type=Path, required=True)
+        parser.add_argument("--apply", action="store_true")
+    return build_parser(add_arguments)
 
 
 def _atomic_bytes(path: Path, body: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_bytes(body)
-    temporary.replace(path)
+    _atomic_bytes_common(path, body)
 
 
 def _sha256(body: bytes) -> str:
-    return hashlib.sha256(body).hexdigest()
+    return sha256_bytes(body)
 
 
 def _validated_rows(relative: Path, body: bytes) -> tuple[list[bytes], dict[str, list[int]]]:

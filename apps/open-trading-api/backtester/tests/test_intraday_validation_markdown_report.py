@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import importlib.util
+from intraday_validation_test_support import load_validation_module
+
 from pathlib import Path
 
 
@@ -9,11 +10,7 @@ SCRIPT = BACKTESTER_ROOT / "validation" / "render_intraday_validation_report_mar
 
 
 def _load_module():
-    spec = importlib.util.spec_from_file_location("intraday_validation_markdown", SCRIPT)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_validation_module(SCRIPT, "intraday_validation_markdown")
 
 
 def test_build_markdown_contains_statuses_commands_and_artifacts(tmp_path: Path) -> None:

@@ -10,9 +10,10 @@ C1 결론: KIS/Kiwoom paper 자격증명·도메인·환경 선택자는 배포 
 
 from __future__ import annotations
 
-import os
 import re
 from pathlib import Path
+
+from ._helpers import is_excluded_tree, scan_mock_account_matches
 
 ROOT = Path(__file__).resolve().parents[2]
 EXECUTABLE_EXTENSIONS = {".go", ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".sh"}
@@ -46,30 +47,16 @@ PATTERNS = {
 # BT-P2-F4: official sample explorers were retired; runtime protection stays.
 ALLOWLIST: dict[tuple[str, str], str] = {}
 
+
 def _excluded(relative: str) -> bool:
-    return relative in EXCLUDED_TREES
+    return is_excluded_tree(relative, EXCLUDED_TREES)
+
 
 def _matches() -> set[tuple[str, str]]:
-    found: set[tuple[str, str]] = set()
-    for base, dirs, files in os.walk(ROOT):
-        base_path = Path(base)
-        dirs[:] = [
-            name
-            for name in dirs
-            if not _excluded((base_path / name).relative_to(ROOT).as_posix())
-        ]
-        for name in files:
-            path = base_path / name
-            if path.suffix not in EXECUTABLE_EXTENSIONS:
-                continue
-            relative = path.relative_to(ROOT).as_posix()
-            if relative == SELF:
-                continue
-            source = path.read_text(encoding="utf-8", errors="strict")
-            for kind, pattern in PATTERNS.items():
-                if pattern.search(source):
-                    found.add((kind, relative))
-    return found
+    return scan_mock_account_matches(
+        ROOT, SELF, EXECUTABLE_EXTENSIONS, EXCLUDED_TREES, PATTERNS
+    )
+
 
 def test_mock_account_runtime_boundary_has_only_exact_explorer_exceptions() -> None:
     found = _matches()

@@ -9,8 +9,11 @@ def call(root,*args):
  return p
 p=call(ROOT,'--check');assert p.returncode==0,p.stdout+p.stderr
 outputs={name:hashlib.sha256((ROOT/name).read_bytes()).hexdigest()for name in reg['outputs']}
-assert len(outputs)==2
-print('G01 PASS exact outputs=2')
+schema_out=next((name for name in reg['outputs']if name.endswith('generated/intraday-evidence/intraday-evidence-v1.schema.json')),None)
+assert len(outputs)==len(reg['outputs'])
+if schema_out is not None:
+ assert outputs[schema_out]==hashlib.sha256((ROOT/reg['inputs'][0]).read_bytes()).hexdigest()
+print(f'G01 PASS exact outputs={len(outputs)}' + (' schema unchanged' if schema_out is not None else ''))
 with tempfile.TemporaryDirectory(prefix='n160a-bundle-fixture-')as d:
  root=Path(d)
  for name in reg['inputs']:

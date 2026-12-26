@@ -12,6 +12,12 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from ._helpers import (
+    dockerfile_stage_copies,
+    production_rust_includes,
+    rust_test_region_start,
+)
+
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTEXT = ROOT / "apps/open-trading-api"
@@ -21,46 +27,17 @@ BACKTESTER_DOCKERFILE = CONTEXT / "backtester" / "Dockerfile"
 # Builder stage: WORKDIR /usr/src/app, crate sources under /usr/src/app/src.
 BUILDER_CRATE = Path("/usr/src/app")
 
-INCLUDE = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)', re.S)
-
 
 def _test_region_start(text: str) -> int:
-    """Offset of the first `#[cfg(test)]` module; later code is test-only."""
-    match = re.search(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+", text)
-    return match.start() if match else len(text)
+    return rust_test_region_start(text)
 
 
 def _production_includes() -> list[tuple[Path, str, Path]]:
-    found = []
-    for source in sorted((CRATE / "src").rglob("*.rs")):
-        name = source.name
-        if name == "tests.rs" or name.endswith("_tests.rs") or "tests" in source.parts[-2:-1]:
-            continue
-        text = source.read_text(encoding="utf-8")
-        limit = _test_region_start(text)
-        for match in INCLUDE.finditer(text):
-            if match.start() >= limit:
-                continue
-            target = (source.parent / match.group(1)).resolve()
-            try:
-                target.relative_to(CRATE / "src")
-                continue  # copied with `COPY core-engine-rust/src ./src`
-            except ValueError:
-                found.append((source, match.group(1), target))
-    return found
+    return production_rust_includes(CRATE)
 
 
 def _stage_copies(dockerfile: Path, builder_stage: int = 0) -> set[tuple[str, str]]:
-    lines = dockerfile.read_text(encoding="utf-8").splitlines()
-    stages = [i for i, line in enumerate(lines) if line.startswith("FROM ")]
-    start = stages[builder_stage]
-    end = stages[builder_stage + 1] if builder_stage + 1 < len(stages) else len(lines)
-    copies = set()
-    for line in lines[start:end]:
-        parts = line.split()
-        if len(parts) >= 3 and parts[0] == "COPY" and not parts[1].startswith("--"):
-            copies.add((parts[1], parts[-1]))
-    return copies
+    return dockerfile_stage_copies(dockerfile, builder_stage)
 
 
 def _builder_copies() -> set[tuple[str, str]]:

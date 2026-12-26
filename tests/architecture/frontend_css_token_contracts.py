@@ -14,6 +14,18 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from ._helpers import (
+    clean_source as _clean_source,
+    css_definitions as _css_definitions,
+    css_references as _css_references,
+    find_matching_brace as _find_matching_brace,
+    frontend_source_files,
+    hex_luminance as _hex_luminance,
+    read_text as _read,
+    strip_css_comments as _strip_css_comments,
+    strip_js_comments as _strip_js_comments,
+)
+
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKTESTER = ROOT / "apps" / "open-trading-api" / "backtester" / "frontend"
@@ -32,114 +44,8 @@ RUNTIME_STYLE_PROPS = frozenset(
 )
 
 
-def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
-
-
-def _is_test_source(path: Path) -> bool:
-    name = path.name
-    return ".test." in name or ".spec." in name
-
-
 def _source_files() -> list[Path]:
-    files = [
-        path
-        for path in sorted(SRC.rglob("*"))
-        if path.is_file()
-        and path.suffix in SOURCE_SUFFIXES
-        and not _is_test_source(path)
-    ]
-    assert files, "frontend source files must not be empty"
-    return files
-
-
-def _strip_css_comments(text: str) -> str:
-    return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-
-
-def _strip_js_comments(text: str) -> str:
-    """Remove // and /* */ comments while preserving string/template bodies."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch in "\"'`":
-            quote = ch
-            out.append(ch)
-            i += 1
-            while i < n:
-                c = text[i]
-                out.append(c)
-                if c == "\\" and i + 1 < n:
-                    out.append(text[i + 1])
-                    i += 2
-                    continue
-                i += 1
-                if c == quote:
-                    break
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            i += 2
-            while i < n and text[i] not in "\r\n":
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
-                if text[i] == "\n":
-                    out.append("\n")
-                i += 1
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _clean_source(path: Path) -> str:
-    text = _read(path)
-    if path.suffix == ".css":
-        return _strip_css_comments(text)
-    return _strip_js_comments(text)
-
-
-def _find_matching_brace(text: str, open_index: int) -> int:
-    """Return index of the matching ``}`` for the brace at ``open_index``."""
-    assert text[open_index] == "{"
-    depth = 0
-    i = open_index
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch in "\"'`":
-            quote = ch
-            i += 1
-            while i < n:
-                if text[i] == "\\":
-                    i += 2
-                    continue
-                if text[i] == quote:
-                    i += 1
-                    break
-                i += 1
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return i
-        i += 1
-    raise AssertionError("unbalanced brace")
-
-
-def _css_definitions(text: str) -> set[str]:
-    return set(re.findall(r"(--[A-Za-z0-9_-]+)\s*:", _strip_css_comments(text)))
-
-
-def _css_references(text: str) -> set[str]:
-    return set(re.findall(r"var\(\s*(--[A-Za-z0-9_-]+)", text))
+    return frontend_source_files(SRC, SOURCE_SUFFIXES)
 
 
 def _runtime_definitions() -> set[str]:
@@ -182,21 +88,6 @@ def test_all_referenced_css_custom_properties_are_defined():
         "undefined CSS custom properties referenced by backtester frontend: "
         + ", ".join(f"{token} ({', '.join(files)})" for token, files in sorted(missing.items()))
     )
-
-
-def _hex_luminance(value: str) -> float:
-    raw = value.strip().strip(";").split()[0]
-    assert re.fullmatch(r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?", raw), f"expected hex color, got {value!r}"
-    digits = raw[1:]
-    if len(digits) == 3:
-        digits = "".join(ch * 2 for ch in digits)
-    channels = [int(digits[i : i + 2], 16) / 255 for i in (0, 2, 4)]
-
-    def linear(channel: float) -> float:
-        return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
-
-    r, g, b = (linear(channel) for channel in channels)
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
 def test_dark_mode_defines_core_surface_and_ink_tokens():

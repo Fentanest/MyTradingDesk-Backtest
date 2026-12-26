@@ -18,12 +18,20 @@ result, so its open violation cannot become (c).
 """
 
 from __future__ import annotations
+import sys
 
 import argparse
 import datetime as dt
 import hashlib
 import json
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _mtd_common.utils import atomic_write_json  # noqa: E402
+
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,12 +101,8 @@ def load(path: Path) -> dict[str, Any]:
 
 
 def atomic_json(path: Path, payload: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    temporary.replace(path)
+    atomic_write_json(path, payload, indent=2, ensure_ascii=False, newline="\n")
+
 
 
 def date_from_ts(timestamp: int) -> str:

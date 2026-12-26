@@ -28,6 +28,7 @@ from lean_backend.historical_store import HistoricalCandleStore
 from lean_backend.schemas import BacktestRunRequest
 from lean_backend.service import write_equity_csv
 from lean_backend.us_identity import UsSecurityKey, collect_identity_warnings
+from lean_probe_support import cleanup_lean_output, copy_lean_support
 from lean_service_service_builder_support import build_test_service
 
 SYMBOL = "AAPL"
@@ -125,62 +126,11 @@ def _write_us_identity_fixture(data_root: Path) -> str:
 
 
 def _copy_support(data_dir: Path, image_id: str) -> None:
-    for relative in (
-        "symbol-properties/symbol-properties-database.csv",
-        "market-hours/market-hours-database.json",
-    ):
-        copied = subprocess.run(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--network",
-                "none",
-                "--read-only",
-                "--cpus",
-                "1",
-                "--memory",
-                "128m",
-                "--pids-limit",
-                "32",
-                "--entrypoint",
-                "/bin/cat",
-                image_id,
-                "/Lean/Data/" + relative,
-            ],
-            capture_output=True,
-            timeout=30,
-            check=True,
-        )
-        target = data_dir / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(copied.stdout)
+    copy_lean_support(data_dir, image_id)
 
 
 def _cleanup_output(image_id: str, tmp_path: Path) -> None:
-    """Remove the root-owned files LEAN writes into the bind-mounted results dir."""
-    if not (tmp_path / "svc").exists():
-        return
-    subprocess.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "--read-only",
-            "-v",
-            f"{tmp_path}:/cleanup",
-            "--entrypoint",
-            "/bin/sh",
-            image_id,
-            "-c",
-            "rm -rf /cleanup/svc",
-        ],
-        capture_output=True,
-        timeout=30,
-        check=True,
-    )
+    cleanup_lean_output(image_id, tmp_path)
 
 
 def _offline_transport() -> httpx.MockTransport:

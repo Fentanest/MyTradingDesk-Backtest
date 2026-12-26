@@ -15,6 +15,17 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ._helpers import (
+    FIXTURE_SOURCE,
+    dead_code_warning as _dead_code_warning,
+    ruff_upi_diagnostic as _ruff_upi_diagnostic,
+    ruff_upi_source as _ruff_upi_source,
+    run_ruff_upi_checker as _run_ruff_upi_checker,
+    run_warning_checker as _run_warning_checker,
+    write_dead_code_fixture as _write_dead_code_fixture,
+    write_ruff_upi_fixture as _write_ruff_upi_fixture,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 
 def test_broker_api_spec_index_accepts_current_evidence_set() -> None:
@@ -150,91 +161,6 @@ def test_warning_checker_deduplicates_same_cargo_diagnostic_across_targets(
     assert result.returncode == 0
     assert "dead_code: 2/2" in result.stdout
 
-def _dead_code_warning(symbol: str, line: int) -> dict[str, object]:
-    return {
-        "reason": "compiler-message",
-        "message": {
-            "level": "warning",
-            "message": f"function `{symbol}` is never used",
-            "code": {"code": "dead_code"},
-            "spans": [
-                {
-                    "file_name": "src/fixture.rs",
-                    "line_start": line,
-                    "line_end": line,
-                    "column_start": 1,
-                    "column_end": len(symbol) + 1,
-                    "is_primary": True,
-                }
-            ],
-        },
-    }
-
-def _write_dead_code_fixture(
-    tmp_path: Path, diagnostics: list[dict[str, object]], allow_symbols: list[str]
-) -> tuple[Path, Path]:
-    allowlist_path = tmp_path / "allowlist.json"
-    allowlist_path.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "entries": [
-                    {
-                        "file": "src/fixture.rs",
-                        "symbol": symbol,
-                        "code": "dead_code",
-                        "owner": "fixture-owner",
-                        "purpose": "fixture purpose",
-                        "release_condition": "fixture release condition",
-                    }
-                    for symbol in allow_symbols
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    manifest_path = tmp_path / "baseline.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "baselines": [
-                    {
-                        "tool": "cargo-clippy",
-                        "version": "fixture",
-                        "package": "fixture-package",
-                        "dead_code_allowlist": allowlist_path.name,
-                        "warning_counts": {},
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    diagnostics_path = tmp_path / "cargo.jsonl"
-    diagnostics_path.write_text(
-        "\n".join(json.dumps(diagnostic) for diagnostic in diagnostics),
-        encoding="utf-8",
-    )
-    return manifest_path, diagnostics_path
-
-def _run_warning_checker(
-    manifest_path: Path, diagnostics_path: Path
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            os.fspath(ROOT / "scripts/check-validation-warning-baseline.py"),
-            "--manifest",
-            os.fspath(manifest_path),
-            "--tool",
-            "cargo-clippy",
-            "--input",
-            os.fspath(diagnostics_path),
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
 
 def test_warning_checker_rejects_dead_code_outside_exact_allowlist(
     tmp_path: Path,
@@ -640,87 +566,6 @@ def test_validate_all_runs_strategy_schema_and_python_suite_allowlist() -> None:
     ):
         assert suite in script
 
-
-def _run_ruff_upi_checker(
-    manifest_path: Path,
-    diagnostics_path: Path,
-    source_root: Path,
-    *extra: str,
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            os.fspath(ROOT / "scripts/check-validation-warning-baseline.py"),
-            "--manifest",
-            os.fspath(manifest_path),
-            "--tool",
-            "ruff-upi",
-            "--package",
-            "fixture-package",
-            "--source-root",
-            os.fspath(source_root),
-            "--input",
-            os.fspath(diagnostics_path),
-            *extra,
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-def _ruff_upi_diagnostic(
-    source_root: Path, relative: str, code: str, row: int, end_row: int | None = None
-) -> dict[str, object]:
-    return {
-        "cell": None,
-        "code": code,
-        "filename": os.fspath(source_root / relative),
-        "location": {"row": row, "column": 1},
-        "end_location": {"row": end_row or row, "column": 20},
-        "message": f"fixture {code}",
-    }
-
-def _write_ruff_upi_fixture(
-    tmp_path: Path,
-    violations: dict[str, int] | None,
-    diagnostics: list[dict[str, object]],
-) -> tuple[Path, Path]:
-    manifest = {
-        "schema_version": 1,
-        "baselines": [
-            {
-                "tool": "ruff",
-                "version": "fixture",
-                "package": "other-package",
-                "warning_counts": {},
-            }
-        ],
-    }
-    if violations is not None:
-        manifest["baselines"].append(
-            {
-                "tool": "ruff-upi",
-                "version": "fixture",
-                "package": "fixture-package",
-                "select": ["UP", "I"],
-                "captured_at_head": "fixture",
-                "violation_count": sum(violations.values()),
-                "violations": violations,
-            }
-        )
-    manifest_path = tmp_path / "baseline.json"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    diagnostics_path = tmp_path / "ruff-upi.json"
-    diagnostics_path.write_text(json.dumps(diagnostics), encoding="utf-8")
-    return manifest_path, diagnostics_path
-
-def _ruff_upi_source(tmp_path: Path, relative: str, text: str) -> Path:
-    source_root = tmp_path / "src"
-    target = source_root / relative
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding="utf-8")
-    return source_root
-
-FIXTURE_SOURCE = "from typing import Optional\n\nx: Optional[int] = None\n"
 
 def test_ruff_upi_checker_fails_on_one_new_violation_with_empty_baseline(
     tmp_path: Path,

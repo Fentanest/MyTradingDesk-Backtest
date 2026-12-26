@@ -17,6 +17,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import BinaryIO
 
+from common import SafetyError, _reject_duplicate_pairs
+
 DATES = [
     "20260817", "20260818", "20260819", "20260820", "20260821", "20260824",
     "20260825", "20260826", "20260827", "20260828", "20260831", "20260901",
@@ -345,19 +347,10 @@ def _read_small_value(reader: ByteReader) -> object:
         raise FixtureError(f"invalid metadata JSON: {error}") from error
 
 
-def _no_duplicate_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise FixtureError(f"duplicate JSON key: {key}")
-        result[key] = value
-    return result
-
-
 def _decode_record(raw: bytes) -> dict[str, object]:
     try:
-        value = json.loads(raw, object_pairs_hook=_no_duplicate_object)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        value = json.loads(raw, object_pairs_hook=_reject_duplicate_pairs)
+    except (UnicodeDecodeError, json.JSONDecodeError, SafetyError) as error:
         raise FixtureError(f"invalid series record: {error}") from error
     if not isinstance(value, dict):
         raise FixtureError("series entry is not an object")

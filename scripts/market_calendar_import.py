@@ -11,9 +11,16 @@ import datetime as dt
 import hashlib
 import json
 import os
-from pathlib import Path
-import re
 import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _mtd_common.utils import atomic_write_bytes  # noqa: E402
+
+import re
 import tempfile
 import urllib.parse
 import urllib.request
@@ -64,11 +71,8 @@ def http_get(url, timeout=30):
 
 
 def write_atomic(path, raw):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
-    with os.fdopen(fd, "wb") as out:
-        out.write(raw)
-    os.replace(tmp, path)
+    atomic_write_bytes(path, raw)
+
 
 
 def load_state(store):

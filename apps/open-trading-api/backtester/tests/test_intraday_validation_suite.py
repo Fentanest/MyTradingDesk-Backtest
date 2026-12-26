@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import importlib.util
+from intraday_validation_test_support import load_validation_module
+
 from pathlib import Path
 
 
@@ -11,11 +12,7 @@ MATRIX_PATH = BACKTESTER_ROOT / "validation" / "intraday_preset_matrix.json"
 
 
 def _load_module():
-    spec = importlib.util.spec_from_file_location("intraday_validation_suite", SCRIPT)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_validation_module(SCRIPT, "intraday_validation_suite")
 
 
 def test_validation_suite_writes_dry_run_artifacts(tmp_path: Path) -> None:

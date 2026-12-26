@@ -19,7 +19,7 @@ import time
 from fnmatch import fnmatchcase
 from typing import Any
 
-from codex_direct import (DispatchError, atomic_json, digest, dispatch, find_plugin,
+from codex_direct import (DispatchError, atomic_json, digest, dispatch, find_plugin, git_env,
                           git, inspect_job, locked, plugin_contract, read_json,
                           repo_root, review_model, run, state_home)
 
@@ -110,7 +110,7 @@ def excerpt(root: Path, spec: dict) -> dict:
 
 
 def git_names(root: Path, *args: str) -> list[str]:
-    result = subprocess.run(["git", *args], cwd=root, stdin=subprocess.DEVNULL,
+    result = subprocess.run(["git", *args], cwd=root, stdin=subprocess.DEVNULL, env=git_env(),
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
     if result.returncode:
         raise OpsError("GIT_QUERY_FAILED")
@@ -151,7 +151,7 @@ def substantive_lines(root: Path, base: str, config: dict) -> tuple[int, list[st
         source_path(root, path)  # Block sensitive names before git reads a diff.
         if any(fnmatchcase(path, pat) for pat in config.get("line_count_exclude_globs", [])):
             excluded.append(path); continue
-        raw = run(["git", "diff", "--no-ext-diff", "--no-textconv", "--numstat", base, "--", path], root)
+        raw = run(["git", "diff", "--no-ext-diff", "--no-textconv", "--numstat", base, "--", path], root, env=git_env())
         if raw.strip():
             for row in raw.splitlines():
                 pieces = row.split("\t", 2)
@@ -490,7 +490,7 @@ def dispatch_review(root: Path, batch_id: str, review_workspace: str, plugin_arg
         assignment = {"review_kind": review_kind, "same_blocker_fixes": same_blocker_fixes,
                       "implemented_by": [t["task"]["implemented_by"] for t in batch["tasks"].values()
                                          if "implemented_by" in t["task"]]}
-        # A known unsupported route must not leave an unresolved launch reservation.
+        # Policy handoffs stop here before a launch record is created.
         model = review_model(assignment, config)
         # The candidate must be a committed fixed source. A working commit is not a review approval.
         dirty = git_names(root, "status", "--porcelain", "-z", "--untracked-files=normal")
@@ -545,11 +545,16 @@ def dispatch_review(root: Path, batch_id: str, review_workspace: str, plugin_arg
         text = json.dumps(packet, ensure_ascii=False, indent=2); reject_secrets(text)
         atomic_json(folder / "review-input.json", packet)
         prompt = folder / "review-prompt.txt"
-        review_role = "계획 기술 검토" if review_kind == "plan" else "5회 규칙 끝 단계 원인·설계 검토"
+        review_title = "계획 기술 검토" if review_kind == "plan" else "5회 규칙 끝 단계의 원인·설계 검토"
+        design_compat = (
+            "" if review_kind == "plan"
+            else f"호환 표기: {model} 5회 규칙 끝 단계 원인·설계 검토.\n"
+        )
         prompt.write_text(
-            f"역할: {model} {review_role}. 총괄·감사·제품 구현·커밋·push·배포 금지.\n"
+            f"역할: {model} {review_title}. 총괄·감사·제품 구현·커밋·push·배포 금지.\n"
+            + design_compat +
             f"작업 공간: {review}\n기준: {record['baseline']}\n고정 후보: {candidate}\n"
-            f"먼저 PROJECT_RULES.md와 AGENTS.md의 검수 역할을 읽고 {folder / 'review-input.json'}을 읽어라.\n"
+            f"먼저 PROJECT_RULES.md와 AGENTS.md의 Astra 역할을 읽고 {folder / 'review-input.json'}을 읽어라.\n"
             "묶음의 전체 요구사항·regression_requirements와 누적 diff 및 실제 소비 경로·검사 증거를 직접 대조해라.\n"
             "원본 증거를 확인하고 유효한 검사 결과는 재사용한다. 필수 미확인은 통과가 아니다.\n"
             "임시 빌드·테스트·캡처는 이 검수 worktree에서만 한다. 운영 데이터·실계좌·비밀값은 건드리지 않는다.\n"
@@ -606,24 +611,21 @@ def finish_review(root: Path, batch_id: str, job_id: str) -> dict:
         if verdict == "passed" and (report["missing_required"] or not report["evidence"] or any(f.get("blocking") is True for f in report["findings"] if isinstance(f, dict))):
             raise OpsError("INVALID_PASS_WITH_MISSING_OR_BLOCKING_EVIDENCE")
         rec.update({"status": verdict, "report_sha256": digest(Path(rec["report_path"]).read_bytes()), "finished_at": time.time()})
-        # Astra's plan/design verdict does not clear a pending implementation review.
-        review_kind = rec.get("review_kind", "result")
-        implementation_review_passed = verdict == "passed" and review_kind == "result"
-        if implementation_review_passed:
+        if verdict == "passed" and rec.get("review_kind", "result") == "result":
             for task_id, version in rec["task_versions"].items():
                 # C or a repaired version added during A+B review remains pending.
                 entry = batch["tasks"][task_id]
                 if entry.get("assessment_key") == version:
                     entry["reviewed_assessment_key"] = version
             # Only advance a content baseline along the same history.
-            proc = subprocess.run(["git", "merge-base", "--is-ancestor", rec["candidate"], "HEAD"], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proc = subprocess.run(["git", "merge-base", "--is-ancestor", rec["candidate"], "HEAD"], cwd=root, env=git_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if proc.returncode == 0: batch["last_review_commit"] = rec["candidate"]
         pending = sum(t.get("reviewed_assessment_key") != t.get("assessment_key") for t in batch["tasks"].values())
-        if review_kind == "result":
-            if not pending and implementation_review_passed: batch["force_review"] = False
-            batch["status"] = "review_passed" if not pending and implementation_review_passed else "review_pending"
+        if not pending and verdict == "passed": batch["force_review"] = False
+        batch["status"] = "review_passed" if not pending and verdict == "passed" else "review_pending"
         save_ledger(root, ledger)
-    return {"batch_id": batch_id, "review_kind": review_kind, "review_verdict": verdict, "remaining_tasks": pending,
+    return {"batch_id": batch_id, "review_kind": rec.get("review_kind", "result"),
+            "review_verdict": verdict, "remaining_tasks": pending,
             "candidate_commit": rec["candidate"], "final_claude_approval": "still_required", "deployment_authorized": False}
 
 

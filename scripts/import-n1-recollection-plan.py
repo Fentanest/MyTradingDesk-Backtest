@@ -12,6 +12,7 @@ or the user's call allowlist.
 """
 
 from __future__ import annotations
+import sys
 
 import argparse
 import hashlib
@@ -21,6 +22,13 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _mtd_common.utils import sha256_file  # noqa: E402
+
 from typing import Any
 
 MAX_BATCH = 500
@@ -44,11 +52,8 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return sha256_file(path)
+
 
 
 def _load_batch(args: argparse.Namespace) -> tuple[list[dict[str, Any]], str]:

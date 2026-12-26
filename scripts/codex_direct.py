@@ -20,13 +20,23 @@ import sys
 import time
 from typing import Any
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _mtd_common.utils import (  # noqa: E402
+    atomic_write_json,
+    git_env,
+    sha256_bytes,
+)
+
 
 class DispatchError(RuntimeError):
     pass
 
 
 def digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+    return sha256_bytes(data)
 
 
 def run(argv: list[str], cwd: Path, *, env: dict | None = None, timeout: float = 30) -> str:
@@ -42,7 +52,7 @@ def run(argv: list[str], cwd: Path, *, env: dict | None = None, timeout: float =
 
 
 def git(root: Path, *args: str) -> str:
-    return run(["git", *args], root).strip()
+    return run(["git", *args], root, env=git_env()).strip()
 
 
 def repo_root(path: str | Path) -> Path:
@@ -63,13 +73,16 @@ def state_home(root: Path) -> Path:
 
 
 def atomic_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fp:
-        json.dump(data, fp, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
-        fp.write("\n"); fp.flush(); os.fsync(fp.fileno())
-    os.replace(tmp, path)
+    atomic_write_json(
+        path,
+        data,
+        indent=2,
+        sort_keys=True,
+        ensure_ascii=False,
+        allow_nan=False,
+        mode=0o600,
+        dir_mode=0o700,
+    )
 
 
 @contextlib.contextmanager
@@ -250,7 +263,7 @@ def invoke(plugin: Path, workspace: Path, command: str, job: str, env: dict) -> 
 
 
 def review_model(request: dict, config: dict) -> str:
-    """Select a companion reviewer or report the required handoff before launch."""
+    """Select a companion review model or report the required policy handoff."""
     assignment = config.get("review_assignment")
     if not assignment:
         raise DispatchError("MISSING_REVIEW_ASSIGNMENT_CONFIG")
@@ -267,24 +280,28 @@ def review_model(request: dict, config: dict) -> str:
         raise DispatchError("INVALID_IMPLEMENTED_BY")
     # Config labels may include a human-readable execution-surface suffix.
     implementers = {m.split()[0] for m in implementers}
+    neon = assignment.get("result", assignment.get("neon"))
+    opus = assignment.get("neon_direct_fix_review", assignment.get("opus"))
+    if not isinstance(neon, str) or not isinstance(opus, str):
+        raise DispatchError("MISSING_REVIEW_ASSIGNMENT_CONFIG")
     if kind == "plan":
         model = assignment["plan"]
     elif kind == "design":
         model = assignment["design_review"]
     else:
-        neon, opus = assignment["neon"], assignment["opus"]
+        neon_implemented = neon in implementers
+        if neon_implemented and len(implementers) > 1:
+            raise DispatchError("MIXED_REVIEW_ASSIGNMENTS: split the review by implementer")
         models = {opus if m == neon else neon for m in implementers}
-        if len(models) > 1:
-            raise DispatchError("MIXED_REVIEW_ASSIGNMENTS; split the review by implementer")
         model = next(iter(models), neon)
     if model.split()[0] in implementers:
-        raise DispatchError("IMPLEMENTER_CANNOT_REVIEW_OWN_WORK")
+        raise DispatchError("IMPLEMENTER_CANNOT_REVIEW_OWN_WORK: implementer cannot review own work")
     if kind == "result":
-        if model == opus:
-            raise DispatchError(f"PASEO_OPUS_REVIEWER_REQUIRED: Neon 직접 수정분은 별도 Paseo Opus({opus}) 검수")
+        if neon_implemented or model == opus:
+            raise DispatchError(f"PASEO_OPUS_REVIEWER_REQUIRED: Neon 직접 수정분은 별도 Paseo Opus({opus})가 검수한다")
         if fixes >= assignment["neon_direct_fix_after_same_blocker_fixes"]:
-            raise DispatchError("FIVE_FIX_RULE_NEON_DIRECT_FIX: Neon 직접 수정 후 별도 Paseo Opus 검수 단계")
-        raise DispatchError("NEON_REVIEW_BY_ORCHESTRATOR: Paseo 없이 지시한 Neon을 부를 수 없으므로 총괄이 직접 검수")
+            raise DispatchError("FIVE_FIX_RULE_NEON_DIRECT_FIX: 같은 지적이 남아 있어 Neon 직접 수정과 별도 Opus 검수가 필요하다")
+        raise DispatchError("NEON_REVIEW_BY_ORCHESTRATOR: 검수는 지시한 Neon 몫이다. Paseo 없이 Neon을 부를 수 없으므로 총괄이 직접 검수한다")
     return model
 
 
@@ -294,7 +311,7 @@ def dispatch(root: Path, request: dict, config: dict, plugin_arg: str | None = N
     if state_home(root).resolve() != state_home(workspace).resolve():
         raise DispatchError("WORKSPACE_BELONGS_TO_ANOTHER_REPOSITORY")
     role, execution = request.get("role"), request.get("execution")
-    # Claude assigns implementations; the request still needs explicit approval.
+    # Implementation requests still need explicit approval.
     implementers = {"implementation", "hard_implementation"}
     if role not in implementers | {"review", "research"} or execution not in {"research", "verification", "implementation"}:
         raise DispatchError("INVALID_ROLE_OR_EXECUTION_TYPE")
@@ -302,6 +319,12 @@ def dispatch(root: Path, request: dict, config: dict, plugin_arg: str | None = N
         raise DispatchError("IMPLEMENTER_EXECUTION_MISMATCH")
     if role not in implementers and execution == "implementation":
         raise DispatchError("IMPLEMENTATION_ROLE_MISMATCH")
+    if role == "hard_implementation":
+        raise DispatchError("HARD_WORK_IS_NEON_DIRECT_FIX: 어려운 작업의 직접 수정은 부총괄 Neon이 맡는다")
+    if role == "review":
+        model = review_model(request, config)
+    else:
+        model = config["models"][role]
     if role == "research" and execution != "research":
         raise DispatchError("RESEARCH_MUST_USE_READ_ONLY_EXECUTION")
     if role == "research" and request.get("fallback_reason") != "gemini_quota_exceeded":
@@ -312,9 +335,6 @@ def dispatch(root: Path, request: dict, config: dict, plugin_arg: str | None = N
         raise DispatchError("IMPLEMENTATION_NOT_AUTHORIZED")
     if not request.get("approval_reference"):
         raise DispatchError("MISSING_APPROVAL_REFERENCE")
-    if role == "hard_implementation":
-        raise DispatchError("HARD_WORK_IS_NEON_DIRECT_FIX: 어려운 작업은 Neon 직접 수정 후 별도 Paseo Opus 검수")
-    model = review_model(request, config) if role == "review" else config["models"][role]
     # Implementing or running verification in the primary checkout is not allowed.
     if execution in {"implementation", "verification"} and not (workspace / ".git").is_file():
         raise DispatchError("LINKED_WORKTREE_REQUIRED")

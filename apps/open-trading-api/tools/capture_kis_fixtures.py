@@ -19,12 +19,21 @@ from urllib.parse import urlencode
 
 import requests
 
+# WTS serves the gateway on fixed host port 2997; BT keeps its historical
+# configurable host port (3097 default). Preserve both domain defaults.
+_APP_ROOT = Path(__file__).resolve().parents[1]
+_DEFAULT_PORT = (
+    "2997"
+    if (_APP_ROOT / "strategy_builder").is_dir()
+    else os.environ.get("API_GATEWAY_PORT", "3097")
+)
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--base-url",
-        default=f"http://127.0.0.1:{os.environ.get('API_GATEWAY_PORT', '3097')}",
+        default=f"http://127.0.0.1:{_DEFAULT_PORT}",
         help="API gateway base URL (default: %(default)s)",
     )
     parser.add_argument(
