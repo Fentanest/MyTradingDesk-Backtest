@@ -134,6 +134,42 @@ func TestProviderBadRowsReadProtectionAndNarrowProxy(t *testing.T) {
 	}
 }
 
+func TestProviderBadRowsSegmentFilter(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var seen []string
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.RawQuery)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"items":[],"total":0}`)
+	}))
+	defer core.Close()
+	app := fiber.New()
+	RegisterProviderBadRows(app.Group("/api"), &Deps{Operator: control, RustEngine: core.URL})
+
+	for _, tc := range []struct {
+		segment string
+		status  int
+	}{
+		{"needs", 200},
+		{"auto", 200},
+		{"done", 200},
+		{"invalid", 400},
+		{"", 400},
+	} {
+		r, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/candles/provider-bad-rows?segment="+tc.segment, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != tc.status {
+			t.Fatalf("segment=%q status = %d, want %d", tc.segment, r.StatusCode, tc.status)
+		}
+	}
+	if len(seen) != 3 {
+		t.Fatalf("forwarded queries = %v, want 3 valid segment queries", seen)
+	}
+}
+
 func TestProviderBadRowsSecurityKeyFilterPassesUsSecurityKeys(t *testing.T) {
 	control, _ := newTestOperatorControl(t)
 	var seen []string

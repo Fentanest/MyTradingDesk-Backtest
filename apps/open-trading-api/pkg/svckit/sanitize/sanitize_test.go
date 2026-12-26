@@ -39,6 +39,17 @@ func TestCalendarError(t *testing.T) {
 	if got := CalendarError(errors.New("  a\n b  ")); got != "a b" {
 		t.Fatalf("whitespace normalization = %q", got)
 	}
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"prefix İ Authorization: secret-token", "prefix İ "},
+		{"İİİ Bearer top-secret", "İİİ "},
+	} {
+		if got := CalendarError(errors.New(tc.in)); got != tc.want {
+			t.Fatalf("CalendarError(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
 }
 
 func TestResultClassAndSafeIdentifier(t *testing.T) {

@@ -34,6 +34,7 @@ import (
 	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/hashutil"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/randid"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/ratelimit"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -255,12 +256,15 @@ type OperatorControl struct {
 	// time so tests can control the mode; an empty value means local_auto.
 	adminPassword func() string
 
-	mu          sync.Mutex
-	challenges  map[string]operatorChallenge
-	rate        map[string]operatorRateBucket
-	ledgerMu    sync.Mutex
-	idempotency map[string]operatorIdempotencyRecord
-	ledgerErr   error
+	mu              sync.Mutex
+	challenges      map[string]operatorChallenge
+	rate            map[string]operatorRateBucket
+	loginRateOnce   sync.Once
+	loginIPRate     *ratelimit.Limiter
+	loginGlobalRate *ratelimit.Limiter
+	ledgerMu        sync.Mutex
+	idempotency     map[string]operatorIdempotencyRecord
+	ledgerErr       error
 }
 
 // NewOperatorControl performs the one and only credential read. Any missing,
@@ -280,7 +284,47 @@ func NewOperatorControl(tokenFile, dataRoot string) *OperatorControl {
 		control.token = append([]byte(nil), value...)
 	}
 	control.ledgerErr = control.restoreLedger()
+	control.initLoginRateLimiters()
 	return control
+}
+
+func (o *OperatorControl) initLoginRateLimiters() {
+	if o == nil {
+		return
+	}
+	o.loginRateOnce.Do(func() {
+		if o.loginIPRate == nil {
+			o.loginIPRate = ratelimit.New(4096,
+				ratelimit.Window{Duration: time.Minute, Limit: 10},
+				ratelimit.Window{Duration: time.Hour, Limit: 30},
+			)
+		}
+		if o.loginGlobalRate == nil {
+			o.loginGlobalRate = ratelimit.New(1,
+				ratelimit.Window{Duration: time.Minute, Limit: 30},
+				ratelimit.Window{Duration: time.Hour, Limit: 100},
+			)
+		}
+	})
+}
+
+func (o *OperatorControl) allowSessionLogin(ip string) (bool, time.Duration) {
+	if o == nil {
+		return false, time.Second
+	}
+	o.initLoginRateLimiters()
+	now := time.Now().UTC()
+	if o.now != nil {
+		now = o.now().UTC()
+	}
+	key := strings.TrimSpace(ip)
+	if key == "" {
+		key = "unknown"
+	}
+	if ok, retry := o.loginIPRate.Allow(key, now); !ok {
+		return false, retry
+	}
+	return o.loginGlobalRate.AllowGlobal(now)
 }
 
 func (o *OperatorControl) Available() bool {
@@ -584,7 +628,11 @@ func postOperatorSession(d *Deps) fiber.Handler {
 		}
 		mode := d.Operator.sessionMode()
 		if mode == operatorSessionModePasswordRequired {
-			expected := d.Operator.adminPasswordValue()
+			if allowed, retryAfter := d.Operator.allowSessionLogin(c.IP()); !allowed {
+				c.Set(fiber.HeaderRetryAfter, strconv.Itoa(ratelimit.RetryAfterSeconds(retryAfter)))
+				return writeErrorEnvelope(c, fiber.StatusTooManyRequests, "로그인 시도가 너무 많습니다. 잠시 후 다시 시도해 주세요.", nil)
+			}
+			expected := strings.TrimSpace(d.Operator.adminPasswordValue())
 			var body operatorSessionRequest
 			if strictJSON(c.Body(), &body) != nil {
 				return writeErrorEnvelope(c, fiber.StatusUnauthorized, "관리 비밀번호가 올바르지 않습니다.", nil)

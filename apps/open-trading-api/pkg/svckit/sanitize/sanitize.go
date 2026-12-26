@@ -31,6 +31,18 @@ func TrendPathSegment(value string) string {
 	return cleaned
 }
 
+// asciiLower converts ASCII uppercase bytes to lowercase without changing byte
+// length, so indices found in the lowered string always map 1:1 to the input.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
 // CalendarError normalizes whitespace, cuts at the first sensitive marker, and
 // bounds the message to 240 runes.
 func CalendarError(err error) string {
@@ -38,7 +50,7 @@ func CalendarError(err error) string {
 		return ""
 	}
 	text := strings.Join(strings.Fields(err.Error()), " ")
-	lower := strings.ToLower(text)
+	lower := asciiLower(text)
 	cut := len(text)
 	for _, needle := range []string{"authorization", "access" + "_token", "appsecret", "bearer ", "client_secret", "token="} {
 		if index := strings.Index(lower, needle); index >= 0 && index < cut {
