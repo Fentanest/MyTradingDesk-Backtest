@@ -25,16 +25,8 @@ compose=(
 
 cleanup() {
   local status=$?
-  trap - EXIT INT TERM
-  if (( status != 0 )); then
-    "${compose[@]}" ps || true
-    "${compose[@]}" logs --no-color --tail 200 || true
-  fi
-  "${compose[@]}" down --volumes --remove-orphans || true
-  mtd_remove_isolated_root "${P3_ISOLATION_ROOT}" \
-    "/tmp/mtd-p3-container-paths.*" "alpine:3.20" \
-    "refusing to remove unexpected isolation root:" || status=1
-  exit "${status}"
+  mtd_compose_isolation_cleanup "${status}" "${P3_ISOLATION_ROOT}" "/tmp/mtd-p3-container-paths.*" \
+    "alpine:3.20" "refusing to remove unexpected isolation root:" "${compose[@]}"
 }
 mtd_isolation_trap cleanup
 
