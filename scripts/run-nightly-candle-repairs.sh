@@ -103,58 +103,17 @@ required_json_number() {
       then \$value else error(\"required non-negative integer missing\") end" "$path"
 }
 
-f4_seen() {
-  [ -f "$F4_STATE" ] || { printf '0\n'; return; }
-  jq -r '
-    (.results // {}) as $results
-    | if has("examined") then
-        [.examined[]? | select(($results[.] // {}).status != "error")] | length
-      else
-        [$results | to_entries[] | select(.value.status == "fixed" or .value.status == "skipped")] | length
-      end
-  ' "$F4_STATE"
+state_count() {
+  local path="$1" mode="$2" filter="$3" error_message="${4:-}"
+  [ -f "$path" ] || { printf '0\n'; return; }
+  if [ "$mode" = raw ]; then jq -r "$filter" "$path"; else jq -er "$filter" "$path"; fi
 }
 
-w2_resolved() {
-  [ -f "$W2_STATE" ] || { printf '0\n'; return; }
-  jq -er '
-    (.tasks | map(.key)) as $tasks
-    | ([.completed[]?, .preserved[]?] | unique) as $keys
-    | if all($keys[]; . as $key | $tasks | index($key) != null)
-      then $keys | length else error("unknown W2 resolved key") end
-  ' "$W2_STATE"
-}
-
-w2_source_unavailable() {
-  [ -f "$W2_STATE" ] || { printf '0\n'; return; }
-  jq -er '
-    (.tasks | map(.key)) as $tasks
-    | ([.source_unavailable[]?] | unique) as $keys
-    | if all($keys[]; . as $key | $tasks | index($key) != null)
-      then $keys | length else error("unknown W2 source_unavailable key") end
-  ' "$W2_STATE"
-}
-
-w2_data_invalid() {
-  [ -f "$W2_STATE" ] || { printf '0\n'; return; }
-  jq -er '
-    (.tasks | map(.key)) as $tasks
-    | ([.store_data_invalid[]?, .provider_payload_invalid[]?] | unique) as $keys
-    | if all($keys[]; . as $key | $tasks | index($key) != null)
-      then $keys | length else error("unknown W2 data-invalid key") end
-  ' "$W2_STATE"
-}
-
-w2_pending() {
-  [ -f "$W2_STATE" ] || { printf '0\n'; return; }
-  jq -er '
-    (.tasks | map(.key)) as $tasks
-    | ([.completed[]?, .preserved[]?, .source_unavailable[]?,
-        .store_data_invalid[]?, .provider_payload_invalid[]?] | unique) as $settled
-    | if all($settled[]; . as $key | $tasks | index($key) != null)
-      then ($tasks | length) - ($settled | length) else error("unknown W2 settled key") end
-  ' "$W2_STATE"
-}
+f4_seen() { state_count "$F4_STATE" raw '(.results // {}) as $results | if has("examined") then [.examined[]? | select(($results[.] // {}).status != "error")] | length else [$results | to_entries[] | select(.value.status == "fixed" or .value.status == "skipped")] | length end'; }
+w2_resolved() { state_count "$W2_STATE" error '(.tasks | map(.key)) as $tasks | ([.completed[]?, .preserved[]?] | unique) as $keys | if all($keys[]; . as $key | $tasks | index($key) != null) then $keys | length else error("unknown W2 resolved key") end'; }
+w2_source_unavailable() { state_count "$W2_STATE" error '(.tasks | map(.key)) as $tasks | ([.source_unavailable[]?] | unique) as $keys | if all($keys[]; . as $key | $tasks | index($key) != null) then $keys | length else error("unknown W2 source_unavailable key") end'; }
+w2_data_invalid() { state_count "$W2_STATE" error '(.tasks | map(.key)) as $tasks | ([.store_data_invalid[]?, .provider_payload_invalid[]?] | unique) as $keys | if all($keys[]; . as $key | $tasks | index($key) != null) then $keys | length else error("unknown W2 data-invalid key") end'; }
+w2_pending() { state_count "$W2_STATE" error '(.tasks | map(.key)) as $tasks | ([.completed[]?, .preserved[]?, .source_unavailable[]?, .store_data_invalid[]?, .provider_payload_invalid[]?] | unique) as $settled | if all($settled[]; . as $key | $tasks | index($key) != null) then ($tasks | length) - ($settled | length) else error("unknown W2 settled key") end'; }
 
 positive_delta() {
   if [ "$1" -gt "$2" ]; then printf '%s\n' "$(($1 - $2))"; else printf '0\n'; fi

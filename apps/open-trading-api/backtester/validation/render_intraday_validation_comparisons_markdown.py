@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,7 +11,7 @@ _VALIDATION_DIR = Path(__file__).resolve().parent
 if str(_VALIDATION_DIR) not in sys.path:
     sys.path.insert(0, str(_VALIDATION_DIR))
 
-from _common import load_json
+from _common import load_json, run_dashboard_markdown_cli, write_dashboard_markdown
 
 
 def summarize_comparison(path: Path) -> dict[str, Any] | None:
@@ -108,29 +107,17 @@ def build_markdown(*, comparisons_dir: Path, rows: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _render_comparisons(directory: Path) -> str:
+    return build_markdown(comparisons_dir=directory, rows=collect_comparisons(directory))
+
+
 def write_comparisons_markdown(*, comparisons_dir: Path) -> Path:
-    rows = collect_comparisons(comparisons_dir)
-    output_path = comparisons_dir / "DASHBOARD.md"
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        build_markdown(comparisons_dir=comparisons_dir, rows=rows),
-        encoding="utf-8",
-    )
-    return output_path
+    return write_dashboard_markdown(comparisons_dir / "DASHBOARD.md", _render_comparisons(comparisons_dir))
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Render a markdown dashboard for committed comparison artifacts")
-    parser.add_argument("--comparisons-dir", required=True, help="Directory containing committed comparison JSON files")
-    parser.add_argument("--output", help="Optional markdown output path; defaults to <comparisons-dir>/DASHBOARD.md")
-    args = parser.parse_args()
-
-    comparisons_dir = Path(args.comparisons_dir).resolve()
-    rows = collect_comparisons(comparisons_dir)
-    markdown = build_markdown(comparisons_dir=comparisons_dir, rows=rows)
-    output_path = Path(args.output).resolve() if args.output else comparisons_dir / "DASHBOARD.md"
-    output_path.write_text(markdown, encoding="utf-8")
-    return 0
+def main(argv: list[str] | None = None) -> int:
+    desc = "Render a markdown dashboard for committed comparison artifacts"
+    return run_dashboard_markdown_cli(flag="--comparisons-dir", description=desc, renderer=_render_comparisons, argv=argv)
 
 
 if __name__ == "__main__":

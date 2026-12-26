@@ -73,6 +73,14 @@ class LeanRun:
     started_at: datetime = field(default_factory=datetime.now)
     finished_at: Optional[datetime] = None
 
+    def _first_output_file(self, *patterns: str) -> Path | None:
+        if not self.output_dir.exists():
+            return None
+        for pattern in patterns:
+            for path in self.output_dir.glob(pattern):
+                return path
+        return None
+
     @property
     def result_json(self) -> Optional[Path]:
         """결과 JSON 파일 경로"""
@@ -93,28 +101,14 @@ class LeanRun:
         return None
 
     @property
-    def orders_json(self) -> Optional[Path]:
+    def orders_json(self) -> Path | None:
         """주문 내역 JSON 파일 경로"""
-        if not self.output_dir.exists():
-            return None
-
-        for f in self.output_dir.glob("*order*.json"):
-            return f
-
-        return None
+        return self._first_output_file("*order*.json")
 
     @property
-    def log_txt(self) -> Optional[Path]:
+    def log_txt(self) -> Path | None:
         """로그 파일 경로"""
-        if not self.output_dir.exists():
-            return None
-
-        for f in self.output_dir.glob("*.log"):
-            return f
-        for f in self.output_dir.glob("*log*.txt"):
-            return f
-
-        return None
+        return self._first_output_file("*.log", "*log*.txt")
 
     def load_result(self) -> Dict:
         """결과 JSON 로드"""

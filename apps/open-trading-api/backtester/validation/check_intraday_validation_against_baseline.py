@@ -4,11 +4,9 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 from typing import Any
-
 
 BACKTESTER_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKTESTER_ROOT) not in sys.path:
@@ -16,6 +14,7 @@ if str(BACKTESTER_ROOT) not in sys.path:
 
 import validation.compare_intraday_validation_reports as compare_runner  # type: ignore
 import validation.index_intraday_validation_baselines as baseline_index  # type: ignore
+from validation._common import write_json_cli
 
 
 def resolve_baseline_path(*, baseline: str | None, baselines_dir: str | None) -> Path:
@@ -55,11 +54,7 @@ def main() -> int:
         baseline_path=resolve_baseline_path(baseline=args.baseline, baselines_dir=args.baselines_dir),
         current_path=Path(args.current),
     )
-    payload = json.dumps(result, ensure_ascii=False, indent=2 if args.pretty else None)
-    if args.output == "-":
-        print(payload)
-    else:
-        Path(args.output).write_text(payload + ("\n" if not payload.endswith("\n") else ""), encoding="utf-8")
+    write_json_cli(result, output=args.output, pretty=args.pretty)
     return 0 if result["passed"] else 1
 
 

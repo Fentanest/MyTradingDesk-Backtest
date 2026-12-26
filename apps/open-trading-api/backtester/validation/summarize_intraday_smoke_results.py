@@ -21,7 +21,7 @@ _VALIDATION_DIR = Path(__file__).resolve().parent
 if str(_VALIDATION_DIR) not in sys.path:
     sys.path.insert(0, str(_VALIDATION_DIR))
 
-from _common import load_json
+from _common import load_json, write_json_cli
 
 
 def has_key(payload: dict[str, Any], key: str) -> bool:
@@ -120,11 +120,7 @@ def main() -> int:
     summary = build_summary(
         backtest_payload=load_json(Path(args.backtest_result)) if args.backtest_result else None,
     )
-    payload = json.dumps(summary, ensure_ascii=False, indent=2 if args.pretty else None)
-    if args.output == "-":
-        print(payload)
-    else:
-        Path(args.output).write_text(payload + ("\n" if not payload.endswith("\n") else ""), encoding="utf-8")
+    write_json_cli(summary, output=args.output, pretty=args.pretty)
     return 0
 
 

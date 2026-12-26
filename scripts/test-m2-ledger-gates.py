@@ -18,15 +18,13 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from _mtd_common.utils import atomic_write_json, sha256_file  # noqa: E402
-
-from typing import Any
-
+from _mtd_common.utils import atomic_write_json, sha256_file
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMESPACE = Path("candle-ingestion/series-ledger-v2")
@@ -77,7 +75,6 @@ def sha256(path: Path, cap: int | None = None) -> str:
     return sha256_file(path)
 
 
-
 def within(path: Path, parent: Path) -> bool:
     try:
         path.relative_to(parent)
@@ -97,15 +94,7 @@ def read_json(path: Path) -> Any:
 
 
 def durable_json(path: Path, value: Any) -> None:
-    atomic_write_json(
-        path,
-        value,
-        indent=2,
-        sort_keys=True,
-        ensure_ascii=False,
-        newline="\n",
-    )
-
+    atomic_write_json(path, value, indent=2, sort_keys=True, ensure_ascii=False, newline="\n")
 
 
 class Gate:

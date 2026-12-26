@@ -1066,19 +1066,18 @@ class LiveClient:
         
         return self._brokerage.cancel_order(order_id)
     
-    def get_positions(self):
-        """현재 포지션 조회"""
+    def _require_brokerage(self):
         if self._brokerage is None:
             raise ConfigurationError("brokerage_provider가 설정되지 않았습니다.")
-        
-        return self._brokerage.get_positions()
+        return self._brokerage
+
+    def get_positions(self):
+        """현재 포지션 조회"""
+        return self._require_brokerage().get_positions()
     
     def get_balance(self):
         """계좌 잔고 조회"""
-        if self._brokerage is None:
-            raise ConfigurationError("brokerage_provider가 설정되지 않았습니다.")
-        
-        return self._brokerage.get_balance()
+        return self._require_brokerage().get_balance()
     
     def get_quote(self, symbol: str):
         """현재 호가 조회"""
