@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/credentialstatus"
 	"github.com/gofiber/fiber/v2"
 	"gopkg.in/yaml.v3"
 )
@@ -243,35 +244,10 @@ type strategyMeta struct {
 	Path                  string                         `json:"path,omitempty"`
 }
 
-type strategyParamOption struct {
-	Value any    `yaml:"value" json:"value"`
-	Label string `yaml:"label" json:"label,omitempty"`
-}
+type strategyParamOption = credentialstatus.StrategyParamOption
+type strategyParam = credentialstatus.StrategyParam
 
-type strategyParam struct {
-	Name        string  `json:"name"`
-	Label       string  `json:"label"`
-	Description string  `json:"description,omitempty"`
-	Type        string  `json:"type,omitempty"`
-	Min         float64 `json:"min"`
-	Max         float64 `json:"max"`
-	// Default is `any` so non-numeric params (e.g. select: "sma"/"ema") survive
-	// the round trip; numeric params still serialize as numbers.
-	Default any                   `json:"default"`
-	Step    float64               `json:"step"`
-	Options []strategyParamOption `json:"options,omitempty"`
-}
-
-type strategyParamDef struct {
-	Default     any                   `yaml:"default"`
-	Min         float64               `yaml:"min"`
-	Max         float64               `yaml:"max"`
-	Step        float64               `yaml:"step"`
-	Type        string                `yaml:"type"`
-	Label       string                `yaml:"label"`
-	Description string                `yaml:"description"`
-	Options     []strategyParamOption `yaml:"options"`
-}
+type strategyParamDef = credentialstatus.StrategyParamDef
 
 func strategiesDir(d *Deps) string {
 	if d.DataRoot == "" {
@@ -584,42 +560,7 @@ func readStrategyMeta(path string) (strategyMeta, bool) {
 	}, true
 }
 
-func normalizeStrategyParams(src map[string]strategyParamDef) []strategyParam {
-	if len(src) == 0 {
-		return []strategyParam{}
-	}
-	out := make([]strategyParam, 0, len(src))
-	for name, def := range src {
-		label := strings.TrimSpace(def.Label)
-		if label == "" {
-			label = strings.TrimSpace(def.Description)
-		}
-		if label == "" {
-			label = name
-		}
-		step := def.Step
-		if step == 0 {
-			if strings.EqualFold(def.Type, "float") {
-				step = 0.1
-			} else {
-				step = 1
-			}
-		}
-		out = append(out, strategyParam{
-			Name:        name,
-			Label:       label,
-			Description: strings.TrimSpace(def.Description),
-			Type:        strings.TrimSpace(def.Type),
-			Min:         def.Min,
-			Max:         def.Max,
-			Default:     def.Default,
-			Step:        step,
-			Options:     def.Options,
-		})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
+var normalizeStrategyParams = credentialstatus.NormalizeStrategyParams
 
 func strategyPath(d *Deps, id string) (string, error) {
 	if strings.ContainsAny(id, "/\\") {

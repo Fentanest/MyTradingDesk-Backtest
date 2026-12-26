@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fentanest/mytradingdesk/pkg/svckit/atomicfile"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/symnorm"
 	"github.com/gofiber/fiber/v2"
 	symintern "github.com/koreainvestment/open-trading-api/api-gateway-go/internal/symnorm"
 )
@@ -148,23 +149,7 @@ const (
 	lsOverseasMaxPages = 20 // 10,000 rows per group, with incomplete reads rejected.
 )
 
-type lsOverseasSymbol struct {
-	KeySymbol    string   `json:"keysymbol,omitempty"`
-	Symbol       string   `json:"symbol"`
-	Exchange     string   `json:"exchange"`
-	ExchangeName string   `json:"exchange_name,omitempty"`
-	ExchCD       string   `json:"exchcd,omitempty"`
-	KoreanName   string   `json:"korean_name,omitempty"`
-	EnglishName  string   `json:"english_name,omitempty"`
-	Currency     string   `json:"currency,omitempty"`
-	Industry     string   `json:"industry,omitempty"`
-	ISIN         string   `json:"isin,omitempty"`
-	ListedDate   string   `json:"listed_date,omitempty"`
-	Suspend      string   `json:"suspend,omitempty"`
-	SellOnly     string   `json:"sellonly,omitempty"`
-	Fractional   string   `json:"fractional_trading,omitempty"`
-	Aliases      []string `json:"aliases,omitempty"`
-}
+type lsOverseasSymbol = symnorm.LSOverseasSymbol
 
 type lsOverseasSymbolCacheFile struct {
 	Source    string             `json:"source"`
@@ -427,11 +412,11 @@ type scoredLSOverseasSymbol struct {
 }
 
 const (
-	lsOverseasScoreExactSymbol  = 1000
-	lsOverseasScoreExactName    = 800
-	lsOverseasScoreEngStarts    = 400
-	lsOverseasScoreSymbolStarts = 200
-	lsOverseasScoreSubstring    = 50
+	lsOverseasScoreExactSymbol  = symnorm.LSOverseasScoreExactSymbol
+	lsOverseasScoreExactName    = symnorm.LSOverseasScoreExactName
+	lsOverseasScoreEngStarts    = symnorm.LSOverseasScoreEngStarts
+	lsOverseasScoreSymbolStarts = symnorm.LSOverseasScoreSymbolStarts
+	lsOverseasScoreSubstring    = symnorm.LSOverseasScoreSubstring
 )
 
 // probe returns the shared g3104 check for exchcd+symbol, starting it in the
@@ -545,16 +530,7 @@ func (s *lsOverseasSymbolStore) probeTicker(ctx context.Context, profile string,
 
 // M1 observed this g3104 reply on both exchange groups. The shared LS client
 // returns the parsed reply alongside a schema error for the missing block.
-func lsG3104ConfirmsSymbolAbsent(raw map[string]any, err error) bool {
-	if raw == nil || (err != nil && err.Error() != "ls response schema: expected g3104 OutBlock is missing") {
-		return false
-	}
-	blockValue := raw["g3104OutBlock"]
-	block := asMap(blockValue)
-	return asString(raw["rsp_cd"]) == "00000" &&
-		asString(raw["rsp_msg"]) == "[g3104] 해당종목이 없습니다." &&
-		(blockValue == nil || (block != nil && len(block) == 0))
-}
+var lsG3104ConfirmsSymbolAbsent = symnorm.LSG3104ConfirmsSymbolAbsent
 
 // load returns the last complete master immediately (with its fetch time) and
 // starts at most one refresh per key. A failed refresh keeps the old master and
@@ -808,98 +784,14 @@ func (s *lsOverseasSymbolStore) storeDisk(natcode string, exgubun string, items 
 	})
 }
 
-func parseLSOverseasSymbol(row map[string]any) lsOverseasSymbol {
-	symbol := strings.ToUpper(asString(row["symbol"]))
-	exchcd := asString(row["exchcd"])
-	rawExchange := firstNonEmptyString(asString(row["exchange"]), asString(row["exchange_id"]))
-	exchangeName := firstNonEmptyString(asString(row["exchange_name"]), asString(row["exchname"]))
-	exchange := lsOverseasExchangeFromCodes(exchcd, rawExchange, exchangeName)
-	return lsOverseasSymbol{
-		KeySymbol:    firstNonEmptyString(asString(row["keysymbol"]), exchcd+symbol),
-		Symbol:       symbol,
-		Exchange:     exchange,
-		ExchangeName: firstNonEmptyString(exchangeName, lsOverseasExchangeName(exchange)),
-		ExchCD:       exchcd,
-		KoreanName:   asString(row["korname"]),
-		EnglishName:  asString(row["engname"]),
-		Currency:     firstNonEmptyString(asString(row["currency"]), "USD"),
-		Industry:     firstNonEmptyString(asString(row["induname"]), asString(row["industry"])),
-		ISIN:         asString(row["isin"]),
-		ListedDate:   asString(row["listed_date"]),
-		Suspend:      asString(row["suspend"]),
-		SellOnly:     asString(row["sellonly"]),
-		Fractional:   asString(row["point"]),
-	}
-}
-
-func normalizeLSOverseasSymbol(row lsOverseasSymbol) fiber.Map {
-	name := firstNonEmptyString(row.KoreanName, row.EnglishName, row.Symbol)
-	sector := firstNonEmptyString(row.Industry, "기타")
-	return fiber.Map{
-		"symbol":             row.Symbol,
-		"code":               row.Symbol,
-		"name":               name,
-		"korean_name":        row.KoreanName,
-		"english_name":       row.EnglishName,
-		"exchange":           row.Exchange,
-		"exchange_name":      firstNonEmptyString(row.ExchangeName, lsOverseasExchangeName(row.Exchange)),
-		"exchcd":             row.ExchCD,
-		"keysymbol":          row.KeySymbol,
-		"sector":             sector,
-		"industry":           row.Industry,
-		"currency":           firstNonEmptyString(row.Currency, "USD"),
-		"isin":               row.ISIN,
-		"listed_date":        row.ListedDate,
-		"trading_status":     row.Suspend,
-		"sellonly":           row.SellOnly,
-		"fractional_trading": row.Fractional,
-		"aliases":            row.Aliases,
-	}
-}
-
-func lsOverseasExchangeGroup(exchange string) string {
-	switch strings.ToLower(strings.TrimSpace(exchange)) {
-	case "nas", "nasd", "nasdaq", "82", "2":
-		return "2"
-	case "nys", "nyse", "ams", "amex", "81", "1":
-		return "1"
-	default:
-		return "0"
-	}
-}
-
-// lsOverseasRowGroup is the LS group of a row: its confirmed venue, else the
-// transport group of its exchcd (a venue-less group 81 row is still group 1).
-func lsOverseasRowGroup(row lsOverseasSymbol) string {
-	if row.Exchange != "" {
-		return lsOverseasExchangeGroup(row.Exchange)
-	}
-	return lsOverseasExchangeGroup(row.ExchCD)
-}
-
-// LS uses one transport group for NYSE and AMEX. A named venue is
-// narrower; raw LS group aliases (1 and 81) still select both venues.
-func lsOverseasSearchVenue(exchange string) string {
-	switch strings.ToLower(strings.TrimSpace(exchange)) {
-	case "nyse", "nys":
-		return "NYS"
-	case "amex", "ams":
-		return "AMS"
-	default:
-		return ""
-	}
-}
-
-func lsOverseasProbeExchanges(exgubun string) []string {
-	switch exgubun {
-	case "2":
-		return []string{"82"}
-	case "1":
-		return []string{"81"}
-	default:
-		return []string{"82", "81"}
-	}
-}
+var (
+	parseLSOverseasSymbol     = symnorm.ParseLSOverseasSymbol
+	normalizeLSOverseasSymbol = symnorm.NormalizeLSOverseasSymbol[fiber.Map]
+	lsOverseasExchangeGroup   = symnorm.LSOverseasExchangeGroup
+	lsOverseasRowGroup        = symnorm.LSOverseasRowGroup
+	lsOverseasSearchVenue     = symnorm.LSOverseasSearchVenue
+	lsOverseasProbeExchanges  = symnorm.LSOverseasProbeExchanges
+)
 
 func lsAssistSymbol(symbol string, exchange string, englishName string, koreanName string, industry string, aliases ...string) lsOverseasSymbol {
 	symbol = strings.ToUpper(strings.TrimSpace(symbol))
@@ -1024,128 +916,16 @@ func enrichLSOverseasSymbol(row lsOverseasSymbol) lsOverseasSymbol {
 	return row
 }
 
-func lsOverseasExchCDForInput(exchange string) string {
-	switch strings.ToUpper(strings.TrimSpace(exchange)) {
-	case "82", "NAS", "NASD", "NASDAQ":
-		return "82"
-	default:
-		return "81"
-	}
-}
+var (
+	lsOverseasExchCDForInput    = symnorm.LSOverseasExchCDForInput
+	lsOverseasExchangeFromCodes = symnorm.LSOverseasExchangeFromCodes
+	lsOverseasExchangeName      = symnorm.LSOverseasExchangeName
+	looksLikeLSOverseasTicker   = symnorm.LooksLikeLSOverseasTicker
+	lsOverseasContains          = symnorm.LSOverseasContains
+	lsOverseasScore             = symnorm.LSOverseasScore
+)
 
-func lsOverseasExchangeFromCodes(exchcd string, rawExchange string, exchangeName string) string {
-	// LS g3104 names the venue in Korean (2026-10-21 live: SPY/DIA/IWM 81
-	// "아멕스", AAPL 82 "나스닥", KO 81 "뉴욕"); exchcd 81 alone does not
-	// separate NYSE from AMEX/Arca.
-	haystack := strings.ToUpper(strings.TrimSpace(rawExchange + " " + exchangeName))
-	if strings.Contains(haystack, "AMEX") || strings.Contains(haystack, "ARCA") || strings.Contains(haystack, "AMS") || strings.Contains(haystack, "아멕스") {
-		return "AMS"
-	}
-	if strings.Contains(haystack, "NAS") || strings.Contains(haystack, "나스닥") {
-		return "NAS"
-	}
-	if strings.Contains(haystack, "NYSE") || strings.Contains(haystack, "NYS") || strings.Contains(haystack, "뉴욕") {
-		return "NYS"
-	}
-	switch strings.TrimSpace(exchcd) {
-	case "82":
-		return "NAS"
-	default:
-		// 81 is one LS group for NYSE and AMEX: without a venue name it stays
-		// unconfirmed ("") and only a named venue is ever reported.
-		return "" // unknown exchange: not guessed
-	}
-}
-
-func lsOverseasExchangeName(exchange string) string {
-	switch strings.ToUpper(strings.TrimSpace(exchange)) {
-	case "NAS":
-		return "NASDAQ"
-	case "AMS":
-		return "AMEX"
-	case "NYS":
-		return "NYSE"
-	default:
-		return ""
-	}
-}
-
-func looksLikeLSOverseasTicker(query string) bool {
-	query = strings.TrimSpace(query)
-	if len(query) < 1 || len(query) > 16 {
-		return false
-	}
-	for _, r := range query {
-		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-func lsOverseasContains(row lsOverseasSymbol, query string) bool {
-	needle := strings.ToLower(strings.TrimSpace(query))
-	if needle == "" {
-		return true
-	}
-	if strings.Contains(strings.ToLower(row.Symbol), needle) ||
-		strings.Contains(strings.ToLower(row.KeySymbol), needle) ||
-		strings.Contains(strings.ToLower(row.KoreanName), needle) ||
-		strings.Contains(strings.ToLower(row.EnglishName), needle) ||
-		strings.Contains(strings.ToLower(row.Industry), needle) {
-		return true
-	}
-	for _, alias := range row.Aliases {
-		if strings.Contains(strings.ToLower(alias), needle) {
-			return true
-		}
-	}
-	return false
-}
-
-func lsOverseasScore(row lsOverseasSymbol, query string, upperQuery string) int {
-	score := 0
-	if strings.EqualFold(row.Symbol, upperQuery) || strings.EqualFold(row.KeySymbol, upperQuery) {
-		score += lsOverseasScoreExactSymbol
-	}
-	if row.KoreanName != "" && row.KoreanName == query {
-		score += lsOverseasScoreExactName
-	}
-	if row.KoreanName != "" && strings.HasPrefix(strings.ToLower(row.KoreanName), strings.ToLower(query)) {
-		score += lsOverseasScoreEngStarts
-	}
-	if row.EnglishName != "" {
-		upperName := strings.ToUpper(row.EnglishName)
-		if upperName == upperQuery || strings.HasPrefix(upperName, upperQuery+" ") {
-			score += lsOverseasScoreEngStarts
-		}
-	}
-	for _, alias := range row.Aliases {
-		upperAlias := strings.ToUpper(alias)
-		if upperAlias == upperQuery {
-			score += lsOverseasScoreExactName
-			continue
-		}
-		if strings.HasPrefix(upperAlias, upperQuery) {
-			score += lsOverseasScoreEngStarts
-		}
-	}
-	if strings.HasPrefix(strings.ToUpper(row.Symbol), upperQuery) {
-		score += lsOverseasScoreSymbolStarts
-	}
-	score += lsOverseasScoreSubstring
-	return score
-}
-
-type Symbol struct {
-	Code          string `json:"code"`
-	Name          string `json:"name"`
-	SearchName    string `json:"-"`
-	Market        string `json:"market,omitempty"`
-	ETFGubun      string `json:"etf_gubun,omitempty"`
-	SecurityGroup string `json:"security_group,omitempty"`
-}
+type Symbol = symnorm.DomesticSymbol
 
 func normalizeExchange(market string) string {
 	return symintern.NormalizeExchange(market)
@@ -1156,35 +936,15 @@ func exchangeName(exchange string) string {
 }
 
 func normalizeSymbol(s Symbol) fiber.Map {
-	exchange := normalizeExchange(s.Market)
-	return fiber.Map{
-		"code":          s.Code,
-		"name":          s.Name,
-		"exchange":      exchange,
-		"exchange_name": exchangeName(exchange),
-	}
+	return symnorm.NormalizeSymbol[fiber.Map](s, normalizeExchange, exchangeName)
 }
 
 func normalizeSymbols(list []Symbol) []fiber.Map {
-	items := make([]fiber.Map, 0, len(list))
-	for _, s := range list {
-		items = append(items, normalizeSymbol(s))
-	}
-	return items
+	return symnorm.NormalizeSymbols[fiber.Map](list, normalizeExchange, exchangeName)
 }
 
 func countExchanges(list []Symbol) (int, int) {
-	kospiCount := 0
-	kosdaqCount := 0
-	for _, s := range list {
-		switch normalizeExchange(s.Market) {
-		case "kosdaq":
-			kosdaqCount++
-		case "kospi":
-			kospiCount++
-		}
-	}
-	return kospiCount, kosdaqCount
+	return symnorm.CountExchanges(list, normalizeExchange)
 }
 
 type symbolStore struct {

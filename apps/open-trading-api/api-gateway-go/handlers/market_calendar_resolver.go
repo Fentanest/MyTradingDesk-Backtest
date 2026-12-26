@@ -13,7 +13,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,165 +21,21 @@ import (
 )
 
 func newOfficialCalendarProof(res officialcal.LedgerResolution, official *officialEvidence) marketCalendarProof {
-	proof := canonicalCalendarProof(marketCalendarProof{Kind: officialcal.DefaultScheduleProofKind})
-	proof.Official = official
-	if res.Verified {
-		proof.Kind = res.ProofKind
-		proof.ProofID = res.ProofID
-		if official != nil {
-			official.verified = true
-		}
-	}
-	return proof
+	return officialcal.NewOfficialCalendarProof[struct{}, officialEvidence](res, official, func(o *officialEvidence) { o.verified = true })
 }
 
-func canonicalCalendarProof(p marketCalendarProof) marketCalendarProof {
-	for _, values := range []*[]string{&p.ProviderRecordRefs, &p.RawResponseRefs, &p.RequestHashes, &p.ResponseHashes, &p.EndProofs, &p.SourceRefs, &p.SourceRowHashes} {
-		if *values == nil {
-			*values = []string{}
-		}
-	}
-	p.ProofID = ""
-	raw, _ := json.Marshal(p)
-	p.ProofID = calendarHash(raw)
-	return p
-}
-func combineCalendarProofs(kind string, proofs ...marketCalendarProof) marketCalendarProof {
-	p := marketCalendarProof{Kind: kind}
-	for _, other := range proofs {
-		p.ProviderRecordRefs = append(p.ProviderRecordRefs, other.ProviderRecordRefs...)
-		p.RawResponseRefs = append(p.RawResponseRefs, other.RawResponseRefs...)
-		p.RequestHashes = append(p.RequestHashes, other.RequestHashes...)
-		p.ResponseHashes = append(p.ResponseHashes, other.ResponseHashes...)
-		p.EndProofs = append(p.EndProofs, other.EndProofs...)
-		p.SourceRefs = append(p.SourceRefs, other.SourceRefs...)
-		p.SourceRowHashes = append(p.SourceRowHashes, other.SourceRowHashes...)
-	}
-	for _, values := range []*[]string{&p.ProviderRecordRefs, &p.RawResponseRefs, &p.RequestHashes, &p.ResponseHashes, &p.EndProofs, &p.SourceRefs, &p.SourceRowHashes} {
-		sort.Strings(*values)
-		unique := []string{}
-		for _, v := range *values {
-			if len(unique) == 0 || unique[len(unique)-1] != v {
-				unique = append(unique, v)
-			}
-		}
-		*values = unique
-	}
-	return canonicalCalendarProof(p)
-}
-func providerCalendarProof(kind string, references []string, records []calendarProviderRecord) marketCalendarProof {
-	p := marketCalendarProof{Kind: kind, ProviderRecordRefs: references}
-	for _, r := range records {
-		if r.RawResponseRef != "" {
-			p.RawResponseRefs = append(p.RawResponseRefs, r.RawResponseRef)
-		}
-		if r.RequestHash != "" {
-			p.RequestHashes = append(p.RequestHashes, r.RequestHash)
-		}
-		if r.ResponseHash != "" {
-			p.ResponseHashes = append(p.ResponseHashes, r.ResponseHash)
-		}
-		if r.EndProof != "" {
-			p.EndProofs = append(p.EndProofs, r.EndProof)
-		}
-		p.SourceRefs = append(p.SourceRefs, r.Provider+":"+r.Date)
-	}
-	return combineCalendarProofs(kind, p)
-}
-func calendarProofBound(candidate, published marketCalendarProof) bool {
-	for _, pair := range [][2][]string{{candidate.ProviderRecordRefs, published.ProviderRecordRefs}, {candidate.RawResponseRefs, published.RawResponseRefs}, {candidate.RequestHashes, published.RequestHashes}, {candidate.ResponseHashes, published.ResponseHashes}, {candidate.EndProofs, published.EndProofs}, {candidate.SourceRefs, published.SourceRefs}, {candidate.SourceRowHashes, published.SourceRowHashes}} {
-		for _, v := range pair[0] {
-			if !containsString(pair[1], v) {
-				return false
-			}
-		}
-	}
-	return true
-}
+var (
+	canonicalCalendarProof  = officialcal.CanonicalCalendarProof[struct{}, officialEvidence]
+	combineCalendarProofs   = officialcal.CombineCalendarProofs[struct{}, officialEvidence]
+	providerCalendarProof   = officialcal.ProviderCalendarProof[struct{}, officialEvidence]
+	calendarProofBound      = officialcal.CalendarProofBound[struct{}, officialEvidence]
+	calendarBasis           = officialcal.CalendarBasis
+	resolveCalendarEvidence = officialcal.ResolveCalendarEvidence[struct{}, officialEvidence]
+	invalidHolidayEntry     = officialcal.InvalidHolidayEntry[struct{}, officialEvidence]
+)
+
 func calendarConfirmed(state string) bool {
 	return state == calendarConfirmedOpen || state == calendarConfirmedClosed
-}
-func calendarBasis(state string) string {
-	if calendarConfirmed(state) {
-		return "confirmed"
-	}
-	if state == calendarRuleOpen || state == calendarRuleClosed {
-		return "rule_projected"
-	}
-	return calendarUnverified
-}
-func resolveCalendarEvidence(evidence []marketCalendarLedgerEntry) marketCalendarLedgerEntry {
-	sort.Slice(evidence, func(i, j int) bool {
-		if evidence[i].Source == evidence[j].Source {
-			return evidence[i].Proof.ProofID < evidence[j].Proof.ProofID
-		}
-		return evidence[i].Source < evidence[j].Source
-	})
-	confirmed := []marketCalendarLedgerEntry{}
-	projected := []marketCalendarLedgerEntry{}
-	opened, closed := false, false
-	for _, e := range evidence {
-		if calendarConfirmed(e.State) {
-			confirmed = append(confirmed, e)
-			opened = opened || e.State == calendarConfirmedOpen
-			closed = closed || e.State == calendarConfirmedClosed
-		} else if e.State == calendarRuleOpen || e.State == calendarRuleClosed {
-			projected = append(projected, e)
-		}
-	}
-	result := evidence[0]
-	if len(confirmed) > 0 {
-		result = confirmed[0]
-	} else if len(projected) > 0 {
-		result = projected[0]
-	}
-	conflict := opened && closed
-	selectedState := result.State
-	var observation *holidayObservation
-	proofs := []marketCalendarProof{}
-	for _, e := range evidence {
-		if o := e.HolidayObservation; o != nil {
-			if observation == nil || o.Coverage.ObservedAt > observation.Coverage.ObservedAt || o.Coverage.ObservedAt == observation.Coverage.ObservedAt && o.Proof.ProofID > observation.Proof.ProofID {
-				observation = o
-			}
-		}
-		active := e.State == selectedState
-		if conflict || calendarConfirmed(selectedState) {
-			active = calendarConfirmed(e.State)
-		}
-		if active || e.HolidayObservation != nil {
-			proofs = append(proofs, e.Proof)
-		}
-	}
-	if conflict {
-		result.State = calendarUnverified
-		result.Source = "calendar:evidence-conflict:confirmed_open"
-		result.BoundaryOverrides = nil
-	}
-	result.Basis = calendarBasis(result.State)
-	result.HolidayObservation = observation
-	if len(proofs) > 1 {
-		kind := "calendar_evidence_agreement"
-		for _, e := range evidence {
-			if e.State == calendarUnverified && e.HolidayObservation != nil {
-				kind = "calendar_with_holiday_metadata"
-			}
-		}
-		if conflict {
-			kind = "calendar_evidence_conflict"
-		}
-		result.Proof = combineCalendarProofs(kind, proofs...)
-	}
-	return result
-}
-func invalidHolidayEntry(entry marketCalendarLedgerEntry) marketCalendarLedgerEntry {
-	entry.State = calendarUnverified
-	entry.Basis = calendarUnverified
-	entry.Source = "finnhub:invalid-holiday-observation"
-	entry.Proof = canonicalCalendarProof(marketCalendarProof{Kind: "invalid_holiday_observation"})
-	entry.BoundaryOverrides = nil
-	entry.HolidayObservation = nil
-	return entry
 }
 func calendarReadIO(err error) bool {
 	var pathError *os.PathError

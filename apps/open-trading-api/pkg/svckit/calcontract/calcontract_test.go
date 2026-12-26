@@ -515,3 +515,31 @@ func TestValidateBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateBoundaryFieldsAndDefaultDirAndNXTCutover(t *testing.T) {
+	c := mustContract(t)
+	if err := c.ValidateBoundaryFields("kr", "krx", "20260914", "confirmed_open", nil, nil, nil); err != nil {
+		t.Fatalf("nil overrides should validate: %v", err)
+	}
+
+	customDir := t.TempDir()
+	t.Setenv("CANDLE_SLOT_CONTRACT_DIR", customDir)
+	if got := DefaultSlotContractDir(); got != customDir {
+		t.Fatalf("DefaultSlotContractDir() = %q, want %q", got, customDir)
+	}
+
+	root := t.TempDir()
+	t.Setenv("IMAGE_REVISION", "rev-123")
+	hash := strings.Repeat("a", 64)
+	validJSON := `{"watermark":"20260102","verified_at":"2026-01-02T00:00:00Z","walk_ids":["w1"],"schema_version":3,"candle_slot_contract_sha256":"` + hash + `","reader_revisions":{"rust":"rev-123","go":"rev-123"}}`
+	if err := os.WriteFile(filepath.Join(root, "nxt-cutover.json"), []byte(validJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cutover, err := ReadNXTCutover(root, func() (string, error) { return hash, nil })
+	if err != nil || cutover.Watermark != "20260102" {
+		t.Fatalf("ReadNXTCutover valid: cutover=%+v err=%v", cutover, err)
+	}
+	if _, err := ReadNXTCutover(root, func() (string, error) { return strings.Repeat("b", 64), nil }); err == nil {
+		t.Fatalf("expected error on contract hash mismatch")
+	}
+}

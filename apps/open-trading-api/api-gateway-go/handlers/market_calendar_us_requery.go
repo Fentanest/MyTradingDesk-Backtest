@@ -45,6 +45,7 @@ import (
 	"time"
 
 	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/officialcal"
 )
 
 const (
@@ -113,13 +114,7 @@ func (s *MarketCalendarService) usAttemptRecordPath(provider, date string, attem
 	return filepath.Join(s.usAttemptDir(provider, date), fmt.Sprintf("%02d.json", attempt))
 }
 
-func parseCalendarTime(value string) time.Time {
-	parsed, err := time.Parse(time.RFC3339Nano, value)
-	if err != nil {
-		return time.Time{}
-	}
-	return parsed
-}
+var parseCalendarTime = officialcal.ParseCalendarTime
 
 // usProviderAttemptState reads the pointer, the first-attempt marker and the
 // re-query history. It first repairs a pointer left behind by a crash between

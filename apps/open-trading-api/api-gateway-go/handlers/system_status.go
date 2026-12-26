@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	svccred "github.com/fentanest/mytradingdesk/pkg/svckit/credentialstatus"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/sanitize"
 	"github.com/gofiber/fiber/v2"
@@ -113,12 +114,13 @@ func (s *systemStatusCache) refresh(d *Deps, configLoaded bool, now time.Time, d
 	return value
 }
 
-func cloneJSONMap(value map[string]any) map[string]any {
-	body, _ := json.Marshal(value)
-	clone := map[string]any{}
-	_ = json.Unmarshal(body, &clone)
-	return clone
-}
+var (
+	cloneJSONMap            = svccred.CloneJSONMap
+	normalizedHealthStatus  = svccred.NormalizedHealthStatus
+	credentialPayloadItems  = svccred.CredentialPayloadItems
+	sanitizedCredentialItem = svccred.SanitizedCredentialItem
+	asNonNegativeInt        = svccred.AsNonNegativeInt
+)
 
 func collectSystemStatus(d *Deps, configLoaded bool, now time.Time) map[string]any {
 	specs := []systemProbeSpec{
@@ -217,19 +219,6 @@ func fetchSystemProbe(spec systemProbeSpec, checkedAt time.Time) probeResult {
 	}
 	probe.Status = normalizedHealthStatus(response.StatusCode, payload)
 	return probeResult{probe: probe, payload: payload}
-}
-
-func normalizedHealthStatus(statusCode int, payload map[string]any) string {
-	if statusCode < 200 || statusCode >= 300 {
-		return "unhealthy"
-	}
-	value := strings.ToLower(strings.TrimSpace(asString(payload["status"])))
-	switch value {
-	case "", "ok", "ready", "healthy", "live":
-		return "healthy"
-	default:
-		return value
-	}
 }
 
 func readNXTStatus(dataRoot string, checkedAt time.Time) map[string]any {
@@ -396,58 +385,12 @@ func gatewayCredentialStatus(d *Deps) []map[string]any {
 	return items
 }
 
-func credentialPayloadItems(payload map[string]any) []map[string]any {
-	items := make([]map[string]any, 0)
-	for _, raw := range asArray(payload["credentials"]) {
-		item := sanitizedCredentialItem(asMap(raw))
-		if item["id"] != "" && item["owner"] != "" {
-			items = append(items, item)
-		}
-	}
-	return items
-}
-
-func sanitizedCredentialItem(raw map[string]any) map[string]any {
-	configured, _ := raw["configured"].(bool)
-	item := map[string]any{
-		"id": safeIdentifier(raw["id"]), "owner": safeIdentifier(raw["owner"]),
-		"credential_kind": safeIdentifier(raw["credential_kind"]), "configured": configured,
-		"masked_value": "", "last_operation_class": safeIdentifier(raw["last_operation_class"]),
-		"last_result_class": safeIdentifier(raw["last_result_class"]),
-	}
-	if configured {
-		item["masked_value"] = "••••"
-	}
-	for _, key := range []string{"last_observed_at", "last_success_at", "last_failure_at"} {
-		item[key] = sanitizedTimestamp(raw[key])
-	}
-	return item
-}
-
 func safeIdentifier(value any) string {
 	return sanitize.SafeIdentifier(asString(value))
 }
 
 func sanitizedTimestamp(value any) string {
 	return sanitize.Timestamp(asString(value))
-}
-
-func asNonNegativeInt(value any) (int, bool) {
-	switch typed := value.(type) {
-	case float64:
-		if typed >= 0 && typed <= 1<<53 {
-			return int(typed), true
-		}
-	case int:
-		if typed >= 0 {
-			return typed, true
-		}
-	case json.Number:
-		if parsed, err := typed.Int64(); err == nil && parsed >= 0 {
-			return int(parsed), true
-		}
-	}
-	return 0, false
 }
 
 func safeNonNegativeInt(value any) int {
