@@ -583,7 +583,7 @@ fn leg_collection_target(leg: &UpdateLeg) -> (Option<&str>, NaiveDate, NaiveDate
 }
 
 /// Physical CSV of a collection leg; `None` when its `by-id` life is unresolved.
-pub(crate) fn leg_collection_csv_path(root: &str, leg: &UpdateLeg) -> Option<PathBuf> {
+fn leg_collection_csv_path(root: &str, leg: &UpdateLeg) -> Option<PathBuf> {
     let (key, start, end) = leg_collection_target(leg);
     collection_csv_path(root, &leg.period, &leg.symbol.symbol, key, start, end)
 }
@@ -6628,7 +6628,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             .filter(|item| !item.state.coverage_state.is_complete()).map(|item| &item.leg))
         .any(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some()
             && minute_leg_admitted(&state.data_root, &leg.symbol.symbol, &leg.period));
-    if has_minute_work {
+    if has_minute_work || st.next_leg < minute_start {
         let priority_result = async {
             let mut period_ran_for_due = false;
             if st.next_leg < minute_start {
@@ -6762,8 +6762,11 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                 )
                 .await?;
             }
-            if st.next_leg >= minute_start && st.stopped_because.is_empty()
-                && !shutdown_gate::automatic_collection_paused(&state.data_root) && !shutdown_gate::is_shutting_down(&state.data_root)
+            if has_minute_work
+                && st.next_leg >= minute_start
+                && st.stopped_because.is_empty()
+                && !shutdown_gate::automatic_collection_paused(&state.data_root)
+                && !shutdown_gate::is_shutting_down(&state.data_root)
             {
                 if period_ran_for_due {
                     if checked_update_state(&state.data_root, true)?.resume_pending {
@@ -7437,6 +7440,9 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 break;
             }
             if limited && available <= 0 {
+                if !pending.is_empty() {
+                    yielded_for_turn = true;
+                }
                 break;
             }
             if shutdown_gate::is_shutting_down(&state.data_root) || shutdown_gate::automatic_collection_paused(&state.data_root) {

@@ -317,6 +317,11 @@ EXACT_NON_RUNTIME_EXCLUSIONS = {
         "SPLIT-P6-U9 synthetic monthly proof fixture owner (Codx)",
         "cfg(test)-only local monthly proof inputs; no production transport; retire with this regression",
     ),
+    "apps/open-trading-api/core-engine-rust/src/candle_store/update_checkpoint_tests/common.rs": (
+        "test_fixture",
+        "BT update checkpoint test fixture owner (Neon)",
+        "cfg(test)-only shared synthetic candle/checkpoint helpers under update_checkpoint_tests; no production transport",
+    ),
     "apps/open-trading-api/core-engine-rust/src/candle_store/update_checkpoint_tests/cal0h_periods.rs": (
         "test_fixture",
         "P5-i F1 / CAL-0h regression owner (Codx)",
@@ -703,6 +708,14 @@ def test_bt147_b_fixture_exception_is_exact_and_test_only() -> None:
     assert "    mod bt147_b;" in owner
     assert _file_classification(relative) == "test_fixture"
     assert _file_classification(relative.with_name("other_bt147_b.rs")) is None
+
+def test_update_checkpoint_common_fixture_exception_is_exact_and_test_only() -> None:
+    relative = Path("apps/open-trading-api/core-engine-rust/src/candle_store/update_checkpoint_tests/common.rs")
+    owner = (ROOT / "apps/open-trading-api/core-engine-rust/src/candle_store.rs").read_text()
+    assert "#[cfg(test)]\nmod update_checkpoint_tests {" in owner
+    assert "    mod common;" in owner
+    assert _file_classification(relative) == "test_fixture"
+    assert _file_classification(relative.with_name("other_common.rs")) is None
 
 def test_bt15_resume_scheduler_fixture_exception_is_exact_and_test_only() -> None:
     relative = Path("apps/open-trading-api/core-engine-rust/src/us_candle_store/resume_scheduler_tests.rs")

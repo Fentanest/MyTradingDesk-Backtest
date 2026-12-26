@@ -813,7 +813,10 @@ fn collect_strategy_state_defaults(variables: &[StateVariable]) -> BTreeMap<Stri
 }
 
 fn value_as_f64(value: Option<&Value>) -> Option<f64> {
-    value.and_then(crate::util::value_as_f64)
+    // Numeric settings keep rejecting booleans; conversion shares `util::value_as_f64`.
+    value
+        .filter(|value| !value.is_boolean())
+        .and_then(crate::util::value_as_f64)
 }
 
 fn collect_builder_risk_settings(state: &Value) -> Result<RuntimeRiskSettings, String> {
@@ -3936,5 +3939,14 @@ strategy:
         assert!(resolve_runtime_benchmark_target("spx", RuntimeBenchmarkMarket::Kospi).is_err());
         assert!(resolve_runtime_benchmark_target("kospi", RuntimeBenchmarkMarket::Us).is_err());
         assert!(resolve_runtime_benchmark_target("ndx", RuntimeBenchmarkMarket::Us).is_err());
+    }
+
+    #[test]
+    fn d579_value_as_f64_rejects_booleans() {
+        assert_eq!(value_as_f64(Some(&Value::Bool(true))), None);
+        assert_eq!(value_as_f64(Some(&Value::Bool(false))), None);
+        assert_eq!(value_as_f64(Some(&serde_json::json!(42.5))), Some(42.5));
+        assert_eq!(value_as_f64(Some(&serde_json::json!("12.5"))), Some(12.5));
+        assert_eq!(value_as_f64(None), None);
     }
 }
