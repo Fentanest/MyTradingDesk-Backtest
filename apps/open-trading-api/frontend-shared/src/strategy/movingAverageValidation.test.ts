@@ -100,3 +100,42 @@ test("YAML above the former daily limit round-trips byte for byte", () => {
   assert.deepEqual(restored.validationErrors, []);
   assert.equal(buildYamlString(restored.state), original);
 });
+
+test("B4: server YAML merges omitted scope with explicit 15m and allows SMA241", () => {
+  const state = parseYamlToBuilderState(scopeCounterexample).state;
+  assert.equal(state.entry.conditions[0].candleScope, undefined);
+  assert.equal(state.exit.conditions[0].candleScope?.timeframe, "15m");
+  assert.equal(movingAveragePeriodMax(state.indicators[0], state, "1d", "server_yaml"), 500);
+  assert.deepEqual(movingAverageValidationErrors(state, "1d", {}, "server_yaml"), []);
+  // The imported local graph still has a context indicator (r1 B1).
+  const node = state.algorithm.graph.nodes.find((node) => node.kind === "indicator")!;
+  assert.match(movingAverageValidationErrors(state, "1d", {}, "builder_state", { [node.id]: 240 })[0], /봉 부족\(확보 240봉\)/);
+});
+
+test("B2: P6 rejects noncanonical daily alias", () => {
+  assert.throws(() => parseYamlToBuilderState(source(241, "d")), /TIMEFRAME_UNSUPPORTED/);
+});
+
+test("P6 preserves MA references and validates overrides against actual bars", () => {
+  const yaml = source(20).replace("  indicators:", "  params:\n    kind: {default: sma}\n    period: {default: 20}\n  indicators:")
+    .replace("id: sma", "id: $kind").replace("period: 20", "period: $period");
+  const params = { period: 241 };
+  const { state } = parseYamlToBuilderState(yaml, params);
+  assert.equal(state.indicators[0].indicatorId, "$kind");
+  assert.equal(state.indicators[0].params.period, "$period");
+  assert.deepEqual(movingAverageRuntimeParamLimits(yaml, params, "1d"), {});
+  assert.deepEqual(movingAverageRuntimeParamLimits(yaml, params, "1d", { average: 265 }), { period: 265 });
+  assert.deepEqual(movingAverageRuntimeParamLimits(yaml, params, "1d", { average: 0 }), { period: 0 });
+  assert.deepEqual(movingAverageRuntimeParamLimits(yaml, params, "15m", { average: 265 }), {});
+  assert.match(movingAverageValidationErrors(state, "1d", params, "server_yaml", { average: 240 })[0], /봉 부족\(확보 240봉\)/);
+  assert.deepEqual(movingAverageValidationErrors(state, "1d", params, "server_yaml", { average: 265 }), []);
+});
+
+test("SW-INT1-F2: bogus and unresolved periods are rejected; normal 20 passes", () => {
+  for (const period of ['"bogus"', "$missing"]) {
+    const { state } = parseYamlToBuilderState(source(20).replace("period: 20", `period: ${period}`));
+    assert.match(movingAverageValidationErrors(state, "1d", {}, "server_yaml")[0], /기간은 1 이상의 정수/, period);
+  }
+  const ok = parseYamlToBuilderState(source(20)).state;
+  assert.deepEqual(movingAverageValidationErrors(ok, "1d", {}, "server_yaml"), []);
+});
