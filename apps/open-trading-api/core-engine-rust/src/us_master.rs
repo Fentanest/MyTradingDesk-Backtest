@@ -380,11 +380,7 @@ pub fn promote_to_universe(data_root: &str, catalog: &UsMasterCatalog) -> Result
 /// `Vec<UsSymbol>` 이 아니라 `Vec<Value>` 로 읽는 이유: `UsSymbol` 로 왕복시키면
 /// 이 모듈이 붙인 확장 필드가 그 자리에서 전부 날아간다.
 fn load_manifest_rows(path: &Path) -> Result<BTreeMap<String, Map<String, Value>>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
-    };
+    let text = match std::fs::read_to_string(path) { Ok(t) => t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()), Err(e) => return Err(e).with_context(|| format!("read {}", path.display())) };
     crate::master_parser_core::parse_manifest_rows(&text, &path.display().to_string())
 }
 

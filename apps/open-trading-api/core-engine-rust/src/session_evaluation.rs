@@ -319,17 +319,9 @@ impl SessionContracts {
 }
 
 impl SessionEvaluationContext {
-    pub fn live(
-        data_root: &str,
-        market_session: &str,
-        evaluation_at: i64,
-        process_started_at: i64,
-        evidence: Option<BoundaryEvidence>,
-    ) -> Result<Self, String> {
+    pub fn live(data_root: &str, market_session: &str, evaluation_at: i64, process_started_at: i64, evidence: Option<BoundaryEvidence>) -> Result<Self, String> {
         let contracts = SessionContracts::load().map_err(|error| error.to_string())?;
-        Self::live_with(&contracts, market_session, evaluation_at, process_started_at, evidence, |def, date| {
-            live_calendar_state(data_root, def, date)
-        })
+        Self::live_with(&contracts, market_session, evaluation_at, process_started_at, evidence, |def, date| live_calendar_state(data_root, def, date))
     }
 }
 

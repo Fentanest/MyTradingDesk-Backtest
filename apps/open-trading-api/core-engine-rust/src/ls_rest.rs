@@ -2324,13 +2324,7 @@ impl OverseasChartFetch {
     /// OutBlock 헤더(장 운영 구간·시차)를 처음 본 값으로 채운다. 연속 페이지가
     /// 같은 값을 반복해도 덮어쓰지 않는다.
     fn absorb_header(&mut self, payload: &Value, block: &str) {
-        crate::ls_rest_parser_core::absorb_header(
-            &mut self.market_open_local,
-            &mut self.market_close_local,
-            &mut self.timediff,
-            payload,
-            block,
-        );
+        crate::ls_rest_parser_core::absorb_header(&mut self.market_open_local, &mut self.market_close_local, &mut self.timediff, payload, block);
     }
 
     /// 오름차순 정렬 + ts 중복 제거. 연속 페이지가 겹쳐도 같은 분이 두 번 실리지

@@ -162,9 +162,7 @@ pub(crate) fn registry() -> &'static Registry {
 }
 
 pub(crate) fn entry(symbol: &str) -> Option<&'static Entry> {
-    static INDEX: LazyLock<HashMap<&'static str, &'static Entry>> = LazyLock::new(|| {
-        crate::master_parser_core::build_symbol_index(&registry().entries, |e| e.symbol.as_str())
-    });
+    static INDEX: LazyLock<HashMap<&'static str, &'static Entry>> = LazyLock::new(|| crate::master_parser_core::build_symbol_index(&registry().entries, |e| e.symbol.as_str()));
     INDEX.get(symbol).copied()
 }
 

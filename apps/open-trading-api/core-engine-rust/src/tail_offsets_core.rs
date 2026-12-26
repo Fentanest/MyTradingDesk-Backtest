@@ -9,11 +9,7 @@ use serde_json::{Map, Value};
 use crate::graph_runtime::model::{condition_uses_indicator, RuntimeGraphNode, RuntimeGraphPlan};
 
 fn read_nonempty_str(map: &Map<String, Value>, key: &str) -> Option<String> {
-    map.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
+    map.get(key).and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()).map(ToOwned::to_owned)
 }
 
 /// node id -> largest look-back offset (in bars, with one bar of margin) of every

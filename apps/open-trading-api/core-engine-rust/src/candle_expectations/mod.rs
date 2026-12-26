@@ -79,23 +79,10 @@ impl<C> ExpectationEngine<C> {
     pub fn with_calendar(calendar: C, dir: &Path, grace_seconds: u32) -> Result<Self> {
         Self::with_loaded_calendar(calendar, dir, Contract::from_dir(dir)?, grace_seconds)
     }
-    pub(crate) fn with_loaded_calendar(
-        calendar: C,
-        dir: &Path,
-        contract: Contract,
-        grace_seconds: u32,
-    ) -> Result<Self> {
-        let raw = fs::read(dir.join("candle-slot-contract.json"))?;
-        let fixture_raw = fs::read(dir.join("candle-slot-fixtures.json"))?;
+    pub(crate) fn with_loaded_calendar(calendar: C, dir: &Path, contract: Contract, grace_seconds: u32) -> Result<Self> {
+        let (raw, fixture_raw) = (fs::read(dir.join("candle-slot-contract.json"))?, fs::read(dir.join("candle-slot-fixtures.json"))?);
         let loaded = parse_loaded_expectation_contract(&raw, &fixture_raw, &contract)?;
-        Ok(Self {
-            calendar,
-            contract,
-            declarations: loaded.declarations,
-            partial_rules: loaded.partial_rules,
-            fixture_sha256: loaded.fixture_sha256,
-            grace_seconds: i64::from(grace_seconds),
-        })
+        Ok(Self { calendar, contract, declarations: loaded.declarations, partial_rules: loaded.partial_rules, fixture_sha256: loaded.fixture_sha256, grace_seconds: i64::from(grace_seconds) })
     }
     fn proof(&self, dates: Vec<DateProof>) -> CalendarEvidence {
         CalendarEvidence::new(&self.contract.sha256, &self.fixture_sha256, dates)
@@ -103,21 +90,9 @@ impl<C> ExpectationEngine<C> {
 
 }
 impl<C: Calendar> ExpectationEngine<C> {
-    pub fn expected_slots(
-        &self,
-        market_session: &str,
-        trading_date: NaiveDate,
-        interval: &str,
-    ) -> Result<SlotOutcome> {
+    pub fn expected_slots(&self, market_session: &str, trading_date: NaiveDate, interval: &str) -> Result<SlotOutcome> {
         let step = minute_step(interval)?;
-        resolve_expected_slots(
-            market_session,
-            |s| self.day(s, trading_date, true),
-            |d| d.open(),
-            |d| d.proofs(),
-            |p| self.proof(p),
-            |s, d| self.assemble_slots(s, trading_date, step, &d.entries),
-        )
+        resolve_expected_slots(market_session, |s| self.day(s, trading_date, true), |d| d.open(), |d| d.proofs(), |p| self.proof(p), |s, d| self.assemble_slots(s, trading_date, step, &d.entries))
     }
 
     fn assemble_slots(
@@ -315,12 +290,7 @@ fn local_epoch(date: NaiveDate, seconds: i64, zone: Tz) -> Result<i64> {
 /// this helper. With no previous row, use the declared bucket boundary.
 /// Returned coverage start is distinct from its bucket label when
 /// a window opens at sub-minute precision (NXT main 09:00:30).
-pub fn boundary_fixed_start(
-    label: i64,
-    interval: &str,
-    window_start: i64,
-    previous_end: Option<i64>,
-) -> Result<i64> {
+pub fn boundary_fixed_start(label: i64, interval: &str, window_start: i64, previous_end: Option<i64>) -> Result<i64> {
     boundary_fixed_start_with_step(label, minute_step(interval)?, window_start, previous_end)
 }
 
