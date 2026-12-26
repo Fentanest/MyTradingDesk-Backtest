@@ -220,6 +220,7 @@
 .mr-chip-row {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--ds-space-xxs);
   min-width: 0;
 }
@@ -305,6 +306,10 @@
   min-width: 640px;
 }
 
+.mr-table-scroll .mr-badrow-table {
+  min-width: 820px;
+}
+
 .mr-matrix-table {
   min-width: 860px;
 }
@@ -314,6 +319,14 @@
   white-space: normal;
   overflow-wrap: anywhere;
   vertical-align: top;
+}
+
+.mr-table-scroll .ds-table .ds-t-right,
+.mr-table-scroll .ds-table .ds-badge,
+.mr-table-scroll .mr-matrix-table th,
+.mr-table-scroll .mr-matrix-table td {
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 
 /* Tabs & drawer */
@@ -581,13 +594,20 @@
     font-size: 21px;
   }
   .mr-row--end {
-    align-items: stretch;
+    align-items: flex-end;
+  }
+  .mr-row--end > button,
+  .mr-row--end > .ds-btn {
+    align-self: flex-end;
   }
   .mr-banner {
     padding: var(--ds-space-sm);
   }
   .mr-table-scroll table {
     min-width: 560px;
+  }
+  .mr-table-scroll .mr-badrow-table {
+    min-width: 820px;
   }
 }
 
@@ -616,10 +636,12 @@
   min-width: 0;
   max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .ds-segment button {
   appearance: none;
+  flex: 0 0 auto;
   border: 0;
   background: transparent;
   color: var(--ds-ink-secondary);
@@ -976,7 +998,7 @@
   display: grid;
   place-items: center;
   padding: var(--ds-space-md);
-  background: color-mix(in srgb, var(--ds-ink) 42%, transparent);
+  background: var(--ds-scrim);
 }
 
 .mr-modal {
@@ -1014,7 +1036,7 @@
   z-index: 210;
   display: flex;
   justify-content: flex-end;
-  background: color-mix(in srgb, var(--ds-ink) 42%, transparent);
+  background: var(--ds-scrim);
 }
 
 .mr-drawer-panel {
@@ -1530,7 +1552,14 @@
 .mr-badrow-table th,
 .mr-badrow-table td {
   vertical-align: top;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: keep-all;
+}
+
+.mr-badrow-table .ds-t-right,
+.mr-badrow-table .ds-badge {
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 
 .mr-badrow-table .mr-caption {

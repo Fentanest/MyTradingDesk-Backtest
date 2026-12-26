@@ -222,7 +222,7 @@ test("BT #166 r4 N7-§9-O: 완료 기록 오너는 15초 경계 초과·projecti
   });
   const observations = () => observableView({ kr_incremental: { status: "ok", value: complete } });
   const freshness: ObservationFreshness = { receivedAtMs: 1_000, readFailed: false };
-  let result = stabilizeObservationOwners(observations(), freshness, 1_000, initialOwnerStaleStability());
+  const result = stabilizeObservationOwners(observations(), freshness, 1_000, initialOwnerStaleStability());
   assert.equal(result.views.kr_incremental.complete, true);
   assert.equal(result.views.kr_incremental.label, "수집 완료 기록");
   const atBoundary = stabilizeObservationOwners(observations(), freshness, 16_000, result.state);

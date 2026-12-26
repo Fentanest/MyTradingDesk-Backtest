@@ -4,7 +4,7 @@
  *
  * Fable Track 2: two-line KR/US freshness bars, 단일 확인 필요 구획, 자동 처리 중 접힘 상세.
  * fail-closed와 15초 신선도 계약은 그대로 유지한다. */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { statusTimestamp } from "../../lib/display";
 import { aggregateCoverageMatrix, basisReimportHref, isMarketIncrementalUpdateActive, shortTime } from "../../lib/api/ingestion-display";
@@ -40,7 +40,7 @@ export function IngestionObservationCards({
   onRetry?: () => void;
 }) {
   const [clockMs, setClockMs] = useState(() => performance.now());
-  const stabilityRef = useRef(initialOwnerStaleStability());
+  const [stabilityState, setStabilityState] = useState(initialOwnerStaleStability);
   const pending = freshness.pendingFailure === true && freshness.receivedAtMs !== null;
   const nowMs = stablePresentationPerfNow(
     freshness.receivedAtMs,
@@ -48,11 +48,11 @@ export function IngestionObservationCards({
     Math.max(clockMs, freshness.receivedAtMs ?? 0),
   );
   const failureVisible = freshness.readFailed || freshness.failureShown === true;
-  const stabilized = stabilizeObservationOwners(observations, freshness, nowMs, stabilityRef.current);
+  const stabilized = stabilizeObservationOwners(observations, freshness, nowMs, stabilityState);
   const graceExpiries = stabilized.graceExpiryPerfMs;
-  useEffect(() => {
-    stabilityRef.current = stabilized.state;
-  });
+  if (JSON.stringify(stabilized.state) !== JSON.stringify(stabilityState)) {
+    setStabilityState(stabilized.state);
+  }
   useEffect(() => {
     // 실패 유예 동안에는 실패 시작 시각(단조)에 표시를 고정한다. 이미 15초를 넘긴 창은 되감지 않는다.
     if (freshness.pendingFailure && freshness.receivedAtMs !== null) return;

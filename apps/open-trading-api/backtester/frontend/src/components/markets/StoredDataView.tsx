@@ -10,6 +10,7 @@ import {
 } from "@/lib/api/collection-targets";
 import { candleMarketLabel, candlePeriodLabel, coordinateStateLabel } from "@/lib/api/ingestion-observability";
 import { formatCollectionDateLabel as dateLabel } from "@/lib/backtest-time";
+import { statusTimestamp } from "@/lib/display";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { formatCoordinateRangeText, formatStorageSize } from "./markets-format";
@@ -167,7 +168,7 @@ export function StoredDataView({
         <div className="mr-pagination">
           <span>
             전체 {data.total.toLocaleString("ko-KR")}종목{data.total > 0 ? ` · ${offset + 1}부터` : ""}
-            {" · "}데이터 기준 {data.data_observed_at ? data.data_observed_at.slice(0, 16).replace("T", " ") : "미확인"}
+            {" · "}데이터 기준 {statusTimestamp(data.data_observed_at, "미확인")}
           </span>
           <div className="mr-inline-controls">
             {offset > 0 ? (

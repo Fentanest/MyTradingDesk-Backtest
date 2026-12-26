@@ -24,6 +24,7 @@ import { getBadRowSummary } from "@/lib/api/provider-bad-rows";
 import { ensureOpsSession, registerOpsPasswordPrompt, submitOpsPassword } from "@/lib/api/ops-session";
 import { formatMobileBadgeCount } from "@/lib/mobile-nav-badge";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
+import { useFocusTrap } from "@/generated/frontend-shared/hooks/use-focus-trap";
 import { useMounted } from "@/generated/frontend-shared/hooks/use-mounted";
 import { resolvePeerServiceUrl, type PeerLocationLike } from "@/generated/frontend-shared/utils/service-links";
 import "./shell-redesign.css";
@@ -178,6 +179,11 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
     passwordResolve.current = null;
   }
 
+  const passwordFormRef = useFocusTrap<HTMLFormElement>(passwordOpen, cancelPassword, undefined, {
+    closeOnEscape: !passwordBusy,
+    lockBodyScroll: true,
+  });
+
   const mutedCountBadge = (className: string) =>
     unhandled ? (
       <span className={`ds-badge ds-badge--muted ${className}`.trim()} aria-label={`미처리 ${unhandled}건`}>
@@ -292,6 +298,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
       {passwordOpen ? (
         <div className="mr-session-modal-layer">
           <form
+            ref={passwordFormRef}
             className="ds-card mr-session-modal"
             role="dialog"
             aria-modal="true"

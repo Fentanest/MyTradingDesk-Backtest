@@ -103,7 +103,7 @@ test("withOpsSession refreshes once on 401 and retries exactly once", async (t) 
 
 test("password_required never auto-POSTs and unlocks through the registered password prompt", async (t) => {
   resetOpsSessionForTests();
-  let postBodies: string[] = [];
+  const postBodies: string[] = [];
   const mock = mockFetch(call => {
     if (call.url.pathname === "/api/system/ops-session" && (call.init?.method ?? "GET") === "GET") {
       return json({ authenticated: false, mode: "password_required" });

@@ -5,7 +5,7 @@
  * 사라지거나 로딩 문구로 바뀌지 않는다. 다시 받기는 기존 데이터 다시 받기 화면의
  * query 선채움 링크이며 mutation 을 직접 호출하지 않는다. */
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   candleMarketLabel, candlePeriodLabel, issueKindLabel,
   type BasisChangeItem, type BasisChangesValue, type ObservationView,
@@ -27,15 +27,11 @@ export function BasisChangePanel({ observations, embedded = false }: { observati
   const live = decoded?.status === "ok" ? decoded.value : null;
   const [stable, setStable] = useState<BasisChangesValue | null>(null);
   const [expanded, setExpanded] = useState(false);
-  useEffect(() => {
-    if (live === null) return;
-    setStable(previous => {
-      if (previous && previous.total === live.total && previous.truncated === live.truncated
-        && previous.error === live.error
-        && JSON.stringify(previous.items) === JSON.stringify(live.items)) return previous;
-      return live;
-    });
-  }, [live]);
+  if (live !== null && (!stable || stable.total !== live.total || stable.truncated !== live.truncated
+    || stable.error !== live.error
+    || JSON.stringify(stable.items) !== JSON.stringify(live.items))) {
+    setStable(live);
+  }
   // 새 정상 응답은 즉시 보여 주고, 일시 오류/미지원 응답에서는 마지막 정상 목록을 유지한다.
   const value = live ?? stable;
   const items = value?.items ?? [];

@@ -44,6 +44,8 @@ export function CoordinateIssuesPanel({ observations, freshness, embedded = fals
   const [progress, setProgress] = useState<BulkRetryProgress | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [singleBusy, setSingleBusy] = useState("");
+  const [revision, setRevision] = useState(0);
+  const mountedRef = useRef(true);
   const cancelled = useRef(false);
   const abort = useRef<AbortController | null>(null);
   const busy = singleBusy !== "" || progress?.running === true;
@@ -95,14 +97,17 @@ export function CoordinateIssuesPanel({ observations, freshness, embedded = fals
     if (!ready) return;
     const controller = new AbortController(); resetPage(); void load(undefined, controller.signal);
     return () => controller.abort();
-  }, [ready, load, resetPage]);
+  }, [ready, load, resetPage, revision]);
 
   useEffect(() => {
     const ids = new Set(page?.rows.map(row => String(row.row_id)) ?? []);
     setSelected(prev => { const next = new Set([...prev].filter(id => ids.has(id))); return next.size === prev.size ? prev : next; });
     setConfirming(false);
   }, [page]);
-  useEffect(() => () => { cancelled.current = true; abort.current?.abort(); }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; cancelled.current = true; abort.current?.abort(); };
+  }, []);
   useEffect(() => { void ensureOpsSession().catch(() => undefined); }, []);
 
   const targetOf = (row: ObservationPage["rows"][number]): HeldRetryTarget => ({
@@ -124,10 +129,13 @@ export function CoordinateIssuesPanel({ observations, freshness, embedded = fals
     const counts: BulkRetryProgress = { total: targets.length, processed: 0, queued: 0, skipped: 0, failed: 0, cancelled: 0, running: true };
     setProgress({ ...counts });
     await runBulkHeldRetry("", targets, outcome => {
+      if (!mountedRef.current) return;
       record(outcome); counts.processed++; counts[outcome.status]++; setProgress({ ...counts });
     }, () => cancelled.current, {}, abort.current.signal);
+    if (!mountedRef.current) return;
     setProgress({ ...counts, running: false });
-    void load(cur.current);
+    if (cancelled.current) return;
+    setRevision(v => v + 1);
   }
   const rowIds = page?.rows.map(row => String(row.row_id)) ?? [];
 
@@ -163,19 +171,19 @@ export function CoordinateIssuesPanel({ observations, freshness, embedded = fals
       </div>
       <div className="mr-inline-controls">
         <div className="ds-segment" role="tablist" aria-label="수집 항목 시장">
-          {OWNERS.map(([value, label]) => <button key={value} type="button" className={owner === value ? "is-active" : undefined} aria-pressed={owner === value} onClick={() => select(value, "")}>{label}</button>)}
+          {OWNERS.map(([value, label]) => <button key={value} type="button" role="tab" aria-selected={owner === value} disabled={busy} className={owner === value ? "is-active" : undefined} onClick={() => select(value, "")}>{label}</button>)}
         </div>
-        <select className="ds-select" aria-label="보류 항목 봉 주기" value={timeframe} onChange={event => select(owner, kind, event.target.value)}>
+        <select className="ds-select" aria-label="보류 항목 봉 주기" disabled={busy} value={timeframe} onChange={event => select(owner, kind, event.target.value)}>
           <option value="">모든 주기</option>{INGESTION_TIMEFRAMES.map(value => <option key={value} value={value}>{candlePeriodLabel(value)}</option>)}
         </select>
-        <input className="ds-input" aria-label="보류 항목 종목 코드" maxLength={128} value={symbol} onChange={event => setSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />
+        <input className="ds-input" aria-label="보류 항목 종목 코드" maxLength={128} disabled={busy} value={symbol} onChange={event => setSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />
       </div>
       <div>
         <div className="ds-stat-label">보류 사유 (건수 큰 순 · 눌러서 걸러 보기)</div>
         <div role="group" aria-label="보류 사유" className="mr-chip-row">
           {counts ? <>
-            <button type="button" className={`mr-chip${kind === "" ? " mr-chip--active" : ""}`} aria-pressed={kind === ""} onClick={() => select(owner, "")}>전체 보류 {totalHeld?.toLocaleString()}</button>
-            {chips.sort((a, b) => b[1] - a[1]).map(([name, n]) => <button key={name} type="button" className={`mr-chip${kind === name ? " mr-chip--active" : ""}`} aria-pressed={kind === name} onClick={() => select(owner, name)}>{issueKindLabel(name)} {n.toLocaleString()}</button>)}
+            <button type="button" className={`mr-chip${kind === "" ? " mr-chip--active" : ""}`} aria-pressed={kind === ""} disabled={busy} onClick={() => select(owner, "")}>전체 보류 {totalHeld?.toLocaleString()}</button>
+            {chips.sort((a, b) => b[1] - a[1]).map(([name, n]) => <button key={name} type="button" className={`mr-chip${kind === name ? " mr-chip--active" : ""}`} aria-pressed={kind === name} disabled={busy} onClick={() => select(owner, name)}>{issueKindLabel(name)} {n.toLocaleString()}</button>)}
           </> : <span className="ds-muted">사유별 건수를 확인할 수 없습니다(요약 미제공 또는 일부 대상 제외).</span>}
         </div>
       </div>
@@ -202,8 +210,8 @@ export function CoordinateIssuesPanel({ observations, freshness, embedded = fals
       </table></div>
       {page && page.rows.length === 0 && !loading ? <p className="ds-muted">조건에 맞는 보류 항목이 없습니다.</p> : null}
       <div className="mr-inline-controls">
-        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={loading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void load(prev); }}>이전</button>
-        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={loading || !page?.next_cursor} onClick={() => { const from = cur.current; setTrail(t => [...t, from]); cur.current = page?.next_cursor ?? undefined; void load(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button>
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy || loading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void load(prev); }}>이전</button>
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy || loading || !page?.next_cursor} onClick={() => { const from = cur.current; setTrail(t => [...t, from]); cur.current = page?.next_cursor ?? undefined; void load(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button>
       </div>
       <ConfirmDialog
         open={confirming}

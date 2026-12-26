@@ -74,6 +74,7 @@ export function CandleIngestionPanel() {
   const router = useRouter();
   const pathname = usePathname();
   const [activeTab, setActiveTab] = useState<DrillTab>("issues");
+  const [manualOpen, setManualOpen] = useState(false);
   const [drillOpen, setDrillOpen] = useState(false);
   const progressPoll = useTimeframeProgress();
   const [badRows, setBadRows] = useState<BadRowSummaryState | null>(null);
@@ -162,18 +163,22 @@ export function CandleIngestionPanel() {
   }, [recordSummarySuccess, recordSummaryFailure]);
 
   const summaryControllerRef = useRef<AbortController | null>(null);
-  useEffect(() => {
+  const summarySeqRef = useRef(0);
+  useEffect(() => () => {
+    summarySeqRef.current += 1;
+    summaryControllerRef.current?.abort();
+    summaryControllerRef.current = null;
+  }, []);
+  const refreshSummary = useCallback(() => {
+    summaryControllerRef.current?.abort();
     const controller = new AbortController();
     summaryControllerRef.current = controller;
-    return () => {
-      controller.abort();
-      if (summaryControllerRef.current === controller) summaryControllerRef.current = null;
-    };
-  }, [refresh]);
-  const refreshSummary = useCallback(() => {
-    const controller = summaryControllerRef.current;
-    if (!controller || controller.signal.aborted) return;
-    return refresh(controller.signal);
+    const seq = ++summarySeqRef.current;
+    return refresh(controller.signal).finally(() => {
+      if (summarySeqRef.current === seq && summaryControllerRef.current === controller) {
+        summaryControllerRef.current = null;
+      }
+    });
   }, [refresh]);
   useVisiblePolling(refreshSummary, SUMMARY_POLL_INTERVAL_MS, { pollOnFocus: false });
 
@@ -225,6 +230,7 @@ export function CandleIngestionPanel() {
   }, [queryTab, queryOwner, queryKind]);
 
   function openIssues(owner: CoverageMatrixRow["owner"], timeframe: string) {
+    setDrillOpen(true);
     setActiveTab("issues");
     router.replace(coordinateIssuesHref(pathname, search?.toString(), { owner, timeframe }), { scroll: false });
     window.setTimeout(() => document.getElementById("coordinate-issues")?.scrollIntoView(), 0);
@@ -253,9 +259,10 @@ export function CandleIngestionPanel() {
     finally { if (!signal?.aborted && sequence === pageSequence.current) setDetailLoading(false); }
   }, [detailOwner, filterSymbol, filterState, detailGate, recordDetailSuccess, recordDetailFailure, resetDetail]);
   useEffect(() => {
+    if (!drillOpen) return;
     const controller = new AbortController(); resetDetail(); void loadPage(undefined, controller.signal);
     return () => controller.abort();
-  }, [loadPage, resetDetail]);
+  }, [drillOpen, loadPage, resetDetail]);
 
   const expectedGate = ownerDetailGate(status, observationFreshness, expectedOwner);
   const loadExpected = useCallback(async (cursor?: string, signal?: AbortSignal, background = false) => {
@@ -301,13 +308,14 @@ export function CandleIngestionPanel() {
   }, [expectedOwner, expectedSymbol, expectedTimeframe, expectedGate, recordExpectedSuccess, recordExpectedFailure, resetExpected]);
 
   useEffect(() => {
+    if (!drillOpen) return;
     const controller = new AbortController();
     // 같은 필터의 갱신은 기존 행을 유지한 채 원자 교체한다. 필터가 바뀔 때만 비운다.
     const filterKey = `${expectedOwner}|${expectedSymbol.trim()}|${expectedTimeframe}`;
     if (filterKey !== expectedFilterKey.current) { resetExpected(); expectedFilterKey.current = filterKey; }
     void loadExpected(undefined, controller.signal);
     return () => controller.abort();
-  }, [loadExpected, expectedOwner, expectedSymbol, expectedTimeframe, resetExpected]);
+  }, [drillOpen, loadExpected, expectedOwner, expectedSymbol, expectedTimeframe, resetExpected]);
 
   // 배경 갱신 요청 신호는 필터/오너 변경·언마운트 때만 끊는다. 타이머 재스케줄은 진행 중 요청을 취소하지 않는다.
   useEffect(() => {
@@ -321,22 +329,26 @@ export function CandleIngestionPanel() {
 
   // 자동 운영 세션으로 수집기 상태를 읽는다. 배경 갱신은 기존 상태를 지우지 않는다.
   const collectorsControllerRef = useRef<AbortController | null>(null);
-  useEffect(() => {
+  const collectorsSeqRef = useRef(0);
+  useEffect(() => () => {
+    collectorsSeqRef.current += 1;
+    collectorsControllerRef.current?.abort();
+    collectorsControllerRef.current = null;
+  }, []);
+  const loadCollectors = useCallback(() => {
+    collectorsControllerRef.current?.abort();
     const controller = new AbortController();
     collectorsControllerRef.current = controller;
-    return () => {
-      controller.abort();
-      if (collectorsControllerRef.current === controller) collectorsControllerRef.current = null;
-    };
-  }, [collectorTick, recordCollectorsSuccess, recordCollectorsFailure]);
-  const loadCollectors = useCallback(() => {
-    const controller = collectorsControllerRef.current;
-    if (!controller || controller.signal.aborted) return Promise.resolve();
+    const seq = ++collectorsSeqRef.current;
     return retryOnceOn503(() => getCollectors("", controller.signal))
-      .then(next => { if (!controller.signal.aborted) recordCollectorsSuccess(next); })
-      .catch(cause => { if (!controller.signal.aborted) recordCollectorsFailure(formatOperatorError(cause)); });
-  }, [collectorTick, recordCollectorsSuccess, recordCollectorsFailure]);
+      .then(next => { if (!controller.signal.aborted && collectorsSeqRef.current === seq) recordCollectorsSuccess(next); })
+      .catch(cause => { if (!controller.signal.aborted && collectorsSeqRef.current === seq) recordCollectorsFailure(formatOperatorError(cause)); });
+  }, [recordCollectorsSuccess, recordCollectorsFailure]);
   useVisiblePolling(loadCollectors, SUMMARY_POLL_INTERVAL_MS, { pollOnFocus: false });
+  useEffect(() => {
+    if (collectorTick === 0) return;
+    void loadCollectors();
+  }, [collectorTick, loadCollectors]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setClock(Date.now()), 1_000);
@@ -381,7 +393,7 @@ export function CandleIngestionPanel() {
   const expectedUntrusted = expectedPoll.failed || expectedActionError !== "" || expectedAgeExpired;
   // 15초 신선도 창이 지나 「다시 수집」이 침묵 비활성되지 않도록 남은 TTL에 맞춰 첫 페이지를 배경 갱신한다.
   useEffect(() => {
-    if (expectedGate !== "ready" || retryBusy !== "" || expCur.current !== undefined) return;
+    if (!drillOpen || expectedGate !== "ready" || retryBusy !== "" || expCur.current !== undefined) return;
     if (expected === null && expectedPoll.failureSincePerfMs === null && !expectedPoll.failed) return;
     const elapsedMs = expectedPoll.displayPerfMs === null ? 0 : Math.max(0, performance.now() - expectedPoll.displayPerfMs);
     const retrying = expectedAgeExpired || expected?.projection_stale === true || expectedPoll.failureSincePerfMs !== null || expectedPoll.failed;
@@ -394,7 +406,7 @@ export function CandleIngestionPanel() {
       void loadExpected(undefined, controller.signal, true);
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [loadExpected, expectedGate, retryBusy, expected, expectedPoll.failureSincePerfMs, expectedPoll.failed, expectedPoll.displayPerfMs, expectedAgeExpired, expectedRefreshTick]);
+  }, [drillOpen, loadExpected, expectedGate, retryBusy, expected, expectedPoll.failureSincePerfMs, expectedPoll.failed, expectedPoll.displayPerfMs, expectedAgeExpired, expectedRefreshTick]);
   const collectorsPendingPerf = collectorsPoll.failureSincePerfMs !== null && !collectorsPoll.failed ? collectorsPoll.failureSincePerfMs : null;
   const collectorsDisplayPerfNow = stablePresentationPerfNow(collectorsPoll.displayPerfMs, collectorsPendingPerf, performance.now());
 
@@ -501,7 +513,7 @@ export function CandleIngestionPanel() {
       if (!result.success) throw new Error(result.errors.map(reason => userMessage(reason, "종목 목록을 갱신하지 못했습니다.")).join(" · ") || "종목 목록을 갱신하지 못했습니다.");
       setMasterResults(previous => ({ ...previous, [market]: `갱신 완료 · ${result.total_count.toLocaleString()}행 · ${statusTimestamp(result.updated_at, "시각 미확인")}` }));
       window.dispatchEvent(new Event("symbols-collected"));
-      void refresh();
+      void refreshSummary();
     } catch (cause) {
       setMasterResults(previous => ({ ...previous, [market]: `갱신 실패 · ${statusTimestamp(new Date().toISOString())} · ${formatOperatorError(cause)}` }));
     } finally {
@@ -518,7 +530,7 @@ export function CandleIngestionPanel() {
     : undefined;
   return (
     <div className="mr-page">
-      <DataStatusTabs active="overview" badRowsCount={oldBadRowsTotal} />
+      <DataStatusTabs active="overview" badRowsCount={oldBadRowsTotal ?? null} />
 
       {pausedByCollector ? (
         <div className="mr-banner mr-banner--info" role="status">
@@ -535,7 +547,7 @@ export function CandleIngestionPanel() {
         loading={summaryLoading}
         progress={progressPoll.data}
         badRows={badRows}
-        onRetry={() => void refresh()}
+        onRetry={() => void refreshSummary()}
       />
 
       {maintenanceNotice ? <section className="ds-card mr-card" role="status">
@@ -543,9 +555,9 @@ export function CandleIngestionPanel() {
         {maintenanceNotice.detail ? <p className="mr-caption">{maintenanceNotice.detail}</p> : null}
       </section> : null}
 
-      <details className="ds-card mr-card mr-details">
+      <details className="ds-card mr-card mr-details" open={manualOpen} onToggle={event => setManualOpen(event.currentTarget.open)}>
         <summary>수동 수집·목록 갱신</summary>
-        <div className="mr-details-body">
+        {manualOpen ? <div className="mr-details-body">
           <section className="mr-detail-box mr-stack">
             <div>
               <h2 className="mr-section-title">종목 목록 갱신</h2>
@@ -572,12 +584,12 @@ export function CandleIngestionPanel() {
           </section>
 
           <ManualIngestionPanel />
-        </div>
+        </div> : null}
       </details>
 
       <details className="ds-card mr-card mr-details" open={drillOpen} onToggle={event => setDrillOpen(event.currentTarget.open)}>
         <summary>시장·주기별 상세</summary>
-        <div className="mr-details-body">
+        {drillOpen ? <div className="mr-details-body">
           <TimeframeProgressTable observations={status} poll={progressPoll} onOpenIssues={openIssues} />
           <div className="mr-detail-box mr-stack" aria-label="종목·구간 상세 조회 및 재수집">
             <div className="mr-tabs" role="tablist" aria-label="데이터 상세 보기">
@@ -625,7 +637,7 @@ export function CandleIngestionPanel() {
                     <td>{(() => { const ev = expectedEvidencePresentation(row.evidence, expectedUntrusted); return <>{ev.scopeTooLarge ? <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setExpectedSymbol(row.identity.symbol)}>이 종목 자료 확인</button> : null}<span className={`ds-badge ds-badge--${ev.tone}`}>{ev.badge}</span><br /><small className="ds-muted">{ev.note}</small></>; })()}</td>
                     <td>
                       {retry ? <div><span className="ds-badge ds-badge--muted">{coordinateStateLabel(retry.state)}</span>{retry.reason ? ` ${coordinateStateLabel(retry.reason)}` : ""}<br /><small className="ds-muted">{attemptsText(retry.attempts, row.retry.native_owner)}</small></div> : null}
-                      {row.retry.supported && row.retry.eligible && !terminalStale ? <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={retryBusy === row.coordinate_id || Boolean(activeRetry)} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <small className="ds-muted">{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</small>}
+                      {row.retry.supported && row.retry.eligible && !terminalStale ? <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={retryBusy !== "" || Boolean(activeRetry)} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <small className="ds-muted">{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</small>}
                       {retry?.not_before ? <small className="ds-muted"><br />다음 가능 {shortTime(retry.not_before, retry.not_before)}</small> : null}
                     </td>
                   </tr>;
@@ -672,7 +684,7 @@ export function CandleIngestionPanel() {
               </div>
             </div> : null}
           </div>
-        </div>
+        </div> : null}
       </details>
     </div>
   );

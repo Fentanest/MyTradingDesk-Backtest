@@ -180,7 +180,7 @@ export function TimeframeProgressTable({
       <h2 className="mr-section-title">시장 × 봉 주기 수집 현황</h2>
       <div className="mr-row">
         <div className="ds-segment" role="tablist" aria-label="진행률 시장 필터">
-          {FILTERS.map(([value, label]) => <button key={value} type="button" className={filter === value ? "is-active" : undefined} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
+          {FILTERS.map(([value, label]) => <button key={value} type="button" role="tab" aria-selected={filter === value} className={filter === value ? "is-active" : undefined} onClick={() => setFilter(value)}>{label}</button>)}
         </div>
         <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => void active.refresh()}>새로고침</button>
       </div>

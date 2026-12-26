@@ -3,7 +3,7 @@
 /** BT #70 B2 — 국장·미장 공용 수동 수집(과거 데이터 채우기·최신 봉 업데이트·미국 과거 1분봉 기간 넓히기) 패널. */
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ensureOpsSession } from "@/lib/api/ops-session";
 import { formatOperatorError } from "@/lib/api/system-status";
@@ -65,6 +65,7 @@ export function ManualIngestionPanel() {
   const [notice, setNotice] = useState("");
   const [pending, setPending] = useState<ManualAction | null>(null);
   const [busy, setBusy] = useState(false);
+  const runLockRef = useRef(false);
   const [periods, setPeriods] = useState<string[]>([]);
   const [tick, setTick] = useState(0);
 
@@ -95,6 +96,8 @@ export function ManualIngestionPanel() {
   }, [market, tick]);
 
   const run = useCallback(async (action: ManualAction) => {
+    if (runLockRef.current) return;
+    runLockRef.current = true;
     setPending(null);
     setBusy(true);
     try {
@@ -112,6 +115,7 @@ export function ManualIngestionPanel() {
     } catch (cause) {
       setNotice(formatOperatorError(cause));
     } finally {
+      runLockRef.current = false;
       setBusy(false);
     }
   }, [market, periods]);
@@ -124,7 +128,7 @@ export function ManualIngestionPanel() {
       <h2 className="mr-section-title">수동 수집 (과거 데이터 채우기 · 최신 봉 업데이트)</h2>
       <div className="ds-segment" role="tablist" aria-label="수동 수집 시장">
         {(["kr", "us"] as const).map(value => (
-          <button key={value} type="button" role="tab" aria-selected={market === value} className={market === value ? "is-active" : undefined} onClick={() => setMarket(value)}>
+          <button key={value} type="button" role="tab" aria-selected={market === value} disabled={busy} className={market === value ? "is-active" : undefined} onClick={() => setMarket(value)}>
             {value === "kr" ? "국내 주식" : "미국 주식"}
           </button>
         ))}
@@ -140,7 +144,7 @@ export function ManualIngestionPanel() {
         <legend className="ds-muted">과거 데이터 채우기 주기(선택 없으면 기본 전체)</legend>
         <div className="mr-inline-controls">
           {MANUAL_BACKFILL_PERIODS[market].map(period => (
-            <label key={period} className="mr-check-label"><input type="checkbox" checked={periods.includes(period)} onChange={() => toggle(period)} /> {formatTimeframeDisplay(period)}</label>
+            <label key={period} className="mr-check-label"><input type="checkbox" disabled={busy} checked={periods.includes(period)} onChange={() => toggle(period)} /> {formatTimeframeDisplay(period)}</label>
           ))}
         </div>
       </fieldset>

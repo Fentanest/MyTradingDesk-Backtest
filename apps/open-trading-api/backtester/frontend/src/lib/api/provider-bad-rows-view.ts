@@ -5,6 +5,8 @@ import { getBadRows, type Filters, type ListPage, type PublicItem } from "./prov
 export function filtersFromSearch(search: string): Filters {
   const q = new URLSearchParams(search);
   const f: Filters = { market: q.get("market") === "us" ? "us" : "kr", status: q.get("status") ?? "detected_unhandled" };
+  const seg = q.get("segment");
+  if (seg === "needs" || seg === "auto" || seg === "done") f.segment = seg;
   for (const key of ["venue", "session", "symbol", "period", "violation_kind", "date_from", "date_to"] as const) { const v = q.get(key); if (v) f[key] = v; }
   return f;
 }

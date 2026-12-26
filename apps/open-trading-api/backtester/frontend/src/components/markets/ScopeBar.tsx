@@ -81,6 +81,7 @@ export function ScopeBar({
                   type="button"
                   className="mr-chip mr-chip--active"
                   aria-label={`${item.name || item.code} 담기 해제`}
+                  disabled={busy}
                   onClick={() => onRemoveDraftCode?.(item.code)}
                 >
                   {item.name ? `${item.name} (${item.code})` : item.code} <span aria-hidden="true">×</span>

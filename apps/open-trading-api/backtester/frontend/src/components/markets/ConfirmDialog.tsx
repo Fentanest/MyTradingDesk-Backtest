@@ -27,8 +27,11 @@ export function ConfirmDialog({
   onCancel: () => void;
 }) {
   const titleId = useId();
+  const handleCancel = () => {
+    if (!busy) onCancel();
+  };
   return (
-    <ModalDialog open={open} onClose={onCancel} labelledBy={titleId}>
+    <ModalDialog open={open} onClose={handleCancel} dismissible={!busy} labelledBy={titleId}>
       <h2 id={titleId} className="mr-modal-title">{title}</h2>
       {description ? <div className="mr-modal-note">{description}</div> : null}
       {children}

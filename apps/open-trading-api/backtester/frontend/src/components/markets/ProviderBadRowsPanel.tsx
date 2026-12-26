@@ -1,13 +1,12 @@
 "use client";
 
-import Link from "next/link";
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { ApiError } from "@/lib/api/client";
 import { searchTargetSymbols } from "@/lib/api/collection-targets";
 import { candleMarketLabel, candlePeriodLabel } from "@/lib/api/ingestion-observability";
 import {
-  changeBadRowsInChunks, dateFromYearsAgo, getBadRowDetail, getBadRowHistory, getBadRowNeighbors, getBadRows, getBadRowSummary, getRefetchStatus, workerNotice,
-  type BadRowAction, type BadRowChunkProgress, type Detail, type Filters, type HistoryEvent, type ListPage, type Neighbors, type PublicItem, type Summary,
+  changeBadRowsInChunks, dateFromYearsAgo, getBadRowDetail, getBadRowHistory, getBadRowNeighbors, getBadRows, getBadRowSummary, getOldUnhandledCount, getRefetchStatus, workerNotice,
+  type BadRowAction, type BadRowChunkProgress, type BadRowSegment, type Detail, type Filters, type HistoryEvent, type ListPage, type Neighbors, type PublicItem, type Summary,
 } from "@/lib/api/provider-bad-rows";
 import { ensureOpsSession } from "@/lib/api/ops-session";
 import { safeRandomUUID } from "@/lib/safe-crypto";
@@ -48,7 +47,7 @@ const shortStatusTimestamp = (value: unknown, fallback = "미확인") => {
 };
 const venueLabel = (v: string) => v === "unified" ? "통합" : candleMarketLabel(v) === "시장 미확인" ? v : candleMarketLabel(v);
 
-export type BadRowSegment = "needs" | "auto" | "done";
+export type { BadRowSegment };
 const OLD_UNHANDLED_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** 7일 넘게 채워지지 않은 빈 봉은 확인 필요, 최근 미처리는 자동 처리 중, 빈 날 확정·정정 완료는 끝난 것으로 묶는다. */
@@ -96,6 +95,7 @@ export function ProviderBadRowsPanel() {
   const [segment, setSegment] = useState<BadRowSegment>("needs");
   const [list, setList] = useState<ListPage | null>(null);
   const [summary, setSummary] = useState<Summary | null>(null);
+  const [totalOldUnhandledCount, setTotalOldUnhandledCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [summaryError, setSummaryError] = useState("");
@@ -123,18 +123,19 @@ export function ProviderBadRowsPanel() {
     const f = filtersFromSearch(window.location.search);
     setFilters(f);
     setDraft(f);
-    setSegment(f.status === "approved_excluded" || f.status === "resolved_by_provider" ? "done" : "needs");
+    setSegment(f.segment ?? (f.status === "approved_excluded" || f.status === "resolved_by_provider" ? "done" : "needs"));
     setSymbolQuery(symbolQueryFor(f));
     setShowMore(!!(f.violation_kind || f.venue || f.session || f.date_from || f.date_to));
     setReady(true);
   }, []);
 
-  const requestFilters: Filters = {
+  const requestFilters: Filters = useMemo(() => ({
     ...filters,
+    segment,
     status: segment === "done"
       ? (filters.status === "approved_excluded" || filters.status === "resolved_by_provider" ? filters.status : undefined)
       : "detected_unhandled",
-  };
+  }), [filters, segment]);
 
   useEffect(() => {
     if (!ready) return;
@@ -142,7 +143,7 @@ export function ProviderBadRowsPanel() {
     setLoading(true); setError(""); setList(null); setSelected({}); setOpenId(null);
     getBadRows(requestFilters, ctl.signal).then(setList).catch(c => { if (!ctl.signal.aborted) setError(errorText(c)); }).finally(() => { if (!ctl.signal.aborted) setLoading(false); });
     return () => ctl.abort();
-  }, [filters, segment, revision, ready]);
+  }, [requestFilters, revision, ready]);
 
   useEffect(() => {
     if (!ready) return;
@@ -150,8 +151,19 @@ export function ProviderBadRowsPanel() {
     const load = async () => {
       if (document.visibilityState === "visible") {
         ctl = new AbortController();
-        try { const s = await getBadRowSummary({ market: filters.market }, ctl.signal); if (active) { setSummary(s); setSummaryError(""); } }
-        catch (c) { if (active && !ctl.signal.aborted) { setSummary(null); setSummaryError(errorText(c)); } }
+        try {
+          const [s, oldTotal] = await Promise.all([
+            getBadRowSummary({ market: filters.market }, ctl.signal),
+            getOldUnhandledCount(ctl.signal),
+          ]);
+          if (active) {
+            setSummary(s);
+            setSummaryError("");
+            if (oldTotal !== undefined) setTotalOldUnhandledCount(oldTotal);
+          }
+        } catch (c) {
+          if (active && !ctl.signal.aborted) { setSummary(null); setSummaryError(errorText(c)); }
+        }
       }
       if (active) timer = setTimeout(load, 60000);
     };
@@ -162,6 +174,8 @@ export function ProviderBadRowsPanel() {
   // Silent refresh bound to the current filters/market: a filter or market change (or unmount)
   // aborts it and a late response is dropped. Selections whose revision/raw/status changed are
   // dropped, never silently rebound.
+  const selectedRef = useRef(selected);
+  useEffect(() => { selectedRef.current = selected; }, [selected]);
   const handledTick = useRef(0);
   useEffect(() => {
     if (!ready || tick === 0 || handledTick.current === tick) return;
@@ -169,10 +183,12 @@ export function ProviderBadRowsPanel() {
     const ctl = new AbortController();
     refreshList(requestFilters, ctl.signal, next => {
       setList(next); setError("");
-      setSelected(prev => { const { kept, dropped } = keepSelection(prev, next.items); if (dropped) setConfirm(null); return kept; });
+      const { kept, dropped } = keepSelection(selectedRef.current, next.items);
+      setSelected(kept);
+      if (dropped) setConfirm(null);
     }).catch(c => { if (!ctl.signal.aborted) setError(errorText(c)); });
     return () => ctl.abort();
-  }, [tick, ready, filters, segment, revision]);
+  }, [tick, ready, requestFilters, revision]);
 
   useEffect(() => {
     if (!openId) return;
@@ -202,7 +218,7 @@ export function ProviderBadRowsPanel() {
   const lookupName = useSymbolNames((list?.items ?? []).map(i => ({ market: i.market, code: i.symbol })));
   const nameOf = (i: PublicItem) => lookupName(i.market, i.symbol);
 
-  const visibleItems = (list?.items ?? []).filter(item => badRowSegmentOf(item) === segment);
+  const visibleItems = list?.items ?? [];
   const picked = Object.values(selected);
   const first = picked[0];
   const recentCutoff = dateFromYearsAgo(3);
@@ -211,7 +227,12 @@ export function ProviderBadRowsPanel() {
 
   function changeSegment(next: BadRowSegment) {
     if (next === segment) return;
+    const nextStatus = (current: string | undefined) => next === "done"
+      ? (current === "approved_excluded" || current === "resolved_by_provider" ? current : undefined)
+      : "detected_unhandled";
     setSegment(next);
+    setFilters(prev => ({ ...prev, status: nextStatus(prev.status), page: 1 }));
+    setDraft(prev => ({ ...prev, status: nextStatus(prev.status), page: 1 }));
     setSelected({});
     setConfirm(null);
     setOpenId(null);
@@ -249,6 +270,18 @@ export function ProviderBadRowsPanel() {
     } catch (c) {
       if (c instanceof ApiError && c.statusCode < 500) pending.current = null;
       const failedProgress = latestProgress as BadRowChunkProgress | null;
+      if ((failedProgress?.completedChunks ?? 0) > 0) {
+        pending.current = null;
+        const committed = new Set(failedProgress?.completedIds ?? []);
+        if (committed.size > 0) {
+          setSelected(prev => {
+            const next = { ...prev };
+            for (const id of committed) delete next[id];
+            return next;
+          });
+        }
+        setRevision(v => v + 1);
+      }
       const failed = failedProgress?.failedChunk ? ` (${failedProgress.failedChunk}/${failedProgress.totalChunks}번째 묶음에서 실패)` : "";
       setError(`${errorText(c)}${failed}`); setConfirm(null);
     } finally { lock.current = false; setBusy(false); }
@@ -273,7 +306,11 @@ export function ProviderBadRowsPanel() {
       else setError("종목을 찾을 수 없습니다. 종목명이나 코드를 확인해 주세요.");
     } catch (c) { if (seq === draftSeq.current) setError(errorText(c)); }
   }
-  const setMarket = (market: "kr" | "us") => { draftSeq.current++; const next = { ...draft, market }; setSymbolQuery(""); setCandidates([]); setDraft(next); setFilters(next); setSelected({}); setConfirm(null); };
+  const setMarket = (market: "kr" | "us") => {
+    draftSeq.current++;
+    const next: Filters = { ...draft, market, symbol: undefined, venue: undefined, session: undefined, period: undefined, page: 1 };
+    setSymbolQuery(""); setCandidates([]); setDraft(next); setFilters(next); setSelected({}); setConfirm(null); setOpenId(null);
+  };
   const pages = list ? Math.max(1, Math.ceil(list.total / list.page_size)) : 1;
   const stale = summary && Date.now() - Date.parse(summary.checked_at) > 10 * 60 * 1000;
   const r = summary?.refetch;
@@ -292,11 +329,13 @@ export function ProviderBadRowsPanel() {
   const progressRangeStart = chunkProgress ? Math.min(chunkProgress.totalItems, chunkProgress.processedItems + 1) : 0;
   const progressRangeEnd = chunkProgress ? Math.min(chunkProgress.totalItems, chunkProgress.processedItems + 20) : 0;
 
+  const totalFilteredCount = summary ? summary.unhandled_count + summary.approved_excluded_count + summary.resolved_count : null;
+
   return <div data-market={draft.market === "us" ? "us" : "kr"} className="mr-page mr-page--narrow mr-stack">
-    <DataStatusTabs active="bad-rows" badRowsCount={summary?.old_unhandled_count ?? null} />
+    <DataStatusTabs active="bad-rows" badRowsCount={totalOldUnhandledCount} />
 
     <p className="mr-data-summary-line">
-      잘못된 봉 <strong>{summary ? summary.unhandled_count.toLocaleString("ko-KR") : "—"}</strong>개를 걸러냈어요. 백테스트 가격에는 섞이지 않고, 그 날짜만 비어 있습니다.
+      전체 걸러낸 봉 <strong>{totalFilteredCount !== null ? totalFilteredCount.toLocaleString("ko-KR") : "—"}</strong>개 중 미처리 <strong>{summary ? summary.unhandled_count.toLocaleString("ko-KR") : "—"}</strong>개입니다. 백테스트 가격에는 섞이지 않고, 그 날짜만 비어 있습니다.
     </p>
 
     <div className="mr-row mr-row--between">
@@ -434,7 +473,7 @@ export function ProviderBadRowsPanel() {
 
     {list && <section className="ds-card mr-card mr-stack" aria-label="오류 행 목록">
       <div className="mr-row mr-row--between">
-        <strong>오류·빈 봉 {visibleItems.length.toLocaleString("ko-KR")}건</strong>
+        <strong>오류·빈 봉 {list.total.toLocaleString("ko-KR")}건</strong>
         <span className="ds-muted"><small>{list.page}/{pages}쪽 · 걸러낸 오류 봉은 백테스트 가격에 섞이지 않습니다</small></span>
       </div>
       {visibleItems.length === 0 && <p className="mr-status-line">조건에 맞는 오류 봉이 없어요.</p>}
@@ -444,7 +483,7 @@ export function ProviderBadRowsPanel() {
           const refetch = refetchText(item);
           const where = [venueLabel(item.venue), item.market === "us" ? SESSION_LABEL[item.session] ?? item.session : "", candlePeriodLabel(item.period)].filter(Boolean).join(" · ");
           return <tr key={item.id} aria-selected={openId === item.id}>
-            <td><input type="checkbox" aria-label={`${item.symbol} ${item.date ?? "날짜 미확인"} 선택`} checked={!!selected[item.id]} disabled={busy} onChange={e => toggle(item, e.target.checked)} /></td>
+            <td><label className="mr-checkbox-hit"><input type="checkbox" aria-label={`${item.symbol} ${item.date ?? "날짜 미확인"} 선택`} checked={!!selected[item.id]} disabled={busy} onChange={e => toggle(item, e.target.checked)} /></label></td>
             <td title={`${venueLabel(item.venue)} · 세션 ${SESSION_LABEL[item.session] ?? item.session}`}><strong>{nameOf(item) || item.symbol}</strong><br /><small className="ds-muted">{nameOf(item) ? `${item.symbol} · ` : ""}{where}</small></td>
             <td>{item.date ?? "날짜 미확인"}{isMinutePeriod(item.period) && item.timestamp !== null ? <small className="ds-muted"><br />{marketTime(item.timestamp, item.market, false)}</small> : null}</td>
             <td><strong>{problemText(item)}</strong><br /><small className="ds-muted">{impactText(item)}{item.conflict_count > 0 ? ` · 같은 시각 다른 원문 ${item.conflict_count}건 추가` : ""}</small></td>
@@ -513,11 +552,11 @@ function DetailPanel({ item, name, detailRef }: { item: PublicItem; name: string
   const [neighbors, setNeighbors] = useState<Neighbors | null>(null);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [history, setHistory] = useState<HistoryEvent[] | null>(null);
-  const [nErr, setNErr] = useState(""); const [dErr, setDErr] = useState("");
+  const [nErr, setNErr] = useState(""); const [dErr, setDErr] = useState(""); const [hErr, setHErr] = useState("");
   const load = useCallback((signal: AbortSignal) => {
-    getBadRowNeighbors(item.id, signal).then(setNeighbors).catch(c => { if (!signal.aborted) setNErr(errorText(c)); });
-    getBadRowDetail(item.id, "", signal).then(d => { setDetail(d); setDErr(""); }).catch(c => { if (!signal.aborted) setDErr(errorText(c)); });
-    getBadRowHistory(item.id, "", signal).then(r => setHistory(r.events)).catch(c => { if (!signal.aborted) setDErr(errorText(c)); });
+    getBadRowNeighbors(item.id, signal).then(n => { if (!signal.aborted) setNeighbors(n); }).catch(c => { if (!signal.aborted) setNErr(errorText(c)); });
+    getBadRowDetail(item.id, "", signal).then(d => { if (!signal.aborted) { setDetail(d); setDErr(""); } }).catch(c => { if (!signal.aborted) setDErr(errorText(c)); });
+    getBadRowHistory(item.id, "", signal).then(r => { if (!signal.aborted) { setHistory(r.events); setHErr(""); } }).catch(c => { if (!signal.aborted) setHErr(errorText(c)); });
   }, [item.id]);
   const stamp = `${item.revision}:${item.status}:${item.refetch?.state ?? ""}:${item.refetch?.completed_at ?? ""}`;
   useEffect(() => { const ctl = new AbortController(); load(ctl.signal); return () => ctl.abort(); }, [load, stamp]);
@@ -542,6 +581,7 @@ function DetailPanel({ item, name, detailRef }: { item: PublicItem; name: string
       <tbody>{neighbors.before.map((n, i) => line(`b${i}`, "앞", n.candle))}{line("self", "문제 봉", null)}{neighbors.after.map((n, i) => line(`a${i}`, "뒤", n.candle))}</tbody>
     </table>{neighbors.before.length + neighbors.after.length === 0 && <p>비교할 저장 봉이 없습니다.</p>}</div>}
     {dErr && <p role="alert" className="ds-negative">{dErr}</p>}
+    {hErr && <p role="alert" className="ds-negative">{hErr}</p>}
     <details className="mr-details">
       <summary>처리 이력 {history ? `(${history.length}건)` : ""}</summary>
       {history?.length === 0 && <p>이력이 없습니다.</p>}
