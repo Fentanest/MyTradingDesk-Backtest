@@ -4,86 +4,9 @@
 //! N7-G keeps state compatibility and reports why a period forms: collapsing
 //! unknown remaining dates into normal formation hid boundary calendar waits.
 use super::*;
-use chrono::Datelike;
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum Timeframe {
-    D,
-    W,
-    M,
-    Y,
-}
-impl Timeframe {
-    pub fn parse(s: &str) -> Result<Self> {
-        Ok(match s {
-            "D" => Self::D,
-            "W" => Self::W,
-            "M" => Self::M,
-            "Y" => Self::Y,
-            _ => bail!("contract_error: expected_periods accepts D/W/M/Y only"),
-        })
-    }
-    pub(crate) fn bounds(self, date: NaiveDate) -> Result<(NaiveDate, NaiveDate)> {
-        let start = match self {
-            Self::D => date,
-            Self::W => date - Duration::days(i64::from(date.weekday().num_days_from_monday())),
-            Self::M => date.with_day(1).context("month start")?,
-            Self::Y => NaiveDate::from_ymd_opt(date.year(), 1, 1).context("year start")?,
-        };
-        let next = match self {
-            Self::D => start.succ_opt(),
-            Self::W => start.checked_add_signed(Duration::days(7)),
-            Self::M => start.checked_add_months(chrono::Months::new(1)),
-            Self::Y => start.checked_add_months(chrono::Months::new(12)),
-        }
-        .context("period overflow")?;
-        Ok((start, next.pred_opt().context("period end")?))
-    }
-    pub(crate) fn label(self, date: NaiveDate) -> String {
-        match self {
-            Self::D => date.format("%Y-%m-%d").to_string(),
-            Self::W => format!(
-                "{:04}-W{:02}",
-                date.iso_week().year(),
-                date.iso_week().week()
-            ),
-            Self::M => date.format("%Y-%m").to_string(),
-            Self::Y => date.format("%Y").to_string(),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
-pub struct DateRange {
-    /// Inclusive date range. W/M/Y expand to complete containing periods so an
-    /// abbreviated query cannot hide a calendar hole earlier in that period.
-    pub start: NaiveDate,
-    pub end: NaiveDate,
-    pub as_of: DateTime<Utc>,
-}
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum PeriodState {
-    Closed,
-    Forming,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum FormingReason {
-    NotYetEnded,
-    SettlementPending,
-    RemainingDatesUnverified { count: usize, first: NaiveDate },
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeriodKey {
-    pub timeframe: Timeframe,
-    pub venue: String,
-    pub physical_ts: i64,
-    pub label: String,
-    pub first_trading_date: NaiveDate,
-    pub last_trading_date: NaiveDate,
-    pub state: PeriodState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forming_reason: Option<FormingReason>,
-    pub settlement_at: i64,
-}
+pub use crate::candle_expectations_core::{
+    DateRange, FormingReason, PeriodKey, PeriodState, Timeframe,
+};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PeriodOutcome {
     Available {

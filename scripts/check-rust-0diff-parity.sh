@@ -100,6 +100,11 @@ PATHS=(
     "${CORE}/src/us_session_core.rs"
     "${CORE}/src/session_eval_core.rs"
     "${CORE}/src/calendar_contract_core.rs"
+    # D578 CP-3 Wave B (RUST-005..008) newly promoted 0-diff modules.
+    "${CORE}/src/candle_expectations_core.rs"
+    "${CORE}/src/indicator_context.rs"
+    "${CORE}/src/master_parser_core.rs"
+    "${CORE}/src/observability_core.rs"
 )
 
 FAILURES=0
