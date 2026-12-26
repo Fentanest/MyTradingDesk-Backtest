@@ -1411,16 +1411,7 @@ mod bt162_stage2_format_tests {
     }
 
     fn sample_eligibility() -> EligibilityEvidence {
-        EligibilityEvidence {
-            listing_start_date: Some("2020-01-02".into()),
-            listing_start_proof: "listing-start-proof".into(),
-            listing_end_date: None,
-            listing_end_proof: String::new(),
-            eligibility_start_date: "2020-01-02".into(),
-            eligibility_start_proof: "elig-start-proof".into(),
-            eligibility_end_date: None,
-            eligibility_end_proof: String::new(),
-        }
+        crate::test_support::sample_eligibility("listing-start-proof", "elig-start-proof")
     }
 
     fn sample_date(index: usize) -> SeriesDateEntry {

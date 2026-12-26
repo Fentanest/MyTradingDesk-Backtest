@@ -99,7 +99,7 @@ async fn tr1_interrupt_before_and_after_wal_commit_resumes_archived_plan() {
                 let (temp, owner, root) = crate::series_ledger_store::test_empty_physical_store();
                 (Some(temp), owner, root)
             } else {
-                let root = legacy_temp.0.clone();
+                let root = legacy_temp.0.path().to_path_buf();
                 let owner = crate::series_ledger_store::test_owner(&root);
                 (None, owner, root.to_str().unwrap().to_owned())
             };
@@ -156,7 +156,7 @@ async fn tr1_interrupt_before_and_after_wal_commit_resumes_archived_plan() {
 #[tokio::test]
 async fn tr1_sckt_synthetic_only_and_changed_input_refused() {
     let temp = super::super::tests::TempRoot::new();
-    let root = temp.0.clone();
+    let root = temp.0.path().to_path_buf();
     let _owner = crate::series_ledger_store::test_owner(&root);
     // Calendar dates come from the ledger fixture owner, not copied ledger paths.
     crate::series_ledger_store::test_add_calendar_dates(
@@ -178,7 +178,7 @@ async fn tr1_sckt_synthetic_only_and_changed_input_refused() {
 #[tokio::test]
 async fn tr1_same_company_rows_unchanged_and_domestic_guard_excluded() {
     let temp = super::super::tests::TempRoot::new();
-    let root = temp.0.clone();
+    let root = temp.0.path().to_path_buf();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let root = root.to_str().unwrap();
     let rows = [
@@ -195,7 +195,7 @@ async fn tr1_same_company_rows_unchanged_and_domestic_guard_excluded() {
 #[test]
 fn tr1_cli_dry_run_requires_explicit_plan_and_refuses_tampered_plan() {
     let temp = super::super::tests::TempRoot::new();
-    let root = temp.0.clone();
+    let root = temp.0.path().to_path_buf();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let path = fixture(&root, "D", "GPRO", &format!("{OLD}{NOW}"));
     let plan_path = root.join("tr1-plan.json");
@@ -220,7 +220,7 @@ fn tr1_cli_dry_run_requires_explicit_plan_and_refuses_tampered_plan() {
 #[test]
 fn tr1_projection_retires_old_dates_preserves_same_company_and_sckt_real_dates() {
     let temp = super::super::tests::TempRoot::new();
-    let root = temp.0.clone();
+    let root = temp.0.path().to_path_buf();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let root = root.to_str().unwrap();
     let rows = [Row::parse(NOW.trim()).unwrap()];

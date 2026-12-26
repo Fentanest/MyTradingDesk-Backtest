@@ -591,30 +591,12 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod capture {
     use super::*;
+    use crate::test_support::TracingFields as Fields;
     use serde_json::{Map, Value};
     use tracing_subscriber::{layer::Context, prelude::*, Layer};
 
     #[derive(Clone, Default)]
     pub(crate) struct Events(pub Arc<Mutex<Vec<Map<String, Value>>>>);
-    struct Fields(Map<String, Value>);
-    impl tracing::field::Visit for Fields {
-        fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
-            self.0.insert(f.name().into(), Value::from(v));
-        }
-        fn record_u64(&mut self, f: &tracing::field::Field, v: u64) {
-            self.0.insert(f.name().into(), Value::from(v));
-        }
-        fn record_i64(&mut self, f: &tracing::field::Field, v: i64) {
-            self.0.insert(f.name().into(), Value::from(v));
-        }
-        fn record_bool(&mut self, f: &tracing::field::Field, v: bool) {
-            self.0.insert(f.name().into(), Value::from(v));
-        }
-        fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
-            self.0
-                .insert(f.name().into(), Value::from(format!("{v:?}")));
-        }
-    }
     impl<S: tracing::Subscriber> Layer<S> for Events {
         fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
             let mut fields = Fields(Map::new());

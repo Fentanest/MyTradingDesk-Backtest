@@ -382,64 +382,6 @@ fn aggregate_intraday_candles(
     candle_store::aggregate_minute_bars(candles, interval_minutes)
 }
 
-#[cfg(test)]
-fn aggregate_calendar_candles(
-    candles: &[candle::Candle],
-    signal_timeframe: &str,
-) -> Vec<candle::Candle> {
-    if candles.is_empty() {
-        return Vec::new();
-    }
-
-    let mut aggregated = Vec::new();
-    let mut current_bucket: Option<candle::Candle> = None;
-    let mut current_key: Option<(i32, u32, u32)> = None;
-
-    for candle in candles {
-        let Some(bucket_key) = calendar_bucket_key(candle.ts, signal_timeframe) else {
-            continue;
-        };
-        match current_bucket.take() {
-            Some(mut bucket) if current_key == Some(bucket_key) => {
-                bucket.high = bucket.high.max(candle.high);
-                bucket.low = bucket.low.min(candle.low);
-                bucket.close = candle.close;
-                bucket.volume += candle.volume;
-                current_bucket = Some(bucket);
-            }
-            Some(bucket) => {
-                aggregated.push(bucket);
-                current_key = Some(bucket_key);
-                current_bucket = Some(candle::Candle::new(
-                    candle.ts,
-                    candle.open,
-                    candle.high,
-                    candle.low,
-                    candle.close,
-                    candle.volume,
-                ));
-            }
-            None => {
-                current_key = Some(bucket_key);
-                current_bucket = Some(candle::Candle::new(
-                    candle.ts,
-                    candle.open,
-                    candle.high,
-                    candle.low,
-                    candle.close,
-                    candle.volume,
-                ));
-            }
-        }
-    }
-
-    if let Some(bucket) = current_bucket.take() {
-        aggregated.push(bucket);
-    }
-
-    aggregated
-}
-
 pub(crate) enum FetchOutcome {
     Loaded(Vec<candle::Candle>),
     SourceError(String),
@@ -3840,7 +3782,7 @@ pub(crate) async fn load_domestic_index_series_range(
     .filter(|candle| candle.ts >= start_ts && candle.ts <= end_ts)
     .collect::<Vec<_>>();
     if aggregate_yearly {
-        out = aggregate_calendar_candles(&out, "1y");
+        out = crate::test_support::aggregate_calendar_candles(&out, "1y");
     }
     if out.is_empty() {
         return Err("candle-store domestic index series is empty".to_string());
@@ -3907,7 +3849,7 @@ fn fetch_proven_index_series(
         state, historical_key(spec.asset, spec.market, spec._symbol, &physical),
         AUXILIARY_INDEX_VIEW, start, None, &snapshot,
     )?;
-    Ok((if aggregate_yearly { aggregate_calendar_candles(&candles, "1y") } else { candles }, generation))
+    Ok((if aggregate_yearly { crate::test_support::aggregate_calendar_candles(&candles, "1y") } else { candles }, generation))
 }
 
 /// Series-ref reader for the auxiliary context. Index rows carry the physical
@@ -4496,7 +4438,7 @@ pub(super) mod tests {
                 std::fs::write(&path, &rows).unwrap();
                 let (out, _) = fetch_proven_index_series(&state, spec, tf, today).unwrap();
                 let input = vec![candle::Candle::new(start,10.,12.,9.,11.,2.), candle::Candle::new(start+86400,11.,14.,10.,13.,3.)];
-                assert_eq!(out, if tf == "1y" { aggregate_calendar_candles(&input, tf) } else { input });
+                assert_eq!(out, if tf == "1y" { crate::test_support::aggregate_calendar_candles(&input, tf) } else { input });
                 outputs.push(out);
                 std::fs::write(&path, format!("{rows}broken,row\n")).unwrap();
                 assert!(fetch_proven_index_series(&state, spec, tf, today).unwrap_err().contains("invalid candle-store row"));
@@ -5354,11 +5296,7 @@ pub(super) mod tests {
         candle::Candle::new(ts, close, close, close, close, 1.0)
     }
 
-    fn epoch(value: &str) -> i64 {
-        chrono::DateTime::parse_from_rfc3339(value)
-            .unwrap()
-            .timestamp()
-    }
+    use crate::test_support::time::epoch;
 
     #[test]
     fn astra_auxiliary_filters_mixed_feed_for_domestic_and_us_sessions() {
@@ -5783,12 +5721,7 @@ pub(super) mod tests {
     // 실측 달력(2026): 07-30 목 / 07-31 금 / 08-03 월. 일봉 ts 규약은 그 날짜의
     // UTC 자정(ls_rest::parse_yyyymmdd)이므로 아래 헬퍼가 저장 규약과 동일하다.
 
-    fn day_ts(y: i32, m: u32, d: u32) -> i64 {
-        chrono::NaiveDate::from_ymd_opt(y, m, d)
-            .and_then(|nd| nd.and_hms_opt(0, 0, 0))
-            .map(|dt| dt.and_utc().timestamp())
-            .expect("date")
-    }
+    use crate::test_support::time::day_ts_ymd as day_ts;
 
     /// 스토어가 목/금까지만 적재된 평시 상태(마감 후 1회 적재).
     fn stored_thu_fri() -> Vec<candle::Candle> {

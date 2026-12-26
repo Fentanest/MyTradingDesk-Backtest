@@ -97,9 +97,7 @@ mod tests {
     use crate::graph_runtime::model::{RuntimeGraphNode, RuntimeSeriesContext};
     use serde_json::json;
 
-    fn node(id: &str, kind: &str, data: Value) -> RuntimeGraphNode {
-        RuntimeGraphNode { id: id.into(), kind: kind.into(), title: id.into(), data: data.as_object().unwrap().clone() }
-    }
+    use crate::graph_runtime_test_fixtures::node;
 
     fn plan(extra: Vec<RuntimeGraphNode>, operator: &str, offset: u64) -> RuntimeGraphPlan {
         let mut nodes = vec![

@@ -202,66 +202,11 @@ pub(super) fn signals(id: &str, input: &[Candle], period: usize) -> Vec<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[test]
-    fn lean17744_u10b_sixteen_pattern_sequences() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../contracts/strategy/fixtures/f07-u10b.json"
-        ))
-        .unwrap();
-        assert_eq!(fixture["cases"].as_array().unwrap().len(), 16);
-        for case in fixture["cases"].as_array().unwrap() {
-            let id = case["id"].as_str().unwrap();
-            let bars: Vec<_> = case["ohlc"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    Candle::new(
-                        i as i64,
-                        v[0].as_f64().unwrap(),
-                        v[1].as_f64().unwrap(),
-                        v[2].as_f64().unwrap(),
-                        v[3].as_f64().unwrap(),
-                        10.0,
-                    )
-                })
-                .collect();
-            let expected: Vec<_> = case["signals"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_f64().unwrap())
-                .collect();
-            assert_eq!(crate::candlestick::signals(id, &bars), expected, "{id}");
-            let name = format!("candle_{id}");
-            let series = crate::dsl::resolve_series(
-                &crate::dsl::Operand::Indicator {
-                    name: name.clone(),
-                    params: vec![],
-                },
-                &bars,
-            );
-            let ready = series.iter().position(|v| v.is_finite()).unwrap() + 1;
-            assert_eq!(
-                ready,
-                case["first_ready"].as_u64().unwrap() as usize,
-                "{id}"
-            );
-            assert_eq!(&series[ready - 1..], &expected[ready - 1..], "{id}");
-            let req = crate::c1_preparation::requirements::builder(
-                &name,
-                "value",
-                &Default::default(),
-                0,
-            )
-            .unwrap();
-            assert_eq!(req.bars as usize, ready);
-            assert!(
-                crate::indicator_map::resolve_indicator(&name, "unknown", &Default::default())
-                    .is_none()
-            );
-        }
+    fn lean17744_u10_pattern_sequences() {
+        crate::candlestick::test_helpers::assert_pattern_sequences(
+            serde_json::from_str(include_str!("../../../../../contracts/strategy/fixtures/f07-u10b.json")).unwrap(),
+            16,
+        );
     }
 }

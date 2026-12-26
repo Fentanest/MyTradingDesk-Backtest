@@ -7,7 +7,6 @@ use serde_json::Value;
 use super::*;
 use crate::graph_runtime::model::build_plan_from_strategy;
 
-const DAY: i64 = 86_400;
 const T0: i64 = 1_800_000_000; // a UTC midnight-aligned day boundary is not required here
 
 fn plan(risk_yaml: &str, entry_always: bool) -> RuntimeGraphPlan {
@@ -117,7 +116,7 @@ fn time_stop_max_bars_counts_bars_after_entry_and_max_days_counts_trading_days()
     // Daily bars (UTC date keyed) -> unique later trading days.
     let mut state = held(T0);
     state.push(("__historical_date_bars", Value::from(true)));
-    let days = flat_bars(4, DAY, 100.0);
+    let days = flat_bars(4, crate::test_support::time::DAY, 100.0);
     assert!(matches!(run(&p, &state, &days[..2]).action, Action::Hold));
     let sig = run(&p, &state, &days[..3]);
     assert!(matches!(sig.action, Action::Sell));

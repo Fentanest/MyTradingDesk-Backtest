@@ -1,39 +1,11 @@
 //! BT #159: GenerationBusy is deferral, not a failed attempt or campaign stop.
 use super::*;
+use crate::us_candle_store::test_common::hold_parser;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-struct ParserHold {
-    release: Option<std::sync::mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-impl Drop for ParserHold {
-    fn drop(&mut self) {
-        drop(self.release.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-fn hold_parser(root: &str) -> ParserHold {
-    let owner =
-        crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(root)).unwrap();
-    *owner.root_cache.lock().unwrap() = None;
-    let (ready, started) = std::sync::mpsc::channel();
-    let (release, released) = std::sync::mpsc::channel();
-    let thread = std::thread::spawn(move || {
-        let _guard = owner.parse.lock().unwrap();
-        ready.send(()).unwrap();
-        let _ = released.recv();
-    });
-    started.recv().unwrap();
-    ParserHold {
-        release: Some(release),
-        thread: Some(thread),
-    }
-}
 
 /// `open_read_view_with_retry` budget: 4 attempts x 100ms
 /// `PARSE_WAIT_TIMEOUT` + [10, 20, 40]ms backoff = ~470ms. Hold for 1000ms
@@ -58,15 +30,7 @@ fn hold_parser_for(root: &str, duration_ms: u64) -> std::thread::JoinHandle<()> 
 }
 
 fn us_symbol(symbol: &str) -> UsSymbol {
-    UsSymbol {
-        security_key: None,
-        symbol: symbol.into(),
-        exchcd: "82".into(),
-        exchange: "NAS".into(),
-        active: false,
-        source: vec!["fixture".into()],
-        extra: BTreeMap::new(),
-    }
+    crate::us_candle_store::test_common::us_symbol(symbol, false, "fixture")
 }
 
 fn day_leg(symbol: &str) -> UpdateLeg {
@@ -261,13 +225,7 @@ fn minute_fixture(tag: &str) -> MinuteFixture {
 }
 
 async fn wait_update_idle() {
-    tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        while update_is_running() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("update releases gate");
+    crate::test_support::wait_until(std::time::Duration::from_secs(15), || !update_is_running()).await;
 }
 
 async fn serve_d_rows(
@@ -922,18 +880,7 @@ fn bt159_seed_us_listing(root: &str, symbols: &[&str]) {
 }
 
 fn bt159_listing_state(root: &str, url: &str) -> Arc<EngineState> {
-    Arc::new(EngineState {
-        candles: crate::candle::CandleStore::new(),
-        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-        http: reqwest::Client::new(),
-        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(url)),
-        candle_ingestion: Arc::new(
-            crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
-        ),
-        data_root: root.into(),
-        gateway_internal_url: url.into(),
-        backtest_jobs: crate::backtester::JobStore::new(),
-    })
+    crate::us_candle_store::test_common::state_for(root, url)
 }
 
 async fn bt159_serve_daily_rows(
@@ -1186,30 +1133,11 @@ async fn bt159_listing_validity_non_busy_error_fails_closed() {
 }
 
 fn bt138_us_symbol(symbol: &str) -> UsSymbol {
-    UsSymbol {
-        security_key: None,
-        symbol: symbol.into(),
-        exchcd: "82".into(),
-        exchange: "NAS".into(),
-        active: true,
-        source: vec!["fixture".into()],
-        extra: BTreeMap::new(),
-    }
+    crate::us_candle_store::test_common::us_symbol(symbol, true, "fixture")
 }
 
 fn bt138_engine(root: &str) -> Arc<EngineState> {
-    Arc::new(EngineState {
-        candles: crate::candle::CandleStore::new(),
-        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-        http: reqwest::Client::new(),
-        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")),
-        candle_ingestion: Arc::new(
-            crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
-        ),
-        data_root: root.to_owned(),
-        gateway_internal_url: "http://127.0.0.1:1".into(),
-        backtest_jobs: crate::backtester::JobStore::new(),
-    })
+    crate::us_candle_store::test_common::state_for(root, "http://127.0.0.1:1")
 }
 
 fn bt138_empty_period_state(root: &str, campaign: &str) -> UsUpdateState {

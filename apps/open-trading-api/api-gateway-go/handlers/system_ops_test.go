@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/testkit"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -563,7 +564,7 @@ func TestOpsSessionLocalAutoCookieLifecycleAndTokenNeverExposed(t *testing.T) {
 	if response.StatusCode != http.StatusOK || response.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("GET status=%d cache=%q body=%s", response.StatusCode, response.Header.Get("Cache-Control"), body)
 	}
-	payload := decodeOpsSessionJSON(t, body)
+	payload := testkit.DecodeJSON(t, body)
 	if payload["authenticated"] != false || payload["mode"] != operatorSessionModeLocalAuto {
 		t.Fatalf("unexpected unauthenticated GET payload: %#v", payload)
 	}
@@ -581,7 +582,7 @@ func TestOpsSessionLocalAutoCookieLifecycleAndTokenNeverExposed(t *testing.T) {
 		t.Fatalf("POST status=%d cache=%q body=%s", response.StatusCode, response.Header.Get("Cache-Control"), body)
 	}
 	expectedExpires := fixedNow.Add(operatorSessionTTL).Format(time.RFC3339)
-	payload = decodeOpsSessionJSON(t, body)
+	payload = testkit.DecodeJSON(t, body)
 	if payload["authenticated"] != true || payload["mode"] != operatorSessionModeLocalAuto || payload["expires_at"] != expectedExpires {
 		t.Fatalf("unexpected session payload: %#v", payload)
 	}
@@ -621,7 +622,7 @@ func TestOpsSessionLocalAutoCookieLifecycleAndTokenNeverExposed(t *testing.T) {
 	response, body = doOpsSessionRequest(t, app, http.MethodGet, "/api/system/ops-session", "localhost:8081", nil,
 		cookieAuthHeaders(cookie.Value, false))
 	record(response, body)
-	payload = decodeOpsSessionJSON(t, body)
+	payload = testkit.DecodeJSON(t, body)
 	if response.StatusCode != http.StatusOK || payload["authenticated"] != true || payload["mode"] != operatorSessionModeLocalAuto || payload["expires_at"] != expectedExpires {
 		t.Fatalf("cookie GET status=%d body=%s", response.StatusCode, body)
 	}
@@ -634,7 +635,7 @@ func TestOpsSessionLocalAutoCookieLifecycleAndTokenNeverExposed(t *testing.T) {
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("cookie challenge status=%d body=%s", response.StatusCode, body)
 	}
-	challengeID, _ := decodeOpsSessionJSON(t, body)["challenge_id"].(string)
+	challengeID, _ := testkit.DecodeJSON(t, body)["challenge_id"].(string)
 	actionBody, _ := json.Marshal(operatorActionBody{
 		Scope: binding.Scope, IdempotencyKey: binding.IdempotencyKey, ChallengeID: challengeID,
 	})
@@ -701,7 +702,7 @@ func TestOpsSessionCookieKeepsRateLimitAndFsyncLedgerIdentity(t *testing.T) {
 		if response.StatusCode != http.StatusCreated {
 			t.Fatalf("challenge %d status=%d body=%s", index, response.StatusCode, body)
 		}
-		challengeID, _ := decodeOpsSessionJSON(t, body)["challenge_id"].(string)
+		challengeID, _ := testkit.DecodeJSON(t, body)["challenge_id"].(string)
 		actionBody, _ := json.Marshal(operatorActionBody{
 			Scope: binding.Scope, IdempotencyKey: binding.IdempotencyKey, ChallengeID: challengeID,
 		})
@@ -711,7 +712,7 @@ func TestOpsSessionCookieKeepsRateLimitAndFsyncLedgerIdentity(t *testing.T) {
 			t.Fatalf("allowed mutation %d status=%d body=%s", index, response.StatusCode, body)
 		}
 		if index == 6 {
-			payload := decodeOpsSessionJSON(t, body)
+			payload := testkit.DecodeJSON(t, body)
 			if response.StatusCode != http.StatusTooManyRequests || response.Header.Get("Retry-After") == "" || payload["retry_after"] == nil {
 				t.Fatalf("cookie auth bypassed rate limit: status=%d headers=%v body=%s", response.StatusCode, response.Header, body)
 			}
@@ -748,7 +749,7 @@ func TestOpsSessionPasswordMode(t *testing.T) {
 	if response.StatusCode != http.StatusOK || response.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("GET status=%d body=%s", response.StatusCode, body)
 	}
-	payload := decodeOpsSessionJSON(t, body)
+	payload := testkit.DecodeJSON(t, body)
 	if payload["authenticated"] != false || payload["mode"] != operatorSessionModePasswordRequired {
 		t.Fatalf("unexpected password-mode GET: %#v", payload)
 	}
@@ -786,7 +787,7 @@ func TestOpsSessionPasswordMode(t *testing.T) {
 	if response.StatusCode != http.StatusOK || response.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("correct password status=%d body=%s", response.StatusCode, body)
 	}
-	payload = decodeOpsSessionJSON(t, body)
+	payload = testkit.DecodeJSON(t, body)
 	if payload["authenticated"] != true || payload["mode"] != operatorSessionModePasswordRequired ||
 		payload["expires_at"] != fixedNow.Add(operatorSessionTTL).Format(time.RFC3339) {
 		t.Fatalf("unexpected password-mode session payload: %#v", payload)
@@ -805,7 +806,7 @@ func TestOpsSessionPasswordMode(t *testing.T) {
 
 	response, body = doOpsSessionRequest(t, app, http.MethodGet, "/api/system/ops-session", "localhost:8081", nil,
 		cookieAuthHeaders(cookie.Value, false))
-	payload = decodeOpsSessionJSON(t, body)
+	payload = testkit.DecodeJSON(t, body)
 	if response.StatusCode != http.StatusOK || payload["authenticated"] != true || payload["mode"] != operatorSessionModePasswordRequired {
 		t.Fatalf("password-mode cookie GET status=%d body=%s", response.StatusCode, body)
 	}

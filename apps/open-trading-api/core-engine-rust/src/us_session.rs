@@ -1091,11 +1091,7 @@ mod tests {
 
     // ---- 이 모듈 고유(차트 경로) 규약 --------------------------------------
 
-    fn et(y: i32, m: u32, d: u32, hh: u32, mi: u32, ss: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(y, m, d)
-            .and_then(|nd| nd.and_hms_opt(hh, mi, ss))
-            .expect("et")
-    }
+    use crate::test_support::time::et_naive as et;
 
     /// EDT(여름)와 EST(겨울)에서 같은 벽시계가 다른 epoch 로 간다 — 고정 오프셋을
     /// 쓰면 이 테스트가 깨진다(CLAUDE.md 12).

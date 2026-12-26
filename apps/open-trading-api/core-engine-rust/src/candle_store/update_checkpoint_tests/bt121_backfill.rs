@@ -1,59 +1,10 @@
 //! BT #121: KR backfill — bounded batch commits that keep per-page provenance and
 //! crash replay, visible leg failures, and the single backfill throttle contract.
 use super::*;
+use super::common::{gateway, Gateway};
 use super::super::kis_pages::{self, Journal};
 use std::path::PathBuf;
 
-struct Gateway {
-    url: String,
-    queries: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
-    server: tokio::task::JoinHandle<()>,
-}
-
-/// Daily KIS mock. `hang_at` makes that 1-based request never answer, so a test
-/// can drop the walk while earlier pages are durable but not yet merged.
-async fn gateway(dates: Vec<String>, hang_at: Option<usize>) -> Gateway {
-    let queries = Arc::new(Mutex::new(Vec::new()));
-    let seen = queries.clone();
-    let app = axum::Router::new().route(
-        "/internal/candle-ingestion/domestic-equity/:code",
-        axum::routing::get(
-            move |axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
-                let (seen, dates) = (seen.clone(), dates.clone());
-                async move {
-                    let number = {
-                        let mut seen = seen.lock().unwrap();
-                        seen.push(query.clone());
-                        seen.len()
-                    };
-                    if hang_at == Some(number) {
-                        std::future::pending::<()>().await;
-                    }
-                    let from = query.get("from").cloned().unwrap_or_default();
-                    let to = query.get("to").cloned().unwrap_or_default();
-                    let rows: Vec<_> = dates
-                        .iter()
-                        .filter(|d| **d >= from && **d <= to)
-                        .rev()
-                        .map(|d| serde_json::json!({"stck_bsop_date": d, "stck_oprc": "10",
-                            "stck_hgpr": "11", "stck_lwpr": "9", "stck_clpr": "10", "acml_vol": "5"}))
-                        .collect();
-                    let raw = serde_json::json!({"rt_cd":"0","msg_cd":"MCA00000","msg1":"ok","output2":rows}).to_string();
-                    axum::Json(serde_json::json!({
-                        "request": {"from": from, "to": to},
-                        "response": serde_json::from_str::<Value>(&raw).unwrap(),
-                        "response_sha256": crate::candle_csv::sha(raw.as_bytes()),
-                        "raw_response": raw,
-                    }))
-                }
-            },
-        ),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Gateway { url, queries, server }
-}
 
 fn weekdays(from: &str, to: &str) -> Vec<String> {
     use chrono::Datelike;

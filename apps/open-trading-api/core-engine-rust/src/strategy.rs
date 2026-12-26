@@ -867,16 +867,7 @@ mod tests {
     use super::*;
     use crate::candle::Candle;
 
-    fn c(v: f64) -> Candle {
-        Candle {
-            ts: 0,
-            open: v,
-            high: v,
-            low: v,
-            close: v,
-            volume: 0.0,
-        }
-    }
+    use crate::graph_runtime_test_fixtures::c;
 
     #[test]
     fn evaluates_simple_buy() {

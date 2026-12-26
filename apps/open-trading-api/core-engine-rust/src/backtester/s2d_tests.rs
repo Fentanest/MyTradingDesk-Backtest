@@ -5,7 +5,7 @@ use super::optimization::{
 use super::{run, RunRequest};
 use crate::{
     candle::Candle,
-    dsl::{Condition, Expr, Logic, Operand, RelOp},
+    dsl::RelOp,
 };
 use chrono::{Duration, NaiveDate};
 use serde_json::{json, Value};
@@ -16,19 +16,7 @@ fn first_day() -> NaiveDate {
     NaiveDate::from_ymd_opt(2025, 1, 1).unwrap()
 }
 
-fn close_cond(op: RelOp, value: f64) -> Condition {
-    Condition {
-        logic: Logic::And,
-        exprs: vec![Expr {
-            compare_scalar: None,
-            compare_operation: None,
-            candle_offset_bars: 0,
-            left: Operand::Var("close".to_string()),
-            op,
-            right: Operand::Number(value),
-        }],
-    }
-}
+use crate::test_support::close_cond;
 
 /// 1~70일째는 오르고, 이후 30일은 내리는 가격.
 fn price(day: i64) -> f64 {

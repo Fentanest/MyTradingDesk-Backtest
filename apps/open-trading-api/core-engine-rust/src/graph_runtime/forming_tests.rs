@@ -4,9 +4,7 @@ use super::*;
 use crate::graph_runtime::model::{build_plan, RuntimeGraphEdge};
 use serde_json::json;
 
-fn node(id: &str, kind: &str, data: Value) -> RuntimeGraphNode {
-    RuntimeGraphNode { id: id.into(), kind: kind.into(), title: id.into(), data: data.as_object().unwrap().clone() }
-}
+use crate::graph_runtime_test_fixtures::node;
 fn plan(reference: &str) -> RuntimeGraphPlan {
     build_plan(
         "bar_close".into(), Default::default(), Default::default(), Default::default(),

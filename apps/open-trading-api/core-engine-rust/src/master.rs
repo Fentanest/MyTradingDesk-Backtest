@@ -1384,14 +1384,9 @@ mod tests {
         write_json(&path, &sample(10)).expect("최초 수집");
 
         let key = "SYMBOL_MASTER_SANITY_MIN_RATIO";
-        let previous = std::env::var(key).ok();
-        std::env::set_var(key, "0.74");
+        let _env = crate::test_support::EnvGuard::set(key, "0.74");
         let rejected = guard_record_floor(&path, 7);
         let accepted = guard_record_floor(&path, 8);
-        match previous {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
 
         assert!(rejected.is_err(), "prev=10 * 0.74 = 7.4 rounds up to 8");
         assert!(accepted.is_ok(), "8 meets the ceil floor");

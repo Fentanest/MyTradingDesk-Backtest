@@ -2,33 +2,14 @@
 use super::{metrics, report::capacity_label, run, CancelOutcome, JobStore, RunRequest};
 use crate::{
     candle::Candle,
-    dsl::{Condition, Expr, Logic, Operand, RelOp},
+    dsl::RelOp,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 
-fn day_ts(year: i32, month: u32, day: u32) -> i64 {
-    chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .unwrap()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp()
-}
+use crate::test_support::time::day_ts_ymd as day_ts;
 
-fn close_cond(op: RelOp, value: f64) -> Condition {
-    Condition {
-        logic: Logic::And,
-        exprs: vec![Expr {
-            compare_scalar: None,
-            compare_operation: None,
-            candle_offset_bars: 0,
-            left: Operand::Var("close".to_string()),
-            op,
-            right: Operand::Number(value),
-        }],
-    }
-}
+use crate::test_support::close_cond;
 
 fn request(end: &str) -> RunRequest {
     RunRequest {

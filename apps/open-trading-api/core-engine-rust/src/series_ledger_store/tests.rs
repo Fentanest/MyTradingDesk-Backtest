@@ -78,7 +78,7 @@ fn case(id: &str) {
     assert!(m["reader_ids"].as_array().unwrap().iter().any(|x| x == id));
     println!("reader_id={id}; stage=foundation; full_id_complete=false");
 }
-struct Temp(PathBuf);
+struct Temp(crate::test_temp::TestTempDir);
 impl Temp {
     fn new() -> Self {
         let temp = Self::without_calendar();
@@ -86,32 +86,10 @@ impl Temp {
         temp
     }
     fn without_calendar() -> Self {
-        let p = crate::test_temp::unique_path("m2-foundation");
-        fs::create_dir(&p).unwrap();
-        Self(p)
+        Self(crate::test_temp::TestTempDir::new("m2-foundation"))
     }
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for Temp {
-    fn drop(&mut self) {
-        // Same sibling rule as period_reset::bundle_root and
-        // kis_reimport::operator::parent: retirement bundles live next to the
-        // data root. The fixture name carries its PID and atomic sequence and
-        // only exists after a successful create_dir, so this sibling is
-        // exclusive to this root. A test that already removed the root falls
-        // back to the recorded path; the sibling name is unchanged.
-        let root = fs::canonicalize(&self.0).unwrap_or_else(|_| self.0.clone());
-        if let Some(name) = root.file_name().and_then(|name| name.to_str()) {
-            let sibling = root.with_file_name(format!("{name}-kis-reimport"));
-            if let Err(error) = fs::remove_dir_all(&sibling) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("cannot remove test sibling {}: {error}", sibling.display());
-                }
-            }
-        }
-        fs::remove_dir_all(&self.0).unwrap();
+        self.0.path()
     }
 }
 fn resolver() -> IdentityResolver {
@@ -230,22 +208,25 @@ fn logical() -> SeriesDateLedger {
     )
     .unwrap()
 }
-pub(crate) fn test_empty_physical_store() -> (impl Drop, Arc<StoreHandle>, String) {
+pub(crate) fn test_empty_physical_store() -> (
+    crate::test_temp::TestTempDir,
+    Arc<StoreHandle>,
+    String,
+) {
     let data = Temp::new();
     let handle = owner(&data);
     let mut ledger = logical();
     ledger.series.clear();
     materialize(&data, 1, &ledger);
     let root = data.path().to_str().unwrap().to_owned();
-    (data, handle, root)
+    (data.0, handle, root)
 }
 
 // F2 uses the existing physical fixture encoder with caller-owned synthetic
 // bytes. ManuallyDrop leaves that caller responsible for fixture cleanup.
 pub(crate) fn test_materialize_physical(root: &Path, ledger: &SeriesDateLedger) {
     assert!(root.starts_with(std::env::temp_dir()));
-    let temp = std::mem::ManuallyDrop::new(Temp(root.to_path_buf()));
-    materialize(&temp, 1, ledger);
+    materialize_root(root, 1, ledger);
 }
 
 pub(crate) fn test_recover_physical_store(root: &str) -> Arc<StoreHandle> {
@@ -258,7 +239,11 @@ fn epoch() -> String {
     "a".repeat(64)
 }
 fn materialize(t: &Temp, generation: u64, logical: &SeriesDateLedger) -> ActiveV2 {
-    let ns = t.path().join(paths::NAMESPACE);
+    materialize_root(t.path(), generation, logical)
+}
+
+fn materialize_root(root: &Path, generation: u64, logical: &SeriesDateLedger) -> ActiveV2 {
+    let ns = root.join(paths::NAMESPACE);
     let epoch = epoch();
     let mut buckets: BTreeMap<String, Vec<MetadataEntryV2>> = BTreeMap::new();
     for s in &logical.series {
@@ -273,7 +258,7 @@ fn materialize(t: &Temp, generation: u64, logical: &SeriesDateLedger) -> ActiveV
                 // Metadata-only format fixtures have no canonical image.
                 // Real CSV fixtures must bind their actual bytes, never a
                 // placeholder checksum that masks a contradictory receipt.
-                new_sha: match fs::read(t.path().join(&s.store_ref)) {
+                new_sha: match fs::read(root.join(&s.store_ref)) {
                     Ok(bytes) => crate::candle_csv::sha(&bytes),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => "b".repeat(64),
                     Err(e) => panic!("fixture canonical read: {e}"),
@@ -1058,24 +1043,7 @@ fn m2_contract_24_reader_listing_hash_compatibility() {
 
 // Caller regressions use actual WAL/proof/CSV production functions on tmp data.
 // Synthetic provider bytes carry no claim about a live provider response.
-fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(root: &Path, p: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for e in fs::read_dir(p).unwrap() {
-            let p = e.unwrap().path();
-            if p.is_dir() {
-                walk(root, &p, out);
-            } else {
-                out.insert(
-                    p.strip_prefix(root).unwrap().to_owned(),
-                    fs::read(p).unwrap(),
-                );
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(root, root, &mut out);
-    out
-}
+use crate::test_temp::dir_tree_bytes as tree_bytes;
 fn actual_old_commit(t: &Temp) -> (SeriesDateLedger, String, String) {
     let root = t.path().to_str().unwrap();
     let c = "candle-store/krx/D/005930.csv";

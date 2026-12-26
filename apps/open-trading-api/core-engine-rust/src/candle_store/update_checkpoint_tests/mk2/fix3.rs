@@ -1,17 +1,10 @@
 use super::*;
 
-struct Cleanup(String);
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 #[test]
 fn mk2_fix3_checkpoint_locks_isolate_roots_but_serialize_the_same_store() {
     let root_dir = temp_data_root("mk2-fix3-locks");
     let root = root_dir.as_str().to_owned();
-    let _cleanup = Cleanup(root.clone());
     std::fs::create_dir_all(&root).unwrap();
     let a = parallel_update::checkpoint_lock(&root);
     let alias = parallel_update::checkpoint_lock(&format!("{root}/."));
@@ -44,8 +37,7 @@ fn mk2_fix3_checkpoint_contention_is_wall_clock_coupling_not_lost_state() {
                 .block_on(async {
                     let root_dir = temp_data_root(&format!("mk2-fix3-{label}-{paused}"));
                     let root = root_dir.as_str().to_owned();
-                    let _cleanup = Cleanup(root.clone());
-                    let _owner = crate::series_ledger_store::test_owner(&root);
+                                    let _owner = crate::series_ledger_store::test_owner(&root);
                     let (mut progress, tasks) = setup(&root, count);
                     let initial = std::fs::read(update_progress_path(&root)).unwrap();
                     let mut exec = ParallelFixture::new(&root, if busy { 1 } else { 2 });

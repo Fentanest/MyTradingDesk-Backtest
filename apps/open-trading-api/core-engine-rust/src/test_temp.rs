@@ -58,9 +58,42 @@ impl TestTempDir {
         }
     }
 
+    #[allow(dead_code)] // Included by standalone tools/n13_f4_harness.rs target too.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         self.to_str().expect("test fixture path must be UTF-8")
     }
+}
+
+/// Ordered relative path -> bytes snapshot of every regular file under `root`.
+#[allow(dead_code)] // Included by standalone tools/n13_f4_harness.rs target too.
+pub(crate) fn dir_tree_bytes(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(root: &Path, at: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(entries) = fs::read_dir(at) else {
+            return;
+        };
+        let mut entries = entries
+            .filter_map(std::result::Result::ok)
+            .collect::<Vec<_>>();
+        entries.sort_by_key(fs::DirEntry::path);
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if path.is_file() {
+                out.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    fs::read(path).unwrap(),
+                );
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
 }
 
 impl Deref for TestTempDir {

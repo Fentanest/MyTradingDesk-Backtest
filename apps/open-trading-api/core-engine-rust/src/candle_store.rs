@@ -8906,6 +8906,7 @@ fn mark_campaign_venues_done(
 
 #[cfg(test)]
 mod update_checkpoint_tests {
+    mod common;
     #[test]
     fn startup_quarantines_only_empty_legacy_backfill_checkpoint() {
         let root_dir = temp_data_root("legacy-quarantine");
@@ -11577,24 +11578,13 @@ mod update_checkpoint_tests {
 mod live_leg_tests {
     use super::*;
 
-    fn kst(y: i32, m: u32, d: u32, hh: u32, mi: u32) -> chrono::NaiveDateTime {
-        NaiveDate::from_ymd_opt(y, m, d)
-            .and_then(|nd| nd.and_hms_opt(hh, mi, 0))
-            .expect("kst")
-    }
+    use crate::test_support::time::kst;
 
     /// 일봉 계열 ts 규약 = 그 날짜의 UTC 자정.
-    fn day_ts(y: i32, m: u32, d: u32) -> i64 {
-        NaiveDate::from_ymd_opt(y, m, d)
-            .and_then(|nd| nd.and_hms_opt(0, 0, 0))
-            .map(|dt| dt.and_utc().timestamp())
-            .expect("ts")
-    }
+    use crate::test_support::time::day_ts_ymd as day_ts;
 
     /// 분봉 ts 규약 = 절대 시각(KST 벽시계 → epoch).
-    fn minute_ts(y: i32, m: u32, d: u32, hh: u32, mi: u32) -> i64 {
-        crate::candle_time::kst_naive_to_epoch(kst(y, m, d, hh, mi))
-    }
+    use crate::test_support::time::minute_ts;
 
     /// **회귀 고정: 오늘 봉이 존재할 수 없는 구간엔 LS 일봉 콜이 0이다.**
     /// (2026-08-15 토 / 2026-08-17 월 = 실측 당시의 요일)

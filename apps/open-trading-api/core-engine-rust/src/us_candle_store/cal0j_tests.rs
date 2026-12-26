@@ -4,12 +4,12 @@ use super::*;
 struct Fixture {
     root: String,
     _owner: Arc<crate::series_ledger_store::StoreHandle>,
+    _temp: crate::test_temp::TestTempDir,
 }
 impl Fixture {
     fn new() -> Self {
-        let root = crate::test_temp::unique_path("cal0j")
-            .to_string_lossy()
-            .into_owned();
+        let temp = crate::test_temp::TestTempDir::new("cal0j");
+        let root = temp.as_str().to_owned();
         let owner = crate::series_ledger_store::test_owner(&root);
         // Legacy-coordinate WAL fixture: keep `LegacyV0` explicit so D511's
         // empty-store auto-initialization does not move these paths.
@@ -19,12 +19,8 @@ impl Fixture {
         Self {
             root,
             _owner: owner,
+            _temp: temp,
         }
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 fn at(date: &str) -> chrono::DateTime<Utc> {

@@ -1,11 +1,5 @@
 use super::*;
 
-struct Cleanup(String);
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn journal(root: &str, campaign: &str) -> PathBuf {
     store_dir(root)
@@ -33,7 +27,6 @@ fn campaign_dirs(root: &str) -> usize {
 async fn mk2_fix2_campaign_journals_do_not_accumulate() {
     let root_dir = temp_data_root("mk2-fix2-retention");
     let root = root_dir.as_str().to_owned();
-    let _cleanup = Cleanup(root.clone());
     let _owner = crate::series_ledger_store::test_owner(&root);
     seed_history(&root);
     let mut counts = vec![campaign_dirs(&root)];
@@ -95,7 +88,6 @@ async fn mk2_fix2_cleanup_crash_replays_current_and_retries_history() {
     }
     let root_dir = temp_data_root("mk2-fix2-crash");
     let root = root_dir.as_str().to_owned();
-    let _cleanup = Cleanup(root.clone());
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 2);
     let snapshot = std::fs::read(update_progress_path(&root)).unwrap();
@@ -199,7 +191,6 @@ async fn mk2_fix2_cleanup_crash_replays_current_and_retries_history() {
 fn mk2_fix2_failed_snapshot_never_deletes_history() {
     let root_dir = temp_data_root("mk2-fix2-snapshot-failure");
     let root = root_dir.as_str().to_owned();
-    let _cleanup = Cleanup(root.clone());
     let (mut p, _) = setup(&root, 2);
     seed_history(&root);
     let path = update_progress_path(&root);
@@ -232,7 +223,6 @@ fn mk2_fix2_failed_snapshot_never_deletes_history() {
 async fn mk2_fix2_cleanup_failure_warns_and_campaign_continues() {
     let root_dir = temp_data_root("mk2-fix2-cleanup-failure");
     let root = root_dir.as_str().to_owned();
-    let _cleanup = Cleanup(root.clone());
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 2);
     seed_history(&root);

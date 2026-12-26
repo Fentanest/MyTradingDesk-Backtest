@@ -407,17 +407,11 @@ mod tests {
     }
 
     fn kst(day: u32, h: u32, m: u32) -> i64 {
-        crate::candle_time::kst_naive_to_epoch(
-            chrono::NaiveDate::from_ymd_opt(2026, 1, day).unwrap().and_hms_opt(h, m, 0).unwrap(),
-        )
+        crate::test_support::time::minute_ts(2026, 1, day, h, m)
     }
 
     fn et(month: u32, day: u32, h: u32, m: u32) -> i64 {
-        use chrono::TimeZone;
-        chrono_tz::America::New_York
-            .with_ymd_and_hms(2026, month, day, h, m, 0)
-            .unwrap()
-            .timestamp()
+        crate::test_support::time::et_ymd(2026, month, day, h, m, 0)
     }
 
     fn bar(ts: i64) -> Candle {

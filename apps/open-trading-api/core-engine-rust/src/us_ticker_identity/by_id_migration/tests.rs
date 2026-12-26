@@ -70,7 +70,7 @@ fn publish_map(root: &Path, records: Vec<IdentityRecord>) {
 #[test]
 fn b33b_s3_zero_legacy_by_id_to_next_gen_correction_and_rollback() {
     let temp = TempRoot::new();
-    let root = temp.0.clone();
+    let root = temp.0.path().to_path_buf();
     let _owner = test_owner(&root);
     let root_s = root.to_str().unwrap();
 
@@ -211,7 +211,7 @@ fn b33b_s3_zero_legacy_by_id_to_next_gen_correction_and_rollback() {
 #[test]
 fn b33b_s3_sckt_four_row_types_migration_preserves_real_and_outside_rows() {
     let temp = TempRoot::new();
-    let root = temp.0.clone();
+    let root = temp.0.path().to_path_buf();
     let root_s = root.to_str().unwrap();
 
     let flat_inside = Row::legacy(candle("2012-06-04", 10., 10., 10., 10., 0.));
@@ -266,7 +266,7 @@ fn b33b_s3_sckt_four_row_types_migration_preserves_real_and_outside_rows() {
 #[test]
 fn b33b_s3_missing_map_manifest_symbol_and_aux_rollback() {
     let temp = TempRoot::new();
-    let root = temp.0.clone();
+    let root = temp.0.path().to_path_buf();
     let root_s = root.to_str().unwrap();
 
     // A registry-external symbol is only migratable through the US catalog hint.
@@ -329,7 +329,7 @@ struct Mixed {
 
 fn mixed_fixture() -> Mixed {
     let temp = TempRoot::new();
-    let root = temp.0.clone();
+    let root = temp.0.path().to_path_buf();
     let root_s = root.to_str().unwrap();
     let record = final_record("LEGX", Some("2012-01-01"));
     publish_map(&root, vec![record]);

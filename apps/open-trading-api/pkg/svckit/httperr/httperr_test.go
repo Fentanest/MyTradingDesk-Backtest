@@ -2,6 +2,7 @@ package httperr
 
 import (
 	"encoding/json"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/testkit"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -26,18 +27,9 @@ func TestErrorCodeMapping(t *testing.T) {
 	}
 }
 
-func decodeEnvelope(t *testing.T, raw []byte) map[string]any {
-	t.Helper()
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		t.Fatalf("invalid envelope %q: %v", raw, err)
-	}
-	return payload
-}
-
 func TestNormalize(t *testing.T) {
 	t.Run("empty 400 uses status text", func(t *testing.T) {
-		payload := decodeEnvelope(t, Normalize(400, nil))
+		payload := testkit.DecodeJSON(t, Normalize(400, nil))
 		if payload["code"] != "invalid_request" || payload["message"] != "Bad Request" {
 			t.Fatalf("payload = %#v", payload)
 		}
@@ -50,7 +42,7 @@ func TestNormalize(t *testing.T) {
 	})
 
 	t.Run("empty 422 uses validation message", func(t *testing.T) {
-		payload := decodeEnvelope(t, Normalize(422, nil))
+		payload := testkit.DecodeJSON(t, Normalize(422, nil))
 		if payload["code"] != "validation_error" || payload["message"] != "request validation failed" {
 			t.Fatalf("payload = %#v", payload)
 		}
@@ -59,7 +51,7 @@ func TestNormalize(t *testing.T) {
 	for status, code := range map[int]string{
 		404: "not_found", 409: "conflict", 500: "internal_error", 503: "service_unavailable",
 	} {
-		payload := decodeEnvelope(t, Normalize(status, []byte(`{"error":"fixture message"}`)))
+		payload := testkit.DecodeJSON(t, Normalize(status, []byte(`{"error":"fixture message"}`)))
 		if payload["code"] != code || payload["message"] != "fixture message" {
 			t.Fatalf("status=%d payload=%#v", status, payload)
 		}
@@ -71,7 +63,7 @@ func TestNormalize(t *testing.T) {
 	t.Run("message detail error precedence", func(t *testing.T) {
 		for _, key := range []string{"message", "detail", "error"} {
 			raw, _ := json.Marshal(map[string]any{key: "  " + key + " text  "})
-			payload := decodeEnvelope(t, Normalize(400, raw))
+			payload := testkit.DecodeJSON(t, Normalize(400, raw))
 			if payload["message"] != key+" text" {
 				t.Fatalf("key=%s payload=%#v", key, payload)
 			}
@@ -79,7 +71,7 @@ func TestNormalize(t *testing.T) {
 	})
 
 	t.Run("plain text body", func(t *testing.T) {
-		payload := decodeEnvelope(t, Normalize(409, []byte("  conflict happened  ")))
+		payload := testkit.DecodeJSON(t, Normalize(409, []byte("  conflict happened  ")))
 		if payload["code"] != "conflict" || payload["message"] != "conflict happened" {
 			t.Fatalf("payload = %#v", payload)
 		}
@@ -98,14 +90,14 @@ func TestNormalize(t *testing.T) {
 
 	t.Run("standardized shape with empty message is normalized", func(t *testing.T) {
 		raw := []byte(`{"code":"custom","message":"  ","details":null}`)
-		payload := decodeEnvelope(t, Normalize(400, raw))
+		payload := testkit.DecodeJSON(t, Normalize(400, raw))
 		if payload["message"] != "Bad Request" {
 			t.Fatalf("payload = %#v", payload)
 		}
 	})
 
 	t.Run("unmapped status", func(t *testing.T) {
-		payload := decodeEnvelope(t, Normalize(418, nil))
+		payload := testkit.DecodeJSON(t, Normalize(418, nil))
 		if payload["code"] != "http_error" || payload["message"] != http.StatusText(418) {
 			t.Fatalf("payload = %#v", payload)
 		}
@@ -174,7 +166,7 @@ func TestStandardizeHTTPErrors(t *testing.T) {
 		if got := response.Header().Get("Content-Length"); got != "" {
 			t.Fatalf("Content-Length = %q, want removed", got)
 		}
-		payload := decodeEnvelope(t, response.Body.Bytes())
+		payload := testkit.DecodeJSON(t, response.Body.Bytes())
 		if payload["code"] != "invalid_request" || payload["message"] != "plain error" {
 			t.Fatalf("payload = %#v", payload)
 		}
@@ -189,7 +181,7 @@ func TestStandardizeHTTPErrors(t *testing.T) {
 		if response.Code != 422 {
 			t.Fatalf("status = %d, want 422", response.Code)
 		}
-		payload := decodeEnvelope(t, response.Body.Bytes())
+		payload := testkit.DecodeJSON(t, response.Body.Bytes())
 		if payload["code"] != "validation_error" || payload["message"] != "request validation failed" {
 			t.Fatalf("payload = %#v", payload)
 		}
@@ -202,7 +194,7 @@ func TestStandardizeHTTPErrors(t *testing.T) {
 		}))
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
-		payload := decodeEnvelope(t, response.Body.Bytes())
+		payload := testkit.DecodeJSON(t, response.Body.Bytes())
 		if response.Code != 503 || payload["code"] != "service_unavailable" || payload["message"] != "upstream down" {
 			t.Fatalf("status=%d payload=%#v", response.Code, payload)
 		}
@@ -219,7 +211,7 @@ func TestStandardizeHTTPErrors(t *testing.T) {
 		if response.Code != 409 {
 			t.Fatalf("status = %d, want 409", response.Code)
 		}
-		payload := decodeEnvelope(t, response.Body.Bytes())
+		payload := testkit.DecodeJSON(t, response.Body.Bytes())
 		if payload["code"] != "conflict" || payload["message"] != "conflict body" {
 			t.Fatalf("payload = %#v", payload)
 		}
@@ -238,7 +230,7 @@ func TestHTTPErrorEnvelopeFixtures(t *testing.T) {
 		}))
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/fixture", nil))
-		payload := decodeEnvelope(t, response.Body.Bytes())
+		payload := testkit.DecodeJSON(t, response.Body.Bytes())
 		if payload["code"] != code || payload["message"] != "fixture message" || payload["details"] == nil {
 			t.Fatalf("status=%d payload=%#v", status, payload)
 		}
@@ -289,18 +281,18 @@ func TestMessageExtraction(t *testing.T) {
 
 func TestNormalizeTrimsCodeAndHandlesNestedError(t *testing.T) {
 	raw := []byte(`{"code":"   ","message":"x","details":{}}`)
-	payload := decodeEnvelope(t, Normalize(400, raw))
+	payload := testkit.DecodeJSON(t, Normalize(400, raw))
 	if payload["code"] != "invalid_request" || payload["message"] != "x" {
 		t.Fatalf("payload = %#v", payload)
 	}
 
 	nested := []byte(`{"error":{"code":"invalid_query","message":"bad query"}}`)
-	payload = decodeEnvelope(t, Normalize(400, nested))
+	payload = testkit.DecodeJSON(t, Normalize(400, nested))
 	if payload["message"] != "bad query" || payload["code"] != "invalid_request" {
 		t.Fatalf("nested payload = %#v", payload)
 	}
 
-	unmapped := decodeEnvelope(t, Normalize(599, nil))
+	unmapped := testkit.DecodeJSON(t, Normalize(599, nil))
 	if unmapped["code"] != "http_error" || unmapped["message"] != "HTTP error" {
 		t.Fatalf("unmapped payload = %#v", unmapped)
 	}

@@ -116,13 +116,7 @@ fn tick(state: &Arc<EngineState>, now: chrono::NaiveDateTime) -> bool {
 }
 
 async fn gate_released() {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while update_is_running() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("update task releases the shared gate");
+    crate::test_support::wait_until(std::time::Duration::from_secs(10), || !update_is_running()).await;
 }
 
 fn saved(root: &str) -> Option<Vec<u8>> {

@@ -1,40 +1,13 @@
 //! Offline CAL-0h campaign and transport regression fixtures.
 use super::*;
+use super::common::seed_closed_ls;
 
 // P5-i F1: successful calendar catch-up fixtures must start with a provably
 // closed LS tail. Keep LS provenance; do not bypass the transition hold or
 // weaken the existing isolation/alert/immutable-byte assertions.
-async fn seed_closed_ls(
-    root: &str, venue: &str, period: &str, code: &str, rows: &[Candle],
-) -> Result<usize> {
-    use chrono::Datelike;
-    let last = DateTime::from_timestamp(rows.iter().map(|r| r.ts).max().unwrap(), 0)
-        .unwrap().date_naive();
-    let after = match period {
-        "W" => last + Duration::days(7 - i64::from(last.weekday().num_days_from_monday())),
-        "M" => last.with_day(1).unwrap().checked_add_months(chrono::Months::new(1)).unwrap(),
-        "Y" => chrono::NaiveDate::from_ymd_opt(last.year() + 1, 1, 1).unwrap(),
-        _ => last.succ_opt().unwrap(),
-    };
-    let raw = serde_json::to_string(rows).unwrap();
-    crate::candle_provenance::scope(async {
-        crate::candle_provenance::capture(crate::candle_ingestion::ProviderProof {
-            provider: "ls".into(), endpoint_tr: "t8451".into(),
-            request_hash: crate::candle_csv::sha(b"closed LS calendar fixture"),
-            response_hash: crate::candle_csv::sha(raw.as_bytes()), raw_response: raw,
-            response_at: after.and_hms_opt(9, 0, 0).unwrap().and_utc().to_rfc3339(),
-            ..Default::default()
-        });
-        merge_write(root, venue, period, code, rows).await
-    }).await
-}
 
 
-fn instant(raw: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(raw)
-        .unwrap()
-        .with_timezone(&Utc)
-}
+use crate::test_support::time::instant;
 
 #[tokio::test]
 async fn degate_kis_period_rows_are_stored_without_calendar_or_allowed_buckets() {

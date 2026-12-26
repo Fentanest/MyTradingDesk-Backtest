@@ -449,12 +449,7 @@ mod tests {
     use crate::graph_runtime::model::{build_plan, RuntimeGraphEdge, RuntimeGraphNode};
     use serde_json::{Map, Value};
 
-    fn day_ts(year: i32, month: u32, day: u32) -> i64 {
-        chrono::NaiveDate::from_ymd_opt(year, month, day)
-            .and_then(|date| date.and_hms_opt(0, 0, 0))
-            .map(|datetime| datetime.and_utc().timestamp())
-            .unwrap()
-    }
+    use crate::test_support::time::day_ts_ymd as day_ts;
 
     #[test]
     fn runs_simple_backtest() {

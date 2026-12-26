@@ -3291,24 +3291,15 @@ pub(crate) fn write_basis_summary_fixture(root: &str, kr: bool, state: &Value) {
 #[cfg(test)]
 mod n7s9 {
     use super::*;
-    struct Root(std::path::PathBuf);
+    struct Root(crate::test_temp::TestTempDir);
     impl Root {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "n7s9-{}-{}",
-                std::process::id(),
-                Utc::now().timestamp_nanos_opt().unwrap()
-            ));
-            std::fs::create_dir_all(path.join("candle-store/update-campaigns")).unwrap();
-            Self(path)
+            let root = Self(crate::test_temp::TestTempDir::new("n7s9"));
+            std::fs::create_dir_all(root.0.path().join("candle-store/update-campaigns")).unwrap();
+            root
         }
         fn str(&self) -> &str {
-            self.0.to_str().unwrap()
-        }
-    }
-    impl Drop for Root {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            self.0.as_str()
         }
     }
 
@@ -4207,18 +4198,9 @@ mod n7s9 {
         assert!(campaign(root.str(), OWNERS[1], &manifests).is_err());
     }
     fn scope_blocked_kr() -> Value {
-        let mut v = serde_json::to_value(crate::candle_store::UpdateProgress::default()).unwrap();
-        v["campaign_id"] = json!("kr-equity-2026-12-11-1796987400001");
-        v["target_date"] = json!("2026-12-11");
-        v["updated_at"] = json!("2026-12-11T11:10:00.001481158+00:00");
-        v["unresolved_count"] = json!(1);
-        v["stopped_because"] = json!("scope_blocked");
-        v["scope_blocks"] = json!({"universe:listing_validity":{"scope":"universe:listing_validity",
-            "reason":"listing_validity_unavailable:GenerationBusy: parser occupied"}});
-        v["denominator"] = Value::Null;
-        v["frozen_work_ref"] = json!("");
-        v["coordinates"] = json!({});
-        v
+        crate::test_support::scope_blocked_checkpoint(
+            "listing_validity_unavailable:GenerationBusy: parser occupied",
+        )
     }
 
     #[test]

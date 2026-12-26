@@ -8,7 +8,6 @@ use crate::strategy::Action;
 use crate::strategy_runtime_stock::WatchBotStockRuntime;
 use serde_json::json;
 
-const DAY: i64 = 86_400;
 
 fn doc(body: &str) -> String {
     format!("metadata:\n  name: s1c1\nstrategy:\n  id: s1c1\n{body}")
@@ -34,7 +33,7 @@ fn bars(closes: &[f64]) -> Vec<Candle> {
     closes
         .iter()
         .enumerate()
-        .map(|(i, &c)| Candle::new((i as i64 + 1) * DAY, c, c, c, c, 1_000.0))
+        .map(|(i, &c)| Candle::new((i as i64 + 1) * crate::test_support::time::DAY, c, c, c, c, 1_000.0))
         .collect()
 }
 
@@ -203,7 +202,7 @@ fn between_indicator_bounds_evaluate_in_historical_replay_and_trade() {
     );
     // The portfolio backtest always sets __historical_replay=true and must trade.
     let backtest_candles: Vec<Candle> = (0..4)
-        .map(|i| Candle::new(1_704_153_600 + i * DAY, 10.0, 10.0, 10.0, 10.0, 1_000.0))
+        .map(|i| Candle::new(1_704_153_600 + i * crate::test_support::time::DAY, 10.0, 10.0, 10.0, 10.0, 1_000.0))
         .collect();
     let req = crate::backtester::RunRequest {
         market: "us".into(),
@@ -305,11 +304,11 @@ fn candlestick_conditions_keep_negate_temporal_and_nesting() {
     let plan_candles: Vec<Candle> = (0..14)
         .map(|i| {
             if i == 10 {
-                Candle::new(i as i64 * DAY + DAY, 1.2, 1.5, 1.0, 1.3, 1.0)
+                Candle::new(i as i64 * crate::test_support::time::DAY + crate::test_support::time::DAY, 1.2, 1.5, 1.0, 1.3, 1.0)
             } else if i < 10 {
-                Candle::new(i as i64 * DAY + DAY, 1.2, 1.8, 0.8, 1.7, 1.0)
+                Candle::new(i as i64 * crate::test_support::time::DAY + crate::test_support::time::DAY, 1.2, 1.8, 0.8, 1.7, 1.0)
             } else {
-                Candle::new(i as i64 * DAY + DAY, 1.2, 1.8, 0.8, 1.7, 1.0)
+                Candle::new(i as i64 * crate::test_support::time::DAY + crate::test_support::time::DAY, 1.2, 1.8, 0.8, 1.7, 1.0)
             }
         })
         .collect();

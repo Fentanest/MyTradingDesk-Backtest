@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"bytes"
-	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -159,15 +158,6 @@ func TestStrategyCategoriesAndLegacyCustomLookup(t *testing.T) {
 	if !strings.Contains(yamlBody, `"id":"custom:mean_reversion"`) {
 		t.Fatalf("unexpected yaml body: %s", yamlBody)
 	}
-}
-
-func readBody(t *testing.T, rc io.ReadCloser) string {
-	t.Helper()
-	body, err := io.ReadAll(rc)
-	if err != nil {
-		t.Fatalf("read body: %v", err)
-	}
-	return string(body)
 }
 
 func TestNormalizeStrategyRiskDefaultsExtractsExtendedMetadata(t *testing.T) {

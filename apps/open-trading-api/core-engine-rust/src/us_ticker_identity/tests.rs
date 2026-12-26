@@ -193,15 +193,10 @@ fn tr1_fix1_sckt_early_synthetic_and_tw_exchange() {
 
 // A guard declared before the owner removes only this test's unique root after
 // all owner/permit handles have dropped, including on assertion failure.
-pub(crate) struct TempRoot(pub std::path::PathBuf);
+pub(crate) struct TempRoot(pub crate::test_temp::TestTempDir);
 impl TempRoot {
     pub(crate) fn new() -> Self {
-        Self(crate::test_temp::unique_path("tr1"))
-    }
-}
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        Self(crate::test_temp::TestTempDir::new("tr1"))
     }
 }
 

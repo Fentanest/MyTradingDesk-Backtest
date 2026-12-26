@@ -1,9 +1,11 @@
 use super::*;
+use crate::graph_runtime_test_fixtures::{assert_signal, j_session_context, kst_bar, six_entrypoint_builder_state};
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use serde_json::json;
+    use chrono::TimeZone;
 
     use super::*;
     use crate::graph_runtime::model::{
@@ -2128,134 +2130,6 @@ mod tests {
         assert_eq!(usize::from(matches!(signal.action, crate::strategy::Action::Buy)), 1);
     }
 
-use chrono::TimeZone;
-    fn six_entrypoint_builder_state() -> serde_json::Value {
-        let definitions = [
-            (
-                "on_bar",
-                "bar_close",
-                "z_bar_action",
-                "periodic-bar-close",
-                "buy",
-            ),
-            (
-                "on_open",
-                "session_open",
-                "a_open_action",
-                "periodic-session-open",
-                "buy",
-            ),
-            (
-                "on_close",
-                "session_close",
-                "b_close_action",
-                "periodic-session-close",
-                "buy",
-            ),
-            (
-                "on_quote",
-                "quote_tick",
-                "event_quote_action",
-                "event-quote-tick",
-                "buy",
-            ),
-            (
-                "on_fill",
-                "order_fill",
-                "event_fill_action",
-                "event-order-fill",
-                "sell",
-            ),
-            (
-                "on_flat",
-                "position_closed",
-                "event_flat_action",
-                "event-position-closed",
-                "buy",
-            ),
-        ];
-        let entrypoints = definitions
-			.iter()
-			.map(|(trigger_id, trigger, _, _, _)| {
-				serde_json::json!({"id": trigger_id, "trigger": trigger})
-			})
-			.collect::<Vec<_>>();
-        let nodes = definitions
-            .iter()
-            .flat_map(|(trigger_id, trigger, action_id, title, action)| {
-                [
-                    serde_json::json!({
-                        "id": trigger_id, "kind": "trigger", "title": trigger,
-                        "data": {"trigger": trigger}
-                    }),
-                    serde_json::json!({
-                        "id": action_id, "kind": "action", "title": title,
-                        "data": {"action": action}
-                    }),
-                ]
-            })
-            .collect::<Vec<_>>();
-        let edges = definitions
-			.iter()
-			.map(|(trigger_id, _, action_id, _, _)| {
-				serde_json::json!({"source": trigger_id, "target": action_id})
-			})
-			.collect::<Vec<_>>();
-        serde_json::json!({
-            "algorithm": {"graph": {
-                "entryTrigger": "bar_close",
-                "entrypoints": entrypoints,
-                "nodes": nodes,
-                "edges": edges
-            }}
-        })
-    }
-    fn kst_bar(hour: u32, minute: u32) -> Candle {
-        let kst = chrono::FixedOffset::east_opt(9 * 3600).expect("KST offset");
-        let ts = kst
-            .with_ymd_and_hms(2026, 9, 3, hour, minute, 0)
-            .single()
-            .expect("valid KST bar")
-            .timestamp();
-        Candle::new(ts, 100.0, 101.0, 99.0, 100.0, 10.0)
-    }
-    fn j_session_context(
-        evaluation_at: i64,
-    ) -> crate::session_evaluation::SessionEvaluationContext {
-        let definition = crate::session_evaluation::SessionContracts::load()
-            .unwrap()
-            .session("J")
-            .unwrap()
-            .clone();
-        let trading_date = definition.trading_date(evaluation_at).unwrap();
-        crate::session_evaluation::SessionEvaluationContext::injected(
-            definition,
-            trading_date,
-            crate::session_evaluation::SessionCalendarState::KnownOpen { axes: vec![] },
-            evaluation_at,
-            kst_bar(8, 0).ts,
-            Some(crate::session_evaluation::BoundaryEvidence {
-                axis: "krx".to_string(),
-                completed_at: evaluation_at,
-                available_at: evaluation_at,
-                source: "fixture_1m".to_string(),
-            }),
-        )
-        .scoped("fixture-job", "005930")
-    }
-    fn assert_signal(
-        signal: crate::graph_runtime::interpreter::RuntimeGraphSignal,
-        action: Action,
-        title: &str,
-    ) {
-        assert_eq!(
-            std::mem::discriminant(&signal.action),
-            std::mem::discriminant(&action),
-            "{}",
-            signal.reason
-        );
-        assert!(signal.reason.contains(title), "{}", signal.reason);
-    }
 #[test]
     fn six_entrypoint_graph_keeps_periodic_dispatch() {
         let builder_state = six_entrypoint_builder_state();
@@ -2354,8 +2228,7 @@ use chrono::TimeZone;
 
     #[test]
     fn us_session_state_rescopes_opening_range_aliases_only() {
-        use chrono::TimeZone;
-        let et = |day: u32, h: u32, m: u32| {
+                let et = |day: u32, h: u32, m: u32| {
             chrono_tz::America::New_York.with_ymd_and_hms(2024, 7, day, h, m, 0).unwrap().timestamp()
         };
         // 04:00..09:25 premarket (high 500+i), then 09:30.. regular (high 100+i).
@@ -2491,8 +2364,7 @@ use chrono::TimeZone;
 
     #[test]
     fn time_window_guard_and_opening_range_both_follow_us_session() {
-        use chrono::TimeZone;
-        let et = |h: u32, m: u32| chrono_tz::America::New_York.with_ymd_and_hms(2024, 7, 1, h, m, 0).unwrap().timestamp();
+                let et = |h: u32, m: u32| chrono_tz::America::New_York.with_ymd_and_hms(2024, 7, 1, h, m, 0).unwrap().timestamp();
         let mut candles: Vec<Candle> = (0..66)
             .map(|i| Candle::new(et(4, 0) + 300 * i, 1.0, 500.0 + i as f64, 400.0, 1.0, 1.0))
             .collect();

@@ -88,7 +88,10 @@ fn clock() -> DateTime<Utc> {
     at("2026-09-04T09:03:00+09:00")
 }
 static HTTP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-struct Root(std::path::PathBuf, std::sync::MutexGuard<'static, ()>);
+struct Root {
+    root: crate::test_temp::TestTempDir,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
 impl Root {
     fn new() -> Self {
         let guard = HTTP_TEST_LOCK.lock().unwrap();
@@ -97,21 +100,17 @@ impl Root {
             .unwrap()
             .retain(|k, _| !k.contains(":005930:"));
         TODAY_MINUTE_CACHE.remove_symbol_for_test("005930");
-        static ID: AtomicUsize = AtomicUsize::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "n17-rust-fixture-{}-{}",
-            std::process::id(),
-            ID.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        Self(p, guard)
+        Self {
+            root: crate::test_temp::TestTempDir::new("n17-rust-fixture"),
+            _guard: guard,
+        }
     }
     fn root(&self) -> &str {
-        let _guard = &self.1;
-        self.0.to_str().unwrap()
+        let _guard = &self._guard;
+        self.root.as_str()
     }
     fn calendar(&self) {
-        let p = self.0.join("shared/market-calendar/market-ledger.json");
+        let p = self.root.path().join("shared/market-calendar/market-ledger.json");
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         let ledger = crate::data_integrity_ledger::MarketCalendarLedger {
             schema_version: 2,
@@ -158,11 +157,6 @@ fn write_history(root: &str) {
         let path = key.store_path(root).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "1788307200,99,101,98,100,10\n").unwrap();
-    }
-}
-impl Drop for Root {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
 fn rows() -> Vec<candle::Candle> {
@@ -705,11 +699,11 @@ async fn n17_rust_cache_absent_leg_store_final_and_calendar_guards() {
     .await;
     assert_eq!(before["current_bar_state"], "not_expected");
     assert!(before.get("stale_reason").is_none());
-    let e = crate::candle_expectations::ExpectationEngine::load(&r.0, 0).unwrap();
+    let e = crate::candle_expectations::ExpectationEngine::load(r.root.path(), 0).unwrap();
     let grid = e
         .expected_live_slots("J", clock().date_naive(), "1m")
         .unwrap();
-    let path = r.0.join("candle-store/krx/1m/005930.csv");
+    let path = r.root.path().join("candle-store/krx/1m/005930.csv");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut body = String::new();
     for slot in &grid.slots {

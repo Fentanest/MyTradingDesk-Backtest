@@ -142,6 +142,7 @@ fn unit2_operational_policy_pin_ignores_telemetry_and_rejects_revocation() {
 struct Fixture {
     root: String,
     now: DateTime<Utc>,
+    _temp: crate::test_temp::TestTempDir,
 }
 
 #[test]
@@ -170,14 +171,15 @@ fn us_operational_policy_pin_rejects_revocation() {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = crate::test_temp::unique_path("badrow-u1");
-        std::fs::create_dir_all(&root).unwrap();
+        let temp = crate::test_temp::TestTempDir::new("badrow-u1");
+        let root = temp.as_str().to_owned();
         let now = DateTime::parse_from_rfc3339("2026-11-02T02:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
         let s = Self {
-            root: root.to_string_lossy().into_owned(),
+            root,
             now,
+            _temp: temp,
         };
         // Real reviewed 18-row seed; only page evidence is synthesized offline.
         let (_, mut seed) = crate::candle_store::kis_reimport::initial_bad_row_seed().unwrap();
@@ -217,11 +219,6 @@ impl Fixture {
             reason: "operator test".into(),
             ledger_request_id: id.into(),
         }
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 

@@ -508,16 +508,8 @@ mod tests {
 
     #[test]
     fn strategy_build_prefers_current_image_only_for_unedited_defaults() {
-        let root = std::env::temp_dir().join(format!(
-            "strategy-build-defaults-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&root).unwrap();
-        let _cleanup = TempDir(&root);
+        let test_temp = crate::test_temp::TestTempDir::new("strategy-build-defaults");
+        let root = test_temp.path().to_path_buf();
         let disk_dir = root.join("backtester/templates");
         let image_dir = root.join("image");
         let shared_dir = root.join("shared/strategies");
@@ -647,13 +639,5 @@ mod tests {
         fs::write(&shared_alias, b"version: saved alias").unwrap();
         fs::write(image_dir.join("custom:fixture.kis.yaml"), new).unwrap();
         assert_eq!(first_readable("custom:fixture"), shared_alias);
-    }
-
-    struct TempDir<'a>(&'a Path);
-
-    impl Drop for TempDir<'_> {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(self.0);
-        }
     }
 }

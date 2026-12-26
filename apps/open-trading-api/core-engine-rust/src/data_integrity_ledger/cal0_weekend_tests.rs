@@ -19,12 +19,8 @@ fn publish(root: &Path, entries: Vec<MarketCalendarEntry>) {
     )
     .unwrap();
 }
-fn day(s: &str) -> NaiveDate {
-    NaiveDate::parse_from_str(s, "%Y%m%d").unwrap()
-}
-fn instant(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
-}
+use crate::test_support::time::date as day;
+use crate::test_support::time::instant;
 fn rule(market: &str, venue: &str, date: &str) -> MarketCalendarEntry {
     make(market, venue, date, "20230101", "20271231").unwrap()
 }

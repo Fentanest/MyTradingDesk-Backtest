@@ -866,9 +866,7 @@ mod tests {
         SessionContracts::load().unwrap()
     }
 
-    fn ts(value: &str) -> i64 {
-        DateTime::parse_from_rfc3339(value).unwrap().timestamp()
-    }
+    use crate::test_support::time::epoch as ts;
 
     #[test]
     fn contract_defines_all_seven_axes_without_default_fallback() {

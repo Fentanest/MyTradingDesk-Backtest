@@ -212,18 +212,11 @@ pub(crate) fn guard_observation_dependencies(
 mod tests {
     use super::*;
     use crate::graph_runtime::model::{
-        RuntimeGraphEdge, RuntimeGraphEntrypoint, RuntimeGraphNode, RuntimeRiskSettings,
+        RuntimeGraphEdge, RuntimeGraphEntrypoint, RuntimeRiskSettings,
     };
     use serde_json::json;
 
-    fn node(id: &str, kind: &str, data: Value) -> RuntimeGraphNode {
-        RuntimeGraphNode {
-            id: id.into(),
-            kind: kind.into(),
-            title: id.into(),
-            data: data.as_object().unwrap().clone(),
-        }
-    }
+    use crate::graph_runtime_test_fixtures::node;
 
     fn fixture(target: &str) -> RuntimeGraphPlan {
         let nodes = vec![

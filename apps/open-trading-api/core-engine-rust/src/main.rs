@@ -130,6 +130,11 @@ mod test_latency;
 #[cfg(test)]
 mod test_temp;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
+#[path = "graph_runtime/test_fixtures.rs"]
+mod graph_runtime_test_fixtures;
+#[cfg(test)]
 mod fresh_install_startup_tests;
 #[cfg(test)]
 mod ingestion_regression_guards_tests;

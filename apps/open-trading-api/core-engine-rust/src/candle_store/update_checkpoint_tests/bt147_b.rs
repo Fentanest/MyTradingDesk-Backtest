@@ -1,5 +1,7 @@
 //! BT #147 B: end-of-leg batched commits, leg timing events, and #153 follow-ups.
 use super::*;
+    use crate::test_support::TracingFields as Fields;
+use super::common::{gateway, seed_closed_ls, Gateway};
 use serde_json::{Map, Value};
 use std::path::Path;
 use tracing_subscriber::{layer::Context, prelude::*, Layer};
@@ -24,81 +26,6 @@ fn bt_row(date: &str, close: f64) -> crate::candle_csv::Row {
     crate::candle_csv::Row::legacy(Candle::new(ts, close, close + 1.0, close - 1.0, close, 10.0))
 }
 
-async fn seed_closed_ls(root: &str, venue: &str, period: &str, code: &str, rows: &[Candle]) -> Result<usize> {
-    use chrono::Datelike;
-    let last = DateTime::from_timestamp(rows.iter().map(|r| r.ts).max().unwrap(), 0)
-        .unwrap()
-        .date_naive();
-    let after = match period {
-        "W" => last + Duration::days(7 - i64::from(last.weekday().num_days_from_monday())),
-        "M" => last.with_day(1).unwrap().checked_add_months(chrono::Months::new(1)).unwrap(),
-        "Y" => NaiveDate::from_ymd_opt(last.year() + 1, 1, 1).unwrap(),
-        _ => last.succ_opt().unwrap(),
-    };
-    let raw = serde_json::to_string(rows).unwrap();
-    crate::candle_provenance::scope(async {
-        crate::candle_provenance::capture(crate::candle_ingestion::ProviderProof {
-            provider: "ls".into(),
-            endpoint_tr: "t8451".into(),
-            request_hash: crate::candle_csv::sha(b"closed LS period fixture"),
-            response_hash: crate::candle_csv::sha(raw.as_bytes()),
-            raw_response: raw,
-            response_at: after.and_hms_opt(9, 0, 0).unwrap().and_utc().to_rfc3339(),
-            ..Default::default()
-        });
-        merge_write(root, venue, period, code, rows).await
-    })
-    .await
-}
-
-struct Gateway {
-    url: String,
-    queries: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
-    server: tokio::task::JoinHandle<()>,
-}
-
-async fn gateway(dates: Vec<String>, hang_at: Option<usize>) -> Gateway {
-    let queries = Arc::new(Mutex::new(Vec::new()));
-    let seen = queries.clone();
-    let app = axum::Router::new().route(
-        "/internal/candle-ingestion/domestic-equity/:code",
-        axum::routing::get(
-            move |axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
-                let (seen, dates) = (seen.clone(), dates.clone());
-                async move {
-                    let number = {
-                        let mut seen = seen.lock().unwrap();
-                        seen.push(query.clone());
-                        seen.len()
-                    };
-                    if hang_at == Some(number) {
-                        std::future::pending::<()>().await;
-                    }
-                    let from = query.get("from").cloned().unwrap_or_default();
-                    let to = query.get("to").cloned().unwrap_or_default();
-                    let rows: Vec<_> = dates
-                        .iter()
-                        .filter(|d| **d >= from && **d <= to)
-                        .rev()
-                        .map(|d| serde_json::json!({"stck_bsop_date": d, "stck_oprc": "10",
-                            "stck_hgpr": "11", "stck_lwpr": "9", "stck_clpr": "10", "acml_vol": "5"}))
-                        .collect();
-                    let raw = serde_json::json!({"rt_cd":"0","msg_cd":"MCA00000","msg1":"ok","output2":rows}).to_string();
-                    axum::Json(serde_json::json!({
-                        "request": {"from": from, "to": to},
-                        "response": serde_json::from_str::<Value>(&raw).unwrap(),
-                        "response_sha256": crate::candle_csv::sha(raw.as_bytes()),
-                        "raw_response": raw,
-                    }))
-                }
-            },
-        ),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Gateway { url, queries, server }
-}
 
 async fn priced_gateway(rows: Vec<(String, String)>) -> Gateway {
     let queries = Arc::new(Mutex::new(Vec::new()));
@@ -147,24 +74,6 @@ async fn priced_gateway(rows: Vec<(String, String)>) -> Gateway {
     Gateway { url, queries, server }
 }
 
-struct Fields(Map<String, Value>);
-impl tracing::field::Visit for Fields {
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.0.insert(field.name().into(), Value::from(value));
-    }
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        self.0.insert(field.name().into(), Value::from(value));
-    }
-    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        self.0.insert(field.name().into(), Value::from(value));
-    }
-    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
-        self.0.insert(field.name().into(), Value::from(value));
-    }
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.0.insert(field.name().into(), Value::from(format!("{value:?}")));
-    }
-}
 struct EventLayer {
     captured: Arc<Mutex<Vec<Map<String, Value>>>>,
 }

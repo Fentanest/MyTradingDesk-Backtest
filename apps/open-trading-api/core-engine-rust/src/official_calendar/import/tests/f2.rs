@@ -1,13 +1,6 @@
 //! CALIMP-P3-F2: revoked/omitted year recovery and frozen-history authority.
 use super::*;
 
-fn empty_history(root: &Path) {
-    let mut f = json!({"kind":FROZEN,"cutoff":"20260101","migrated_at":"2026-01-01T00:00:00Z",
-        "original_binding_raw":"{}","original_binding_sha256":hash(b"{}"),
-        "slot_contract_sha256":Contract::load().unwrap().sha256,"entries":[]});
-    f["content_sha256"] = json!(sha(&f));
-    write(root.join(FREEZE), &f);
-}
 
 const KST: &str = "Asia/Seoul";
 const ET: &str = "America/New_York";

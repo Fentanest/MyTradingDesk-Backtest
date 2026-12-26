@@ -1,5 +1,5 @@
     use super::*;
-    use crate::ls_rest::parse_g3203_candles;
+    use super::tests::common::{find, first_of, last_of, raw_bars, relabeled};
 
     /// 2026-08-07 AAPL 1분봉(실측) — 경계 구간만. 원문 라벨은 **구간 끝**이다.
     const G3203_AAPL_20260807_1M: &str = r#"{"g3203OutBlock1": [
@@ -72,43 +72,6 @@
   {"date": "20260309", "loctime": "093100", "open": 1, "high": 1, "low": 1, "close": 1, "exevol": 1, "amount": 0},
   {"date": "20261101", "loctime": "020000", "open": 1, "high": 1, "low": 1, "close": 1, "exevol": 1, "amount": 0}
 ]}"#;
-
-    /// 픽스처 → LS 원문 라벨 그대로의 봉(= 수정 전 상태).
-    fn raw_bars(fixture: &str) -> Vec<OverseasCandle> {
-        let payload: Value = serde_json::from_str(fixture).expect("픽스처 JSON");
-        let bars = parse_g3203_candles(&payload);
-        assert!(!bars.is_empty(), "픽스처가 비었다");
-        bars
-    }
-
-    /// 픽스처 → 이 모듈 규약(구간 시작 라벨)으로 되돌린 봉.
-    fn relabeled(fixture: &str, ncnt: u32) -> Vec<OverseasCandle> {
-        let mut bars = raw_bars(fixture);
-        relabel_minute_bars_to_interval_start(&mut bars, ncnt);
-        bars
-    }
-
-    fn find(bars: &[OverseasCandle], date: &str, time: &str) -> OverseasCandle {
-        bars.iter()
-            .find(|c| c.local_date == date && c.local_time == time)
-            .unwrap_or_else(|| panic!("{date} {time} 봉이 없다"))
-            .clone()
-    }
-
-    fn first_of(bars: &[OverseasCandle], code: &str) -> OverseasCandle {
-        bars.iter()
-            .find(|c| c.session == Some(code))
-            .unwrap_or_else(|| panic!("{code} 봉이 없다"))
-            .clone()
-    }
-
-    fn last_of(bars: &[OverseasCandle], code: &str) -> OverseasCandle {
-        bars.iter()
-            .filter(|c| c.session == Some(code))
-            .next_back()
-            .unwrap_or_else(|| panic!("{code} 봉이 없다"))
-            .clone()
-    }
 
     /// **가드**: LS 파서는 원문(끝 라벨)을 무보정으로 옮긴다.
     ///
