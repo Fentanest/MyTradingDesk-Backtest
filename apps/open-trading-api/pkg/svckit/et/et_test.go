@@ -3,6 +3,8 @@ package et
 import (
 	"testing"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/kst"
 )
 
 func TestLocationContract(t *testing.T) {
@@ -110,5 +112,28 @@ func TestInNowParse(t *testing.T) {
 		if parsedGap.Location() != Location() {
 			t.Fatalf("gap parse location = %v, want ET", parsedGap.Location())
 		}
+	}
+}
+
+func TestMarketLocation(t *testing.T) {
+	cases := []struct {
+		zone string
+		want string
+	}{
+		{"Asia/Seoul", "KST"},
+		{"America/New_York", "America/New_York"},
+		{"UTC", "UTC"},
+		{"Asia/Tokyo", "Asia/Tokyo"},
+	}
+	for _, tc := range cases {
+		if got := MarketLocation(tc.zone); got == nil || got.String() != tc.want {
+			t.Errorf("MarketLocation(%q) = %v, want %q", tc.zone, got, tc.want)
+		}
+	}
+	if got := MarketLocation("not/a-zone"); got != nil {
+		t.Errorf("MarketLocation(invalid) = %v, want nil", got)
+	}
+	if got := MarketLocation("  Asia/Seoul  "); got != kst.Location() {
+		t.Errorf("MarketLocation(trimmed Seoul) = %v, want shared KST location", got)
 	}
 }

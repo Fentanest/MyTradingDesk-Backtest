@@ -3,7 +3,6 @@ package handlers
 import (
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/fentanest/mytradingdesk/pkg/svckit/convutil"
@@ -96,26 +95,7 @@ func asArray(v any) []any {
 	return nil
 }
 
-func asString(v any) string {
-	switch x := v.(type) {
-	case string:
-		return strings.TrimSpace(x)
-	case json.Number:
-		return x.String()
-	case float64:
-		return strconv.FormatFloat(x, 'f', -1, 64)
-	case float32:
-		return strconv.FormatFloat(float64(x), 'f', -1, 64)
-	case int:
-		return strconv.Itoa(x)
-	case int64:
-		return strconv.FormatInt(x, 10)
-	case uint64:
-		return strconv.FormatUint(x, 10)
-	default:
-		return ""
-	}
-}
+func asString(v any) string { return convutil.StringValue(v) }
 
 func hasValue(v any) bool {
 	return asString(v) != ""

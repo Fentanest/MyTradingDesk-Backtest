@@ -17,7 +17,22 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/officialcal"
 )
+
+func newOfficialCalendarProof(res officialcal.LedgerResolution, official *officialEvidence) marketCalendarProof {
+	proof := canonicalCalendarProof(marketCalendarProof{Kind: officialcal.DefaultScheduleProofKind})
+	proof.Official = official
+	if res.Verified {
+		proof.Kind = res.ProofKind
+		proof.ProofID = res.ProofID
+		if official != nil {
+			official.verified = true
+		}
+	}
+	return proof
+}
 
 func canonicalCalendarProof(p marketCalendarProof) marketCalendarProof {
 	for _, values := range []*[]string{&p.ProviderRecordRefs, &p.RawResponseRefs, &p.RequestHashes, &p.ResponseHashes, &p.EndProofs, &p.SourceRefs, &p.SourceRowHashes} {

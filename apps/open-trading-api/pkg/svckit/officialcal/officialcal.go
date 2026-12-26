@@ -641,11 +641,44 @@ func Coverage(entries []any) Object {
 	return out
 }
 
+const (
+	DefaultScheduleProofKind = "official_schedule_v1"
+	PublishedScheduleSource  = "official:published_schedule"
+)
+
+type LedgerResolution struct {
+	State     string
+	Source    string
+	ProofKind string
+	ProofID   string
+	Entry     Object
+	Verified  bool
+}
+
 type Calendar struct {
 	Doc           Object
 	Entries       map[[2]string]Object
 	Status        Object
 	LocalFailures Object
+}
+
+func (c *Calendar) ResolveLedger(venue, day string, now time.Time, unverifiedState string) LedgerResolution {
+	entry := c.Entries[[2]string{venue, day}]
+	result := LedgerResolution{
+		State:     unverifiedState,
+		Source:    PublishedScheduleSource,
+		ProofKind: DefaultScheduleProofKind,
+		Entry:     entry,
+	}
+	if c.Decision(venue, day, now)["date_admissible"] != true {
+		return result
+	}
+	proof := AsObject(entry["proof"])
+	result.State = AsString(entry["state"])
+	result.ProofKind = AsString(proof["kind"])
+	result.ProofID = AsString(proof["proof_sha256"])
+	result.Verified = true
+	return result
 }
 
 func (c *Calendar) Decision(venue, day string, now time.Time) Object {
