@@ -143,11 +143,36 @@ export interface ThemeStorageLike {
   setItem(key: string, value: string): void;
 }
 
-export interface ApplyThemeFromUrlQueryOptions {
+export interface ReadThemeFromUrlQueryOptions {
   search?: string;
   location?: ThemeLocationLike | null;
+}
+
+export interface ApplyThemeFromUrlQueryOptions extends ReadThemeFromUrlQueryOptions {
   history?: ThemeHistoryLike | null;
   storage?: ThemeStorageLike | null;
+}
+
+/**
+ * `?theme=dark|light` 쿼리만 순수하게 파싱한다(저장소·히스토리 부수효과 없음).
+ */
+export function readThemeFromUrlQuery(
+  options: ReadThemeFromUrlQueryOptions = {},
+): DsThemeName | null {
+  const win = typeof window !== "undefined" ? window : undefined;
+  const location =
+    options.location !== undefined
+      ? options.location
+      : options.search !== undefined
+        ? null
+        : win?.location ?? null;
+  const search = options.search ?? location?.search ?? "";
+  if (!search && !location) return null;
+
+  const searchBody = search.startsWith("?") ? search.slice(1) : search;
+  const params = new URLSearchParams(searchBody);
+  const rawTheme = params.get("theme");
+  return rawTheme === "dark" || rawTheme === "light" ? rawTheme : null;
 }
 
 /**
@@ -165,12 +190,7 @@ export function applyThemeFromUrlQuery(
         ? null
         : win?.location ?? null;
   const search = options.search ?? location?.search ?? "";
-  if (!search && !location) return null;
-
-  const searchBody = search.startsWith("?") ? search.slice(1) : search;
-  const params = new URLSearchParams(searchBody);
-  const rawTheme = params.get("theme");
-  const theme: DsThemeName | null = rawTheme === "dark" || rawTheme === "light" ? rawTheme : null;
+  const theme = readThemeFromUrlQuery({ search, location });
   if (!theme) return null;
 
   const storage = options.storage !== undefined ? options.storage : win?.localStorage;
@@ -180,6 +200,7 @@ export function applyThemeFromUrlQuery(
     // 저장소 차단 시에도 현재 문서의 메모리 테마는 계속 적용한다.
   }
 
+  const searchBody = search.startsWith("?") ? search.slice(1) : search;
   const remaining = new URLSearchParams(searchBody);
   remaining.delete("theme");
   const nextSearchBody = remaining.toString();

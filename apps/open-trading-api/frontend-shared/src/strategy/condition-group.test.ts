@@ -54,3 +54,76 @@ test("flattenConditionGroup and walkConditionGroup traverse nested groups", () =
   assert.deepEqual(ids, ["a", "b"]);
   assert.deepEqual(paths, [[], [0]]);
 });
+
+test("flattenConditionGroup propagates negation via XOR without conflating logic changes", () => {
+  const mixedLogicNoNegate: BuilderConditionGroup = {
+    logic: "AND",
+    conditions: [condition("root")],
+    groups: [
+      {
+        logic: "OR",
+        negate: false,
+        conditions: [condition("child-or")],
+      },
+    ],
+  };
+  assert.deepEqual(
+    flattenConditionGroup(mixedLogicNoNegate).map((row) => ({
+      id: row.condition.id,
+      groupLogic: row.groupLogic,
+      negated: row.negated,
+    })),
+    [
+      { id: "root", groupLogic: "AND", negated: false },
+      { id: "child-or", groupLogic: "OR", negated: false },
+    ],
+  );
+
+  const singleNegate: BuilderConditionGroup = {
+    logic: "AND",
+    negate: true,
+    conditions: [condition("root-neg")],
+    groups: [
+      {
+        logic: "OR",
+        negate: false,
+        conditions: [condition("child-inherits-neg")],
+      },
+    ],
+  };
+  assert.deepEqual(
+    flattenConditionGroup(singleNegate).map((row) => [row.condition.id, row.negated]),
+    [
+      ["root-neg", true],
+      ["child-inherits-neg", true],
+    ],
+  );
+
+  const doubleAndTripleNegate: BuilderConditionGroup = {
+    logic: "AND",
+    negate: true,
+    conditions: [condition("lvl1")],
+    groups: [
+      {
+        logic: "OR",
+        negate: true,
+        conditions: [condition("lvl2")],
+        groups: [
+          {
+            logic: "AND",
+            negate: true,
+            conditions: [condition("lvl3")],
+          },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(
+    flattenConditionGroup(doubleAndTripleNegate).map((row) => [row.condition.id, row.negated]),
+    [
+      ["lvl1", true],
+      ["lvl2", false],
+      ["lvl3", true],
+    ],
+  );
+});

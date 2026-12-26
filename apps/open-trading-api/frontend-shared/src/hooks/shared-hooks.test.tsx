@@ -3,6 +3,7 @@ import test from "node:test";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { getDsThemeSnapshot } from "./use-ds-theme";
 import {
   FOCUSABLE_SELECTOR,
   focusableElements,
@@ -20,7 +21,7 @@ import {
   useOnPageVisible,
   usePageVisibility,
 } from "./use-page-visibility";
-import { useVisiblePolling } from "./use-visible-polling";
+import { createSingleFlightTrigger, useVisiblePolling } from "./use-visible-polling";
 
 function withDocument<T>(
   value: Record<string, unknown>,
@@ -159,4 +160,187 @@ test("lockBodyScroll ref-counts nested locks and restores the previous overflow"
     releaseFirst();
     assert.equal(body.style.overflow, "auto", "double release must not corrupt the restore");
   });
+});
+
+function withWindow<T>(value: unknown, run: () => T): T {
+  const had = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value,
+  });
+  try {
+    return run();
+  } finally {
+    if (had) Object.defineProperty(globalThis, "window", had);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+}
+
+test("getDsThemeSnapshot reads URL theme without storage or history side effects", () => {
+  let setItemCalls = 0;
+  let replaceStateCalls = 0;
+  withWindow(
+    {
+      location: { search: "?theme=dark&tab=orders", pathname: "/trading", hash: "#top" },
+      localStorage: {
+        getItem: () => "light",
+        setItem: () => {
+          setItemCalls += 1;
+        },
+      },
+      history: {
+        replaceState: () => {
+          replaceStateCalls += 1;
+        },
+      },
+    },
+    () => {
+      assert.equal(getDsThemeSnapshot(), "dark");
+      assert.equal(setItemCalls, 0);
+      assert.equal(replaceStateCalls, 0);
+    },
+  );
+});
+
+test("focusableElements filters hidden ancestors, closed details, invisible styles, and zero-rect nodes", () => {
+  interface FakeNode {
+    id: string;
+    tagName?: string;
+    attrs?: Record<string, string>;
+    parentElement?: FakeNode | null;
+    closestMap?: Record<string, FakeNode | null>;
+    style?: { display: string; visibility: string };
+    rects?: number;
+    hasAttribute: (name: string) => boolean;
+    getAttribute: (name: string) => string | null;
+    closest: (selector: string) => FakeNode | null;
+    getClientRects: () => { length: number };
+  }
+
+  const makeNode = (
+    id: string,
+    opts: {
+      tagName?: string;
+      attrs?: Record<string, string>;
+      parentElement?: FakeNode | null;
+      closestMap?: Record<string, FakeNode | null>;
+      style?: { display: string; visibility: string };
+      rects?: number;
+    } = {},
+  ): FakeNode => ({
+    id,
+    tagName: opts.tagName ?? "BUTTON",
+    attrs: opts.attrs ?? {},
+    parentElement: opts.parentElement ?? null,
+    closestMap: opts.closestMap ?? {},
+    style: opts.style ?? { display: "inline-flex", visibility: "visible" },
+    rects: opts.rects ?? 1,
+    hasAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs ?? {}, name);
+    },
+    getAttribute(name) {
+      return (this.attrs ?? {})[name] ?? null;
+    },
+    closest(selector) {
+      return (this.closestMap ?? {})[selector] ?? null;
+    },
+    getClientRects() {
+      return { length: this.rects ?? 1 };
+    },
+  });
+
+  const closedDetails = makeNode("closed-details", { tagName: "DETAILS" });
+  const visibleBtn = makeNode("visible-btn");
+  const hiddenAncestorBtn = makeNode("hidden-ancestor-btn", {
+    closestMap: { "[hidden],[aria-hidden='true'],[inert]": makeNode("hidden-parent") },
+  });
+  const ariaHiddenAncestorBtn = makeNode("aria-hidden-ancestor-btn", {
+    closestMap: { "[hidden],[aria-hidden='true'],[inert]": makeNode("aria-parent") },
+  });
+  const inertAncestorBtn = makeNode("inert-ancestor-btn", {
+    closestMap: { "[hidden],[aria-hidden='true'],[inert]": makeNode("inert-parent") },
+  });
+  const closedDetailsBodyBtn = makeNode("closed-details-body-btn", {
+    closestMap: { "details:not([open])": closedDetails },
+  });
+  const closedDetailsDirectSummary = makeNode("closed-details-summary", {
+    tagName: "SUMMARY",
+    parentElement: closedDetails,
+    closestMap: { "details:not([open])": closedDetails },
+  });
+  const displayNoneBtn = makeNode("display-none-btn", {
+    style: { display: "none", visibility: "visible" },
+  });
+  const visibilityHiddenBtn = makeNode("visibility-hidden-btn", {
+    style: { display: "block", visibility: "hidden" },
+  });
+  const zeroRectBtn = makeNode("zero-rect-btn", { rects: 0 });
+
+  const allNodes = [
+    visibleBtn,
+    hiddenAncestorBtn,
+    ariaHiddenAncestorBtn,
+    inertAncestorBtn,
+    closedDetailsBodyBtn,
+    closedDetailsDirectSummary,
+    displayNoneBtn,
+    visibilityHiddenBtn,
+    zeroRectBtn,
+  ];
+
+  const fakeContainer = {
+    querySelectorAll: () => allNodes,
+  } as unknown as HTMLElement;
+
+  withWindow(
+    {
+      getComputedStyle: (el: FakeNode) => el.style ?? { display: "block", visibility: "visible" },
+    },
+    () => {
+      const result = focusableElements(fakeContainer).map((node) => (node as unknown as FakeNode).id);
+      assert.deepEqual(result, ["visible-btn", "closed-details-summary"]);
+    },
+  );
+});
+
+test("createSingleFlightTrigger deduplicates in-flight async polls and recovers after reject/throw", async () => {
+  let resolveFirst!: () => void;
+  const calls: boolean[] = [];
+  let mode: "pending" | "reject" | "throw" | "ok" = "pending";
+
+  const trigger = createSingleFlightTrigger((background) => {
+    calls.push(background);
+    if (mode === "pending") {
+      return new Promise<void>((resolve) => {
+        resolveFirst = resolve;
+      });
+    }
+    if (mode === "reject") {
+      return Promise.reject(new Error("network failed"));
+    }
+    if (mode === "throw") {
+      throw new Error("sync boom");
+    }
+    return undefined;
+  });
+
+  assert.equal(trigger(false), true);
+  assert.equal(trigger(true), false, "overlapping trigger while pending must be skipped");
+  assert.deepEqual(calls, [false]);
+
+  resolveFirst();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  mode = "reject";
+  assert.equal(trigger(true), true, "next trigger runs after first promise settles");
+  await Promise.resolve();
+  await Promise.resolve();
+
+  mode = "throw";
+  assert.equal(trigger(true), true, "guard must release after rejected promise");
+
+  mode = "ok";
+  assert.equal(trigger(true), true, "guard must release after synchronous throw");
+  assert.deepEqual(calls, [false, true, true, true]);
 });

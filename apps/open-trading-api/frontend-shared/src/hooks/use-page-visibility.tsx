@@ -44,7 +44,9 @@ export function usePageVisibility(): boolean {
 /** Run the latest callback when the page becomes visible again. */
 export function useOnPageVisible(callback: () => void, enabled = true): void {
   const callbackRef = useRef(callback);
-  callbackRef.current = callback;
+  useEffect(() => {
+    callbackRef.current = callback;
+  });
   useEffect(() => {
     if (!enabled) return;
     return subscribePageVisible(() => callbackRef.current());

@@ -63,8 +63,9 @@
 
   /* 상태 — 시스템 피드백 전용(방향색과 섞지 않는다) */
   --ds-success: #1aae39;
-  --ds-warning: #dd5b00;
-  --ds-danger: #e5484d;
+  --ds-warning: #9e3d00;
+  --ds-danger: #b41f26;
+  --ds-scrim: rgb(0 0 0 / 0.45);
 
   /* ---------------------------------------------------------------------
    * 표면 — DESIGN.md 그대로.
@@ -207,7 +208,7 @@
   --ds-ink-faint: #6d6a66;
 
   /* 어두운 배경에서 가라앉지 않도록 액센트를 들어올린다 */
-  --ds-primary: #5b86ff;
+  --ds-primary: #7fa1ff;
   --ds-primary-active: #7fa1ff;
   --ds-primary-hover: #7fa1ff;
   --ds-primary-soft: rgba(91, 134, 255, 0.16);
@@ -224,6 +225,7 @@
   --ds-success: #3ecf5b;
   --ds-warning: #ff8a3d;
   --ds-danger: #ff6369;
+  --ds-scrim: rgb(0 0 0 / 0.62);
 
   --ds-elev-1:
     rgba(0, 0, 0, 0.20) 0 1px 2px,
