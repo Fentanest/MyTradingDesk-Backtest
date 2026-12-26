@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "captured_at_head": "675310f7b0e125b6736d5e33bd73f7628c0bac3a",
+  "captured_at_head": "ed83cf6ab383957b724c5b463a39fa581449f5a6",
   "baselines": [
     {
       "tool": "cargo-clippy",
@@ -42,9 +42,7 @@
         "clippy::unnecessary_map_or": 6,
         "clippy::unnecessary_mut_passed": 2,
         "clippy::useless_conversion": 1,
-        "clippy::write_with_newline": 1,
-        "private_interfaces": 2,
-        "unused_imports": 1
+        "clippy::write_with_newline": 1
       },
       "dead_code_exact": [
         {
@@ -841,8 +839,8 @@
         "UP",
         "I"
       ],
-      "captured_at_head": "45a347716003ef117524807a6a4a774657b6147f",
-      "violation_count": 1081,
+      "captured_at_head": "ed83cf6ab383957b724c5b463a39fa581449f5a6",
+      "violation_count": 1076,
       "violations": {
         "backtester/fixtures/n10p_lean_ondata/main.py|I001|2c9d29c8d9d5c7f1": 1,
         "backtester/kis_auth.py|UP009|e45434b3fdab3dad": 1,
@@ -1249,11 +1247,9 @@
         "backtester/kis_backtest/lean/executor.py|UP006|b9ea831f3e87063f": 1,
         "backtester/kis_backtest/lean/executor.py|UP006|c60dc3228957e182": 2,
         "backtester/kis_backtest/lean/executor.py|UP035|98866b0b78dc2054": 3,
-        "backtester/kis_backtest/lean/executor.py|UP045|25f1b72eddc84e78": 1,
         "backtester/kis_backtest/lean/executor.py|UP045|2840abe100d7e906": 1,
         "backtester/kis_backtest/lean/executor.py|UP045|58d81eb69dd45c45": 1,
         "backtester/kis_backtest/lean/executor.py|UP045|86dbb665e5abf4b4": 1,
-        "backtester/kis_backtest/lean/executor.py|UP045|9b61c19581ebc2d8": 1,
         "backtester/kis_backtest/lean/executor.py|UP045|ce5c59f82f06727a": 1,
         "backtester/kis_backtest/lean/optimizer.py|UP006|258081fa27767851": 1,
         "backtester/kis_backtest/lean/optimizer.py|UP006|2871e686a15c87bb": 1,
@@ -1630,9 +1626,7 @@
         "backtester/tests/test_intraday_validation_against_baseline.py|I001|d4f3fe1cd3e84e5e": 1,
         "backtester/tests/test_intraday_validation_baseline.py|I001|d4f3fe1cd3e84e5e": 1,
         "backtester/tests/test_intraday_validation_baselines_index.py|I001|d4f3fe1cd3e84e5e": 1,
-        "backtester/tests/test_intraday_validation_baselines_markdown.py|I001|d4f3fe1cd3e84e5e": 1,
         "backtester/tests/test_intraday_validation_comparison.py|I001|c27971419c6613ee": 1,
-        "backtester/tests/test_intraday_validation_comparisons_markdown.py|I001|d4f3fe1cd3e84e5e": 1,
         "backtester/tests/test_intraday_validation_dual_section_coverage.py|I001|8dadbb1c7a845843": 1,
         "backtester/tests/test_intraday_validation_index.py|I001|d4f3fe1cd3e84e5e": 1,
         "backtester/tests/test_intraday_validation_markdown_report.py|I001|c27971419c6613ee": 1,
@@ -1688,7 +1682,6 @@
         "backtester/tests/test_upstream_security_hardening.py|I001|6d6ea80ed4195e45": 1,
         "backtester/tools/xcheck_engines.py|I001|4e6e2a06a1b4bb39": 1,
         "backtester/tools/xcheck_metrics.py|I001|3e41212e3f6e13e5": 1,
-        "backtester/validation/check_intraday_validation_against_baseline.py|I001|57f5de9c9dbdbe6a": 1,
         "core-engine-rust/tools/normalize_candle_ts.py|UP017|7e80f207b730623e": 1,
         "tools/capture_kis_fixtures.py|UP006|4f4a812b843ff0b7": 2,
         "tools/capture_kis_fixtures.py|UP006|86f6bb7851192a3e": 1,
