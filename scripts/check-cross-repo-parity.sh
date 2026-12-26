@@ -146,6 +146,35 @@ else
   done <<< "$sibling_common"
 fi
 
+# 1b. Shared scripts/lib/* (dynamic both-direction inventory, all regular files).
+lib_rel="scripts/lib"
+if [ ! -d "$repo_root/$lib_rel" ]; then
+  fail_msg "local directory missing '$lib_rel'"
+else
+  local_lib=$(cd "$repo_root" && find "$lib_rel" -maxdepth 1 -type f -print | LC_ALL=C sort)
+  if [ -n "$sibling_ref" ]; then
+    sibling_lib=$(git -C "$sibling_root" ls-tree -r --name-only "$sibling_ref" -- "$lib_rel" 2>/dev/null | grep -E "^${lib_rel}/[^/]+$" | LC_ALL=C sort || true)
+  elif [ -d "$sibling_root/$lib_rel" ]; then
+    sibling_lib=$(cd "$sibling_root" && find "$lib_rel" -maxdepth 1 -type f -print | LC_ALL=C sort)
+  else
+    sibling_lib=""
+  fi
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    if ! printf '%s\n' "$sibling_lib" | grep -Fxq "$rel"; then
+      fail_msg "sibling missing '$rel'${sibling_ref:+ (ref '$sibling_ref')}"
+      continue
+    fi
+    compare_file "$rel"
+  done <<< "$local_lib"
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    if ! printf '%s\n' "$local_lib" | grep -Fxq "$rel"; then
+      fail_msg "sibling has extra '$rel'${sibling_ref:+ (ref '$sibling_ref')}"
+    fi
+  done <<< "$sibling_lib"
+fi
+
 # 2. Parity wrapper scripts and shared Python/tooling scripts (0-diff).
 fixed_files=(
   "scripts/check-cross-repo-parity.sh"
@@ -153,8 +182,6 @@ fixed_files=(
   "scripts/check-rust-0diff-parity.sh"
   "scripts/check-rust-strategy-parity.py"
   "scripts/generate-official-calendar-html-entities.py"
-  "scripts/lib/compose-isolation.sh"
-  "scripts/lib/secret-provision.sh"
   "scripts/n15-r1-t8452-wait-metrics.py"
   "apps/open-trading-api/backtester/validation/build_intraday_execution_manifest.py"
   "apps/open-trading-api/core-engine-rust/tools/normalize_candle_ts.py"
@@ -166,10 +193,13 @@ fixed_files=(
   "apps/open-trading-api/tools/n160a-preparation/run-production.py"
   "apps/open-trading-api/tools/n160a-preparation/test_production_bundle.py"
   "apps/open-trading-api/tools/n17-cache/run-rust-cache.py"
+  "scripts/tests/lib/test-assert.sh"
   "scripts/tests/test_check_public_push.py"
+  "scripts/tests/test_mtd_common.py"
   "tests/architecture/_helpers.py"
   "tests/architecture/_public_package_helpers.py"
   "tests/agent_ops/test_agent_ops.py"
+  "tests/e2e/support/n13-server-core.mjs"
 )
 for rel in "${fixed_files[@]}"; do
   compare_file "$rel"

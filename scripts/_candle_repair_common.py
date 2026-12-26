@@ -24,7 +24,11 @@ def build_parser(configure) -> argparse.ArgumentParser:
 
 
 def atomic_bytes(path: Path, body: bytes) -> None:
-    atomic_write_bytes(path, body)
+    try:
+        mode = path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o644
+    atomic_write_bytes(path, body, mode=mode)
 
 
 __all__ = ["atomic_bytes", "build_parser", "load_scanner"]

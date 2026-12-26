@@ -116,6 +116,7 @@ tz_matrix_before_suite() {
 	return 0
 }
 
+TZ_MATRIX_REDIS_SUITES=""
 TZ_MATRIX_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/tz-matrix-core.sh
 source "${TZ_MATRIX_SCRIPT_DIR}/lib/tz-matrix-core.sh"

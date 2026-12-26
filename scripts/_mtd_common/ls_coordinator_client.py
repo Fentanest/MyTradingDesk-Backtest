@@ -107,7 +107,7 @@ class Coordinator:
                         response_body = exc.read().decode(errors="replace")
                     except (HTTPException, OSError):
                         raise self._ws_error(exc.code, "coordinator_transport_error") from None
-                    raise self._ws_error.from_http(exc.code, response_body) from None
+                    raise self.ws_error_class.from_http(exc.code, response_body) from None
                 response_body = exc.read().decode(errors="replace")[:240]
                 if exc.code < 500:
                     raise RuntimeError(

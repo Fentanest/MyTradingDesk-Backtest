@@ -864,4 +864,24 @@ class OfficialCalendarTest(unittest.TestCase):
         status=json.loads((self.root/'official-calendar-status.json').read_bytes())
         self.assertTrue(all(x['state']=='verified' for x in status['sources'].values()))
 
+    def test_atomic_immutable_and_candle_repair_mode_preservation(self):
+        import _candle_repair_common as crc
+        target = self.root / 'immutable-proof.json'
+        c.atomic(target, b'{"ok":1}\n', immutable=True)
+        self.assertEqual(target.read_bytes(), b'{"ok":1}\n')
+        # Rewriting identical bytes succeeds idempotently.
+        c.atomic(target, b'{"ok":1}\n', immutable=True)
+        # Conflicting content raises RuntimeError and leaves original intact.
+        with self.assertRaisesRegex(RuntimeError, 'immutable file conflict'):
+            c.atomic(target, b'{"ok":2}\n', immutable=True)
+        self.assertEqual(target.read_bytes(), b'{"ok":1}\n')
+        # _candle_repair_common.atomic_bytes: new file gets 0o644, existing preserves mode.
+        new_file = self.root / 'candle-new.csv'
+        crc.atomic_bytes(new_file, b'a,b\n')
+        self.assertEqual(new_file.stat().st_mode & 0o777, 0o644)
+        new_file.chmod(0o640)
+        crc.atomic_bytes(new_file, b'a,b\n1,2\n')
+        self.assertEqual(new_file.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(new_file.read_bytes(), b'a,b\n1,2\n')
+
 if __name__=='__main__':unittest.main()

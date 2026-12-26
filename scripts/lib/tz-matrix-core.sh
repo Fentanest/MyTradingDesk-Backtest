@@ -197,9 +197,11 @@ for suite in "${SUITES[@]}"; do
 	# strict 에서 feed·gateway 는 Redis 시험 환경이 필수다. 없으면 Redis 시험이 패키지
 	# 안에서 t.Skip 되고(일반 시험과 섞여 있어 패키지는 통과) 검사되지 않은 채 남는다.
 	no_redis=0
-	case "$suite" in
-	feed|gateway) [ $STRICT -ne 0 ] && [ -z "${REDIS_TEST_URL:-}" ] && no_redis=1 ;;
-	esac
+	if [ $STRICT -ne 0 ] && [ -z "${REDIS_TEST_URL:-}" ]; then
+		case " ${TZ_MATRIX_REDIS_SUITES:-} " in
+		*" $suite "*) no_redis=1 ;;
+		esac
+	fi
 	# #92: handlers 의 TestIndexObservationV2RealRustCoreAndGatewayRelay 는 시험 안에서
 	# core-engine-rust 를 cargo build 한다. 새 워크트리의 첫 존(UTC)은 그 콜드 빌드
 	# 약 197s 까지 go test 시간에 넣어 기본 한도(600s)를 넘겼다. 시험 코드의 빌드는

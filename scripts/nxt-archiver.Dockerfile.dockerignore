@@ -6,6 +6,8 @@
 !scripts/nxt_calendar.py
 !scripts/krx_calendar.py
 !scripts/official_calendar.py
+!scripts/_mtd_common/
+!scripts/_mtd_common/**
 !apps/
 !apps/open-trading-api/
 !apps/open-trading-api/contracts/
