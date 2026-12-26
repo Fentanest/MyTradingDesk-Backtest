@@ -806,25 +806,23 @@ func (snap *importReadinessSnapshot) countRows(ledger *marketCalendarLedger) {
 
 func readinessMinTime() int64 { return -readinessMaxTime }
 
-func (snap *importReadinessSnapshot) pushAdmitted(start, end int64) bool {
+func pushReadinessInterval(starts, ends *[]int64, start, end int64) bool {
 	if start >= end {
 		return false
 	}
-	snap.admittedStarts = append(snap.admittedStarts, start)
+	*starts = append(*starts, start)
 	if end < readinessMaxTime {
-		snap.admittedEnds = append(snap.admittedEnds, end)
+		*ends = append(*ends, end)
 	}
 	return true
 }
 
+func (snap *importReadinessSnapshot) pushAdmitted(start, end int64) bool {
+	return pushReadinessInterval(&snap.admittedStarts, &snap.admittedEnds, start, end)
+}
+
 func (snap *importReadinessSnapshot) pushWarning(start, end int64) {
-	if start >= end {
-		return
-	}
-	snap.warningStarts = append(snap.warningStarts, start)
-	if end < readinessMaxTime {
-		snap.warningEnds = append(snap.warningEnds, end)
-	}
+	pushReadinessInterval(&snap.warningStarts, &snap.warningEnds, start, end)
 }
 
 func activeIntervals(starts, ends []int64, now int64) int {

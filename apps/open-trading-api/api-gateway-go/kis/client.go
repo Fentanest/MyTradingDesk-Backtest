@@ -20,6 +20,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -444,29 +445,20 @@ func validateKISBusinessResponse(body []byte) error {
 // is never sufficient to pass this gate, and no order/account TR is admitted.
 // Handler-level validation further restricts the overseas tuple to N, the three
 // officially confirmed symbols, D/W, and the 17 approved investigation dates.
+type kisEndpoint struct{ path, trID string }
+
+var allowedIngestionEndpoints = []kisEndpoint{
+	{"/uapi/domestic-bond/v1/quotations/inquire-daily-itemchartprice", "FHKBJ773701C0"},
+	{"/uapi/overseas-price/v1/quotations/inquire-daily-chartprice", "FHKST03030100"},
+	{"/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice", "FHKST03010100"},
+	{"/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice", "FHKST03010230"},
+	{"/uapi/domestic-stock/v1/quotations/investor-trade-by-stock-daily", "FHPTJ04160001"},
+	{"/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice", "FHKUP03500100"},
+	{"/uapi/domestic-stock/v1/quotations/inquire-time-indexchartprice", "FHKUP03500200"},
+}
+
 func allowedIngestion(method, path, trID string) bool {
-	if strings.ToUpper(strings.TrimSpace(method)) != http.MethodGet {
-		return false
-	}
-	type tuple struct {
-		path string
-		trID string
-	}
-	allowed := [...]tuple{
-		{"/uapi/domestic-bond/v1/quotations/inquire-daily-itemchartprice", "FHKBJ773701C0"},
-		{"/uapi/overseas-price/v1/quotations/inquire-daily-chartprice", "FHKST03030100"},
-		{"/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice", "FHKST03010100"},
-		{"/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice", "FHKST03010230"},
-		{"/uapi/domestic-stock/v1/quotations/investor-trade-by-stock-daily", "FHPTJ04160001"},
-		{"/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice", "FHKUP03500100"},
-		{"/uapi/domestic-stock/v1/quotations/inquire-time-indexchartprice", "FHKUP03500200"},
-	}
-	for _, candidate := range allowed {
-		if path == candidate.path && trID == candidate.trID {
-			return true
-		}
-	}
-	return false
+	return strings.ToUpper(strings.TrimSpace(method)) == http.MethodGet && slices.Contains(allowedIngestionEndpoints, kisEndpoint{path, trID})
 }
 
 // allowedAutomaticMarketData is the sole transport exception to the default
