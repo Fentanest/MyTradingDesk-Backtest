@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 export interface VisiblePollingOptions {
   /** Run the callback immediately when the effect starts. Defaults to true. */
@@ -14,9 +14,43 @@ export interface VisiblePollingOptions {
 }
 
 /**
+ * Pure single-flight wrapper used by `useVisiblePolling` (exported for unit tests).
+ * Skips overlapping sync/async triggers while a previous invocation is still pending,
+ * and always releases the guard on resolve, reject, or synchronous throw.
+ */
+export function createSingleFlightTrigger(
+  invoke: (background: boolean) => void | Promise<void>,
+): (background: boolean) => boolean {
+  let inFlight = false;
+  return (background: boolean): boolean => {
+    if (inFlight) return false;
+    inFlight = true;
+    try {
+      const result = invoke(background);
+      if (result && typeof (result as PromiseLike<void>).then === "function") {
+        void Promise.resolve(result).then(
+          () => {
+            inFlight = false;
+          },
+          () => {
+            inFlight = false;
+          },
+        );
+      } else {
+        inFlight = false;
+      }
+    } catch {
+      inFlight = false;
+    }
+    return true;
+  };
+}
+
+/**
  * Shared visible-tab polling hook. Passes `false` for the initial call and
  * `true` for background refreshes triggered by the interval/focus/visibility.
- * Pauses while `document.visibilityState` is not `"visible"`.
+ * Pauses while `document.visibilityState` is not `"visible"` and skips
+ * overlapping invocations while a previous poll is still in flight.
  */
 export function useVisiblePolling(
   callback: (background: boolean) => void | Promise<void>,
@@ -29,13 +63,19 @@ export function useVisiblePolling(
     runOnVisible = true,
     pollOnFocus = false,
   } = options;
+  const callbackRef = useRef(callback);
+
+  useEffect(() => {
+    callbackRef.current = callback;
+  });
 
   useEffect(() => {
     if (!enabled) return;
-    if (immediate) void callback(false);
+    const run = createSingleFlightTrigger((background) => callbackRef.current(background));
+    if (immediate) run(false);
     const poll = () => {
       if (typeof document === "undefined") return;
-      if (document.visibilityState === "visible") void callback(true);
+      if (document.visibilityState === "visible") run(true);
     };
     const timer =
       typeof window !== "undefined"
@@ -58,5 +98,5 @@ export function useVisiblePolling(
         document.removeEventListener("visibilitychange", poll);
       }
     };
-  }, [callback, enabled, immediate, intervalMs, pollOnFocus, runOnVisible]);
+  }, [enabled, immediate, intervalMs, pollOnFocus, runOnVisible]);
 }

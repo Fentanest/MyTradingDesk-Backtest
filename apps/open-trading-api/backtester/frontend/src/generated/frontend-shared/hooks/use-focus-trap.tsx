@@ -11,6 +11,44 @@ export const FOCUSABLE_SELECTOR = [
   "[tabindex]:not([tabindex='-1'])",
 ].join(",");
 
+function isInsideClosedDetails(element: HTMLElement): boolean {
+  if (typeof element.closest !== "function") return false;
+  let closedDetails = element.closest("details:not([open])");
+  while (closedDetails) {
+    const isDirectSummary =
+      element.tagName === "SUMMARY" && element.parentElement === closedDetails;
+    const summaryAncestor = element.closest("summary");
+    const isInsideDirectSummary =
+      summaryAncestor !== null && summaryAncestor.parentElement === closedDetails;
+    if (!isDirectSummary && !isInsideDirectSummary) {
+      return true;
+    }
+    const parent = closedDetails.parentElement;
+    closedDetails =
+      parent && typeof parent.closest === "function"
+        ? parent.closest("details:not([open])")
+        : null;
+  }
+  return false;
+}
+
+function isVisibleElement(element: HTMLElement): boolean {
+  if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+    try {
+      const style = window.getComputedStyle(element);
+      if (style && (style.display === "none" || style.visibility === "hidden")) {
+        return false;
+      }
+    } catch {
+      // Fake/detached DOM nodes in unit tests may not be accepted by getComputedStyle.
+    }
+  }
+  if (typeof element.getClientRects === "function") {
+    return element.getClientRects().length > 0;
+  }
+  return true;
+}
+
 /** Collect keyboard-focusable descendants in DOM order. */
 export function focusableElements(container: HTMLElement | null): HTMLElement[] {
   if (!container) return [];
@@ -18,7 +56,11 @@ export function focusableElements(container: HTMLElement | null): HTMLElement[] 
     (element) =>
       !element.hasAttribute("disabled") &&
       !element.hasAttribute("hidden") &&
-      element.getAttribute("aria-hidden") !== "true",
+      element.getAttribute("aria-hidden") !== "true" &&
+      (typeof element.closest !== "function" ||
+        element.closest("[hidden],[aria-hidden='true'],[inert]") === null) &&
+      !isInsideClosedDetails(element) &&
+      isVisibleElement(element),
   );
 }
 
@@ -91,9 +133,11 @@ export function useFocusTrap<T extends HTMLElement>(
 ): RefObject<T | null> {
   const containerRef = useRef<T | null>(null);
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
   const optionsRef = useRef(options);
-  optionsRef.current = options;
+  useEffect(() => {
+    onCloseRef.current = onClose;
+    optionsRef.current = options;
+  });
   const trapFocus = options.trapFocus ?? true;
   const closeOnEscape = options.closeOnEscape ?? true;
   const shouldLockBodyScroll = options.lockBodyScroll ?? false;

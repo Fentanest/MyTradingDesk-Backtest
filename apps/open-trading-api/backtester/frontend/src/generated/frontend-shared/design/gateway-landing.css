@@ -42,7 +42,7 @@ html, body {
 
 .lp-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
   gap: var(--ds-space-md);
 }
 
@@ -67,4 +67,4 @@ html, body {
 .lp-card-top { display: flex; align-items: center; gap: var(--ds-space-sm); }
 .lp-card-name { font-size: 22px; font-weight: 700; letter-spacing: -0.25px; }
 .lp-card-desc { color: var(--ds-ink-muted); font-size: var(--ds-data-md-size); line-height: 1.5; }
-.lp-card--danger:hover { border-color: var(--ds-down); }
+.lp-card--danger:hover { border-color: var(--ds-danger); }

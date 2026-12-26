@@ -36,14 +36,15 @@ export function flattenConditionGroup(
   parentLogic: "AND" | "OR" = group?.logic ?? "AND",
   negated = false,
 ): FlattenedCondition[] {
+  void parentLogic;
   if (!group) return [];
   const rows: FlattenedCondition[] = [];
-  const groupNegated = negated || Boolean(group.negate);
+  const groupNegated = negated !== Boolean(group.negate);
   for (const condition of group.conditions) {
     rows.push({ condition, groupLogic: group.logic, negated: groupNegated });
   }
   for (const child of group.groups ?? []) {
-    rows.push(...flattenConditionGroup(child, child.logic, groupNegated || child.logic !== parentLogic));
+    rows.push(...flattenConditionGroup(child, child.logic, groupNegated));
   }
   return rows;
 }

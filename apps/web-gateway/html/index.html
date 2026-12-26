@@ -59,7 +59,7 @@
       a.href = s.path;
       a.className = "lp-card" + (s.danger ? " lp-card--danger" : "");
       var badge = s.danger
-        ? '<span class="ds-badge ds-badge--down">실주문</span>'
+        ? '<span class="ds-badge ds-badge--danger">실주문</span>'
         : "";
       a.innerHTML =
         '<div class="lp-card-top"><span class="lp-card-name">' + s.label + "</span>" + badge + "</div>" +
@@ -72,8 +72,15 @@
     var THEME_KEY = "ds-theme";
     var root = document.querySelector(".ds-root");
     var btn = document.getElementById("themeToggle");
+    var queryTheme = (typeof window !== "undefined" && window.location && typeof window.location.search === "string")
+      ? new URLSearchParams(window.location.search).get("theme")
+      : null;
     var saved = null;
-    try { saved = localStorage.getItem(THEME_KEY); } catch (e) {}
+    if (queryTheme === "dark" || queryTheme === "light") {
+      saved = queryTheme;
+    } else {
+      try { saved = localStorage.getItem(THEME_KEY); } catch (e) {}
+    }
     function apply(theme) {
       root.setAttribute("data-theme", theme);
       if (document.documentElement) {

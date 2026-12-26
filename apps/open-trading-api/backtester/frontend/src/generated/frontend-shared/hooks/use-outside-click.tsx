@@ -39,9 +39,12 @@ export function useOutsideClick(
   enabled = true,
 ): void {
   const onOutsideRef = useRef(onOutside);
-  onOutsideRef.current = onOutside;
   const refsRef = useRef<readonly OutsideClickRef[]>(normalizeRefs(refs));
-  refsRef.current = normalizeRefs(refs);
+
+  useEffect(() => {
+    onOutsideRef.current = onOutside;
+    refsRef.current = normalizeRefs(refs);
+  });
 
   useEffect(() => {
     if (!enabled || typeof document === "undefined") return;

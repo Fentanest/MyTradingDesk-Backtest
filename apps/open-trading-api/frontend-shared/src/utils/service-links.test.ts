@@ -5,6 +5,7 @@ import {
   applyThemeFromUrlQuery,
   decodeStrategyHandoffHash,
   encodeStrategyHandoffHash,
+  readThemeFromUrlQuery,
   resolvePeerServiceUrl,
 } from "./service-links";
 
@@ -183,6 +184,41 @@ test("applyThemeFromUrlQuery 는 유효하지 않은 theme 과 브라우저 부�
   );
   assert.equal(stored["ds-theme"], "light");
   assert.deepEqual(replaced, ["/trading/markets#top"]);
+});
+
+test("readThemeFromUrlQuery 는 저장소·히스토리 부수효과 없이 theme 만 순수 파싱한다", () => {
+  assert.equal(readThemeFromUrlQuery({ search: "?foo=1&theme=dark&bar=2" }), "dark");
+  assert.equal(readThemeFromUrlQuery({ location: { search: "?theme=light" } }), "light");
+  assert.equal(readThemeFromUrlQuery({ search: "?theme=invalid" }), null);
+  assert.equal(readThemeFromUrlQuery(), null);
+
+  let storageWrites = 0;
+  let historyReplaces = 0;
+  const hadWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      location: { search: "?theme=dark&foo=1", pathname: "/trading", hash: "#top" },
+      localStorage: {
+        setItem: () => {
+          storageWrites += 1;
+        },
+      },
+      history: {
+        replaceState: () => {
+          historyReplaces += 1;
+        },
+      },
+    },
+  });
+  try {
+    assert.equal(readThemeFromUrlQuery(), "dark");
+    assert.equal(storageWrites, 0);
+    assert.equal(historyReplaces, 0);
+  } finally {
+    if (hadWindow) Object.defineProperty(globalThis, "window", hadWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
 });
 
 test("전략 핸드오프 해시는 UTF-8 안전 base64url 로 인코딩/디코딩된다", () => {

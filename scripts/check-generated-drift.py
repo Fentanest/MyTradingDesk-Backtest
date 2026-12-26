@@ -39,6 +39,7 @@ EXPECTED_GENERATED_PATHS = (
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/design/tokens.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/hooks/use-ds-theme.tsx",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/hooks/use-focus-trap.tsx",
+    "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/hooks/use-listbox-navigation.tsx",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/hooks/use-mounted.tsx",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/hooks/use-outside-click.tsx",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/hooks/use-page-visibility.tsx",

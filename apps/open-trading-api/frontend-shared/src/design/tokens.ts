@@ -36,7 +36,7 @@ export const DESIGN_TOKENS = {
     ink: "#f2f2f0",
     inkMuted: "#9b9894",
     inkFaint: "#6d6a66",
-    primary: "#5b86ff",
+    primary: "#7fa1ff",
     up: "#ff6b6b",
     down: "#63a4ff",
     flat: "#8b8f96",

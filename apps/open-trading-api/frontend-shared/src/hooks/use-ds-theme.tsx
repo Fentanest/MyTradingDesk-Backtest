@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { ThemeName } from "../design/tokens";
 import { createListenerHub } from "../utils/listener-hub";
-import { applyThemeFromUrlQuery } from "../utils/service-links";
+import { applyThemeFromUrlQuery, readThemeFromUrlQuery } from "../utils/service-links";
 
 export const DS_THEME_STORAGE_KEY = "ds-theme";
 
@@ -26,10 +26,17 @@ export function themeFromStoredValue(value: string | null): ThemeName {
   return value === "dark" ? "dark" : "light";
 }
 
+function syncThemeFromUrlQuery(): void {
+  const fromUrl = applyThemeFromUrlQuery();
+  if (fromUrl && fromUrl !== memoryTheme) {
+    publishTheme(fromUrl);
+  }
+}
+
 function initializeTheme(): ThemeName {
   if (initialized || typeof window === "undefined") return memoryTheme;
   initialized = true;
-  const fromUrl = applyThemeFromUrlQuery();
+  const fromUrl = readThemeFromUrlQuery();
   if (fromUrl) {
     memoryTheme = fromUrl;
     return memoryTheme;
@@ -115,6 +122,10 @@ export function useDsTheme(): [ThemeName, () => void] {
     getDsThemeSnapshot,
     getDsThemeServerSnapshot,
   );
+
+  useEffect(() => {
+    syncThemeFromUrlQuery();
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
