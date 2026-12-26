@@ -647,12 +647,14 @@ const (
 )
 
 type LedgerResolution struct {
-	State     string
-	Source    string
-	ProofKind string
-	ProofID   string
-	Entry     Object
-	Verified  bool
+	State      string
+	Source     string
+	ProofKind  string
+	ProofID    string
+	Entry      Object
+	Generation string
+	Health     Object
+	Verified   bool
 }
 
 type Calendar struct {
@@ -664,13 +666,16 @@ type Calendar struct {
 
 func (c *Calendar) ResolveLedger(venue, day string, now time.Time, unverifiedState string) LedgerResolution {
 	entry := c.Entries[[2]string{venue, day}]
+	health := c.Decision(venue, day, now)
 	result := LedgerResolution{
-		State:     unverifiedState,
-		Source:    PublishedScheduleSource,
-		ProofKind: DefaultScheduleProofKind,
-		Entry:     entry,
+		State:      unverifiedState,
+		Source:     PublishedScheduleSource,
+		ProofKind:  DefaultScheduleProofKind,
+		Entry:      entry,
+		Generation: AsString(c.Doc["generation_sha256"]),
+		Health:     health,
 	}
-	if c.Decision(venue, day, now)["date_admissible"] != true {
+	if health["date_admissible"] != true {
 		return result
 	}
 	proof := AsObject(entry["proof"])
