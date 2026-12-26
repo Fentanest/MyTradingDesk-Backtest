@@ -55,31 +55,9 @@ pub(crate) fn merge_minute_by_ts(
 /// W/M/Y 는 진행 중 버킷이 날마다 다른 ts 로 오므로 ts 로만 보면 같은 주가 두 봉으로
 /// 남는다. 미장 g3204 의 W/M/Y 스탬프 규약은 아직 미검증이라, 버킷 키로 접으면
 /// 어느 규약이든(버킷 시작/마지막 거래일) 중복이 생기지 않는다.
-pub(crate) fn merge_daily_by_bucket(
-    store: Vec<OverseasCandle>,
-    live: Vec<OverseasCandle>,
-    period: &str,
-) -> Vec<OverseasCandle> {
-    if live.is_empty() {
-        return store;
-    }
-    let timeframe = crate::series_fetch::normalize_signal_timeframe(period);
-    let live_buckets: std::collections::HashSet<(i32, u32, u32)> = live
-        .iter()
-        .filter_map(|c| crate::series_fetch::calendar_bucket_key(c.ts, &timeframe))
-        .collect();
-    let mut out: Vec<OverseasCandle> = store
-        .into_iter()
-        .filter(|c| {
-            crate::series_fetch::calendar_bucket_key(c.ts, &timeframe)
-                .is_none_or(|k| !live_buckets.contains(&k))
-        })
-        .collect();
-    out.extend(live);
-    out.sort_by_key(|c| c.ts);
-    out.dedup_by_key(|c| c.ts);
-    out
-}
+pub(crate) use crate::ls_overseas_chart_core::{
+    current_bar_finality, merge_daily_by_bucket, next_regular_open_after, next_us_open_after,
+};
 
 /// 응답 본문 조립 — 확정 과거는 스토어-only, LS는 오늘 leg 전용이다.
 #[allow(clippy::too_many_arguments)]
@@ -645,30 +623,7 @@ pub(crate) async fn build_chart(
     }
 }
 
-pub(crate) fn next_us_open_after(now: i64) -> i64 {
-    let mut probe = now + 60;
-    let end = now + 8 * 86_400;
-    while probe <= end {
-        if us_session::at(probe).open {
-            return probe;
-        }
-        probe += 60;
-    }
-    now + 6 * 3600
-}
 
-pub(crate) fn next_regular_open_after(now: i64) -> i64 {
-    let mut probe = now + 60;
-    let end = now + 8 * 86_400;
-    while probe <= end {
-        let session = us_session::at(probe);
-        if session.open && session.code == us_session::REGULAR {
-            return probe;
-        }
-        probe += 60;
-    }
-    now + 24 * 3600
-}
 
 pub(crate) fn rfc3339_epoch(ts: i64) -> String {
     crate::util::epoch_to_rfc3339(ts)
@@ -797,22 +752,5 @@ pub(crate) fn finalize_current_bar_authority(
     }
 }
 
-pub(crate) fn current_bar_finality(period: &str, ncnt: Option<u32>, exists: bool, now: i64) -> String {
-    if !exists {
-        return String::new();
-    }
-    if ncnt.is_some() || period != "D" {
-        return "forming".to_string();
-    }
-    let local = us_session::local_naive_from_epoch(now);
-    let minute = local.time().hour() * 60 + local.time().minute();
-    // g3204 당일 봉은 ET 20:00 에도 야간 정산 전 부분 거래량이다(2026-12-07 실측).
-    // 저장 확정은 익일 평일 09:30 ET 이므로 그 전까지 "final" 로 표기하지 않는다.
-    if minute < 16 * 60 {
-        "forming"
-    } else {
-        "provisional"
-    }
-    .to_string()
-}
+
 

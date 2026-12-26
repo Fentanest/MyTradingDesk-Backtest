@@ -111,37 +111,7 @@ fn build_strategy_description(buy_dsl: &str, sell_dsl: &str) -> String {
     parts.join(" / ")
 }
 
-fn sanitize_strategy_name(raw: &str) -> String {
-    let mut normalized = String::new();
-    let mut previous_was_separator = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            normalized.push(ch.to_ascii_lowercase());
-            previous_was_separator = false;
-            continue;
-        }
-        if previous_was_separator {
-            continue;
-        }
-        normalized.push('_');
-        previous_was_separator = true;
-    }
-    let normalized = normalized.trim_matches('_').to_string();
-    let mut sanitized = if normalized.is_empty() {
-        "builder".to_string()
-    } else {
-        normalized
-    };
-    if sanitized
-        .chars()
-        .next()
-        .map(|ch| ch.is_ascii_digit())
-        .unwrap_or(false)
-    {
-        sanitized = format!("strategy_{sanitized}");
-    }
-    sanitized.chars().take(64).collect()
-}
+use crate::series_fetch_core::sanitize_strategy_name;
 
 pub(crate) fn strategy_candidates(data_root: &str, id: &str) -> Vec<PathBuf> {
     let image_dir = template_location(

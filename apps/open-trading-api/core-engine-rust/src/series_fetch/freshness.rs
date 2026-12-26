@@ -11,15 +11,7 @@ use crate::candle_expectations::{Calendar, DateRange, PeriodOutcome, PeriodState
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 
 #[cfg(test)]
-pub(crate) fn session_venue(session: &str) -> Result<&'static str, String> {
-    match session {
-        "J" => Ok("krx"),
-        "NX" => Ok("nxt"),
-        "UN" => Ok("unified"),
-        "regular" | "premarket" | "after" | "daytime" => Ok("us"),
-        _ => Err("candle_freshness: market_session unavailable".into()),
-    }
-}
+pub(crate) use crate::series_fetch_core::{session_venue, trading_date};
 
 pub(crate) fn load(data_root: &str) -> Result<ExpectationEngine<LedgerCalendar>, String> {
     ExpectationEngine::load(std::path::Path::new(data_root), 0).map_err(|e| e.to_string())
@@ -48,30 +40,6 @@ pub(crate) fn load_proven(
         engine,
         crate::historical_reader::HistoricalReadSnapshot::new(after),
     ))
-}
-
-#[cfg(test)]
-pub(crate) fn trading_date(
-    session: &str,
-    now: DateTime<Utc>,
-    intraday: bool,
-) -> Result<NaiveDate, String> {
-    let venue = session_venue(session)?;
-    if venue == "us" {
-        if intraday && session == "daytime" {
-            NaiveDate::parse_from_str(
-                &crate::us_session::at(now.timestamp()).trading_date,
-                "%Y-%m-%d",
-            )
-            .map_err(|e| e.to_string())
-        } else {
-            Ok(now
-                .with_timezone(&chrono_tz::America::New_York)
-                .date_naive())
-        }
-    } else {
-        Ok(now.with_timezone(&chrono_tz::Asia::Seoul).date_naive())
-    }
 }
 
 /// Physical labels, not wall-clock expiry: closed days can retain Friday bars,

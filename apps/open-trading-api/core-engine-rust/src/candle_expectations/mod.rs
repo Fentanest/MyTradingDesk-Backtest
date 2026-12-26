@@ -23,112 +23,24 @@ pub use calendar::{
 pub(crate) use periods::{domestic_period, logical_date};
 pub use periods::{DateRange, FormingReason, PeriodKey, PeriodOutcome, PeriodState, Timeframe};
 
+pub use crate::candle_expectations_core::{
+    MarketSession, PartialPolicy, Slot, SlotKind, SlotProvenance,
+};
+use crate::candle_expectations_core::{
+    boundary_fixed_start_with_step, clock_label, parse_loaded_expectation_contract,
+    resolve_expected_slots, Accumulator, Declaration, PartialRule,
+};
 use crate::calendar_contract::{hash, Contract, Window};
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Duration, NaiveDate, Utc};
-use chrono_tz::{America::New_York, Asia::Seoul, Tz};
+#[cfg(test)]
+use chrono::DateTime;
+use chrono::{Duration, NaiveDate};
+use chrono_tz::{Asia::Seoul, Tz};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum MarketSession {
-    #[serde(rename = "J")]
-    J,
-    #[serde(rename = "NX")]
-    Nx,
-    #[serde(rename = "UN")]
-    Un,
-    #[serde(rename = "daytime")]
-    Daytime,
-    #[serde(rename = "premarket")]
-    Premarket,
-    #[serde(rename = "regular")]
-    Regular,
-    #[serde(rename = "after")]
-    After,
-}
-impl MarketSession {
-    pub fn parse(value: &str) -> Result<Self> {
-        Ok(match value {
-            "J" => Self::J,
-            "NX" => Self::Nx,
-            "UN" => Self::Un,
-            "daytime" => Self::Daytime,
-            "premarket" => Self::Premarket,
-            "regular" => Self::Regular,
-            "after" => Self::After,
-            _ => bail!("contract_error: unknown market_session"),
-        })
-    }
-    fn market(self) -> &'static str {
-        if matches!(self, Self::J | Self::Nx | Self::Un) {
-            "kr"
-        } else {
-            "us"
-        }
-    }
-    fn zone(self) -> Tz {
-        if self.market() == "kr" {
-            Seoul
-        } else {
-            New_York
-        }
-    }
-    fn window_matches(self, code: &str) -> bool {
-        match self {
-            Self::Daytime => code.starts_with("daytime_"),
-            Self::Premarket => code == "premarket",
-            Self::Regular => code == "regular",
-            Self::After => code == "after",
-            _ => true,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum PartialPolicy {
-    Required,
-    OptionalOrMerged,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum SlotKind {
-    Full,
-    Partial {
-        covered_seconds: i64,
-        window_ref: String,
-    },
-    SinglePrint {
-        window_ref: String,
-    },
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SlotProvenance {
-    pub venue: String,
-    pub window_ref: String,
-    pub emission: String,
-    /// None is exchange declaration provenance; Some is provider-only merging.
-    pub provider: Option<String>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Slot {
-    pub ts: i64,
-    /// Actual coverage end, not nominal bucket end (especially Partial/print).
-    pub ts_end: i64,
-    pub kind: SlotKind,
-    pub provenance: Vec<SlotProvenance>,
-    pub provider_partial_policies: BTreeMap<String, PartialPolicy>,
-    /// Caller-configured formation grace. N9 decides whether actual rows exist.
-    pub settled_at: i64,
-}
-impl Slot {
-    pub fn partial_policy(&self, provider: &str) -> PartialPolicy {
-        self.provider_partial_policies
-            .get(provider)
-            .copied()
-            .unwrap_or(PartialPolicy::Required)
-    }
-}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SlotOutcome {
     Available {
@@ -143,24 +55,6 @@ pub enum SlotOutcome {
         calendar_state: CalendarState,
         proof: CalendarEvidence,
     },
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct Declaration {
-    code: String,
-    source_window_ref: Option<String>,
-    merge_target: Option<String>,
-}
-#[derive(Clone, Debug, Deserialize)]
-struct PartialRule {
-    provider: String,
-    venue: String,
-    window_ref: String,
-    interval_minutes: u32,
-    edge: String,
-    covered_seconds: i64,
-    policy: PartialPolicy,
-    merge_destination_label: Option<String>,
 }
 
 /// Construct once per evaluation snapshot. No process-local timezone or clock
@@ -185,49 +79,10 @@ impl<C> ExpectationEngine<C> {
     pub fn with_calendar(calendar: C, dir: &Path, grace_seconds: u32) -> Result<Self> {
         Self::with_loaded_calendar(calendar, dir, Contract::from_dir(dir)?, grace_seconds)
     }
-    pub(crate) fn with_loaded_calendar(
-        calendar: C,
-        dir: &Path,
-        contract: Contract,
-        grace_seconds: u32,
-    ) -> Result<Self> {
-        let raw = fs::read(dir.join("candle-slot-contract.json"))?;
-        if hash(&raw) != contract.sha256 {
-            bail!("contract changed during load");
-        }
-        let value: Value = serde_json::from_slice(&raw)?;
-        let declarations = serde_json::from_value(value["candle_slot_windows"].clone())?;
-        let fixture_raw = fs::read(dir.join("candle-slot-fixtures.json"))?;
-        let fixture: Value = serde_json::from_slice(&fixture_raw)?;
-        if fixture["candle_slot_contract_sha256"] != contract.sha256 {
-            bail!("fixture_contract_mismatch");
-        }
-        let partial_rules: Vec<PartialRule> = serde_json::from_value(
-            fixture["fixture_results"]["partial_emission"]["observed_policies"].clone(),
-        )?;
-        for r in &partial_rules {
-            if !contract.axes.get(&r.venue).is_some_and(|ws| {
-                ws.iter()
-                    .any(|w| w.code == r.window_ref && w.emission == "Continuous")
-            }) || !matches!(r.interval_minutes, 1 | 3 | 5 | 15 | 30)
-                || r.covered_seconds <= 0
-                || r.covered_seconds >= i64::from(r.interval_minutes) * 60
-                || r.edge != "close"
-                || r.provider.is_empty()
-                || (r.policy == PartialPolicy::OptionalOrMerged
-                    && r.merge_destination_label.is_none())
-            {
-                bail!("invalid fixture partial rule");
-            }
-        }
-        Ok(Self {
-            calendar,
-            contract,
-            declarations,
-            partial_rules,
-            fixture_sha256: hash(&fixture_raw),
-            grace_seconds: i64::from(grace_seconds),
-        })
+    pub(crate) fn with_loaded_calendar(calendar: C, dir: &Path, contract: Contract, grace_seconds: u32) -> Result<Self> {
+        let (raw, fixture_raw) = (fs::read(dir.join("candle-slot-contract.json"))?, fs::read(dir.join("candle-slot-fixtures.json"))?);
+        let loaded = parse_loaded_expectation_contract(&raw, &fixture_raw, &contract)?;
+        Ok(Self { calendar, contract, declarations: loaded.declarations, partial_rules: loaded.partial_rules, fixture_sha256: loaded.fixture_sha256, grace_seconds: i64::from(grace_seconds) })
     }
     fn proof(&self, dates: Vec<DateProof>) -> CalendarEvidence {
         CalendarEvidence::new(&self.contract.sha256, &self.fixture_sha256, dates)
@@ -235,37 +90,9 @@ impl<C> ExpectationEngine<C> {
 
 }
 impl<C: Calendar> ExpectationEngine<C> {
-    pub fn expected_slots(
-        &self,
-        market_session: &str,
-        trading_date: NaiveDate,
-        interval: &str,
-    ) -> Result<SlotOutcome> {
-        let session = MarketSession::parse(market_session)?;
+    pub fn expected_slots(&self, market_session: &str, trading_date: NaiveDate, interval: &str) -> Result<SlotOutcome> {
         let step = minute_step(interval)?;
-        let day = match self.day(session, trading_date, true) {
-            Ok(day) => day,
-            Err(e) => {
-                return Ok(SlotOutcome::Unavailable {
-                    reason: e.to_string(),
-                    calendar_state: CalendarState::Unverified,
-                    proof: self.proof(vec![]),
-                })
-            }
-        };
-        let calendar_proof = self.proof(day.proofs());
-        if !day.open() {
-            return Ok(SlotOutcome::KnownClosed { calendar_proof });
-        }
-        let slots = self.assemble_slots(session, trading_date, step, &day.entries)?;
-        if slots.is_empty() {
-            Ok(SlotOutcome::KnownClosed { calendar_proof })
-        } else {
-            Ok(SlotOutcome::Available {
-                slots,
-                calendar_proof,
-            })
-        }
+        resolve_expected_slots(market_session, |s| self.day(s, trading_date, true), |d| d.open(), |d| d.proofs(), |p| self.proof(p), |s, d| self.assemble_slots(s, trading_date, step, &d.entries))
     }
 
     fn assemble_slots(
@@ -457,134 +284,14 @@ fn local_epoch(date: NaiveDate, seconds: i64, zone: Tz) -> Result<i64> {
     crate::util::local_epoch(shifted, seconds, zone)
         .context("ambiguous_or_nonexistent_boundary")
 }
-fn clock_label(seconds: i64) -> String {
-    let s = seconds.rem_euclid(86400);
-    format!("{:02}{:02}{:02}", s / 3600, s / 60 % 60, s % 60)
-}
-
 /// Pure normalization contract, intentionally not connected to ingestion or
 /// existing rows. `previous_end` must be from the same continuous window.
 /// SinglePrint/provider-merged auction rows use their boundary without calling
 /// this helper. With no previous row, use the declared bucket boundary.
 /// Returned coverage start is distinct from its bucket label when
 /// a window opens at sub-minute precision (NXT main 09:00:30).
-pub fn boundary_fixed_start(
-    label: i64,
-    interval: &str,
-    window_start: i64,
-    previous_end: Option<i64>,
-) -> Result<i64> {
-    let step = minute_step(interval)?;
-    if window_start >= label || previous_end.is_some_and(|p| p < window_start || p >= label) {
-        bail!("contract_error: invalid normalization boundary");
-    }
-    Ok((label - step)
-        .max(window_start)
-        .max(previous_end.unwrap_or_else(|| (label - 1).div_euclid(step) * step)))
-}
-
-#[derive(Default)]
-struct Accumulator {
-    coverage: Vec<(i64, i64)>,
-    print_at: Option<i64>,
-    provenance: Vec<SlotProvenance>,
-    policies: BTreeMap<String, PartialPolicy>,
-}
-impl Accumulator {
-    fn extend(&mut self, other: Self) {
-        if !self.coverage.is_empty() && !other.coverage.is_empty() {
-            let providers: Vec<_> = self
-                .policies
-                .keys()
-                .chain(other.policies.keys())
-                .cloned()
-                .collect();
-            for provider in providers {
-                let left = self
-                    .policies
-                    .get(&provider)
-                    .copied()
-                    .unwrap_or(PartialPolicy::Required);
-                let right = other
-                    .policies
-                    .get(&provider)
-                    .copied()
-                    .unwrap_or(PartialPolicy::Required);
-                if left == PartialPolicy::Required || right == PartialPolicy::Required {
-                    self.policies.insert(provider, PartialPolicy::Required);
-                }
-            }
-        }
-        self.coverage.extend(other.coverage);
-        self.print_at = self.print_at.max(other.print_at);
-        self.provenance.extend(other.provenance);
-        for (provider, policy) in other.policies {
-            self.policies
-                .entry(provider)
-                .and_modify(|p| {
-                    if policy == PartialPolicy::Required {
-                        *p = policy;
-                    }
-                })
-                .or_insert(policy);
-        }
-    }
-    fn finish(mut self, ts: i64, step: i64, grace: i64) -> Slot {
-        self.coverage.sort();
-        let mut merged: Vec<(i64, i64)> = Vec::new();
-        for (a, b) in self.coverage {
-            if let Some(last) = merged.last_mut().filter(|last| a <= last.1) {
-                last.1 = last.1.max(b);
-            } else {
-                merged.push((a, b));
-            }
-        }
-        let covered: i64 = merged.iter().map(|(a, b)| b - a).sum();
-        self.provenance.sort();
-        self.provenance.dedup();
-        let window_ref = self
-            .provenance
-            .iter()
-            .filter(|p| p.emission == "Continuous")
-            .map(|p| format!("{}:{}", p.venue, p.window_ref))
-            .collect::<Vec<_>>()
-            .join("+");
-        let kind = if covered == step {
-            SlotKind::Full
-        } else if covered > 0 {
-            SlotKind::Partial {
-                covered_seconds: covered,
-                window_ref,
-            }
-        } else {
-            SlotKind::SinglePrint {
-                window_ref: self
-                    .provenance
-                    .iter()
-                    .filter(|p| p.emission == "SinglePrintAtBoundary")
-                    .map(|p| format!("{}:{}", p.venue, p.window_ref))
-                    .collect::<Vec<_>>()
-                    .join("+"),
-            }
-        };
-        let ts_end = merged
-            .last()
-            .map(|(_, b)| *b)
-            .unwrap_or(ts)
-            .max(self.print_at.unwrap_or(ts));
-        // A Full union has no partial exemption, even if one component does.
-        if matches!(kind, SlotKind::Full) {
-            self.policies.clear();
-        }
-        Slot {
-            ts,
-            ts_end,
-            kind,
-            provenance: self.provenance,
-            provider_partial_policies: self.policies,
-            settled_at: ts_end.saturating_add(grace),
-        }
-    }
+pub fn boundary_fixed_start(label: i64, interval: &str, window_start: i64, previous_end: Option<i64>) -> Result<i64> {
+    boundary_fixed_start_with_step(label, minute_step(interval)?, window_start, previous_end)
 }
 
 #[cfg(test)]

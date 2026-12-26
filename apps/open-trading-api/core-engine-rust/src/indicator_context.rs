@@ -56,6 +56,11 @@ impl EvalMarket {
     pub(crate) fn new(is_us: bool) -> Self {
         Self { tz: if is_us { MarketTimezone::Us } else { MarketTimezone::Kr } }
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_us(&self) -> bool {
+        self.tz == MarketTimezone::Us
+    }
 }
 
 /// Per-series evaluation context. `is_intraday` is decided by the evaluated

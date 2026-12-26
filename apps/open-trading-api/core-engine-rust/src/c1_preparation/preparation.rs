@@ -13,6 +13,7 @@ use crate::graph_runtime::model::{
     RuntimeSeriesRef,
 };
 
+use super::observation_core::minute_tf_minutes;
 use super::requirements;
 
 #[derive(Debug, Clone, Default)]
@@ -51,15 +52,6 @@ impl Requirements {
 fn include(series: &mut HashMap<RuntimeSeriesRef, usize>, key: RuntimeSeriesRef, bars: usize) {
     let value = series.entry(key).or_default();
     *value = (*value).max(bars);
-}
-
-fn minute_tf_minutes(timeframe: &str) -> Option<u64> {
-    let tf = normalize_series_timeframe(timeframe, "1d");
-    if !crate::indicator_context::is_intraday_timeframe(&tf) {
-        return None;
-    }
-    let n = tf[..tf.len() - 1].parse::<u64>().ok()?;
-    Some(if tf.ends_with('h') { n * 60 } else { n })
 }
 
 /// Rejects a minute strategy whose indicators cannot be reproduced identically

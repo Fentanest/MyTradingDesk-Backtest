@@ -52,12 +52,26 @@ pub(crate) fn chronological_minute_end(start: i64, minutes: u32) -> i64 {
     }
 }
 
-pub(crate) fn is_us_chronological_minute_bar(start: i64, minutes: u32) -> bool {
+fn is_us_chronological_minute_bar_mode(start: i64, minutes: u32, include_daytime: bool) -> bool {
     let end = chronological_minute_end(start, minutes);
     let first = us_session::at(start);
     let last = us_session::at(end - 1);
-    let chronological = |code| matches!(code, us_session::PREMARKET | us_session::REGULAR | us_session::AFTER);
+    let chronological = |code| {
+        matches!(
+            code,
+            us_session::PREMARKET | us_session::REGULAR | us_session::AFTER
+        ) || (include_daytime && code == us_session::DAYTIME)
+    };
     chronological(first.code) && chronological(last.code) && first.trading_date == last.trading_date
+}
+
+pub(crate) fn is_us_chronological_minute_bar(start: i64, minutes: u32) -> bool {
+    is_us_chronological_minute_bar_mode(start, minutes, false)
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_us_chronological_minute_bar_with_daytime(start: i64, minutes: u32) -> bool {
+    is_us_chronological_minute_bar_mode(start, minutes, true)
 }
 
 pub(crate) fn relabel_minute_bars_to_interval_start(candles: &mut [crate::ls_rest::OverseasCandle], ncnt: u32) {

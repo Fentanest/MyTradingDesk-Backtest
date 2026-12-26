@@ -301,55 +301,12 @@ pub(crate) fn fetch_us_historical_candles_for_session_proven(
     }
 }
 
-pub(crate) fn candle_cache_key(code: &str, signal_timeframe: &str) -> String {
-    format!(
-        "{}::{}",
-        code.trim().to_uppercase(),
-        normalize_signal_timeframe(signal_timeframe)
-    )
-}
-
-/// N2 watch-bot cache boundary: every evaluation-owned equity series is scoped
-/// to the user's selected session. Keeping this composition in one function
-/// prevents readers (notably held-symbol correlation) from falling back to the
-/// legacy unqualified preview key.
-pub(crate) fn session_candle_cache_key(
-    session: &str,
-    code: &str,
-    signal_timeframe: &str,
-) -> String {
-    let normalized = crate::session_evaluation::normalize_session_token(session)
-        .unwrap_or_else(|| session.trim());
-    let market = if matches!(normalized, "J" | "NX" | "UN") {
-        "kr"
-    } else if matches!(normalized, "daytime" | "premarket" | "regular" | "after") {
-        "us"
-    } else {
-        "unknown"
-    };
-    let daily_or_longer = signal_timeframe_intraday_minutes(signal_timeframe).is_none();
-    let axis = crate::session_evaluation::session_storage_axis(normalized, daily_or_longer)
-        .unwrap_or("unavailable");
-    format!(
-        "{market}::{axis}::{normalized}::{}",
-        candle_cache_key(code, signal_timeframe)
-    )
-}
-
-fn signal_timeframe_intraday_minutes(signal_timeframe: &str) -> Option<u32> {
-    match normalize_signal_timeframe(signal_timeframe).as_str() {
-        "1m" => Some(1),
-        "3m" => Some(3),
-        "5m" => Some(5),
-        "10m" => Some(10),
-        "15m" => Some(15),
-        "30m" => Some(30),
-        "60m" => Some(60),
-        "120m" => Some(120),
-        "240m" => Some(240),
-        _ => None,
-    }
-}
+pub(crate) use crate::series_fetch_core::{candle_cache_key, session_candle_cache_key};
+use crate::series_fetch_core::signal_timeframe_intraday_minutes;
+#[cfg(test)]
+use crate::series_fetch_core::{
+    batch_axis, candle_batch_policy, validate_candle_batch_policy, CandleBatchPolicy,
+};
 
 fn signal_timeframe_history_days(signal_timeframe: &str) -> i64 {
     match normalize_signal_timeframe(signal_timeframe).as_str() {
@@ -385,18 +342,6 @@ fn aggregate_intraday_candles(
 pub(crate) enum FetchOutcome {
     Loaded(Vec<candle::Candle>),
     SourceError(String),
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CandleBatchPolicy {
-    revision: String,
-    max_codes: usize,
-    max_bars: usize,
-    max_body_bytes: usize,
-    max_response_bytes: usize,
-    timeout_ms: u64,
-    concurrency: usize,
 }
 
 #[derive(serde::Serialize)]
@@ -470,70 +415,8 @@ pub(crate) struct CheckedCandleBatchSeries {
 
 impl CheckedCandleBatchSeries {
     pub(crate) fn into_checked_bars(self) -> Result<Vec<candle::Candle>, String> {
-        for value in [
-            &self.source,
-            &self.session,
-            &self.capture_coverage,
-            &self.finality,
-        ] {
-            if value.as_deref().is_some_and(|text| text.trim().is_empty()) {
-                return Err("batch_result_provenance_invalid".into());
-            }
-        }
-        if self
-            .observed_at
-            .as_deref()
-            .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_err())
-        {
-            return Err("batch_result_observed_at_invalid".into());
-        }
-        if self
-            .newest_ts
-            .is_some_and(|ts| self.bars.last().is_none_or(|bar| bar.ts != ts))
-        {
-            return Err("batch_result_newest_ts_mismatch".into());
-        }
-        Ok(self.bars)
-    }
-
-}
-
-fn candle_batch_policy() -> Result<CandleBatchPolicy, String> {
-    let raw = std::env::var("MARKET_CANDLE_BATCH_POLICY_JSON")
-        .map_err(|_| "batch_capability_policy_unavailable".to_string())?;
-    let policy: CandleBatchPolicy =
-        serde_json::from_str(&raw).map_err(|_| "batch_capability_policy_invalid".to_string())?;
-    validate_candle_batch_policy(&policy)?;
-    Ok(policy)
-}
-
-fn validate_candle_batch_policy(policy: &CandleBatchPolicy) -> Result<(), String> {
-    if policy.max_codes == 0
-        || policy.max_codes > 200
-        || policy.max_bars == 0
-        || policy.max_bars > 1560
-        || policy.max_body_bytes == 0
-        || policy.max_body_bytes > 64 * 1024
-        || policy.max_response_bytes < 4096
-        || policy.max_response_bytes > 64 * 1024 * 1024
-        || policy.timeout_ms < 10
-        || policy.timeout_ms > 30_000
-        || policy.concurrency == 0
-        || policy.concurrency > 32
-        || policy.revision.trim().is_empty()
-    {
-        return Err("batch_capability_policy_invalid".into());
-    }
-    Ok(())
-}
-
-fn batch_axis(session: &str) -> Result<(&'static str, String), String> {
-    match session {
-        "J" => Ok(("krx", "j".into())),
-        "NX" => Ok(("nxt", "nx".into())),
-        "UN" => Ok(("unified", "un".into())),
-        "daytime" | "premarket" | "regular" | "after" => Ok(("us", session.into())),
-        _ => Err(format!("unsupported batch session: {session}")),
+        let meta = [self.source.as_deref(), self.session.as_deref(), self.capture_coverage.as_deref(), self.finality.as_deref()];
+        crate::series_fetch_core::validate_checked_batch_bars(self.bars, meta, self.observed_at.as_deref(), self.newest_ts)
     }
 }
 

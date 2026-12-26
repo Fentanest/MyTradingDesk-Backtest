@@ -81,6 +81,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::master::unzip_first_entry;
+pub use crate::master_parser_core::{
+    check_sanity, parse_cod, MasterSourceSpec, UsMasterCatalog, UsMasterCatalogEntry,
+    UsMasterCounts, UsMasterRecord, UsMasterSourceMeta, SOURCES,
+};
 
 #[derive(serde::Deserialize)]
 pub(crate) struct UsMasterCollectQuery {
@@ -93,235 +97,16 @@ pub(crate) struct UsMasterCollectQuery {
 /// 마스터 파일이 놓인 KIS 정적 배포 경로. 국장 `.mst.zip` 과 같은 디렉터리다.
 pub const MASTER_BASE_URL: &str = "https://new.real.download.dws.co.kr/common/master/";
 
-/// 한 거래소 마스터 파일의 명세. `exchange_id` 는 파일 안 `[1]` 필드의 기대값이고,
-/// 실제 값은 레코드에서 읽는다(여기 값은 대조용이다 — 추측으로 덮어쓰지 않는다).
-#[derive(Debug, Clone, Copy)]
-pub struct MasterSourceSpec {
-    pub exchange: &'static str,
-    pub exchange_id: &'static str,
-    pub file: &'static str,
-}
-
-/// 다운로드 대상 3종. **순서가 규약이다** — 심볼이 두 거래소에 겹치면 앞이 이긴다
-/// (실측 중복 0건이지만 스토어 경로가 `{SYMBOL}.csv` 로 거래소를 안 담으므로
-/// 계약을 명시해 둔다).
-pub const SOURCES: [MasterSourceSpec; 3] = [
-    MasterSourceSpec {
-        exchange: "NAS",
-        exchange_id: "22",
-        file: "nasmst.cod.zip",
-    },
-    MasterSourceSpec {
-        exchange: "NYS",
-        exchange_id: "21",
-        file: "nysmst.cod.zip",
-    },
-    MasterSourceSpec {
-        exchange: "AMS",
-        exchange_id: "23",
-        file: "amsmst.cod.zip",
-    },
-];
-
 impl MasterSourceSpec {
     pub fn url(&self) -> String {
         format!("{MASTER_BASE_URL}{}", self.file)
     }
 }
 
-/// 탭 구분 레코드의 필드 수. 실측 3파일 전건 24이며, **다르면 그 줄을 버린다**
-/// (밀린 인덱스로 엉뚱한 값을 읽느니 사유를 남기고 빠지는 편이 낫다).
-const FIELD_COUNT: usize = 24;
-
-const F_NATIONAL_CODE: usize = 0;
-const F_EXCHANGE_ID: usize = 1;
-const F_EXCHANGE_CODE: usize = 2;
-const F_EXCHANGE_NAME: usize = 3;
-const F_SYMBOL: usize = 4;
-const F_KOREA_NAME: usize = 6;
-const F_ENGLISH_NAME: usize = 7;
-const F_SECURITY_TYPE: usize = 8;
-const F_CURRENCY: usize = 9;
-const F_INDUSTRY_CODE: usize = 19;
-const F_TICK_SIZE_TYPE: usize = 21;
-const F_CLASSIFICATION: usize = 22;
-
 /// 백필 대상으로 삼을 `Security type`. 실측상 100% 통과하므로 **명단 축소 효과는
 /// 0 이고, 스키마 계약 방어용**이다 — 나중에 지수(`1`)·워런트(`4`)가 섞여 들어오면
 /// 그 즉시 `exclude_reason` 으로 드러난다.
 const ELIGIBLE_SECURITY_TYPES: [&str; 2] = ["2", "3"];
-
-// ---------------------------------------------------------------------------
-// 파싱
-// ---------------------------------------------------------------------------
-
-/// 마스터 한 줄에서 우리가 쓰는 필드만 뽑은 것. 24필드 전부를 들고 다니지 않는
-/// 이유는 나머지(호가단위 상세, 주문수량 등)가 명단·검색·조회축 어디에도 쓰이지
-/// 않기 때문이다. 필요해지면 여기에 필드를 늘리면 된다(원본 zip 은 보관한다).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsMasterRecord {
-    /// `[4] Symbol` — 정규화 전 원본. `/` 가 섞인 우선주·유닛이 실측 465건 있다.
-    pub raw_symbol: String,
-    /// `[2] Exchange code` — `NAS` / `NYS` / `AMS`.
-    pub exchange: String,
-    /// `[1] Exchange id` — `22` / `21` / `23`. LS `exchcd`(81/82)와 다른 축이다.
-    pub exchange_id: String,
-    /// `[3] Exchange name` — `나스닥` / `뉴욕` / `아멕스` (cp949 한글).
-    pub exchange_name: String,
-    /// `[6] Korea name`.
-    pub name_ko: String,
-    /// `[7] English name`.
-    pub name_en: String,
-    /// `[8] Security type` — `1`지수 `2`주식 `3`ETP `4`워런트.
-    pub security_type: String,
-    /// `[9] currency` — 실측 전건 `USD`.
-    pub currency: String,
-    /// `[19] 업종분류코드`.
-    pub industry_code: String,
-    /// `[21] Tick size Type`.
-    pub tick_size_type: String,
-    /// `[22] 구분코드` — `001`ETF `002`ETN `003`ETC `004`Others `005`VIX ETF
-    /// `006`VIX ETN. 주식은 공백 3자라 트림 후 빈 문자열이 된다.
-    pub classification: String,
-}
-
-/// 한 파일 파싱 결과 + 버린 줄의 사유. 사유를 세지 않으면 "12,693 이어야 하는데
-/// 12,600 이 나왔다"를 나중에 설명할 수 없다.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ParseOutcome {
-    pub records: Vec<UsMasterRecord>,
-    /// 필드 수가 24가 아니라 버린 줄.
-    pub skipped_field_count: usize,
-    /// `[4] Symbol` 이 빈 줄.
-    pub skipped_empty_symbol: usize,
-    /// `[2] Exchange code` 또는 `[1] Exchange id` 가 그 파일의 기대값과 다른 줄
-    /// (버리지 않고 세기만 한다 — 값은 레코드 쪽을 믿는다).
-    pub exchange_mismatch: usize,
-}
-
-/// 미장 마스터(`*.COD`) 한 파일 파싱.
-///
-/// `spec` 은 **검증용**이다 — 거래소는 레코드의 `[2]`/`[1]` 을 그대로 쓰고, 파일이
-/// 선언한 기대값과 어긋난 줄만 세어서 로그에 남긴다(배포 포맷이 바뀌었을 때
-/// 조용히 넘어가지 않게 한다. 추측으로 값을 고쳐 쓰지는 않는다).
-pub fn parse_cod(bytes: &[u8], spec: MasterSourceSpec) -> ParseOutcome {
-    let mut out = ParseOutcome::default();
-    for line in bytes.split(|b| *b == b'\n') {
-        // 지금 실측은 LF 단독이지만 CR 트림은 방어적으로 둔다(넣어서 손해가 없다).
-        let line = match line.last() {
-            Some(b'\r') => &line[..line.len() - 1],
-            _ => line,
-        };
-        if line.is_empty() {
-            continue; // 파일 끝 개행이 만드는 마지막 빈 줄.
-        }
-        let fields: Vec<&[u8]> = line.split(|b| *b == b'\t').collect();
-        if fields.len() != FIELD_COUNT {
-            out.skipped_field_count += 1;
-            continue;
-        }
-        let raw_symbol = decode_field(fields[F_SYMBOL]);
-        if raw_symbol.is_empty() {
-            out.skipped_empty_symbol += 1;
-            continue;
-        }
-        let exchange = decode_field(fields[F_EXCHANGE_CODE]);
-        let exchange_id = decode_field(fields[F_EXCHANGE_ID]);
-        if !exchange.eq_ignore_ascii_case(spec.exchange) || exchange_id != spec.exchange_id {
-            out.exchange_mismatch += 1;
-        }
-        out.records.push(UsMasterRecord {
-            raw_symbol,
-            exchange,
-            exchange_id,
-            exchange_name: decode_field(fields[F_EXCHANGE_NAME]),
-            name_ko: decode_field(fields[F_KOREA_NAME]),
-            name_en: decode_field(fields[F_ENGLISH_NAME]),
-            security_type: decode_field(fields[F_SECURITY_TYPE]),
-            currency: decode_field(fields[F_CURRENCY]),
-            industry_code: decode_field(fields[F_INDUSTRY_CODE]),
-            tick_size_type: decode_field(fields[F_TICK_SIZE_TYPE]),
-            classification: decode_field(fields[F_CLASSIFICATION]),
-            // `[0] National code`(전건 `US`)는 대조만 하고 보관하지 않는다.
-        });
-        debug_assert_eq!(decode_field(fields[F_NATIONAL_CODE]), "US");
-    }
-    out
-}
-
-/// cp949 한 필드 디코드. 탭으로 이미 잘린 뒤라 경계가 확정돼 있고, cp949 다바이트
-/// 트레일 범위에 `0x09` 가 없어 바이트 단위 분리가 안전하다(실측 검증).
-fn decode_field(b: &[u8]) -> String {
-    let (decoded, _enc, _had_errors) = encoding_rs::EUC_KR.decode(b);
-    decoded.trim().to_string()
-}
-
-// ---------------------------------------------------------------------------
-// 카탈로그(정본)
-// ---------------------------------------------------------------------------
-
-/// 명단 한 줄. **거른 종목도 지우지 않고** `eligible=false` + `exclude_reason` 으로
-/// 남긴다 — "왜 12,693 이 아니라 12,228 인가"를 나중에 이 파일만 보고 답할 수 있어야
-/// 한다.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsMasterCatalogEntry {
-    /// 스토어/조회 키(대문자 `A-Z0-9.-`). 정규화에 실패했으면 `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub symbol: Option<String>,
-    #[serde(flatten)]
-    pub record: UsMasterRecord,
-    /// LS 조회 축(`81` 뉴욕·아멕스 / `82` 나스닥). `normalize_exchcd` 단일 진실원.
-    pub exchcd: String,
-    /// 백필/승격 대상인가.
-    pub eligible: bool,
-    /// 제외 사유(`symbol_charset` / `security_type` / `duplicate_symbol`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exclude_reason: Option<String>,
-}
-
-/// 한 다운로드 소스의 출처 기록. 다음 런의 조건부 GET(`If-Modified-Since`)과
-/// 거래소별 sanity floor 가 이 값을 쓴다.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsMasterSourceMeta {
-    pub exchange: String,
-    pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_modified: Option<String>,
-    pub zip_bytes: usize,
-    pub raw_bytes: usize,
-    pub records: usize,
-    #[serde(default)]
-    pub skipped_field_count: usize,
-    #[serde(default)]
-    pub skipped_empty_symbol: usize,
-    #[serde(default)]
-    pub exchange_mismatch: usize,
-    /// 보관한 원본 zip 경로(실패하면 `None` — 보관 실패가 갱신을 막지는 않는다).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archived_zip: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsMasterCounts {
-    pub total: usize,
-    pub eligible: usize,
-    pub excluded: usize,
-    pub by_exchange: BTreeMap<String, usize>,
-    pub by_security_type: BTreeMap<String, usize>,
-    pub by_exclude_reason: BTreeMap<String, usize>,
-    /// `exchcd` 별 대상 종목 수(81/82) — LS 조회 축 기준 분포.
-    pub eligible_by_exchcd: BTreeMap<String, usize>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsMasterCatalog {
-    /// 이 카탈로그가 만들어진 시각(RFC3339 UTC). `us-symbols.json` 각 행의
-    /// `last_seen_in_master` 와 비교해 상폐·티커변경 후보를 판정한다.
-    pub synced_at: String,
-    pub sources: Vec<UsMasterSourceMeta>,
-    pub counts: UsMasterCounts,
-    pub symbols: Vec<UsMasterCatalogEntry>,
-}
 
 /// `{data_root}/catalog/kis-us/us-master-latest.json`.
 pub fn catalog_path(data_root: &str) -> PathBuf {
@@ -421,56 +206,6 @@ pub fn build_catalog(
         counts,
         symbols,
     }
-}
-
-/// 갱신을 받아들일지 판정한다. 통과하지 못하면 **기존 파일을 그대로 둔다**.
-///
-/// 총합이 아니라 거래소별로 보는 이유: NYS 는 전체의 22.5% 라 통째로 비어도
-/// 총합 기준 70% 문턱을 통과해 버린다.
-pub fn check_sanity(prev: Option<&UsMasterCatalog>, next: &UsMasterCatalog) -> Result<()> {
-    for src in &next.sources {
-        if src.records == 0 {
-            bail!(
-                "{} 마스터가 0건 — 기존 명단을 덮어쓰지 않는다 ({})",
-                src.exchange,
-                src.url
-            );
-        }
-    }
-    if next.counts.eligible == 0 {
-        bail!("대상 종목이 0건 — 기존 명단을 덮어쓰지 않는다");
-    }
-    let Some(prev) = prev else {
-        return Ok(()); // 최초 수집: 기준값이 없다.
-    };
-    let ratio = crate::master::sanity_min_ratio();
-    if ratio <= 0.0 {
-        return Ok(()); // 운영 탈출구(KIS_MASTER_SANITY_MIN_RATIO=0).
-    }
-    for src in &next.sources {
-        let Some(before) = prev
-            .sources
-            .iter()
-            .find(|s| s.exchange == src.exchange)
-            .map(|s| s.records)
-        else {
-            continue; // 새 거래소: 비교 대상이 없다.
-        };
-        if before == 0 {
-            continue;
-        }
-        let floor = (before as f64 * ratio).round() as usize;
-        if src.records < floor {
-            bail!(
-                "{} 마스터가 {}건으로 직전 {}건 대비 {:.0}% 미만이다 — 기존 명단을 유지한다",
-                src.exchange,
-                src.records,
-                before,
-                ratio * 100.0
-            );
-        }
-    }
-    Ok(())
 }
 
 /// 카탈로그를 원자적으로 쓴다(쓰다 죽어도 잘린 JSON 이 남지 않는다).
@@ -645,39 +380,8 @@ pub fn promote_to_universe(data_root: &str, catalog: &UsMasterCatalog) -> Result
 /// `Vec<UsSymbol>` 이 아니라 `Vec<Value>` 로 읽는 이유: `UsSymbol` 로 왕복시키면
 /// 이 모듈이 붙인 확장 필드가 그 자리에서 전부 날아간다.
 fn load_manifest_rows(path: &Path) -> Result<BTreeMap<String, Map<String, Value>>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
-    };
-    if text.trim().is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let rows: Vec<Value> = serde_json::from_str(&text)
-        .with_context(|| format!("{} 파싱 실패 — 덮어쓰지 않는다", path.display()))?;
-    let mut index = BTreeMap::new();
-    for row in rows {
-        let Value::Object(obj) = row else {
-            bail!(
-                "{} 에 객체가 아닌 행이 있다 — 덮어쓰지 않는다",
-                path.display()
-            );
-        };
-        let Some(symbol) = obj
-            .get("symbol")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        else {
-            bail!(
-                "{} 에 symbol 없는 행이 있다 — 덮어쓰지 않는다",
-                path.display()
-            );
-        };
-        if index.insert(symbol.clone(), obj).is_some() {
-            tracing::warn!("us-symbols.json 에 중복 심볼 {symbol} — 마지막 행을 남긴다");
-        }
-    }
-    Ok(index)
+    let text = match std::fs::read_to_string(path) { Ok(t) => t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()), Err(e) => return Err(e).with_context(|| format!("read {}", path.display())) };
+    crate::master_parser_core::parse_manifest_rows(&text, &path.display().to_string())
 }
 
 // ---------------------------------------------------------------------------

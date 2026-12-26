@@ -5,65 +5,19 @@
 //! No broker credentials are needed. NXT's separate trading roster is untouched.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Symbol {
-    pub code: String,
-    pub name: String,
-    pub market: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DomesticMasterSymbol {
-    pub code: String,
-    pub name: String,
-    pub market: String,
-    pub etf_gubun: String,
-    pub security_group: String,
-    pub is_spac: bool,
-}
-
-/// Append-only-in-meaning membership ledger for point-in-time backtests. The
-/// current `symbols.json` remains a replaceable serving snapshot; this file is
-/// the durable history and therefore never infers membership before its first
-/// observed master snapshot.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DomesticLifecycleLedger {
-    pub schema_version: u32,
-    pub updated_at: String,
-    #[serde(default)]
-    pub symbols: BTreeMap<String, DomesticLifecycleSymbol>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DomesticLifecycleSymbol {
-    pub code: String,
-    #[serde(default)]
-    pub generations: Vec<DomesticLifecycleGeneration>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DomesticLifecycleGeneration {
-    pub generation: u32,
-    pub name: String,
-    pub market: String,
-    pub etf_gubun: String,
-    pub security_group: String,
-    pub is_spac: bool,
-    pub first_observed_at: String,
-    pub last_observed_at: String,
-    #[serde(default)]
-    pub inactive_observed_at: Option<String>,
-    #[serde(default)]
-    pub relisted_after: Option<String>,
-}
+pub use crate::master_parser_core::{
+    lifecycle_generation_at, parse_mst, DomesticLifecycleGeneration, DomesticLifecycleLedger,
+    DomesticLifecycleSymbol, DomesticMasterSymbol, Symbol,
+};
+pub(crate) use crate::master_parser_core::{
+    ascii_trim, same_identity, sanity_min_ratio, unzip_first_entry,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PointInTimeMembershipEvidence {
@@ -108,14 +62,6 @@ pub fn membership_status_verified(status: &str) -> bool {
         status,
         "verified" | "verified_official" | "verified_terminal"
     )
-}
-
-fn same_identity(left: &DomesticLifecycleGeneration, right: &DomesticMasterSymbol) -> bool {
-    left.name == right.name
-        && left.market == right.market
-        && left.etf_gubun == right.etf_gubun
-        && left.security_group == right.security_group
-        && left.is_spac == right.is_spac
 }
 
 const DOMESTIC_CATALOG_DIR: &str = "shared/catalog/kr";
@@ -243,37 +189,6 @@ fn update_lifecycle_ledger(
     let text = serde_json::to_string_pretty(&ledger)?;
     crate::backfill_util::write_atomic(&lifecycle_path, &text)
         .context("write symbol-lifecycle.json")
-}
-
-/// Return the one observed generation active at `at`. `None` is intentionally
-/// ambiguous between inactive and pre-ledger history; callers that require PIT
-/// membership must fail closed rather than backfill it from today's master.
-pub fn lifecycle_generation_at<'a>(
-    ledger: &'a DomesticLifecycleLedger,
-    code: &str,
-    at: &str,
-) -> Option<&'a DomesticLifecycleGeneration> {
-    let query = chrono::DateTime::parse_from_rfc3339(at).ok()?;
-    ledger
-        .symbols
-        .get(code)?
-        .generations
-        .iter()
-        .find(|generation| {
-            let Ok(first) = chrono::DateTime::parse_from_rfc3339(&generation.first_observed_at)
-            else {
-                return false;
-            };
-            let before_inactive = generation
-                .inactive_observed_at
-                .as_deref()
-                .map(chrono::DateTime::parse_from_rfc3339)
-                .transpose()
-                .ok()
-                .flatten()
-                .is_none_or(|inactive| query < inactive);
-            first <= query && before_inactive
-        })
 }
 
 pub fn point_in_time_membership_evidence(
@@ -599,20 +514,6 @@ pub fn parse_t8436(payload: &Value) -> Result<Vec<DomesticMasterSymbol>> {
     Ok(out)
 }
 
-/// 갱신을 받아들이는 최소 비율(직전 성공 건수 대비). `0` 으로 두면 검사를 끈다 —
-/// 상장 규칙이 실제로 크게 바뀐 날의 운영 탈출구다.
-///
-/// 국장/미장 마스터가 같은 서버·같은 배치라 문턱도 하나로 둔다
-/// ([`crate::us_master`] 가 거래소별 floor 에 그대로 쓴다).
-pub(crate) fn sanity_min_ratio() -> f64 {
-    std::env::var("SYMBOL_MASTER_SANITY_MIN_RATIO")
-        .or_else(|_| std::env::var("KIS_MASTER_SANITY_MIN_RATIO"))
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| (0.0..=1.0).contains(v))
-        .unwrap_or(0.7)
-}
-
 /// 서버가 빈/잘린 파일을 줬을 때 기존 명단을 `[]` 로 덮지 않게 막는다.
 ///
 /// 이 방어가 없던 동안 실패 모드가 조용했다: 파싱 0건이면 `symbols.json` 이 빈
@@ -781,110 +682,6 @@ fn parse_domestic(
         });
     }
     Ok(out)
-}
-
-/// KIS 마스터 zip 은 항상 엔트리 1개짜리라, 두어 개 엔드포인트 때문에 `zip` 크레이트를
-/// 끌어오는 대신 로컬 파일 헤더를 직접 읽는다.
-///
-/// 실측(2026-08-09) 4파일 전부 **DEFLATE(method=8)** 다 —
-/// `kospi_code.mst.zip` / `nasmst.cod.zip` / `nysmst.cod.zip` / `amsmst.cod.zip`
-/// 모두 `flag=0x0002, comp=8`. 예전 주석은 "STORED" 라고 적었는데 사실이 아니었고,
-/// 실제로 도는 경로는 아래 `8` 분기다. STORED 분기는 방어적으로만 남겨 둔다.
-///
-/// 헤더의 `compressed_size` 를 믿을 수 있는 전제는 **데이터 디스크립터 비트가
-/// 꺼져 있다**는 것이다(실측 4파일 모두 꺼짐). 켜져 있으면 크기 필드가 0 이라
-/// 조용히 빈 본문을 읽게 되므로 그 자리에서 거절한다.
-///
-/// [`crate::us_master`] 가 미장 `.cod.zip` 3종에 그대로 재사용한다(엔트리 이름을
-/// 보지 않으므로 대문자 `NASMST.COD` 든 소문자 `kospi_code.mst` 든 무관하다).
-pub(crate) fn unzip_first_entry(data: &[u8]) -> Result<Vec<u8>> {
-    // Local file header signature 0x04034b50.
-    if data.len() < 30 || &data[0..4] != b"PK\x03\x04" {
-        anyhow::bail!("not a ZIP archive (no PK header)");
-    }
-    let flags = u16::from_le_bytes([data[6], data[7]]);
-    if flags & 0x08 != 0 {
-        anyhow::bail!("zip local header has the data-descriptor bit set; size fields are unusable");
-    }
-    let compression = u16::from_le_bytes([data[8], data[9]]);
-    let compressed_size = u32::from_le_bytes([data[18], data[19], data[20], data[21]]) as usize;
-    let uncompressed_size = u32::from_le_bytes([data[22], data[23], data[24], data[25]]) as usize;
-    let name_len = u16::from_le_bytes([data[26], data[27]]) as usize;
-    let extra_len = u16::from_le_bytes([data[28], data[29]]) as usize;
-    let body_start = 30 + name_len + extra_len;
-    let body_end = body_start
-        .checked_add(compressed_size)
-        .context("zip header size overflow")?;
-    if body_end > data.len() {
-        anyhow::bail!(
-            "zip body truncated: need {body_end} bytes, archive has {}",
-            data.len()
-        );
-    }
-
-    let body = &data[body_start..body_end];
-    match compression {
-        0 => Ok(body.to_vec()), // STORED
-        8 => {
-            // 헤더의 `uncompressed_size` 는 신뢰 대상이 아니라 힌트다 — 상한을 씌워
-            // 손상된 값이 거대한 선할당을 만들지 못하게 한다(내용은 어차피 다 읽는다).
-            const RESERVE_CAP: usize = 64 << 20;
-            let reserve = uncompressed_size.max(body.len() * 2).min(RESERVE_CAP);
-            let mut out = Vec::with_capacity(reserve);
-            let mut decoder = DeflateDecoder::new(body);
-            decoder.read_to_end(&mut out).context("inflate")?;
-            Ok(out)
-        }
-        n => anyhow::bail!("unsupported zip compression method: {n}"),
-    }
-}
-
-/// Parse one fixed-width KIS master file. Each line is a record; we extract
-/// code (offset 0..9) and name (offset 21..61, 40-byte EUC-KR field).
-///
-/// The layout matches the official KIS `kospi_code.mst` / `kosdaq_code.mst`
-/// specification: a fixed-width text file where the issuer name occupies
-/// exactly 40 bytes after a 12-byte standard-code field.
-pub fn parse_mst(bytes: &[u8], market: &'static str) -> Vec<Symbol> {
-    let mut out = Vec::new();
-    for line in bytes.split(|b| *b == b'\n') {
-        if line.len() < 61 {
-            continue;
-        }
-        let code = ascii_trim(&line[0..9]);
-        if code.is_empty() {
-            continue;
-        }
-        let name = decode_name(&line[21..61]);
-        if name.is_empty() {
-            continue;
-        }
-        out.push(Symbol {
-            code,
-            name,
-            market: market.to_string(),
-        });
-    }
-    out
-}
-
-fn ascii_trim(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).trim().to_string();
-    s
-}
-
-/// Decode a CP949 (Windows Korean) byte slice — KIS master files use this
-/// legacy Korean encoding. `encoding_rs::EUC_KR` is the CP949 superset that
-/// covers all KIS symbol names.
-fn decode_name(b: &[u8]) -> String {
-    let end = b
-        .iter()
-        .rposition(|&c| c != 0 && c != b' ')
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let slice = &b[..end];
-    let (decoded, _enc, _had_errors) = encoding_rs::EUC_KR.decode(slice);
-    decoded.trim().to_string()
 }
 
 #[cfg(test)]
