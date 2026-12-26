@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useOutsideClick } from "@/generated/frontend-shared/hooks/use-outside-click";
 import { listBacktestJobs } from "@/lib/api/backtest";
 import { strategyText, statusTimestamp } from "@/lib/display";
 import { useFocusTrap } from "@/lib/strategy-editor/useFocusTrap";
@@ -15,46 +16,70 @@ export function backtestJobStateLabel(state: string): string {
   return stateLabel[state] ?? "처리 중";
 }
 
-export function RecentBacktests({ currentRun, busy, onOpen }: {
+export function RecentBacktests({ currentRun, busy, onOpen, open, onOpenChange }: {
   currentRun?: string;
   busy: boolean;
   onOpen: (jobId: string) => void;
+  open?: boolean;
+  onOpenChange?: (next: boolean) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const isOpen = open ?? localOpen;
+  const setIsOpen = useCallback((next: boolean) => {
+    if (onOpenChange) onOpenChange(next);
+    else setLocalOpen(next);
+  }, [onOpenChange]);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const popoverRef = useFocusTrap<HTMLDivElement>(open, () => setOpen(false), triggerRef);
-  const [jobs, setJobs] = useState<BacktestJobStatus[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const popoverRef = useFocusTrap<HTMLDivElement>(isOpen, () => setIsOpen(false), triggerRef);
+  useOutsideClick([triggerRef, popoverRef], () => setIsOpen(false), isOpen);
   const [revision, setRevision] = useState(0);
+  const fetchKey = `${currentRun ?? ""}:${revision}`;
+  const [fetchState, setFetchState] = useState<{
+    key: string;
+    jobs: BacktestJobStatus[];
+    error: string;
+  }>({ key: "", jobs: [], error: "" });
+  const loading = fetchState.key !== fetchKey;
+  const jobs = fetchState.jobs;
+  const error = fetchState.key === fetchKey ? fetchState.error : "";
   const refresh = useCallback(() => setRevision(value => value + 1), []);
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
-    setLoading(true);
-    setError("");
     listBacktestJobs(undefined, { signal: controller.signal }).then(response => {
       if (!response.success) throw new Error("list unavailable");
-      if (!cancelled) setJobs([...response.data].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 10));
+      if (!cancelled) {
+        setFetchState({
+          key: fetchKey,
+          jobs: [...response.data].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 10),
+          error: "",
+        });
+      }
     }).catch(() => {
-      if (!cancelled) setError("최근 실행 목록을 불러오지 못했습니다. 다시 시도해 주세요.");
-    }).finally(() => { if (!cancelled) setLoading(false); });
+      if (!cancelled) {
+        setFetchState(prev => ({
+          key: fetchKey,
+          jobs: prev.jobs,
+          error: "최근 실행 목록을 불러오지 못했습니다. 다시 시도해 주세요.",
+        }));
+      }
+    });
     return () => { cancelled = true; controller.abort(); };
-  }, [currentRun, revision]);
+  }, [fetchKey]);
 
   return <div className="se-bt-history-wrap">
     <button
       ref={triggerRef}
       type="button"
-      className={`ds-btn ds-btn--secondary ds-btn--sm se-bt-popover-trigger${open ? " is-active" : ""}`}
-      aria-expanded={open}
+      className={`ds-btn ds-btn--secondary ds-btn--sm se-bt-popover-trigger${isOpen ? " is-active" : ""}`}
+      aria-expanded={isOpen}
       aria-haspopup="dialog"
-      aria-controls={open ? "backtest-history-popover" : undefined}
-      onClick={() => setOpen(value => !value)}
+      aria-controls={isOpen ? "backtest-history-popover" : undefined}
+      onClick={() => setIsOpen(!isOpen)}
     >
       이전 실행 <span aria-hidden="true">▾</span>
     </button>
-    {open && (
+    {isOpen && (
       <div ref={popoverRef} id="backtest-history-popover" role="dialog" aria-label="이전 실행" className="ds-card se-bt-popover se-bt-history-popover" tabIndex={-1}>
         <section className="ds-stack" aria-label="최근 실행">
           <div className="ds-row ds-backtest-wrap se-bt-popover-head">
@@ -75,7 +100,7 @@ export function RecentBacktests({ currentRun, busy, onOpen }: {
               <p className="ds-caption">{job.symbols.join(", ")} · {job.start_date} ~ {job.end_date}</p>
               <p className="ds-caption">{statusTimestamp(job.created_at, "실행 시각 미기록")}</p>
             </div>
-            {job.state === "completed" && job.result_available && <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy} aria-current={currentRun === job.job_id ? "true" : undefined} onClick={() => { setOpen(false); onOpen(job.job_id); }}>결과 보기</button>}
+            {job.state === "completed" && job.result_available && <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy} aria-current={currentRun === job.job_id ? "true" : undefined} onClick={() => { setIsOpen(false); onOpen(job.job_id); }}>결과 보기</button>}
           </div>)}
         </section>
       </div>

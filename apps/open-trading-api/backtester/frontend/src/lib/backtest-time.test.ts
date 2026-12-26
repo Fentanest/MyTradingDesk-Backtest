@@ -10,6 +10,7 @@ import {
   marketTimezone,
   normalizeTradeMarkerDate,
   parseBacktestDateKey,
+  shiftMonthsYmd,
 } from "./backtest-time";
 
 // 이 파일은 TZ=UTC / Asia/Seoul / America/New_York / Pacific/Kiritimati 로 모두 돌린다.
@@ -68,4 +69,14 @@ test("collection range labels: daily is the UTC date, minute is the market date"
   assert.equal(formatCollectionDateLabel(ts, "5m", "kr"), "2026-03-04");
   assert.equal(formatCollectionDateLabel(ts, "5m", "us"), "2026-03-03");
   assert.equal(formatCollectionDateLabel(null, "D", "kr"), "미확인");
+});
+
+test("shiftMonthsYmd clamps end-of-month dates without overflowing into the next month", () => {
+  assert.equal(shiftMonthsYmd("2026-05-31", -3), "2026-02-28");
+  assert.equal(shiftMonthsYmd("2024-05-31", -3), "2024-02-29");
+  assert.equal(shiftMonthsYmd("2026-01-31", 1), "2026-02-28");
+  assert.equal(shiftMonthsYmd("2026-03-31", -1), "2026-02-28");
+  assert.equal(shiftMonthsYmd("2026-01-15", -2), "2025-11-15");
+  assert.equal(shiftMonthsYmd("2026-11-30", 3), "2027-02-28");
+  assert.equal(shiftMonthsYmd("invalid", -3), "invalid");
 });

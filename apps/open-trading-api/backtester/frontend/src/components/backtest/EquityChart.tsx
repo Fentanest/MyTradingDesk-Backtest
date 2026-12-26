@@ -487,14 +487,14 @@ export function EquityChart({
               domain={yAxisDomain}
               width={70}
             />
-            <Tooltip content={renderEquityTooltip} position={{ x: 4, y: -210 }} wrapperStyle={{ zIndex: 5, pointerEvents: "none" }} />
+            <Tooltip content={renderEquityTooltip} wrapperStyle={{ zIndex: 5, pointerEvents: "none" }} />
             <ReferenceLine
               y={initialCapital}
               stroke={CHART_COLORS.reference}
               strokeDasharray="3 3"
               label={{
                 value: "초기자본",
-                position: "insideTopLeft",
+                position: "insideBottomRight",
                 fontSize: 10,
                 fill: CHART_COLORS.reference,
               }}

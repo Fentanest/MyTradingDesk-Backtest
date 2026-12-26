@@ -2,25 +2,24 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
-  buildSnapshot, deleteUniverse, exportUniverse, getUniverse, isBacktestSafe, listUniverses, runScreener, saveUniverse,
-  type ScreenerResult, type UniverseSummary,
+  buildSnapshot, deleteUniverse, exportUniverse, getUniverse, isBacktestSafe, listUniverses, saveUniverse,
+  type UniverseSummary,
 } from "@/lib/api/universes";
 import { ScreenerCriteriaFields } from "./ScreenerCriteriaFields";
 import { useScreenerForm, type ScreenerProps } from "./useScreenerForm";
+import { useScreenerRunner } from "./useScreenerRunner";
 
 export function UniverseScreenerPanel({ market, stocks, onApply }: ScreenerProps) {
   const form = useScreenerForm(market);
-  const [result, setResult] = useState<ScreenerResult | null>(null);
+  const { result, busy, setBusy, message, setMessage, execute } = useScreenerRunner(market, "요청에 실패했습니다.");
   const [filters, setFilters] = useState<Record<string, unknown>>({});
   const [saved, setSaved] = useState<UniverseSummary[]>([]);
   const [saveId, setSaveId] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
 
   const refresh = useCallback(async () => {
     try { setSaved((await listUniverses()).filter((u) => u.market === market)); }
     catch (e) { setMessage(e instanceof Error ? e.message : "유니버스 목록을 불러오지 못했습니다."); }
-  }, [market]);
+  }, [market, setMessage]);
   useEffect(() => { void refresh(); }, [refresh]);
 
   const guard = async (work: () => Promise<void>) => {
@@ -29,11 +28,11 @@ export function UniverseScreenerPanel({ market, stocks, onApply }: ScreenerProps
     finally { setBusy(false); }
   };
 
-  const run = () => guard(async () => {
+  const run = async () => {
     const clean = form.buildRequest();
     setFilters(clean as unknown as Record<string, unknown>);
-    setResult(await runScreener(clean));
-  });
+    await execute(clean);
+  };
 
   const download = (id: string, format: "json" | "csv") => guard(async () => {
     const url = URL.createObjectURL(await exportUniverse(id, format));

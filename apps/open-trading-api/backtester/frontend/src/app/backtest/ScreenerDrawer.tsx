@@ -1,31 +1,17 @@
 "use client";
 
-import { useState } from "react";
-import {
-  isBacktestSafe,
-  runScreener,
-  type ScreenerResult,
-} from "@/lib/api/universes";
+import { isBacktestSafe } from "@/lib/api/universes";
 import { ScreenerCriteriaFields } from "@/components/symbols/ScreenerCriteriaFields";
 import { useScreenerForm, type ScreenerProps } from "@/components/symbols/useScreenerForm";
+import { useScreenerRunner } from "@/components/symbols/useScreenerRunner";
 
 /** 종목 검색 아래 접이식 서랍에 들어가는 경량 유니버스 스크리너. */
 export function ScreenerDrawer({ market, stocks, onApply }: ScreenerProps) {
   const form = useScreenerForm(market);
-  const [result, setResult] = useState<ScreenerResult | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
+  const { result, busy, message, execute } = useScreenerRunner(market, "종목을 추출하지 못했습니다.");
 
   const run = async () => {
-    setBusy(true);
-    setMessage("");
-    try {
-      setResult(await runScreener(form.buildRequest()));
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "종목을 추출하지 못했습니다.");
-    } finally {
-      setBusy(false);
-    }
+    await execute(form.buildRequest());
   };
 
   return (

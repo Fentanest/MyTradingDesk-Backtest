@@ -10,6 +10,7 @@ import {
   getMasterStatus,
 } from "@/lib/api/symbols";
 import { UniverseScreenerPanel } from "./UniverseScreenerPanel";
+import { extractPastedStockCodes } from "./stock-paste";
 import { mapWithConcurrency } from "@/lib/api/symbol-names-cache";
 import {
   listBacktesterWorkspaceStocks,
@@ -337,12 +338,11 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
 
   const handlePaste = useCallback(
     (e: React.ClipboardEvent) => {
-      e.preventDefault();
       const pastedText = e.clipboardData.getData("text");
-      const codes = pastedText
-        .split(/[,\s]+/)
-        .map((c) => c.trim().toUpperCase())
-        .filter((c) => validCode(c, market));
+      const codes = extractPastedStockCodes(pastedText, market);
+      if (!codes || codes.length === 0) return;
+
+      e.preventDefault();
       const newCodes = codes.filter((c) => !stocks.includes(c));
       if (newCodes.length === 0) return;
 

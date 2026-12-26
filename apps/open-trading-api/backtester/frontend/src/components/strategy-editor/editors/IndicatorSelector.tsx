@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo, useCallback } from "react";
+import { useState, useMemo, useCallback, useEffect } from "react";
 import { Search, Plus, ChevronDown, ChevronRight, X, Settings2, Sparkles, Check, Lock, AlertTriangle } from "@/generated/frontend-shared/ui/icons";
 import { cn } from "@/lib/utils";
 import type {
@@ -88,6 +88,18 @@ export function IndicatorSelector({
   const [recentlyAdded, setRecentlyAdded] = useState<string | null>(null);
   // alias 편집 중인 로컬 값 (커밋 전 입력 중 상태)
   const [pendingAliases, setPendingAliases] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!showAddPanel) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setShowAddPanel(false);
+        setSearchQuery("");
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [showAddPanel]);
 
   // 이미 추가된 지표 ID 목록
   const addedIndicatorIds = useMemo(() => {
@@ -375,11 +387,13 @@ export function IndicatorSelector({
                   className="border border-slate-200 rounded-lg overflow-hidden bg-white"
                 >
                   {/* Header */}
-                  <div
-                    className="flex items-center justify-between px-3 py-2.5 cursor-pointer hover:bg-slate-50 transition-colors"
-                    onClick={() => setExpandedIndicator(isExpanded ? null : ind.id)}
-                  >
-                    <div className="flex items-center gap-3 flex-1 min-w-0">
+                  <div className="flex items-center justify-between px-3 py-2.5 hover:bg-slate-50 transition-colors">
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      className="flex items-center gap-3 flex-1 min-w-0 text-left cursor-pointer focus-ring rounded-lg"
+                      onClick={() => setExpandedIndicator(isExpanded ? null : ind.id)}
+                    >
                       <div className="flex items-center justify-center w-8 h-8 rounded-lg bg-slate-100">
                         {isExpanded ? (
                           <ChevronDown className="w-4 h-4 text-slate-500" />
@@ -406,8 +420,9 @@ export function IndicatorSelector({
                           )}
                         </div>
                       </div>
-                    </div>
+                    </button>
                     <button
+                      type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         onRemoveIndicator(ind.id);
@@ -884,7 +899,7 @@ export function IndicatorSelector({
                         )}
                         {isAdded && !isJustAdded && (
                           <span className="absolute -top-1 -right-1 w-5 h-5 bg-blue-500 rounded-full flex items-center justify-center text-[10px] text-white font-bold">
-                            {selectedIndicators.filter(i => i.indicatorId === def.id).length}
+                            {selectedIndicators.filter(i => String(resolveParamForDisplay(i.indicatorId, runtimeParams, "strategy.indicators[].id")) === def.id).length}
                           </span>
                         )}
                         <span className={cn(
@@ -933,7 +948,7 @@ export function IndicatorSelector({
                           {categoryIndicators.map((def) => {
                             const isAdded = addedIndicatorIds.has(def.id);
                             const isJustAdded = recentlyAdded === def.id;
-                            const count = selectedIndicators.filter(i => i.indicatorId === def.id).length;
+                            const count = selectedIndicators.filter(i => String(resolveParamForDisplay(i.indicatorId, runtimeParams, "strategy.indicators[].id")) === def.id).length;
                             const isUnimplemented = def.implemented === false;
 
                             return (

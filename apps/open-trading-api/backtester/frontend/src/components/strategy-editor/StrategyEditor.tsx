@@ -4,6 +4,8 @@ import { writeHandoff } from "@/lib/strategy-editor/handoff";
 import { useRouter } from "next/navigation";
 import { useStrategyBuilder, INITIAL_STATE } from "@/hooks/useStrategyBuilder";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
+import { useOutsideClick } from "@/generated/frontend-shared/hooks/use-outside-click";
+import { MAX_STRATEGY_HANDOFF_BYTES } from "@/generated/frontend-shared/utils/service-links";
 import { applyDefaultStopLoss } from "@/lib/strategy-editor/intent-strip";
 import { buildWtsStrategyHandoffUrl } from "@/lib/strategy-editor/wts-handoff";
 import { listStrategies, getStrategyYaml, saveStrategyYaml, type StrategyYamlArtifact } from "@/lib/api/strategies";
@@ -34,6 +36,7 @@ import {
 } from "@/lib/strategy-editor/intent-summary";
 import { STARTER_CARDS, buildStarterState, type StarterKind } from "@/lib/strategy-editor/strategy-starters";
 import { formatKstIsoDate } from "@/lib/markets/shared/desk-format";
+import { shiftMonthsYmd } from "@/lib/backtest-time";
 import { hasAnyCondition } from "@/generated/frontend-shared/strategy/condition-group";
 import { getIndicatorById } from "@/generated/frontend-shared/strategy/constants";
 import {
@@ -76,15 +79,10 @@ function templateFilterGroup(category?: string): Exclude<TemplateFilter, "all"> 
   if (category === "intraday" || category === "composite") return "multi";
   return "trend";
 }
-function ymd(date: Date): string {
-  return formatKstIsoDate(date);
-}
 const QUICK_TIMEFRAMES: readonly CanonicalStrategyTimeframe[] = ["1d", "1m", "3m", "5m", "15m", "30m", "60m", "1w"];
-function defaultPreviewInitial() {
-  const end = new Date();
-  const start = new Date(end);
-  start.setMonth(start.getMonth() - 6);
-  return { market: "kr" as const, symbol: "005930", timeframe: "1d", startDate: ymd(start), endDate: ymd(end) };
+function buildPreviewDateRange(): { startDate: string; endDate: string } {
+  const endDate = formatKstIsoDate(new Date());
+  return { startDate: shiftMonthsYmd(endDate, -6), endDate };
 }
 function hasAnyStageCondition(state: BuilderState): boolean {
   return hasAnyCondition(state.entry) || hasAnyCondition(state.exit) || hasAnyCondition(state.trading);
@@ -148,10 +146,13 @@ export function StrategyEditor() {
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
   const [autoPreview, setAutoPreview] = useState(true);
   const guard = useRef<HTMLDialogElement>(null), errorRef = useRef<HTMLDivElement>(null), pending = useRef<(() => void) | null>(null), returnFocus = useRef<HTMLElement | null>(null);
+  const bypassUnloadRef = useRef(false);
   const overflowButtonRef = useRef<HTMLButtonElement>(null);
+  const drawerTriggerRef = useRef<HTMLElement | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const menuRef = useFocusTrap<HTMLDivElement>(menuOpen, () => setMenuOpen(false), overflowButtonRef);
-  const drawerRef = useFocusTrap<HTMLDivElement>(drawerOpen, () => setDrawerOpen(false), overflowButtonRef);
+  useOutsideClick([menuRef, overflowButtonRef], () => setMenuOpen(false), menuOpen);
+  const drawerRef = useFocusTrap<HTMLDivElement>(drawerOpen, () => setDrawerOpen(false), drawerTriggerRef, { lockBodyScroll: true });
   const session = useRef(createStrategyValidationSession()), openSeq = useRef(0), openGenRef = useRef(0), consumedOpenGenRef = useRef(0);
   const yaml = useMemo(() => base ? editDocument(base.source, base.state, state) : buildYamlString(state), [base, state]);
   const dirty = strategyEditorDirty(yaml, savedSource, draft);
@@ -165,11 +166,23 @@ export function StrategyEditor() {
     () => [...new Set([...items.map(item => item.id), ...presets.map(preset => preset.id)])],
     [items, presets],
   );
-  const previewBaseInitial = useMemo(defaultPreviewInitial, []);
+  const [previewDates, setPreviewDates] = useState<{ startDate: string; endDate: string }>(() => ({
+    startDate: "",
+    endDate: "",
+  }));
+  useEffect(() => {
+    setPreviewDates(buildPreviewDateRange());
+  }, []);
   const effectiveTimeframe = normalizeStrategyTimeframe(state.watchBot?.signal_timeframe ?? state.signalTimeframe ?? "1d");
   const previewInitial = useMemo(
-    () => ({ ...previewBaseInitial, timeframe: effectiveTimeframe }),
-    [previewBaseInitial, effectiveTimeframe],
+    () => ({
+      market: "kr" as const,
+      symbol: "005930",
+      timeframe: effectiveTimeframe,
+      startDate: previewDates.startDate,
+      endDate: previewDates.endDate,
+    }),
+    [effectiveTimeframe, previewDates.startDate, previewDates.endDate],
   );
   const handleTimeframeChange = (nextTf: CanonicalStrategyTimeframe) => {
     builder.setWatchBot({ ...state.watchBot, signal_timeframe: nextTf });
@@ -194,6 +207,7 @@ export function StrategyEditor() {
   useEffect(() => {
     if (yaml === seenYamlRef.current) return; // effect re-run (StrictMode) without a yaml change
     seenYamlRef.current = yaml;
+    bypassUnloadRef.current = false;
     if (openGenRef.current > consumedOpenGenRef.current) { consumedOpenGenRef.current = openGenRef.current; return; } // open() just loaded this yaml
     session.current.invalidate(); setCheck(null); setMessage(""); setError("");
   }, [yaml]);
@@ -222,6 +236,7 @@ export function StrategyEditor() {
   useEffect(() => { void refresh(); }, [refresh]);
   function report(text: string) { setError(text); setTimeout(() => errorRef.current?.focus(), 0); }
   const request = useCallback((action: () => void) => {
+    bypassUnloadRef.current = false;
     if (!dirty) return action();
     const active = document.activeElement as HTMLElement | null;
     returnFocus.current = active && document.contains(active) && !active.closest(".se-menu, .se-drawer")
@@ -231,11 +246,19 @@ export function StrategyEditor() {
   }, [dirty]);
   function closeGuard() { guard.current?.close(); returnFocus.current?.focus(); }
   useEffect(() => {
-    const unload = (e: BeforeUnloadEvent) => { if (dirty) e.preventDefault(); };
-    const click = (e: MouseEvent) => { const link = (e.target as Element).closest?.("a[href]") as HTMLAnchorElement | null; if (dirty && link && !e.ctrlKey && !e.metaKey && link.target !== "_blank") { e.preventDefault(); request(() => { window.location.href = link.href; }); } };
+    const unload = (e: BeforeUnloadEvent) => { if (bypassUnloadRef.current) return; if (dirty) e.preventDefault(); };
+    const click = (e: MouseEvent) => { const link = (e.target as Element).closest?.("a[href]") as HTMLAnchorElement | null; if (dirty && link && !e.ctrlKey && !e.metaKey && link.target !== "_blank") { e.preventDefault(); request(() => { bypassUnloadRef.current = true; window.location.href = link.href; }); } };
     window.addEventListener("beforeunload", unload); document.addEventListener("click", click, true);
-    return () => { window.removeEventListener("beforeunload", unload); document.removeEventListener("click", click, true); openSeq.current++; session.current.invalidate(); };
+    return () => { window.removeEventListener("beforeunload", unload); document.removeEventListener("click", click, true); };
   }, [dirty, request]);
+  useEffect(() => {
+    const currentSession = session.current;
+    const seqRef = openSeq;
+    return () => {
+      seqRef.current++;
+      currentSession.invalidate();
+    };
+  }, []);
   async function open(source: string, next: StrategyYamlArtifact | null, loaded = true) {
     const sequence = ++openSeq.current; setBusy(true); setError("");
     try {
@@ -292,8 +315,13 @@ export function StrategyEditor() {
     finally { setBusy(false); }
   }
   function fresh() {
-    ++openSeq.current; session.current.invalidate(); builder.reset(); builder.setMetadata({ id: generateStrategySlug("새 전략", existingIds) });
-    setArtifact(null); setBase(null); setSavedSource(initialSource); setDraft(null); setFormError(""); setTab("entry"); setAdvancedOpen(false); setStarterOpen(true); setStarterDismissed(false); setActiveTarget(null); setError("");
+    ++openSeq.current; session.current.invalidate();
+    const nextState: BuilderState = {
+      ...INITIAL_STATE,
+      metadata: { ...INITIAL_STATE.metadata, id: generateStrategySlug(INITIAL_STATE.metadata.name || "새 전략", existingIds) },
+    };
+    builder.loadState(nextState);
+    setArtifact(null); setBase(null); setSavedSource(buildYamlString(nextState)); setDraft(null); setFormError(""); setTab("entry"); setAdvancedOpen(false); setStarterOpen(true); setStarterDismissed(false); setActiveTarget(null); setError("");
   }
   function applyStarter(kind: StarterKind) {
     ++openSeq.current; session.current.invalidate();
@@ -316,6 +344,7 @@ export function StrategyEditor() {
     }
   }
   function handleFocusTarget(target: IntentTarget) {
+    setMobilePane("builder");
     setActiveTarget(target);
     setFocusedNodeId(null);
     if (target.stage === "graph") {
@@ -436,6 +465,7 @@ export function StrategyEditor() {
           params={state.algorithm.runtimeParams}
           values={runtimeDefaults}
           onChange={updateRuntimeDefault}
+          description="이 전략의 실행 매개변수 기본값을 조정합니다. 바꾼 값은 전략 정의와 차트 타점에 바로 반영됩니다."
         />
       )}
       <section className="se-flow-card" aria-label="단계별 흐름 요약">
@@ -487,42 +517,48 @@ export function StrategyEditor() {
                 <option value="risk_pct">손절폭 기준 위험 (%)</option>
                 <option value="atr_risk">ATR 위험 비율 (%)</option>
               </select>
-              <input className="ds-input ds-num" type="number" min={0} aria-label="진입 비중 값" value={sizingValue} disabled={hasFixedCash} onChange={e => setSizing({ value: Number(e.target.value) })} />
-              <span className="ds-caption">{sizingBasis === "fixed_qty" ? "주" : "%"}</span>
+              <span className="se-risk-unit-group">
+                <input className="ds-input ds-num" type="number" min={0} aria-label="진입 비중 값" value={sizingValue} disabled={hasFixedCash} onChange={e => setSizing({ value: Number(e.target.value) })} />
+                <span className="ds-caption">{sizingBasis === "fixed_qty" ? "주" : "%"}</span>
+              </span>
               {sizingBasis === "atr_risk" ? (
                 <>
                   <span className="inline-flex items-center gap-1 min-w-0">
                     <span className="ds-caption">ATR 기간</span>
-                    <input
-                      className="ds-input ds-num"
-                      type="number"
-                      min={1}
-                      step={1}
-                      aria-label="진입 비중 ATR 기간"
-                      value={sizing?.atrPeriod ?? 14}
-                      onChange={e => setSizing({ atrPeriod: Math.max(1, Math.trunc(Number(e.target.value) || 14)) })}
-                    />
-                    <span className="ds-caption">봉</span>
+                    <span className="se-risk-unit-group">
+                      <input
+                        className="ds-input ds-num"
+                        type="number"
+                        min={1}
+                        step={1}
+                        aria-label="진입 비중 ATR 기간"
+                        value={sizing?.atrPeriod ?? 14}
+                        onChange={e => setSizing({ atrPeriod: Math.max(1, Math.trunc(Number(e.target.value) || 14)) })}
+                      />
+                      <span className="ds-caption">봉</span>
+                    </span>
                   </span>
                   <span className="inline-flex items-center gap-1 min-w-0">
                     <span className="ds-caption">ATR 배수</span>
-                    <input
-                      className="ds-input ds-num"
-                      type="number"
-                      min={0.1}
-                      step={0.1}
-                      aria-label="진입 비중 ATR 배수"
-                      value={sizing?.atrMultiplier ?? 2}
-                      onChange={e => setSizing({ atrMultiplier: Number(e.target.value) })}
-                    />
-                    <span className="ds-caption">배</span>
+                    <span className="se-risk-unit-group">
+                      <input
+                        className="ds-input ds-num"
+                        type="number"
+                        min={0.1}
+                        step={0.1}
+                        aria-label="진입 비중 ATR 배수"
+                        value={sizing?.atrMultiplier ?? 2}
+                        onChange={e => setSizing({ atrMultiplier: Number(e.target.value) })}
+                      />
+                      <span className="ds-caption">배</span>
+                    </span>
                   </span>
                 </>
               ) : (
-                <>
+                <span className="se-risk-unit-group">
                   <input className="ds-input ds-num" type="number" min={0} aria-label="고정 금액(선택)" placeholder="고정 금액(선택)" value={sizing?.fixedCash ?? ""} onChange={e => setSizing({ fixedCash: e.target.value === "" ? null : Number(e.target.value) })} />
                   <span className="ds-caption">원</span>
-                </>
+                </span>
               )}
               {hasFixedCash && (
                 <span data-testid="core-sizing-fixed-cash-chip" className="se-smart-chip se-smart-chip--info">
@@ -570,10 +606,10 @@ export function StrategyEditor() {
                   </span>
                 </>
               ) : (
-                <>
+                <span className="se-risk-unit-group">
                   <input className="ds-input ds-num" type="number" min={0.1} max={100} step={0.1} aria-label="손절 퍼센트" value={risk.stopLoss.percent} onChange={e => builder.setRisk({ stopLoss: { ...risk.stopLoss, percent: Number(e.target.value) } })} />
                   <span className="ds-caption">%</span>
-                </>
+                </span>
               )}
             </div>
           )}
@@ -610,15 +646,15 @@ export function StrategyEditor() {
                   </span>
                 </>
               ) : risk.takeProfit.basis === "r_multiple" ? (
-                <>
+                <span className="se-risk-unit-group">
                   <input className="ds-input ds-num" type="number" min={0.1} step={0.1} aria-label="익절 R배수" value={risk.takeProfit.rMultiple ?? 2} onChange={e => builder.setRisk({ takeProfit: setAtrField(risk.takeProfit, "rMultiple", Number(e.target.value)) })} />
                   <span className="ds-caption">R</span>
-                </>
+                </span>
               ) : (
-                <>
+                <span className="se-risk-unit-group">
                   <input className="ds-input ds-num" type="number" min={0.1} max={200} step={0.1} aria-label="익절 퍼센트" value={risk.takeProfit.percent} onChange={e => builder.setRisk({ takeProfit: { ...risk.takeProfit, percent: Number(e.target.value) } })} />
                   <span className="ds-caption">%</span>
-                </>
+                </span>
               )}
               {takeProfitNeedsStopLoss && (
                 <div role="alert" className="flex flex-wrap items-center gap-2">
@@ -660,38 +696,42 @@ export function StrategyEditor() {
                   </span>
                 </>
               ) : (
-                <>
+                <span className="se-risk-unit-group">
                   <input className="ds-input ds-num" type="number" min={0.1} max={100} step={0.1} aria-label="트레일링 퍼센트" value={risk.trailingStop.percent} onChange={e => builder.setRisk({ trailingStop: { ...risk.trailingStop, percent: Number(e.target.value) } })} />
                   <span className="ds-caption">%</span>
-                </>
+                </span>
               )}
               <span className="inline-flex items-center gap-1 min-w-0">
                 <span className="ds-caption">강세장 폭 (선택, %)</span>
-                <input
-                  className="ds-input ds-num"
-                  type="number"
-                  min={0}
-                  max={100}
-                  step={0.1}
-                  aria-label="트레일링 강세장 폭"
-                  value={risk.trailingStop.bullPercent ?? ""}
-                  onChange={e => builder.setRisk({ trailingStop: { ...risk.trailingStop, bullPercent: e.target.value === "" ? null : Number(e.target.value) } })}
-                />
-                <span className="ds-caption">%</span>
+                <span className="se-risk-unit-group">
+                  <input
+                    className="ds-input ds-num"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={0.1}
+                    aria-label="트레일링 강세장 폭"
+                    value={risk.trailingStop.bullPercent ?? ""}
+                    onChange={e => builder.setRisk({ trailingStop: { ...risk.trailingStop, bullPercent: e.target.value === "" ? null : Number(e.target.value) } })}
+                  />
+                  <span className="ds-caption">%</span>
+                </span>
               </span>
               <span className="inline-flex items-center gap-1 min-w-0">
                 <span className="ds-caption">작동 수익률 (선택, %)</span>
-                <input
-                  className="ds-input ds-num"
-                  type="number"
-                  min={0}
-                  max={100}
-                  step={0.1}
-                  aria-label="트레일링 작동 수익률"
-                  value={risk.trailingStop.activationProfitPct ?? ""}
-                  onChange={e => builder.setRisk({ trailingStop: { ...risk.trailingStop, activationProfitPct: e.target.value === "" ? null : Number(e.target.value) } })}
-                />
-                <span className="ds-caption">%</span>
+                <span className="se-risk-unit-group">
+                  <input
+                    className="ds-input ds-num"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={0.1}
+                    aria-label="트레일링 작동 수익률"
+                    value={risk.trailingStop.activationProfitPct ?? ""}
+                    onChange={e => builder.setRisk({ trailingStop: { ...risk.trailingStop, activationProfitPct: e.target.value === "" ? null : Number(e.target.value) } })}
+                  />
+                  <span className="ds-caption">%</span>
+                </span>
               </span>
             </div>
           )}
@@ -797,6 +837,15 @@ export function StrategyEditor() {
           className="ds-btn ds-btn--secondary ds-btn--sm"
           disabled={busy || draft !== null}
           onClick={() => {
+            if (formError) {
+              report(formError);
+              return;
+            }
+            const byteLength = new TextEncoder().encode(yaml).byteLength;
+            if (byteLength > MAX_STRATEGY_HANDOFF_BYTES) {
+              report(`전략 YAML 크기가 실매매 전달 한도(${Math.floor(MAX_STRATEGY_HANDOFF_BYTES / 1024)} KiB)를 초과했습니다. YAML 파일로 내보낸 뒤 실매매에서 불러와 주세요.`);
+              return;
+            }
             const url = buildWtsStrategyHandoffUrl(yaml, theme, window.location);
             window.open(url, "_blank", "noopener,noreferrer");
           }}
@@ -813,7 +862,7 @@ export function StrategyEditor() {
       </div>
       {menuOpen && (
         <div ref={menuRef} className="se-menu ds-card" role="dialog" aria-label="더보기 메뉴">
-          <button type="button" className="ds-btn ds-btn--ghost se-menu-item" onClick={() => { setMenuOpen(false); setDrawerOpen(true); }}>전략 목록·템플릿 서랍 열기</button>
+          <button type="button" className="ds-btn ds-btn--ghost se-menu-item" onClick={() => { drawerTriggerRef.current = overflowButtonRef.current; setMenuOpen(false); setDrawerOpen(true); }}>전략 목록·템플릿 서랍 열기</button>
           <button type="button" className="ds-btn ds-btn--ghost se-menu-item" disabled={busy} onClick={() => { setMenuOpen(false); request(() => { fresh(); }); }}>새 전략</button>
           <button type="button" className="ds-btn ds-btn--ghost se-menu-item" onClick={() => { setMenuOpen(false); setTab("yaml"); setAdvancedOpen(true); setTimeout(() => document.getElementById("strategy-stage-yaml")?.scrollIntoView({ behavior: "smooth", block: "start" }), 40); }}>YAML 보기·복사·내보내기</button>
           <button type="button" className="ds-btn ds-btn--ghost se-menu-item" onClick={() => void copyOrExport(true)}>YAML 복사</button>
@@ -889,7 +938,7 @@ export function StrategyEditor() {
     </div>
 
     <fieldset disabled={busy} className="se-fields"><legend className="sr-only">전략 정의</legend>
-      <div className="se-studio" data-pane={mobilePane}>
+      <div className={`se-studio${advancedOpen && tab === "graph" ? " se-studio--graph" : ""}`} data-pane={mobilePane}>
         <div className="se-builder-pane" id="se-pane-builder" role="tabpanel" aria-label="조건 편집">
           {showStarters && !graphMode && (
             <section className="se-starter-panel" aria-label="새 전략 스타터 선택">
@@ -1149,6 +1198,6 @@ export function StrategyEditor() {
     </fieldset>
     {drawerOpen && renderDrawer()}
     <input ref={fileInput} className="sr-only se-file-input" aria-label="YAML 파일 가져오기" type="file" accept=".yaml,.yml" disabled={busy} onChange={e => { const file = e.target.files?.[0]; if (file) request(() => void file.text().then(source => open(source, null)).catch(() => report("파일을 읽지 못했습니다."))); e.target.value = ""; }} />
-    <dialog ref={guard} aria-labelledby="se-guard-title" onCancel={(event) => { event.preventDefault(); pending.current = null; guard.current?.close(); returnFocus.current?.focus(); }}><h2 id="se-guard-title">작성 중인 내용이 있습니다</h2><p>이동하기 전에 저장할 수 있습니다.</p><div className="se-row"><button className="ds-btn ds-btn--secondary" onClick={() => { closeGuard(); pending.current = null; }}>계속 편집</button><button className="ds-btn ds-btn--secondary" onClick={() => { closeGuard(); pending.current?.(); pending.current = null; }}>저장하지 않고 이동</button><button className="ds-btn ds-btn--primary" onClick={async () => { if (await save()) { closeGuard(); pending.current?.(); pending.current = null; } }}>저장 후 이동</button></div></dialog>
+    <dialog ref={guard} aria-labelledby="se-guard-title" onCancel={(event) => { event.preventDefault(); pending.current = null; guard.current?.close(); returnFocus.current?.focus(); }}><h2 id="se-guard-title">작성 중인 내용이 있습니다</h2><p>이동하기 전에 저장할 수 있습니다.</p><div className="se-row"><button className="ds-btn ds-btn--secondary" onClick={() => { closeGuard(); pending.current = null; }}>계속 편집</button><button className="ds-btn ds-btn--secondary" onClick={() => { closeGuard(); bypassUnloadRef.current = true; const action = pending.current; pending.current = null; action?.(); }}>저장하지 않고 이동</button><button className="ds-btn ds-btn--primary" onClick={async () => { if (await save()) { closeGuard(); bypassUnloadRef.current = true; const action = pending.current; pending.current = null; action?.(); } }}>저장 후 이동</button></div></dialog>
   </section>;
 }

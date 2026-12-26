@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, type ReactNode } from "react";
+import { useOutsideClick } from "@/generated/frontend-shared/hooks/use-outside-click";
 import { useFocusTrap } from "@/lib/strategy-editor/useFocusTrap";
 
 export interface RunPopoverProps {
@@ -27,6 +28,7 @@ export function RunPopover({
 }: RunPopoverProps) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useFocusTrap<HTMLDivElement>(open, () => onOpenChange(false), triggerRef);
+  useOutsideClick([triggerRef, popoverRef], () => onOpenChange(false), open);
   return (
     <div className={`se-bt-popover-wrap ${align === "right" ? "is-right" : ""} ${className}`.trim()} data-popover={id}>
       <button

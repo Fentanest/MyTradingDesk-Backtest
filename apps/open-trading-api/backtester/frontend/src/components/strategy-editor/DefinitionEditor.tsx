@@ -30,6 +30,13 @@ function optionValueFromInput(raw: string): ParamValue {
   return isNumericText(raw) ? Number(raw) : raw;
 }
 
+export function nextUnusedDefinitionName(prefix: string, existing: readonly { name: string }[]): string {
+  const used = new Set(existing.map((item) => item.name));
+  let index = 1;
+  while (used.has(`${prefix}_${index}`)) index += 1;
+  return `${prefix}_${index}`;
+}
+
 function RuntimeParameterFields({
   param,
   update,
@@ -277,7 +284,7 @@ export function DefinitionEditor({
       <div>
         <button
           className="ds-btn ds-btn--secondary"
-          onClick={() => params([...a.runtimeParams, { id: `p_${Date.now()}`, name: `param_${a.runtimeParams.length + 1}`, type: "number", defaultValue: 20 }])}
+          onClick={() => params([...a.runtimeParams, { id: `p_${Date.now()}`, name: nextUnusedDefinitionName("param", a.runtimeParams), type: "number", defaultValue: 20 }])}
         >
           매개변수 추가
         </button>
@@ -348,7 +355,7 @@ export function DefinitionEditor({
       <div>
         <button
           className="ds-btn ds-btn--secondary"
-          onClick={() => variables([...a.stateVariables, { id: `v_${Date.now()}`, name: `state_${a.stateVariables.length + 1}`, valueType: "number", initialValue: 0, scope: "per_symbol" }])}
+          onClick={() => variables([...a.stateVariables, { id: `v_${Date.now()}`, name: nextUnusedDefinitionName("state", a.stateVariables), valueType: "number", initialValue: 0, scope: "per_symbol" }])}
         >
           상태 변수 추가
         </button>

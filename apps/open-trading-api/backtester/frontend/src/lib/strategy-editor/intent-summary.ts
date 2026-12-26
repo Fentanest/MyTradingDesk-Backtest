@@ -74,6 +74,7 @@ export interface IntentWarning {
   code:
     | "infinite_hold"
     | "simple_comparison_no_cross"
+    | "entry_contradiction"
     | "entry_exit_overlap"
     | "live_only_trigger"
     | "fundamental_live_only"
@@ -614,6 +615,19 @@ function intervalsOverlap(a: Interval, b: Interval): boolean {
   return lowerInclusive && upperInclusive;
 }
 
+/** 루트부터 순수 AND 경로이며 부정(!negated)이 없는 조건만 수집한다(모순 검사 전용). */
+function collectPureAndConditions(group: BuilderConditionGroup | undefined): BuilderCondition[] {
+  if (!group || group.negate || group.logic !== "AND") return [];
+  const out: BuilderCondition[] = [];
+  for (const condition of group.conditions) {
+    if (!condition.negate) out.push(condition);
+  }
+  for (const child of group.groups ?? []) {
+    out.push(...collectPureAndConditions(child));
+  }
+  return out;
+}
+
 /** 그래프 노드의 구조화된 조건 데이터를 BuilderCondition으로 복원한다(요약 전용). */
 function conditionFromStructuredNode(id: string, data: Record<string, unknown>): BuilderCondition | null {
   const parseOperand = (prefix: "left" | "right"): ConditionOperand | null => {
@@ -1100,6 +1114,7 @@ function buildWarnings(params: {
   hasExitRule: boolean;
   entryOperators: ConditionOperator[];
   entryComparisons: ComparisonRow[];
+  pureAndEntryComparisons: ComparisonRow[];
   exitComparisons: ComparisonRow[];
   entryConditions: BuilderCondition[];
   exitConditions: BuilderCondition[];
@@ -1108,7 +1123,7 @@ function buildWarnings(params: {
   triggerLabels: string[];
 }): IntentWarning[] {
   const {
-    state, check, hasExitRule, entryOperators, entryComparisons, exitComparisons,
+    state, check, hasExitRule, entryOperators, entryComparisons, pureAndEntryComparisons, exitComparisons,
     entryConditions, exitConditions, tradingConditions, hasLiveOnlyTrigger, triggerLabels,
   } = params;
   const warnings: IntentWarning[] = [];
@@ -1139,6 +1154,31 @@ function buildWarnings(params: {
       actionLabel: "돌파 조건 살펴보기",
       target: { stage: "entry" },
     });
+  }
+
+  const seenContradiction = new Set<string>();
+  for (let i = 0; i < pureAndEntryComparisons.length; i += 1) {
+    for (let j = i + 1; j < pureAndEntryComparisons.length; j += 1) {
+      const first = pureAndEntryComparisons[i];
+      const second = pureAndEntryComparisons[j];
+      if (first.key !== second.key) continue;
+      const firstInterval = comparisonInterval(first);
+      const secondInterval = comparisonInterval(second);
+      if (!firstInterval || !secondInterval || intervalsOverlap(firstInterval, secondInterval)) continue;
+      const pairKey = `${first.key}|${first.conditionId}|${second.conditionId}`;
+      if (seenContradiction.has(pairKey)) continue;
+      seenContradiction.add(pairKey);
+      const firstText = `${first.label} ${OPERATOR_WORDS[first.operator]} ${first.value}`;
+      const secondText = `${second.label} ${OPERATOR_WORDS[second.operator]} ${second.value}`;
+      warnings.push({
+        code: "entry_contradiction",
+        severity: "warning",
+        title: "진입 조건 모순",
+        message: `매수 조건(${firstText})과 (${secondText})은 AND로 동시에 만족할 수 없습니다. OR로 바꾸거나 기준값을 조정해 주세요.`,
+        actionLabel: "매수 조건 확인하기",
+        target: { stage: "entry", conditionId: second.conditionId || undefined, nodeId: second.nodeId },
+      });
+    }
   }
 
   const seenConflict = new Set<string>();
@@ -1247,6 +1287,7 @@ export function summarizeStrategyIntent(
   let exitConditions: BuilderCondition[] = [];
   let tradingConditions: BuilderCondition[] = [];
   let entryComparisons: ComparisonRow[] = [];
+  let pureAndEntryComparisons: ComparisonRow[] = [];
   let exitComparisons: ComparisonRow[] = [];
   let entryOperators: ConditionOperator[] = [];
   let hasEntryRule = false;
@@ -1339,12 +1380,15 @@ export function summarizeStrategyIntent(
     entryConditions = entry.rows.map((row) => row.condition);
     exitConditions = exit.rows.map((row) => row.condition);
     tradingConditions = trading.rows.map((row) => row.condition);
-    entryComparisons = entry.rows.flatMap(({ condition }) =>
+    entryComparisons = entry.rows
+      .filter(({ negated }) => !negated)
+      .flatMap(({ condition }) => comparisonsFromCondition(condition, "entry"));
+    pureAndEntryComparisons = collectPureAndConditions(state.entry).flatMap((condition) =>
       comparisonsFromCondition(condition, "entry"),
     );
-    exitComparisons = exit.rows.flatMap(({ condition }) =>
-      comparisonsFromCondition(condition, "exit"),
-    );
+    exitComparisons = exit.rows
+      .filter(({ negated }) => !negated)
+      .flatMap(({ condition }) => comparisonsFromCondition(condition, "exit"));
     entryOperators = entryConditions.map((condition) => condition.operator);
     hasEntryRule = hasAnyCondition(state.entry);
     hasExitRule = hasAnyCondition(state.exit);
@@ -1365,6 +1409,7 @@ export function summarizeStrategyIntent(
       return { ...row, label: outputName ? `${base} ${outputName}` : base };
     });
   entryComparisons = withIndicatorLabels(entryComparisons);
+  pureAndEntryComparisons = withIndicatorLabels(pureAndEntryComparisons);
   exitComparisons = withIndicatorLabels(exitComparisons);
 
   const risk = riskItems(state.risk);
@@ -1397,6 +1442,7 @@ export function summarizeStrategyIntent(
     hasExitRule: hasExitRule || risk.chips.some((chip) => ["risk-stop-loss", "risk-take-profit", "risk-trailing-stop", "risk-time-stop"].includes(chip.id)),
     entryOperators,
     entryComparisons,
+    pureAndEntryComparisons,
     exitComparisons,
     entryConditions,
     exitConditions,

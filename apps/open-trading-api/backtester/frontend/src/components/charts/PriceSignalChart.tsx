@@ -25,7 +25,7 @@ export function PriceSignalChart({ data, height = 360, focusRange }: { data: Sig
   const [theme] = useDsTheme();
   const model = useMemo(() => buildChartModel(data), [data]);
   const market = data.meta.market;
-  const [hover, setHover] = useState<number | null>(null);
+  const [hoverState, setHoverState] = useState<{ data: SignalPreviewResponse; index: number } | null>(null);
   const separate = model.lines.filter((l) => l.pane === "separate").length;
   const focusFrom = focusRange?.from ?? "";
   const focusTo = focusRange?.to ?? "";
@@ -36,11 +36,20 @@ export function PriceSignalChart({ data, height = 360, focusRange }: { data: Sig
       ...chartThemeOptions(theme),
       height: height + separate * 120,
       autoSize: true,
-      timeScale: { ...chartThemeOptions(theme).timeScale, timeVisible: data.meta.timeframe.endsWith("m") },
+      timeScale: {
+        ...chartThemeOptions(theme).timeScale,
+        timeVisible: data.meta.timeframe.endsWith("m"),
+        rightOffset: 2,
+      },
     } as never);
     const candles = chart.addSeries(CandlestickSeries, candleSeriesOptions(theme, market));
     candles.setData(model.candles as never);
-    const volume = chart.addSeries(HistogramSeries, { ...volumeSeriesOptions(theme), priceScaleId: "volume" });
+    const volume = chart.addSeries(HistogramSeries, {
+      ...volumeSeriesOptions(theme),
+      priceScaleId: "volume",
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
     volume.priceScale().applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
     volume.setData(model.volumes as never);
     let paneIndex = 0;
@@ -58,6 +67,7 @@ export function PriceSignalChart({ data, height = 360, focusRange }: { data: Sig
       color: m.position === "belowBar" ? candleSeriesOptions(theme, market).upColor : candleSeriesOptions(theme, market).downColor,
     })));
     chart.timeScale().fitContent();
+    let appliedFocus = false;
     if (focusFrom && focusTo) {
       const isIntraday = data.meta.timeframe.endsWith("m");
       const normalize = (value: string) => value.replace("T", " ").slice(0, isIntraday ? 16 : 10);
@@ -82,22 +92,36 @@ export function PriceSignalChart({ data, height = 360, focusRange }: { data: Sig
       if (startIndex >= 0 && endIndex >= startIndex) {
         try {
           chart.timeScale().setVisibleLogicalRange({
-            from: Math.max(0, startIndex - 3),
-            to: Math.min(data.candles.length - 1, endIndex + 3),
+            from: Math.max(-2, startIndex - 3),
+            to: Math.min(data.candles.length + 1, endIndex + 3),
           });
+          appliedFocus = true;
         } catch {
           // 차트가 아직 레이아웃되지 않은 경우(숨김 탭) 다음 표시에서 다시 맞춘다.
         }
       }
     }
+    if (!appliedFocus && model.candles.length > 0) {
+      try {
+        chart.timeScale().setVisibleLogicalRange({
+          from: -2,
+          to: model.candles.length + 1,
+        });
+      } catch {
+        // 차트가 아직 레이아웃되지 않은 경우 무시한다.
+      }
+    }
     const byTime = new Map(model.candles.map((c, i) => [String(c.time), i]));
     chart.subscribeCrosshairMove((param) => {
-      setHover(param.time === undefined ? null : byTime.get(String(param.time)) ?? null);
+      const next = param.time === undefined ? null : byTime.get(String(param.time)) ?? null;
+      setHoverState(next === null ? null : { data, index: next });
     });
     return () => chart.remove();
-  }, [model, theme, market, height, separate, data.meta.timeframe, data.candles, focusFrom, focusTo]);
+  }, [model, theme, market, height, separate, data, focusFrom, focusTo]);
 
-  const index = hover ?? data.candles.length - 1;
+  const rawHover = hoverState?.data === data ? hoverState.index : null;
+  const safeHover = rawHover !== null && rawHover >= 0 && rawHover < data.candles.length ? rawHover : null;
+  const index = safeHover ?? Math.max(0, data.candles.length - 1);
   const shown = data.candles[index];
   return (
     <figure className="se-stack" aria-label={`${data.meta.symbol} 가격·신호 차트`}>

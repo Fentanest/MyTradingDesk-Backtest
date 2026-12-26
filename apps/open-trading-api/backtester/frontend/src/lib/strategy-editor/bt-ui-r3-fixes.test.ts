@@ -227,5 +227,5 @@ test("BT-UI-R3-04: GraphEditor 하단 컨트롤은 정식 ds 클래스를 갖고
 
   const css = read("../../app/globals.css");
   assert.match(css, /@media \(max-width: 900px\) \{[\s\S]*?\.ds-backtest-chart-tooltip\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/);
-  assert.match(css, /@media \(max-width: 900px\) \{[\s\S]*?\.ds-backtest-equity-chart\s*\{[^}]*margin-top:\s*280px/);
+  assert.doesNotMatch(css, /\.ds-backtest-equity-chart\s*\{[^}]*margin-top:\s*(?:210|280)px/);
 });

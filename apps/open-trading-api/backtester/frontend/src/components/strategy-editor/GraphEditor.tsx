@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createInitialAlgorithmState, graphToStageBuilder, type GraphToStageReason } from "@/generated/frontend-shared/strategy/algorithmGraph";
 import { GRAPH_TRIGGER_DEFINITIONS } from "@/generated/frontend-shared/strategy/runtimeSupport";
 import {
@@ -22,6 +22,45 @@ export const DEFAULT_NODE_DATA: Record<BuilderAlgorithmNodeKind, Record<string, 
   action: { action: "buy" }, risk: { rule: "time_stop", max_bars: 10 }, flow: { flow: "if" },
 };
 
+function stripCandlePrefix(indicatorId: string): string {
+  return indicatorId.startsWith("candle_") ? indicatorId.slice("candle_".length) : indicatorId;
+}
+
+const STRUCTURED_CONDITION_KEYS = [
+  "operator",
+  "logic",
+  "condition_count",
+  "negate",
+  "compare_scalar",
+  "compare_operation",
+  "lookback_bars",
+  "slope_bars",
+  "temporal_kind",
+  "temporal_bars",
+] as const;
+
+export function toExpressionConditionData(
+  data: Record<string, unknown> | undefined,
+  expression: string,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(data ?? {})) {
+    if (
+      key.startsWith("left_") ||
+      key.startsWith("right_") ||
+      key.startsWith("low_") ||
+      key.startsWith("high_") ||
+      (STRUCTURED_CONDITION_KEYS as readonly string[]).includes(key)
+    ) {
+      continue;
+    }
+    next[key] = value;
+  }
+  next.mode = "expression";
+  next.expression = expression;
+  return next;
+}
+
 function PreservedOption({ value, known }: { value: string; known: readonly string[] }) {
   if (!value || known.includes(value)) return null;
   return <option value={value}>{value} (현재 값)</option>;
@@ -35,7 +74,8 @@ function IndicatorNodeFields({
   updateNode: (updates: Partial<BuilderAlgorithmNode>) => void;
 }) {
   const data = (node.data ?? {}) as Record<string, unknown>;
-  const indicatorId = String(data.indicator_id ?? "");
+  const rawIndicatorId = String(data.indicator_id ?? "");
+  const indicatorId = stripCandlePrefix(rawIndicatorId);
   const definition = getIndicatorById(indicatorId);
   const params = (data.params && typeof data.params === "object" && !Array.isArray(data.params)
     ? data.params
@@ -110,9 +150,10 @@ function IndicatorNodeFields({
             onChange={(event) => {
               const nextId = event.target.value;
               const nextDef = getIndicatorById(nextId);
+              const storedId = nextDef?.category === "candlestick" ? `candle_${nextId}` : nextId;
               const nextParams = Object.fromEntries((nextDef?.params ?? []).map((param) => [param.name, param.default]));
               setData({
-                indicator_id: nextId,
+                indicator_id: storedId,
                 params: nextParams,
                 output: nextDef?.defaultOutput ?? "value",
               });
@@ -208,9 +249,18 @@ export function GraphEditor({
   focusNodeId?: string | null;
 }) {
   const [selected, select] = useState(""); const [kind, setKind] = useState<BuilderAlgorithmNodeKind>("condition"); const [error, setError] = useState(""); const [selectedEdge, selectEdge] = useState(""); const [backReasons, setBackReasons] = useState<GraphToStageReason[]>([]);
+  const onDraftErrorRef = useRef(onDraftError);
+  onDraftErrorRef.current = onDraftError;
   const a = state.algorithm, g = a.graph, node = g.nodes.find(n => n.id === selected);
   const graph = (updates: Partial<typeof g>) => onChange({ ...state, algorithm: { ...a, graph: { ...g, ...updates } } });
   const updateNode = (updates: Partial<NonNullable<typeof node>>) => graph({ nodes: g.nodes.map(n => n.id === selected ? { ...n, ...updates } : n) });
+  useEffect(() => {
+    setError("");
+    onDraftErrorRef.current("");
+  }, [selected]);
+  useEffect(() => () => {
+    onDraftErrorRef.current("");
+  }, []);
   useEffect(() => {
     if (focusNodeId && g.nodes.some((item) => item.id === focusNodeId)) {
       select(focusNodeId);
@@ -227,8 +277,38 @@ export function GraphEditor({
     const nodes = next.graph.nodes.map(n => ({ ...n, title: titles[n.title] ?? n.title }));
     const positions = autoLayout(nodes, next.graph.edges);
     const layouted = nodes.map(n => ({ ...n, position: positions[n.id] ?? n.position }));
+    const existingEntrypoints = a.graph.entrypoints?.length
+      ? a.graph.entrypoints
+      : a.graph.entryTrigger
+        ? [{ id: "trigger_bar_close", trigger: a.graph.entryTrigger }]
+        : [];
+    const preservedEntryTrigger = existingEntrypoints[0]?.trigger ?? a.graph.entryTrigger ?? next.graph.entryTrigger;
+    const layoutNodeIds = new Set(layouted.map((n) => n.id));
+    const fallbackTriggerId = layouted.find((n) => n.kind === "trigger")?.id ?? "trigger_bar_close";
+    const preservedEntrypoints = existingEntrypoints.length > 0
+      ? existingEntrypoints.map((ep) => ({ ...ep, id: layoutNodeIds.has(ep.id) ? ep.id : fallbackTriggerId }))
+      : next.graph.entrypoints;
+    const triggerDef = GRAPH_TRIGGER_DEFINITIONS.find((t) => t.value === preservedEntryTrigger);
+    const syncedNodes = layouted.map((n) =>
+      n.id === fallbackTriggerId && n.kind === "trigger"
+        ? { ...n, title: triggerDef?.label ?? n.title, data: { ...(n.data ?? {}), trigger: preservedEntryTrigger } }
+        : n,
+    );
     const canvas = computeFitCanvas(layouted, DEFAULT_GRAPH_VIEWPORT.width, DEFAULT_GRAPH_VIEWPORT.height);
-    onChange({ ...state, algorithm: { ...a, builderMode: "algorithm_graph", graph: { ...next.graph, nodes: layouted }, canvas } });
+    onChange({
+      ...state,
+      algorithm: {
+        ...a,
+        builderMode: "algorithm_graph",
+        graph: {
+          ...next.graph,
+          entryTrigger: preservedEntryTrigger,
+          entrypoints: preservedEntrypoints,
+          nodes: syncedNodes,
+        },
+        canvas,
+      },
+    });
   }}>노드 편집으로 전환</button></div>;
   const applyAutoLayout = (viewport: { width: number; height: number } = DEFAULT_GRAPH_VIEWPORT) => {
     const positions = autoLayout(g.nodes, g.edges);
@@ -259,10 +339,46 @@ export function GraphEditor({
     <div className="se-row"><label>추가할 노드 종류<select className="ds-select" value={kind} onChange={e => setKind(e.target.value as typeof kind)}>{Object.entries(NODE_KIND_LABELS).map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select></label><button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => { const id = `node_${Date.now()}`; graph({ nodes: [...g.nodes, { id, kind, title: NODE_KIND_LABELS[kind], position: { x: 60, y: 90 }, data: { ...DEFAULT_NODE_DATA[kind] } }] }); select(id); }}>노드 추가</button></div>
     <div className="se-row"><label>편집할 노드<select className="ds-select" value={selected} onChange={e => select(e.target.value)}><option value="">노드 선택</option>{g.nodes.map(n => <option key={n.id} value={n.id}>{nodeTitle(n)}</option>)}</select></label></div>
     {node && <fieldset key={node.id} className="se-stack"><legend>선택 노드</legend><label>노드 이름<input className="ds-input" value={node.title} onChange={e => updateNode({ title: e.target.value })} /></label><label>노드 종류<select className="ds-select" value={node.kind} onChange={e => { const nextKind = e.target.value as BuilderAlgorithmNodeKind; updateNode(nextKind === node.kind ? { kind: nextKind } : { kind: nextKind, data: { ...DEFAULT_NODE_DATA[nextKind] } }); }}>{Object.entries(NODE_KIND_LABELS).map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select></label>
-      {node.kind === "condition" && <>
-        <label>비교·논리·수학 조건식<input className="ds-input" value={String(nodeData.expression ?? "")} onChange={e => updateNode({ data: { ...node.data, mode: "expression", expression: e.target.value } })} placeholder="close > open && close / open > 1.02" /></label>
-        <p className="ds-hint">예: <code>gap.value &lt;= 90</code>, <code>close &gt; sma_20.value &amp;&amp; rsi_1.value &lt; 70</code></p>
-      </>}
+      {node.kind === "condition" && (nodeData.mode === "logic_group" ? (
+        <>
+          <label>
+            논리 결합 방식
+            <select
+              className="ds-select"
+              value={String(nodeData.logic ?? "AND")}
+              onChange={e => updateNode({ data: { ...node.data, mode: "logic_group", logic: e.target.value } })}
+            >
+              <option value="AND">AND (모두 충족)</option>
+              <option value="OR">OR (하나 이상 충족)</option>
+            </select>
+          </label>
+          <label>
+            결과 부정 (NOT)
+            <select
+              className="ds-select"
+              value={nodeData.negate ? "true" : "false"}
+              onChange={e => {
+                const next = { ...node.data, mode: "logic_group" } as Record<string, unknown>;
+                if (e.target.value === "true") next.negate = true;
+                else delete next.negate;
+                updateNode({ data: next });
+              }}
+            >
+              <option value="false">유지</option>
+              <option value="true">부정 (NOT)</option>
+            </select>
+          </label>
+          <p className="ds-hint">연결된 여러 조건 노드의 결과를 하나로 결합하는 논리 그룹 노드입니다.</p>
+        </>
+      ) : (
+        <>
+          {nodeData.mode === "condition" && (
+            <p className="ds-hint">단계 편집에서 변환된 구조화 조건 노드입니다. 아래 조건식을 입력하면 수식 모드로 전환됩니다.</p>
+          )}
+          <label>비교·논리·수학 조건식<input className="ds-input" value={String(nodeData.expression ?? "")} onChange={e => updateNode({ data: toExpressionConditionData(node.data, e.target.value) })} placeholder="close > open && close / open > 1.02" /></label>
+          <p className="ds-hint">예: <code>gap.value &lt;= 90</code>, <code>close &gt; sma_20.value &amp;&amp; rsi_1.value &lt; 70</code></p>
+        </>
+      ))}
       {node.kind === "indicator" && <IndicatorNodeFields node={node} updateNode={updateNode} />}
       {node.kind === "action" && <label>매매 행동<select className="ds-select" value={String(nodeData.action ?? "")} onChange={e => updateNode({ data: { ...node.data, action: e.target.value } })}>{[["buy","매수"],["sell","매도"],["scale_in","추가매수"],["scale_out","분할매도"],["set_state","상태 갱신"]].map(([v,t]) => <option key={v} value={v}>{t}</option>)}</select></label>}
       {node.kind === "trigger" && <label>평가 시점<select className="ds-select" value={String(nodeData.trigger ?? "bar_close")} onChange={e => updateNode({ data: { ...node.data, trigger: e.target.value } })}>{GRAPH_TRIGGER_DEFINITIONS.map(t => <option key={t.value} value={t.value}>{t.label}</option>)}</select></label>}
