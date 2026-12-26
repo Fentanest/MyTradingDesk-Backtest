@@ -103,14 +103,23 @@ pub(crate) static CSV_READ_THREADS: std::sync::LazyLock<
     std::sync::Mutex<Vec<(std::path::PathBuf, std::thread::ThreadId)>>,
 > = std::sync::LazyLock::new(Default::default);
 #[cfg(test)]
-pub(crate) fn test_read_threads(path: &std::path::Path) -> Vec<std::thread::ThreadId> {
-    CSV_READ_THREADS
+fn recorded_threads_for_path(
+    store: &std::sync::LazyLock<
+        std::sync::Mutex<Vec<(std::path::PathBuf, std::thread::ThreadId)>>,
+    >,
+    path: &std::path::Path,
+) -> Vec<std::thread::ThreadId> {
+    store
         .lock()
         .unwrap()
         .iter()
         .filter(|(p, _)| p == path)
         .map(|(_, t)| *t)
         .collect()
+}
+#[cfg(test)]
+pub(crate) fn test_read_threads(path: &std::path::Path) -> Vec<std::thread::ThreadId> {
+    recorded_threads_for_path(&CSV_READ_THREADS, path)
 }
 /// Runs blocking candle-store work (CSV/WAL reads) off the runtime thread.
 pub(crate) async fn blocking<T: Send + 'static>(
@@ -133,13 +142,7 @@ pub(crate) static CSV_ASYNC_READ_THREADS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 #[cfg(test)]
 pub(crate) fn test_async_read_threads(path: &std::path::Path) -> Vec<std::thread::ThreadId> {
-    CSV_ASYNC_READ_THREADS
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(p, _)| p == path)
-        .map(|(_, t)| *t)
-        .collect()
+    recorded_threads_for_path(&CSV_ASYNC_READ_THREADS, path)
 }
 /// `read` waits on candle_wal readability and does blocking file I/O; async
 /// callers use this so the runtime worker thread is never held.

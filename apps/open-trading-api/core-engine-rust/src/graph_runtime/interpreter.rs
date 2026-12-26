@@ -1715,34 +1715,35 @@ fn evaluate_condition_core(
     }
 }
 
-/// Kleene OR: any true -> true; else any unknown -> unknown; else false. Empty -> unknown.
-fn kleene_or(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+fn kleene_fold(
+    values: impl IntoIterator<Item = Option<bool>>,
+    short_circuit: bool,
+) -> Option<bool> {
     let mut unknown = false;
     let mut seen = false;
     for value in values {
         seen = true;
         match value {
-            Some(true) => return Some(true),
+            Some(flag) if flag == short_circuit => return Some(short_circuit),
             None => unknown = true,
-            Some(false) => {}
+            Some(_) => {}
         }
     }
-    if !seen || unknown { None } else { Some(false) }
+    if !seen || unknown {
+        None
+    } else {
+        Some(!short_circuit)
+    }
+}
+
+/// Kleene OR: any true -> true; else any unknown -> unknown; else false. Empty -> unknown.
+fn kleene_or(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    kleene_fold(values, true)
 }
 
 /// Kleene AND: any false -> false; else any unknown -> unknown; else true. Empty -> unknown.
 fn kleene_and(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
-    let mut unknown = false;
-    let mut seen = false;
-    for value in values {
-        seen = true;
-        match value {
-            Some(false) => return Some(false),
-            None => unknown = true,
-            Some(true) => {}
-        }
-    }
-    if !seen || unknown { None } else { Some(true) }
+    kleene_fold(values, false)
 }
 
 fn state_f64(state: &BTreeMap<String, Value>, key: &str) -> Option<f64> {
@@ -2335,7 +2336,11 @@ impl<'a> EvalSession<'a> {
         Ok(reached)
     }
 
-    fn predicate_inputs(&mut self, node_id: &str) -> Result<Vec<bool>, String> {
+    fn collect_reached_inputs<T>(
+        &mut self,
+        node_id: &str,
+        mut extract: impl FnMut(&NodeEvaluation) -> Option<T>,
+    ) -> Result<Vec<T>, String> {
         let Some(edges) = self.plan.incoming.get(node_id).cloned() else {
             return Ok(Vec::new());
         };
@@ -2346,7 +2351,7 @@ impl<'a> EvalSession<'a> {
             }
             let source = self.evaluate_node(&edge.source)?;
             if source.reached {
-                if let Some(value) = source.predicate {
+                if let Some(value) = extract(&source) {
                     results.push(value);
                 }
             }
@@ -2354,27 +2359,16 @@ impl<'a> EvalSession<'a> {
         Ok(results)
     }
 
+    fn predicate_inputs(&mut self, node_id: &str) -> Result<Vec<bool>, String> {
+        self.collect_reached_inputs(node_id, |source| source.predicate)
+    }
+
     /// Kleene inputs of a logic group: every reached source contributes its three-valued
     /// result (`None` = unknown). Sources without one (flow/risk nodes) contribute their boolean.
     fn tri_inputs(&mut self, node_id: &str) -> Result<Vec<Option<bool>>, String> {
-        let Some(edges) = self.plan.incoming.get(node_id).cloned() else {
-            return Ok(Vec::new());
-        };
-        let mut results = Vec::new();
-        for edge in edges {
-            if edge.branch.as_deref() == Some("loop") {
-                continue;
-            }
-            let source = self.evaluate_node(&edge.source)?;
-            if source.reached {
-                if let Some(tri) = source.tri_state {
-                    results.push(tri);
-                } else if let Some(value) = source.predicate {
-                    results.push(Some(value));
-                }
-            }
-        }
-        Ok(results)
+        self.collect_reached_inputs(node_id, |source| {
+            source.tri_state.or_else(|| source.predicate.map(Some))
+        })
     }
 
     fn evaluate_node(&mut self, node_id: &str) -> Result<NodeEvaluation, String> {

@@ -490,13 +490,12 @@ pub struct Listing {
 }
 // Old serde field semantics stay permissive, but the retained Vec is charged
 // entry-by-entry. Dates/unknown values remain IgnoredAny, never a full Value.
-struct LegacyListingSeed<'a> {
-    memory: &'a mut Ticket,
-    max_series: usize,
-    market: &'a str,
+struct LegacySeriesFieldSeed<S> {
+    expecting: &'static str,
+    inner: S,
 }
-impl<'de> DeserializeSeed<'de> for LegacyListingSeed<'_> {
-    type Value = Vec<ListingEntry>;
+impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for LegacySeriesFieldSeed<S> {
+    type Value = S::Value;
     fn deserialize<D: serde::Deserializer<'de>>(
         self,
         d: D,
@@ -504,23 +503,20 @@ impl<'de> DeserializeSeed<'de> for LegacyListingSeed<'_> {
         d.deserialize_map(self)
     }
 }
-impl<'de> Visitor<'de> for LegacyListingSeed<'_> {
-    type Value = Vec<ListingEntry>;
+impl<'de, S: DeserializeSeed<'de>> Visitor<'de> for LegacySeriesFieldSeed<S> {
+    type Value = S::Value;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("old listing object")
+        f.write_str(self.expecting)
     }
     fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> std::result::Result<Self::Value, M::Error> {
+        let mut inner = Some(self.inner);
         let mut series = None;
         while let Some(key) = m.next_key::<String>()? {
             if key == "series" {
-                if series.is_some() {
+                let Some(seed) = inner.take() else {
                     return Err(serde::de::Error::duplicate_field("series"));
-                }
-                series = Some(m.next_value_seed(LegacyEntriesSeed {
-                    memory: &mut *self.memory,
-                    max_series: self.max_series,
-                    market: self.market,
-                })?);
+                };
+                series = Some(m.next_value_seed(seed)?);
             } else {
                 m.next_value::<IgnoredAny>()?;
             }
@@ -629,44 +625,6 @@ impl<R: Read> Read for LegacyTokenRead<R> {
 // #48 C2: retain only the requested series from the old JSON in one streaming
 // pass. A whole series is decoded through StrictValueSeed, so a store_ref after
 // the dates array cannot bypass the single-series byte cap.
-struct LegacySubsetSeed<'a> {
-    targets: &'a BTreeSet<String>,
-    max_coordinate_bytes: usize,
-    out: &'a mut BTreeMap<String, SeriesLedgerSeries>,
-}
-impl<'de> DeserializeSeed<'de> for LegacySubsetSeed<'_> {
-    type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        d: D,
-    ) -> std::result::Result<Self::Value, D::Error> {
-        d.deserialize_map(self)
-    }
-}
-impl<'de> Visitor<'de> for LegacySubsetSeed<'_> {
-    type Value = ();
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("old series-date ledger object")
-    }
-    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> std::result::Result<Self::Value, M::Error> {
-        let mut series = None;
-        while let Some(key) = m.next_key::<String>()? {
-            if key == "series" {
-                if series.is_some() {
-                    return Err(serde::de::Error::duplicate_field("series"));
-                }
-                series = Some(m.next_value_seed(LegacySubsetEntriesSeed {
-                    targets: self.targets,
-                    max_coordinate_bytes: self.max_coordinate_bytes,
-                    out: self.out,
-                })?);
-            } else {
-                m.next_value::<IgnoredAny>()?;
-            }
-        }
-        series.ok_or_else(|| serde::de::Error::missing_field("series"))
-    }
-}
 struct LegacySubsetEntriesSeed<'a> {
     targets: &'a BTreeSet<String>,
     max_coordinate_bytes: usize,
@@ -1219,10 +1177,13 @@ impl ReadView {
                 io_error: io_error.clone(),
             };
             let mut d = serde_json::Deserializer::from_reader(BufReader::new(input));
-            let parsed = LegacyListingSeed {
-                memory: &mut memory,
-                max_series: h.caps.max_series,
-                market,
+            let parsed = LegacySeriesFieldSeed {
+                expecting: "old listing object",
+                inner: LegacyEntriesSeed {
+                    memory: &mut memory,
+                    max_series: h.caps.max_series,
+                    market,
+                },
             }
             .deserialize(&mut d)
             .and_then(|out| {
@@ -1377,10 +1338,13 @@ impl ReadView {
         };
         let mut out = BTreeMap::new();
         let mut d = serde_json::Deserializer::from_reader(BufReader::new(input));
-        LegacySubsetSeed {
-            targets,
-            max_coordinate_bytes: h.caps.max_coordinate_bytes,
-            out: &mut out,
+        LegacySeriesFieldSeed {
+            expecting: "old series-date ledger object",
+            inner: LegacySubsetEntriesSeed {
+                targets,
+                max_coordinate_bytes: h.caps.max_coordinate_bytes,
+                out: &mut out,
+            },
         }
         .deserialize(&mut d)
         .and_then(|()| {

@@ -1124,22 +1124,16 @@ static COMMIT_GENERATIONS: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
 static FILE_COMMIT_GENERATIONS: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+fn lookup_generation(map: &LazyLock<Mutex<HashMap<PathBuf, u64>>>, path: &Path) -> u64 {
+    map.lock().unwrap().get(path).copied().unwrap_or(0)
+}
+
 pub fn file_commit_generation(path: &Path) -> u64 {
-    FILE_COMMIT_GENERATIONS
-        .lock()
-        .unwrap()
-        .get(path)
-        .copied()
-        .unwrap_or(0)
+    lookup_generation(&FILE_COMMIT_GENERATIONS, path)
 }
 
 pub fn commit_generation(directory: &Path) -> u64 {
-    COMMIT_GENERATIONS
-        .lock()
-        .unwrap()
-        .get(directory)
-        .copied()
-        .unwrap_or(0)
+    lookup_generation(&COMMIT_GENERATIONS, directory)
 }
 
 pub(crate) fn publish_commit(path: &Path) {
@@ -3597,6 +3591,23 @@ fn us_daily_proof_response_at(
     Ok(at)
 }
 
+fn us_row_settled_with(
+    row: &Row,
+    period: &str,
+    response_at: impl FnOnce() -> Result<Option<i64>>,
+) -> Result<bool> {
+    let Some(date) = chrono::DateTime::from_timestamp(
+        crate::candle_store::normalize_daily_ts(row.candle.ts),
+        0,
+    )
+    .map(|at| at.date_naive())
+    else {
+        return Ok(false);
+    };
+    Ok(response_at()?
+        .is_some_and(|at| at > crate::us_candle_store::daily_storage_settled_at(date, period)))
+}
+
 /// Exclude unsettled/forming D bars using the existing storage settlement
 /// boundary definition (us_candle_store.rs:1450-1497 premature_daily_bar_dates).
 /// Boundary equality is conservatively treated as unsettled so provisional rows
@@ -3607,16 +3618,7 @@ pub(crate) fn us_row_settled(
     period: &str,
     cache: &mut BTreeMap<String, Option<i64>>,
 ) -> Result<bool> {
-    let Some(date) = chrono::DateTime::from_timestamp(
-        crate::candle_store::normalize_daily_ts(row.candle.ts),
-        0,
-    )
-    .map(|at| at.date_naive())
-    else {
-        return Ok(false);
-    };
-    Ok(us_daily_proof_response_at(root, row, cache)?
-        .is_some_and(|at| at > crate::us_candle_store::daily_storage_settled_at(date, period)))
+    us_row_settled_with(row, period, || us_daily_proof_response_at(root, row, cache))
 }
 
 fn us_row_settled_cached(
@@ -3625,17 +3627,7 @@ fn us_row_settled_cached(
     period: &str,
     cache: &mut ProofFinalityCache,
 ) -> Result<bool> {
-    let Some(date) = chrono::DateTime::from_timestamp(
-        crate::candle_store::normalize_daily_ts(row.candle.ts),
-        0,
-    )
-    .map(|at| at.date_naive())
-    else {
-        return Ok(false);
-    };
-    Ok(cache
-        .us_daily_response_at(root, row)?
-        .is_some_and(|at| at > crate::us_candle_store::daily_storage_settled_at(date, period)))
+    us_row_settled_with(row, period, || cache.us_daily_response_at(root, row))
 }
 
 fn us_daily_row_settled_cached(

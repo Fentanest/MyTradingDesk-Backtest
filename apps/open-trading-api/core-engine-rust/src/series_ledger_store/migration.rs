@@ -129,24 +129,25 @@ fn fault_source_before_parse(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn fail_import_after() -> Option<usize> {
+fn fail_after_env_or_test(
+    env_key: &str,
+    #[cfg(test)] test_override: &'static std::thread::LocalKey<Cell<Option<usize>>>,
+) -> Option<usize> {
     #[cfg(test)]
-    if let Some(value) = TEST_FAIL_IMPORT_AFTER.with(Cell::get) {
+    if let Some(value) = test_override.with(Cell::get) {
         return Some(value);
     }
-    std::env::var("M2_FAIL_IMPORT_AFTER_COORDINATES")
+    std::env::var(env_key)
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
 }
 
+fn fail_import_after() -> Option<usize> {
+    fail_after_env_or_test("M2_FAIL_IMPORT_AFTER_COORDINATES", #[cfg(test)] &TEST_FAIL_IMPORT_AFTER)
+}
+
 fn fail_redo_after() -> Option<usize> {
-    #[cfg(test)]
-    if let Some(value) = TEST_FAIL_REDO_AFTER.with(Cell::get) {
-        return Some(value);
-    }
-    std::env::var("M2_FAIL_REDO_AFTER_TRANSACTIONS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
+    fail_after_env_or_test("M2_FAIL_REDO_AFTER_TRANSACTIONS", #[cfg(test)] &TEST_FAIL_REDO_AFTER)
 }
 
 fn fault_terminalize() -> bool {

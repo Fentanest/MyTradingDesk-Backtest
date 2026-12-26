@@ -578,36 +578,28 @@ fn probabilistic_sharpe_uses_per_period_ratio() {
     assert!((metrics.risk.probabilistic_sharpe - 95.84).abs() < 0.02);
 }
 
-fn skewness(values: &[f64]) -> f64 {
-    if values.len() < 3 {
-        return 0.0;
+fn standardized_moment(values: &[f64], order: i32, min_len: usize, fallback: f64) -> f64 {
+    if values.len() < min_len {
+        return fallback;
     }
     let mean = average(values);
     let std = stddev(values);
     if std <= f64::EPSILON {
-        return 0.0;
+        return fallback;
     }
     values
         .iter()
-        .map(|value| ((value - mean) / std).powi(3))
+        .map(|value| ((value - mean) / std).powi(order))
         .sum::<f64>()
         / values.len() as f64
 }
 
+fn skewness(values: &[f64]) -> f64 {
+    standardized_moment(values, 3, 3, 0.0)
+}
+
 fn kurtosis(values: &[f64]) -> f64 {
-    if values.len() < 4 {
-        return 3.0;
-    }
-    let mean = average(values);
-    let std = stddev(values);
-    if std <= f64::EPSILON {
-        return 3.0;
-    }
-    values
-        .iter()
-        .map(|value| ((value - mean) / std).powi(4))
-        .sum::<f64>()
-        / values.len() as f64
+    standardized_moment(values, 4, 4, 3.0)
 }
 
 fn normal_cdf(z: f64) -> f64 {

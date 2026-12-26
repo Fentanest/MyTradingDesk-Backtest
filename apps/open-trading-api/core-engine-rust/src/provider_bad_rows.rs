@@ -1034,11 +1034,7 @@ pub(super) fn load_cached(root: &str) -> Result<Arc<Snapshot>> {
 }
 
 fn save(root: &str, doc: &Snapshot) -> Result<()> {
-    let encoded = serde_json::to_string(doc)?;
-    crate::backfill_util::write_atomic(&path(root), &encoded)?;
-    invalidate_http_summary_cache(root);
-    publish_saved_snapshot(root, Arc::new(doc.clone()), &encoded);
-    Ok(())
+    save_owned(root, doc.clone())
 }
 
 /// Ownership-taking save for production callers that no longer use `doc`.
@@ -2120,29 +2116,28 @@ fn http_summary_stale_wait(canonical_root: &str) -> std::time::Duration {
 }
 
 #[cfg(test)]
-pub(crate) fn set_http_summary_stale_wait_for_test(root: &str, ms: u64) {
+fn set_root_delay_override(
+    map: &LazyLock<Mutex<HashMap<String, u64>>>,
+    root: &str,
+    ms: u64,
+    default_ms: u64,
+) {
     let key = canonical_root_string(root);
-    if ms == 2_000 {
-        HTTP_SUMMARY_STALE_WAIT_MS.lock().unwrap().remove(&key);
+    if ms == default_ms {
+        map.lock().unwrap().remove(&key);
     } else {
-        HTTP_SUMMARY_STALE_WAIT_MS
-            .lock()
-            .unwrap()
-            .insert(key, ms);
+        map.lock().unwrap().insert(key, ms);
     }
 }
 
 #[cfg(test)]
+pub(crate) fn set_http_summary_stale_wait_for_test(root: &str, ms: u64) {
+    set_root_delay_override(&HTTP_SUMMARY_STALE_WAIT_MS, root, ms, 2_000);
+}
+
+#[cfg(test)]
 pub(crate) fn set_http_summary_worker_delay_for_test(root: &str, ms: u64) {
-    let key = canonical_root_string(root);
-    if ms == 0 {
-        HTTP_SUMMARY_WORKER_DELAY_MS.lock().unwrap().remove(&key);
-    } else {
-        HTTP_SUMMARY_WORKER_DELAY_MS
-            .lock()
-            .unwrap()
-            .insert(key, ms);
-    }
+    set_root_delay_override(&HTTP_SUMMARY_WORKER_DELAY_MS, root, ms, 0);
 }
 
 type HttpSummaryFlight =
@@ -2673,28 +2668,12 @@ fn http_list_stale_wait(canonical_root: &str) -> std::time::Duration {
 
 #[cfg(test)]
 pub(crate) fn set_http_list_stale_wait_for_test(root: &str, ms: u64) {
-    let key = canonical_root_string(root);
-    if ms == 500 {
-        HTTP_LIST_STALE_WAIT_MS.lock().unwrap().remove(&key);
-    } else {
-        HTTP_LIST_STALE_WAIT_MS
-            .lock()
-            .unwrap()
-            .insert(key, ms);
-    }
+    set_root_delay_override(&HTTP_LIST_STALE_WAIT_MS, root, ms, 500);
 }
 
 #[cfg(test)]
 pub(crate) fn set_http_list_worker_delay_for_test(root: &str, ms: u64) {
-    let key = canonical_root_string(root);
-    if ms == 0 {
-        HTTP_LIST_WORKER_DELAY_MS.lock().unwrap().remove(&key);
-    } else {
-        HTTP_LIST_WORKER_DELAY_MS
-            .lock()
-            .unwrap()
-            .insert(key, ms);
-    }
+    set_root_delay_override(&HTTP_LIST_WORKER_DELAY_MS, root, ms, 0);
 }
 
 #[derive(Debug)]

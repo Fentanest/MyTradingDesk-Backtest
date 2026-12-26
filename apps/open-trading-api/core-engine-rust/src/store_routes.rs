@@ -862,28 +862,24 @@ pub(crate) async fn candle_update_status(State(state): State<Arc<EngineState>>) 
 // 끝까지 처리한다. `max_calls`는 사용자가 명시한 실행에만 적용되는 operator 취소 가드다.
 // ---------------------------------------------------------------------------
 
-fn call_guard_value(max_calls: u32) -> Value {
+fn call_guard_json<T: serde::Serialize>(max_calls: u32, value: T) -> Value {
     if max_calls == us_candle_store::NO_CALL_GUARD {
         Value::Null
     } else {
-        json!(max_calls)
+        json!(value)
     }
+}
+
+fn call_guard_value(max_calls: u32) -> Value {
+    call_guard_json(max_calls, max_calls)
 }
 
 fn call_guard_delay_value(max_calls: u32) -> Value {
-    if max_calls == us_candle_store::NO_CALL_GUARD {
-        Value::Null
-    } else {
-        json!((max_calls as f64 * 1.1).round())
-    }
+    call_guard_json(max_calls, (max_calls as f64 * 1.1).round())
 }
 
 fn call_guard_left_value(max_calls: u32, calls_left: i64) -> Value {
-    if max_calls == us_candle_store::NO_CALL_GUARD {
-        Value::Null
-    } else {
-        json!(calls_left)
-    }
+    call_guard_json(max_calls, calls_left)
 }
 
 #[derive(serde::Deserialize)]

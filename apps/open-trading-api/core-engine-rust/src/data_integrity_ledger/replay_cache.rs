@@ -109,41 +109,65 @@ static CACHES: LazyLock<Mutex<HashMap<String, RootCache>>> =
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
-struct ReplayPause {
+struct TestPause {
     reached: std::sync::mpsc::Sender<()>,
     proceed: std::sync::mpsc::Receiver<()>,
 }
 
 #[cfg(test)]
-static REPLAY_PAUSES: LazyLock<Mutex<HashMap<PathBuf, std::collections::VecDeque<ReplayPause>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+struct PauseQueue {
+    entries: Mutex<HashMap<PathBuf, std::collections::VecDeque<TestPause>>>,
+}
 
 #[cfg(test)]
-fn pause_record_for_test(path: &Path) {
-    let pause = REPLAY_PAUSES
-        .lock()
-        .unwrap()
-        .get_mut(path)
-        .and_then(|pauses| pauses.pop_front());
-    if let Some(pause) = pause {
-        pause.reached.send(()).unwrap();
-        pause
-            .proceed
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("resume replay after atomic input replacement");
+impl PauseQueue {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn push(
+        &self,
+        path: &Path,
+        reached: std::sync::mpsc::Sender<()>,
+        proceed: std::sync::mpsc::Receiver<()>,
+    ) {
+        self.entries
+            .lock()
+            .unwrap()
+            .entry(path.to_owned())
+            .or_default()
+            .push_back(TestPause { reached, proceed });
+    }
+
+    fn wait(&self, path: &Path, expect_msg: &str) {
+        let pause = self
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(path)
+            .and_then(|pauses| pauses.pop_front());
+        if let Some(pause) = pause {
+            pause.reached.send(()).unwrap();
+            pause
+                .proceed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect(expect_msg);
+        }
     }
 }
 
 #[cfg(test)]
-struct AfterReadPause {
-    reached: std::sync::mpsc::Sender<()>,
-    proceed: std::sync::mpsc::Receiver<()>,
+static REPLAY_PAUSES: LazyLock<PauseQueue> = LazyLock::new(PauseQueue::new);
+
+#[cfg(test)]
+fn pause_record_for_test(path: &Path) {
+    REPLAY_PAUSES.wait(path, "resume replay after atomic input replacement");
 }
 
 #[cfg(test)]
-static AFTER_READ_PAUSES: LazyLock<
-    Mutex<HashMap<PathBuf, std::collections::VecDeque<AfterReadPause>>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static AFTER_READ_PAUSES: LazyLock<PauseQueue> = LazyLock::new(PauseQueue::new);
 
 #[cfg(test)]
 pub(crate) fn pause_after_read(
@@ -151,28 +175,12 @@ pub(crate) fn pause_after_read(
     reached: std::sync::mpsc::Sender<()>,
     proceed: std::sync::mpsc::Receiver<()>,
 ) {
-    AFTER_READ_PAUSES
-        .lock()
-        .unwrap()
-        .entry(path.to_owned())
-        .or_default()
-        .push_back(AfterReadPause { reached, proceed });
+    AFTER_READ_PAUSES.push(path, reached, proceed);
 }
 
 #[cfg(test)]
 pub(crate) fn pause_after_read_hook(path: &Path) {
-    let pause = AFTER_READ_PAUSES
-        .lock()
-        .unwrap()
-        .get_mut(path)
-        .and_then(|pauses| pauses.pop_front());
-    if let Some(pause) = pause {
-        pause.reached.send(()).unwrap();
-        pause
-            .proceed
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("resume after the ledger was read");
-    }
+    AFTER_READ_PAUSES.wait(path, "resume after the ledger was read");
 }
 
 #[cfg(test)]
@@ -181,12 +189,7 @@ pub(crate) fn pause_next_record(
     reached: std::sync::mpsc::Sender<()>,
     proceed: std::sync::mpsc::Receiver<()>,
 ) {
-    REPLAY_PAUSES
-        .lock()
-        .unwrap()
-        .entry(path.to_owned())
-        .or_default()
-        .push_back(ReplayPause { reached, proceed });
+    REPLAY_PAUSES.push(path, reached, proceed);
 }
 
 #[cfg(test)]

@@ -1600,20 +1600,21 @@ pub fn regular_daily_date(now_ts: i64) -> String {
 pub const DAILY_STORAGE_SETTLEMENT_ET_HOUR: u32 = 9;
 pub const DAILY_STORAGE_SETTLEMENT_ET_MINUTE: u32 = 30;
 
-fn next_weekday_after(mut date: NaiveDate) -> NaiveDate {
-    date += Duration::days(1);
+fn step_weekday(mut date: NaiveDate, delta_days: i64) -> NaiveDate {
+    let step = Duration::days(delta_days);
+    date += step;
     while matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
-        date += Duration::days(1);
+        date += step;
     }
     date
 }
 
-fn prev_weekday_before(mut date: NaiveDate) -> NaiveDate {
-    date -= Duration::days(1);
-    while matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
-        date -= Duration::days(1);
-    }
-    date
+fn next_weekday_after(date: NaiveDate) -> NaiveDate {
+    step_weekday(date, 1)
+}
+
+fn prev_weekday_before(date: NaiveDate) -> NaiveDate {
+    step_weekday(date, -1)
 }
 
 /// `bar_date`(ET 달력일)의 기간봉 버킷이 저장 확정되는 절대 시각.
@@ -8804,11 +8805,7 @@ fn tick_signature(root: &str, periods: bool, summary: &DailyTickSummary) -> Tick
 
 impl DailyTickSummary {
     fn frozen_work_ref_is_valid(&self) -> bool {
-        self.frozen_work_ref.len() == 64
-            && self
-                .frozen_work_ref
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        crate::util::is_valid_lowercase_sha256_hex(&self.frozen_work_ref)
     }
 }
 

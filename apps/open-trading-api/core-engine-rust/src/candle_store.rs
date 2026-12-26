@@ -2630,11 +2630,7 @@ async fn save_update_progress_async(data_root: &str, progress: &UpdateProgress) 
 }
 
 fn update_session(venue: &str) -> &'static str {
-    match normalize_venue(venue) {
-        "nxt" => "NX",
-        "unified" => "UN",
-        _ => "J",
-    }
+    kis_market_code(venue)
 }
 
 fn is_daily_family(period: &str) -> bool {

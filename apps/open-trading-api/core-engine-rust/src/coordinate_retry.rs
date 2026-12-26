@@ -450,24 +450,29 @@ impl RetryService {
         })
     }
 
-    fn get(&self, retry_id: &str) -> Option<Value> {
+    fn find_command_response(
+        &self,
+        predicate: impl Fn(&RetryCommand) -> bool,
+        include_op: bool,
+    ) -> Option<Value> {
         self.journal
             .lock()
             .unwrap()
             .commands
             .iter()
-            .find(|command| command.retry_id == retry_id)
-            .map(|command| Self::response(command, false))
+            .find(|command| predicate(command))
+            .map(|command| Self::response(command, include_op))
+    }
+
+    fn get(&self, retry_id: &str) -> Option<Value> {
+        self.find_command_response(|command| command.retry_id == retry_id, false)
     }
 
     fn get_operation(&self, operation_digest: &str) -> Option<Value> {
-        self.journal
-            .lock()
-            .unwrap()
-            .commands
-            .iter()
-            .find(|command| command.operation_digest == operation_digest)
-            .map(|command| Self::response(command, true))
+        self.find_command_response(
+            |command| command.operation_digest == operation_digest,
+            true,
+        )
     }
 
     fn replay(&self, request: &InternalRetryRequest) -> Result<Option<Value>> {

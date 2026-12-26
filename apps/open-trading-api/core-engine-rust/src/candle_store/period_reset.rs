@@ -112,23 +112,21 @@ pub(crate) fn check_ready(root: &str, c: &str) -> Result<()> {
     );
     Ok(())
 }
-pub(crate) fn receiving(root: &str, c: &str) -> Result<bool> {
+fn read_settled_reset(root: &str, c: &str) -> Result<Option<Reset>> {
     let reset = read_reset(root, c)?;
     anyhow::ensure!(
         reset.as_ref().is_none_or(|r| r.stage == Stage::Settled),
         "period_reset_incomplete: {c}"
     );
-    Ok(reset.is_some_and(|r| r.receiving))
+    Ok(reset)
+}
+pub(crate) fn receiving(root: &str, c: &str) -> Result<bool> {
+    Ok(read_settled_reset(root, c)?.is_some_and(|r| r.receiving))
 }
 /// BT #147: a settled receipt with receiving=false proves the post-reset full
 /// range receive completed (finish_receiving runs only after KIS full traversal).
 pub(crate) fn receiving_completed(root: &str, c: &str) -> Result<bool> {
-    let reset = read_reset(root, c)?;
-    anyhow::ensure!(
-        reset.as_ref().is_none_or(|r| r.stage == Stage::Settled),
-        "period_reset_incomplete: {c}"
-    );
-    Ok(reset.is_some_and(|r| !r.retirement && !r.receiving))
+    Ok(read_settled_reset(root, c)?.is_some_and(|r| !r.retirement && !r.receiving))
 }
 fn validate_execution(id: &str) -> Result<()> {
     anyhow::ensure!(super::kis_reimport::operator::valid_id(id), "invalid/reserved reset execution ID");
