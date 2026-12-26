@@ -171,9 +171,9 @@ export function StrategyIntentSummaryCard({
 
           {summary.warnings.length > 0 && (
             <ul className="se-intent-warnings" aria-label="의도 점검">
-              {summary.warnings.map((warning) => (
+              {summary.warnings.map((warning, index) => (
                 <li
-                  key={warning.code}
+                  key={`${warning.code}:${warning.target.stage}:${warning.target.conditionId ?? warning.target.nodeId ?? index}`}
                   className={`se-intent-warning se-intent-warning--${warning.severity}`}
                   data-warning-code={warning.code}
                 >

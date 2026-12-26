@@ -68,8 +68,8 @@ export interface UniverseSummary {
 /** Filters that exist only for the current catalog; never valid for a backtest PIT universe. */
 export const CURRENT_ONLY_FILTERS = ["industry_code"] as const;
 
-export function runScreener(request: ScreenerRequest) {
-  return apiPost<ScreenerResult>("/api/screener/run", request);
+export function runScreener(request: ScreenerRequest, signal?: AbortSignal) {
+  return apiPost<ScreenerResult>("/api/screener/run", request, signal ? { signal } : undefined);
 }
 
 export async function listUniverses(): Promise<UniverseSummary[]> {

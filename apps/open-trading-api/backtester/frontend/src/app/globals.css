@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "../generated/frontend-shared/design/tailwind-bridge.css";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 :root {
   /* KIS Primary */
@@ -523,6 +524,9 @@ body {
 .ds-backtest-empty-result {
   min-height: 360px;
 }
+.ds-empty .ds-row {
+  justify-content: center;
+}
 
 .ds-backtest-loading-overlay,
 .ds-backtest-modal {
@@ -647,12 +651,18 @@ body {
   color: var(--ds-ink-secondary);
 }
 
-.ds-backtest-chip-remove {
+.ds-backtest-chip-remove,
+.ds-backtest-workbench .ds-backtest-chip-remove {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 20px;
+  min-width: 20px;
   padding: 0;
   border: 0;
   background: transparent;
   color: inherit;
+  line-height: 1;
   cursor: pointer;
 }
 
@@ -799,7 +809,6 @@ body {
   min-height: 32px;
 }
 .ds-backtest-equity-card { overflow: visible; }
-.ds-backtest-equity-chart { margin-top: 210px; }
 .ds-backtest-chart-tooltip { max-width: min(280px, calc(100vw - 64px)); }
 .ds-backtest-desktop-run-feedback p { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 900px) {
@@ -807,8 +816,6 @@ body {
   .ds-backtest-mobile-run-bar p { overflow-wrap: anywhere; }
   .ds-backtest-mobile-run-bar .ds-data-sm { max-height: 4.5em; overflow-y: auto; }
   .ds-backtester-topbar a { margin-left: auto; font-size: 12px; }
-  /* BT-UI-R3-04: 모바일에서 툴팁 최상단이 고정 상단 헤더 아래로 잘리지 않게 여백·스크롤을 둔다. */
-  .ds-backtest-equity-chart { margin-top: 280px; }
   .ds-backtest-chart-tooltip {
     max-height: min(220px, 55vh);
     overflow-y: auto;
@@ -832,7 +839,8 @@ body {
 .se-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding-bottom: 16px; border-bottom: 1px solid var(--ds-hairline); }
 .se-fields { position: relative; border: 0; min-width: 0; padding: 0; }
 .se-page label { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.se-page input:not([type=checkbox]), .se-page select, .se-page textarea { border: 1px solid var(--ds-hairline-strong); border-radius: 8px; padding: 10px; background: var(--ds-surface); color: var(--ds-ink); max-width: 100%; }
+.se-page input:not([type=checkbox]):not(.pl-10), .se-page select, .se-page textarea { border: 1px solid var(--ds-hairline-strong); border-radius: 8px; padding: 10px; background: var(--ds-surface); color: var(--ds-ink); max-width: 100%; }
+.se-page input.pl-10 { border: 1px solid var(--ds-hairline-strong); border-radius: 8px; padding: 10px 10px 10px 2.5rem; background: var(--ds-surface); color: var(--ds-ink); max-width: 100%; }
 .se-page .se-yaml { width: 100%; font-family: var(--ds-font-mono); font-size: 13px; }
 .se-page button { min-height: 40px; cursor: pointer; }
 .se-page .ds-btn--sm { min-height: 32px; }
@@ -1063,6 +1071,14 @@ body {
 .ds-backtest-screener-drawer > summary { cursor: pointer; padding: var(--ds-space-xs) 0; font-size: var(--ds-data-md-size); font-weight: 600; }
 .ds-backtest-screener-drawer[open] { padding-bottom: var(--ds-space-sm); }
 .se-screener-drawer { padding-top: var(--ds-space-xs); }
+.se-screener-drawer .ds-screener-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+  align-items: end;
+}
+.se-screener-drawer .ds-screener-fields .ds-field { min-width: 0; flex: initial; }
+.se-screener-drawer .ds-screener-fields > button { grid-column: 1 / -1; justify-self: start; }
 .ds-backtest-cost-details, .ds-backtest-advanced-settings, .ds-backtest-advanced-analysis { padding: var(--ds-space-sm) var(--ds-space-md); }
 .ds-backtest-cost-details > summary, .ds-backtest-advanced-settings > summary, .ds-backtest-advanced-analysis > summary { cursor: pointer; font-weight: 600; }
 .ds-backtest-sticky-run {
@@ -1112,8 +1128,17 @@ body {
 }
 
 .se-risk-controls--wrap { flex-wrap: wrap; }
-.se-risk-controls--wrap .ds-select { flex: 1 1 140px; }
+.se-risk-controls--wrap .ds-select { flex: 1 1 140px; min-width: 0; max-width: 100%; }
 .se-risk-controls--wrap .ds-input { flex: 1 1 72px; }
+.se-risk-unit-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 96px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.se-risk-unit-group .ds-input { flex: 1 1 64px; min-width: 0; }
 .ds-backtest-yaml-import:has(.ds-backtest-drop-icon.is-error) { height: auto; min-height: 48px; }
 .ds-backtest-yaml-import:has(.ds-backtest-drop-icon.is-error) .ds-backtest-file-drop--compact { position: static; width: auto; max-width: 100%; min-width: 0; height: auto; min-height: 46px; }
 .ds-backtest-yaml-import:has(.ds-backtest-drop-icon.is-error) .ds-backtest-file-drop--compact .ds-backtest-drop-content { position: static; opacity: 1; padding: 6px 10px; }
@@ -1144,11 +1169,22 @@ body {
   gap: 10px;
   padding: 6px 0;
   min-height: 48px;
-  background: color-mix(in srgb, var(--ds-canvas) 94%, transparent);
-  backdrop-filter: blur(8px);
+  background: transparent;
+  backdrop-filter: none;
   border-bottom: 1px solid var(--ds-hairline);
   margin-bottom: 8px;
 }
+.se-topbar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--ds-canvas) 94%, transparent);
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+.se-topbar:has(.se-menu) { z-index: 65; }
 .se-topbar-main { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
 .se-page .se-name-inline { display: flex; flex-direction: row; align-items: center; gap: 6px; min-width: 0; max-width: 460px; flex: 1; position: relative; }
 .se-name-input { width: 100%; min-width: 0; font-weight: 600; font-size: var(--ds-prose-sm-size); padding: 7px 10px; min-height: 36px; }
@@ -1214,6 +1250,9 @@ body {
 /* 2단 스튜디오 */
 .se-page .se-fields { position: relative; border: 0; min-width: 0; padding: 0; margin: 0; }
 .se-studio { display: grid; grid-template-columns: minmax(0, 46fr) minmax(0, 54fr); gap: 14px; align-items: start; }
+.se-studio.se-studio--graph { grid-template-columns: minmax(0, 1fr); }
+.se-studio.se-studio--graph .se-preview-pane { position: static; max-height: none; }
+.se-graph-node { scroll-margin-top: 120px; }
 .se-builder-pane { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
 .se-preview-pane {
   min-width: 0;
@@ -1277,7 +1316,7 @@ body {
 .se-page .se-indicator-bar { padding: 6px 8px; }
 
 /* 전략 목록 서랍 */
-.se-drawer-layer { position: fixed; inset: 0; z-index: 70; display: flex; justify-content: flex-end; background: color-mix(in srgb, var(--ds-ink) 34%, transparent); }
+.se-drawer-layer { position: fixed; inset: 0; z-index: 70; display: flex; justify-content: flex-end; background: var(--ds-scrim); }
 .se-drawer { width: min(440px, 100vw); height: 100%; overflow: auto; border-radius: 0; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
 .se-drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .se-drawer-head h2 { margin: 0; }
@@ -1301,11 +1340,22 @@ body {
   padding: 5px 10px;
   border: 1px solid var(--ds-hairline);
   border-radius: var(--ds-radius-lg);
-  background: color-mix(in srgb, var(--ds-surface) 96%, transparent);
-  backdrop-filter: blur(10px);
+  background: transparent;
+  backdrop-filter: none;
   max-width: 100%;
   margin-bottom: 10px;
 }
+.se-bt-runbar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--ds-surface) 96%, transparent);
+  backdrop-filter: blur(10px);
+  pointer-events: none;
+}
+.se-bt-runbar:has(.se-bt-popover) { z-index: 65; }
 .se-bt-runbar-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; width: 100%; }
 .se-bt-popover-wrap { position: relative; min-width: 0; flex: 0 1 auto; }
 .se-bt-popover-trigger { display: inline-flex; align-items: center; gap: 5px; min-height: 36px; max-width: 100%; min-width: 0; white-space: nowrap; }
@@ -1329,6 +1379,9 @@ body {
   overflow: auto;
   padding: 12px;
   box-shadow: 0 10px 28px color-mix(in srgb, var(--ds-ink) 16%, transparent);
+}
+[data-popover="stock"] .se-bt-popover:has(.ds-backtest-screener-drawer[open]) {
+  width: min(560px, calc(100vw - 32px));
 }
 .se-bt-popover-wrap.is-right .se-bt-popover,
 .se-bt-history-wrap .se-bt-popover { left: auto; right: 0; }
@@ -1368,6 +1421,7 @@ body {
 .se-bt-tab:hover { color: var(--ds-ink); }
 .se-bt-tab.is-active { color: var(--ds-primary); border-bottom-color: var(--ds-primary); }
 .se-bt-chart-stage { min-height: 440px; }
+.se-bt-chart-stage--compact { min-height: 0; }
 .se-bt-chart-stage[hidden] { display: none; }
 .ds-backtest-equity-chart { height: 440px; }
 .ds-backtest-signal-card { padding: 8px; min-height: 460px; }
@@ -1395,7 +1449,15 @@ body {
   .ds-backtest-workbench .se-bt-runbar-row { flex-wrap: wrap; }
   .ds-backtest-workbench .se-bt-run-button { display: none; }
   .ds-backtester-shell .ds-backtest-workbench .ds-backtest-desktop-run-feedback { display: none; }
-  .se-bt-popover { position: fixed; left: 12px; right: 12px; width: auto; top: 96px; max-height: 70vh; }
+  .se-bt-popover {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    top: 64px;
+    z-index: 68;
+    max-height: calc(100dvh - 80px - var(--ds-mobile-nav-h) - env(safe-area-inset-bottom));
+  }
   .se-bt-history-popover { left: 12px; right: 12px; width: auto; }
   .ds-backtest-workbench .se-bt-runbar-row > * { max-width: 100%; }
   .se-bt-runbar-value { max-width: 150px; }
@@ -1425,8 +1487,9 @@ body {
   .se-starter-grid { grid-template-columns: minmax(0, 1fr); }
   .se-bt-kpi-item { flex: 1 1 45%; border-right: 0; border-bottom: 1px solid var(--ds-hairline); }
   .se-bt-chart-stage { min-height: 420px; }
+  .se-bt-chart-stage.se-bt-chart-stage--compact { min-height: 0; }
   .se-intent-strip-text { white-space: normal; overflow: visible; text-overflow: clip; flex-basis: 100%; }
-  .se-page .se-intent-card { top: 56px; }
+  .se-page .se-intent-card { position: static; top: auto; }
   .se-page .se-topbar { flex-wrap: wrap; }
 }
 @media (max-width: 600px) {
@@ -1439,6 +1502,7 @@ body {
   .se-bt-popover-trigger { width: 100%; justify-content: space-between; }
   .se-bt-runbar-value { max-width: calc(100vw - 150px); }
   .se-bt-kpi-item { flex-basis: 100%; }
+  .se-screener-drawer .ds-screener-fields { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* 전략 스튜디오의 Primary CTA 는 화면 상태에 따라 저장/백테스트 딱 하나만 보인다.
@@ -1485,7 +1549,7 @@ body {
 .se-exec-bar { padding: 8px 12px; margin-bottom: 8px; min-width: 0; }
 .se-exec-bar-head { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; min-width: 0; }
 .se-exec-tf-chips { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
-.se-exec-tf-select { min-width: 110px; margin-left: auto; }
+.se-exec-tf-select { width: auto; min-width: 110px; max-width: 180px; margin-left: auto; }
 .se-exec-desc { margin: 2px 0 0; }
 .se-inline-ind-bar {
   display: flex;

@@ -215,3 +215,21 @@ export function formatCollectionDateLabel(
   }
   return new Date(ts * 1000).toISOString().slice(0, 10);
 }
+
+/** `YYYY-MM-DD`를 `deltaMonths`개월 이동하되 대상 월의 말일로 클램프한다. */
+export function shiftMonthsYmd(ymd: string, deltaMonths: number): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim());
+  if (!match) return ymd;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const totalMonths = year * 12 + (month - 1) + deltaMonths;
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonthIdx = ((totalMonths % 12) + 12) % 12;
+  const maxDay = new Date(Date.UTC(targetYear, targetMonthIdx + 1, 0)).getUTCDate();
+  const clampedDay = Math.min(day, maxDay);
+  const y = String(targetYear).padStart(4, "0");
+  const m = String(targetMonthIdx + 1).padStart(2, "0");
+  const d = String(clampedDay).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}

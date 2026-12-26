@@ -24,6 +24,7 @@ export const NODE_WIDTH = GRAPH_NODE_WIDTH;
 export const NODE_HEIGHT = GRAPH_NODE_HEIGHT;
 export { computeFitCanvas, DEFAULT_GRAPH_VIEWPORT, NODE_KIND_LABELS };
 const MIN_ZOOM = 0.25;
+const AUTO_FIT_MIN_ZOOM = 0.55;
 const MAX_ZOOM = 2;
 const NODE_KIND_COLORS: Record<BuilderAlgorithmNodeKind, string> = {
   trigger: "var(--ds-primary)", flow: "var(--ds-primary)",
@@ -34,7 +35,7 @@ const LEGEND_COLORS: Record<string, string> = {
   when: "var(--ds-primary)", condition: "var(--ds-warning)", action: "var(--ds-success)",
 };
 export const BRANCH_LABELS: Record<BuilderAlgorithmEdgeBranch, string> = { default: "항상", true: "참", false: "거짓", loop: "반복" };
-const BRANCH_COLORS: Record<BuilderAlgorithmEdgeBranch, string> = { default: "#94a3b8", true: "#22c55e", false: "#ef4444", loop: "#f97316" };
+const BRANCH_COLORS: Record<BuilderAlgorithmEdgeBranch, string> = { default: "#475569", true: "#22c55e", false: "#ef4444", loop: "#f97316" };
 
 type Point = { x: number; y: number };
 type Drag =
@@ -85,22 +86,31 @@ export function GraphCanvas({
 }) {
   const [drag, setDrag] = useState<Drag | null>(null);
   const [preview, setPreview] = useState<{ id: string; position: Point } | { pan: Point } | null>(null);
+  const previewRef = useRef<{ id: string; position: Point } | { pan: Point } | null>(null);
+  const [viewCanvas, setViewCanvas] = useState<BuilderAlgorithmCanvasState | null>(null);
   const [connectFrom, setConnectFrom] = useState("");
   const dragRef = useRef<Drag | null>(null);
+  const suppressClickRef = useRef(false);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const fittedKeyRef = useRef<string | null>(null);
   const userInteractedRef = useRef(false);
-  const canvasRef = useRef(canvas);
-  canvasRef.current = canvas;
+  const effectiveCanvas = viewCanvas ?? canvas;
+  const canvasRef = useRef(effectiveCanvas);
+  canvasRef.current = effectiveCanvas;
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
   const onCanvasChangeRef = useRef(onCanvasChange);
   onCanvasChangeRef.current = onCanvasChange;
-  const zoom = canvas.zoom || 1;
-  const pan = preview && "pan" in preview ? preview.pan : { x: canvas.x, y: canvas.y };
+  const zoom = effectiveCanvas.zoom || 1;
+  const pan = preview && "pan" in preview ? preview.pan : { x: effectiveCanvas.x, y: effectiveCanvas.y };
   const posOf = (n: BuilderAlgorithmNode): Point => (preview && "id" in preview && preview.id === n.id ? preview.position : n.position);
   const byId = new Map(nodes.map((n) => [n.id, n] as const));
-  const setZoom = (value: number) => onCanvasChange({ ...canvas, zoom: Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(value * 100) / 100)) });
+  const commitCanvas = (next: BuilderAlgorithmCanvasState) => {
+    canvasRef.current = next;
+    setViewCanvas(next);
+    onCanvasChangeRef.current(next);
+  };
+  const setZoom = (value: number) => commitCanvas({ ...effectiveCanvas, zoom: Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(value * 100) / 100)) });
   const measureViewport = () => ({
     width: viewportRef.current?.clientWidth || DEFAULT_GRAPH_VIEWPORT.width,
     height: viewportRef.current?.clientHeight || DEFAULT_GRAPH_VIEWPORT.height,
@@ -110,10 +120,11 @@ export function GraphCanvas({
     const height = viewportRef.current?.clientHeight ?? 0;
     return width > 0 && height > 0 ? { width, height } : null;
   };
+  // 마운트·리사이즈 자동 맞춤은 로컬 뷰 상태만 갱신하여 영속 YAML(ui.canvas)을 dirty로 오염시키지 않는다.
   const autoFit = (items: readonly BuilderAlgorithmNode[] = nodesRef.current) => {
     const size = measuredViewport();
     if (!size) return false;
-    const next = computeFitViewport(items, size.width, size.height);
+    const next = computeFitCanvas(items, size.width, size.height, { minZoom: AUTO_FIT_MIN_ZOOM });
     const current = canvasRef.current;
     if (
       next.x === current.x &&
@@ -121,16 +132,19 @@ export function GraphCanvas({
       Math.abs(next.zoom - current.zoom) < 1e-9
     ) return true;
     canvasRef.current = next;
-    onCanvasChangeRef.current(next);
+    setViewCanvas(next);
     return true;
   };
   const fitToView = (items: readonly BuilderAlgorithmNode[] = nodes) => {
     const { width, height } = measureViewport();
     const next = computeFitViewport(items, width, height);
-    canvasRef.current = next;
-    onCanvasChangeRef.current(next);
+    commitCanvas(next);
   };
   const fitKey = `${fitScope}|${nodes.map((n) => n.id).join("|")}`;
+
+  useEffect(() => {
+    setViewCanvas(null);
+  }, [canvas.x, canvas.y, canvas.zoom]);
 
   useEffect(() => {
     if (!nodes.length) { fittedKeyRef.current = ""; return; }
@@ -165,17 +179,32 @@ export function GraphCanvas({
     if (d.type === "node") {
       if (!d.moved && Math.abs(dx) + Math.abs(dy) < 3) return;
       d.moved = true;
-      setPreview({ id: d.id, position: { x: Math.round(d.origin.x + dx / zoom), y: Math.round(d.origin.y + dy / zoom) } });
+      const nextPreview = { id: d.id, position: { x: Math.round(d.origin.x + dx / zoom), y: Math.round(d.origin.y + dy / zoom) } };
+      previewRef.current = nextPreview;
+      setPreview(nextPreview);
     } else {
       userInteractedRef.current = true;
-      setPreview({ pan: { x: Math.round(d.origin.x + dx), y: Math.round(d.origin.y + dy) } });
+      const nextPreview = { pan: { x: Math.round(d.origin.x + dx), y: Math.round(d.origin.y + dy) } };
+      previewRef.current = nextPreview;
+      setPreview(nextPreview);
     }
   };
-  const end = () => {
-    const d = dragRef.current; dragRef.current = null; setDrag(null);
-    if (d && preview) {
-      if (d.type === "node" && "id" in preview) onMoveNode(preview.id, preview.position);
-      else if (d.type === "pan" && "pan" in preview) onCanvasChange({ ...canvas, x: preview.pan.x, y: preview.pan.y });
+  const end = (e?: ReactPointerEvent) => {
+    const d = dragRef.current;
+    const latestPreview = previewRef.current;
+    dragRef.current = null;
+    previewRef.current = null;
+    setDrag(null);
+    if (e && (e.currentTarget as Element).hasPointerCapture?.(e.pointerId)) {
+      try { (e.currentTarget as Element).releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+    }
+    if (d && latestPreview) {
+      if (d.type === "node" && "id" in latestPreview) {
+        if (d.moved) suppressClickRef.current = true;
+        onMoveNode(latestPreview.id, latestPreview.position);
+      } else if (d.type === "pan" && "pan" in latestPreview) {
+        commitCanvas({ ...effectiveCanvas, x: latestPreview.pan.x, y: latestPreview.pan.y });
+      }
     }
     setPreview(null);
   };
@@ -193,12 +222,12 @@ export function GraphCanvas({
     <div className="se-row" role="toolbar" aria-label="그래프 캔버스 도구">
       <button type="button" className="ds-btn ds-btn--secondary" style={btn} aria-label="축소" onClick={() => { userInteractedRef.current = true; setZoom(zoom - 0.1); }}>-</button>
       <button type="button" className="ds-btn ds-btn--secondary" style={btn} aria-label="확대" onClick={() => { userInteractedRef.current = true; setZoom(zoom + 0.1); }}>+</button>
-      <button type="button" className="ds-btn ds-btn--secondary" style={btn} aria-label="배율 100%" title="100%로 초기화" onClick={() => { userInteractedRef.current = true; onCanvasChange({ ...canvas, zoom: 1 }); }}>
+      <button type="button" className="ds-btn ds-btn--secondary" style={btn} aria-label="배율 100%" title="100%로 초기화" onClick={() => { userInteractedRef.current = true; commitCanvas({ ...effectiveCanvas, zoom: 1 }); }}>
         <span aria-live="polite">{Math.round(zoom * 100)}%</span>
       </button>
-      <button type="button" className="ds-btn ds-btn--secondary" style={btn} onClick={() => { userInteractedRef.current = true; onCanvasChange({ ...canvas, x: 0, y: 0 }); }}>위치 초기화</button>
-      <button type="button" className="ds-btn ds-btn--secondary" style={btn} onClick={() => { userInteractedRef.current = false; onAutoLayout(measureViewport()); }}>자동 정렬</button>
-      <button type="button" className="ds-btn ds-btn--secondary" style={btn} onClick={() => { userInteractedRef.current = false; fitToView(); }}>전체 맞춤</button>
+      <button type="button" className="ds-btn ds-btn--secondary" style={btn} onClick={() => { userInteractedRef.current = true; commitCanvas({ ...effectiveCanvas, x: 0, y: 0 }); }}>위치 초기화</button>
+      <button type="button" className="ds-btn ds-btn--secondary" style={btn} onClick={() => { userInteractedRef.current = false; setViewCanvas(null); onAutoLayout(measureViewport()); }}>자동 정렬</button>
+      <button type="button" className="ds-btn ds-btn--secondary" style={btn} onClick={() => { userInteractedRef.current = true; fitToView(); }}>전체 맞춤</button>
       {connectFrom && <span role="status">연결 대상 노드를 클릭하세요 (<button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setConnectFrom("")}>취소</button>)</span>}
     </div>
     <div style={{ display: "flex", flexWrap: "wrap", gap: 8, fontSize: 12 }} aria-label="범례">
@@ -222,7 +251,7 @@ export function GraphCanvas({
             const x1 = sp.x + NODE_WIDTH, y1 = sp.y + NODE_HEIGHT / 2, x2 = tp.x, y2 = tp.y + NODE_HEIGHT / 2;
             const dx = Math.max(40, Math.abs(x2 - x1) / 2);
             const mx = (x1 + x2) / 2, my = (y1 + y2) / 2, sel = edge.id === selectedEdgeId;
-            return <g key={edge.id} onPointerDown={(e) => { e.stopPropagation(); onSelectEdge(edge.id); }} style={{ cursor: "pointer" }}>
+            return <g key={edge.id} role="button" tabIndex={0} aria-label={`연결 ${s.title || s.id} → ${t.title || t.id} (${BRANCH_LABELS[branch]})`} onPointerDown={(e) => { e.stopPropagation(); onSelectEdge(edge.id); }} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onSelectEdge(edge.id); } }} style={{ cursor: "pointer" }}>
               <path d={`M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`} fill="none" stroke={BRANCH_COLORS[branch]} strokeWidth={sel ? 4 : 2} strokeDasharray={branch === "loop" ? "6 4" : undefined} markerEnd={`url(#arrow-${branch})`} />
               <path d={`M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`} fill="none" stroke="transparent" strokeWidth={14} />
               <g transform={`translate(${mx},${my})`}><rect x={-16} y={-10} width={32} height={20} rx={10} fill={BRANCH_COLORS[branch]} /><text textAnchor="middle" dy="4" fontSize="11" fill="#fff">{BRANCH_LABELS[branch]}</text></g>
@@ -234,15 +263,28 @@ export function GraphCanvas({
           const displayTitle = summarizeGraphNodeTitle(n, { nodes, edges, indicators, runtimeParams });
           const borderColor = sel ? color : "var(--ds-hairline-strong)";
           const borderWidth = sel ? 2 : 1;
+          const activateNode = () => {
+            if (connectFrom && connectFrom !== n.id) {
+              onConnect(connectFrom, n.id);
+              setConnectFrom("");
+            } else {
+              onSelectNode(n.id);
+            }
+          };
           return <div
-            key={n.id} id={`graph-node-${n.id}`} data-node-id={n.id} role="button" tabIndex={0} aria-pressed={sel} aria-label={`노드 ${displayTitle} (${NODE_KIND_LABELS[n.kind]})`}
-            style={{ position: "absolute", left: p.x, top: p.y, width: NODE_WIDTH, height: NODE_HEIGHT, boxSizing: "border-box", padding: "6px 10px", borderRadius: 8, background: "var(--ds-surface)", color: "var(--ds-ink)", borderTop: `${borderWidth}px solid ${borderColor}`, borderRight: `${borderWidth}px solid ${borderColor}`, borderBottom: `${borderWidth}px solid ${borderColor}`, borderLeft: `6px solid ${color}`, boxShadow: sel ? `0 0 0 3px color-mix(in srgb, ${color} 35%, transparent)` : "0 1px 2px #0002", cursor: "move", userSelect: "none", overflow: "visible" }}
-            onPointerDown={(e) => { e.stopPropagation(); (e.currentTarget as Element).setPointerCapture?.(e.pointerId); begin({ type: "node", id: n.id, startX: e.clientX, startY: e.clientY, origin: { ...n.position }, moved: false }); }}
-            onClick={() => { if (connectFrom && connectFrom !== n.id) { onConnect(connectFrom, n.id); setConnectFrom(""); } else onSelectNode(n.id); }}
-            onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onSelectNode(n.id); } }}
+            key={n.id}
+            style={{ position: "absolute", left: p.x, top: p.y, width: NODE_WIDTH, height: NODE_HEIGHT, zIndex: drag?.type === "node" && drag.id === n.id ? 20 : sel ? 10 : 1 }}
           >
-            <div style={{ fontSize: 10, color }}>{NODE_KIND_LABELS[n.kind]}</div>
-            <div style={{ fontSize: 12, fontWeight: 600, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{displayTitle}</div>
+            <div
+              id={`graph-node-${n.id}`} data-node-id={n.id} role="button" tabIndex={0} aria-pressed={sel} aria-label={`노드 ${displayTitle} (${NODE_KIND_LABELS[n.kind]})`}
+              style={{ width: "100%", height: "100%", boxSizing: "border-box", padding: "6px 10px", borderRadius: 8, background: "var(--ds-surface)", color: "var(--ds-ink)", borderTop: `${borderWidth}px solid ${borderColor}`, borderRight: `${borderWidth}px solid ${borderColor}`, borderBottom: `${borderWidth}px solid ${borderColor}`, borderLeft: `6px solid ${color}`, boxShadow: sel ? `0 0 0 3px color-mix(in srgb, ${color} 35%, transparent)` : "0 1px 2px #0002", cursor: "move", userSelect: "none", overflow: "visible" }}
+              onPointerDown={(e) => { e.stopPropagation(); viewportRef.current?.setPointerCapture?.(e.pointerId); begin({ type: "node", id: n.id, startX: e.clientX, startY: e.clientY, origin: { ...n.position }, moved: false }); }}
+              onClick={() => { if (suppressClickRef.current) { suppressClickRef.current = false; return; } activateNode(); }}
+              onKeyDown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); activateNode(); } }}
+            >
+              <div style={{ fontSize: 10, color }}>{NODE_KIND_LABELS[n.kind]}</div>
+              <div style={{ fontSize: 12, fontWeight: 600, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{displayTitle}</div>
+            </div>
             <button type="button" className="se-graph-port" aria-label={`${displayTitle}에서 연결 시작`} title="여기서 연결 시작" style={{ ...portStyle(connectFrom === n.id), right: -7 }}
               onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); setConnectFrom(connectFrom === n.id ? "" : n.id); }} />
           </div>;

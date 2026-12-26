@@ -16,6 +16,7 @@ import {
   type SignalPreviewUsSession,
 } from "@/lib/strategy-editor/signal-preview-sync";
 import { BACKTEST_INTERVAL_OPTIONS } from "@/lib/api/backtest-intervals";
+import { shiftMonthsYmd } from "@/lib/backtest-time";
 import { formatKstIsoDate } from "@/lib/markets/shared/desk-format";
 import { PriceSignalChart, type SignalChartFocusRange } from "./PriceSignalChart";
 
@@ -73,20 +74,6 @@ function dateToYmd(date: Date): string {
   return formatKstIsoDate(date);
 }
 
-function shiftMonthsYmd(anchorYmd: string, months: number): string {
-  const parsed = /^(\d{4})-(\d{2})-(\d{2})$/.test(anchorYmd)
-    ? new Date(Date.UTC(Number(anchorYmd.slice(0, 4)), Number(anchorYmd.slice(5, 7)) - 1, Number(anchorYmd.slice(8, 10))))
-    : new Date();
-  const year = parsed.getUTCFullYear();
-  const month = parsed.getUTCMonth();
-  const day = parsed.getUTCDate();
-  const target = new Date(Date.UTC(year, month, 1));
-  target.setUTCMonth(target.getUTCMonth() + months);
-  const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
-  target.setUTCDate(Math.min(day, lastDay));
-  return `${target.getUTCFullYear()}-${String(target.getUTCMonth() + 1).padStart(2, "0")}-${String(target.getUTCDate()).padStart(2, "0")}`;
-}
-
 /** 전략 편집기·백테스트 결과 공용 "차트 신호 미리보기" 패널. */
 export function SignalPreviewPanel({
   yaml,
@@ -123,6 +110,13 @@ export function SignalPreviewPanel({
   const [error, setError] = useState("");
   const [data, setData] = useState<SignalPreviewResponse | null>(null);
   const seq = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    seq.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (appliedInitialKeyRef.current === initialKey) return;
@@ -150,6 +144,8 @@ export function SignalPreviewPanel({
     else setUsSession(context.session as SignalPreviewUsSession);
     // 이전 결과·오류·진행 중 요청이 새 결과의 입력에 붙지 않게 무효화한다.
     seq.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
     setData(null);
     setError("");
     setBusy(false);
@@ -164,6 +160,9 @@ export function SignalPreviewPanel({
 
   const run = useCallback(async () => {
     if (!previewable || !symbol.trim() || !start || !end || !yaml || Boolean(externalNotice)) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     const mine = ++seq.current;
     setBusy(true); setError("");
     try {
@@ -176,19 +175,24 @@ export function SignalPreviewPanel({
         end_date: end,
         venue: krVenue,
         session: usSession,
-      }));
-      if (mine === seq.current) setData(response);
+      }), controller.signal);
+      if (!controller.signal.aborted && mine === seq.current) setData(response);
     } catch (e) {
-      if (mine !== seq.current) return;
+      if (controller.signal.aborted || mine !== seq.current || (e instanceof DOMException && e.name === "AbortError")) return;
       setData(null);
       setError(e instanceof ApiError || e instanceof Error ? e.message : "미리보기를 만들지 못했습니다.");
-    } finally { if (mine === seq.current) setBusy(false); }
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      if (mine === seq.current) setBusy(false);
+    }
   }, [previewable, externalNotice, yaml, market, symbol, timeframe, start, end, krVenue, usSession]);
 
   useEffect(() => {
     if (previewable && !externalNotice) return;
     // 미리보기 불가·외부 시리즈 차단으로 전환되면 이전 결과·오류를 지우고 진행 중 응답도 무시한다.
     seq.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
     setData(null);
     setError("");
     setBusy(false);

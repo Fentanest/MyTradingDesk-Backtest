@@ -985,7 +985,7 @@ export function ConditionBuilder({
 
       {/* Conditions List - Card based (루트 + 중첩 그룹) */}
       {groupUsesFundamental(conditionGroup) && (
-        <p data-testid="fundamental-pit-banner" role="status" className="text-xs rounded-md border border-amber-300 bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200 px-3 py-2 mb-3">
+        <p data-testid="fundamental-pit-banner" role="status" className="text-xs rounded-md border border-[color-mix(in_srgb,var(--ds-warning)_45%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-warning)_12%,var(--ds-surface))] text-[var(--ds-ink)] px-3 py-2 mb-3">
           <span className="font-semibold">{FUNDAMENTAL_PIT_BADGE}</span> — {FUNDAMENTAL_PIT_NOTICE}
         </p>
       )}
@@ -1342,7 +1342,7 @@ function ConditionCard({
   const isBetween = condition.operator === "between";
   const isTrend = condition.operator === "rising" || condition.operator === "falling";
   const calendarLeft = condition.left.type === "calendar";
-  const calendarRight = condition.right.type === "calendar";
+  const calendarRight = !isBetween && !isTrend && condition.right.type === "calendar";
   const calendarMode = calendarLeft || calendarRight;
   const scoped = normalizeCandleScope(condition.candleScope);
   const scopedTarget = refDisplay(scoped.seriesTarget, runtimeParams, "strategy.entry.conditions[].series_target");
@@ -1449,7 +1449,7 @@ function ConditionCard({
           <select
             value={condition.operator}
             onChange={(e) => onUpdate({ operator: e.target.value as ConditionOperator })}
-            className="px-3 py-2 text-sm font-semibold bg-blue-50 dark:bg-blue-900/20 text-blue-700 dark:text-blue-400 border border-blue-200 dark:border-blue-800 rounded-lg cursor-pointer focus-ring"
+            className="px-3 py-2 text-sm font-semibold bg-[color-mix(in_srgb,var(--ds-primary)_12%,var(--ds-surface))] text-[var(--ds-ink)] border border-[color-mix(in_srgb,var(--ds-primary)_40%,var(--ds-hairline))] rounded-lg cursor-pointer focus-ring"
             aria-label="비교 연산자"
           >
             {calendarMode ? (
@@ -1953,6 +1953,7 @@ function OperandEditor({
   weekdayMode = false,
 }: OperandEditorProps) {
   const canSelectIndicator = indicators.length > 0;
+  const [numericDraft, setNumericDraft] = useState<string | null>(null);
   const rawShown = operandForDisplay(operand, indicators, runtimeParams, location, textEventField);
   const calendarFallback: ConditionOperand | null = operand.type === "calendar" &&
     (rawShown.operand.type !== "calendar" || rawShown.result.status !== "resolved")
@@ -2065,7 +2066,7 @@ function OperandEditor({
               aria-label={`${label} 런타임 매개변수`}
               value={linkedParamOptionValue}
               onChange={(event) => onChange({ type: "value", value: event.target.value })}
-              className="min-w-0 flex-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-2 text-xs font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
+              className="min-w-0 flex-1 rounded-lg border border-[color-mix(in_srgb,var(--ds-success)_40%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-success)_12%,var(--ds-surface))] px-2 py-2 text-xs font-medium text-[var(--ds-ink)] focus-ring"
             >
               {runtimeParams.map((param) => (
                 <option key={param.id ?? param.name} value={`$${param.name}`}>{`$${param.name}`}</option>
@@ -2080,7 +2081,7 @@ function OperandEditor({
           <select
             value={selectedWeekday}
             onChange={(event) => onChange({ type: "value", value: Number(event.target.value) })}
-            className="w-full min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring"
+            className="w-full min-w-0 max-w-full rounded-lg border border-[color-mix(in_srgb,var(--ds-success)_40%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-success)_12%,var(--ds-surface))] px-3 py-2 text-center text-sm font-medium text-[var(--ds-ink)] focus-ring"
             aria-label={`${label} 요일`}
           >
             {Object.entries(WEEKDAY_FULL_LABELS).map(([n, name]) => (
@@ -2091,7 +2092,7 @@ function OperandEditor({
           <select
             value={String(displayOperand.value)}
             onChange={(event) => onChange({ type: "value", value: event.target.value })}
-            className="w-full min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
+            className="w-full min-w-0 max-w-full rounded-lg border border-[color-mix(in_srgb,var(--ds-success)_40%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-success)_12%,var(--ds-surface))] px-3 py-2 text-center text-sm font-medium text-[var(--ds-ink)] focus-ring"
             aria-label={`${label} 체결 방향`}
           >
             {(() => {
@@ -2109,27 +2110,45 @@ function OperandEditor({
               type="text"
               value={String(displayOperand.value)}
               onChange={(event) => onChange({ type: "value", value: event.target.value })}
-              className="w-full min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
+              className="w-full min-w-0 max-w-full rounded-lg border border-[color-mix(in_srgb,var(--ds-success)_40%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-success)_12%,var(--ds-surface))] px-3 py-2 text-center text-sm font-medium text-[var(--ds-ink)] focus-ring"
               aria-label={`${label} 값`}
             />,
           )
         ) : (
           withParamToggle(
             <input
-              type={textEventField === "order_id" ? "text" : "number"}
+              type="text"
+              inputMode={textEventField === "order_id" ? "text" : "decimal"}
               // F6~F8: 참조는 그 전략 기본값으로 보이고, 못 풀면 0 대신 「참조: $이름(해석 불가)」를 칸에 적는다.
-              value={textEventField === "order_id" ? String(displayOperand.value ?? "") : valueNumber.value}
+              value={textEventField === "order_id" ? String(displayOperand.value ?? "") : (numericDraft ?? String(valueNumber.value))}
               placeholder={textEventField === "order_id" ? undefined : valueNumber.placeholder}
-              onChange={(event) =>
-                onChange({
-                  type: "value",
-                  value:
-                    textEventField === "order_id"
-                      ? event.target.value
-                      : parseFloat(event.target.value) || 0,
-                })
-              }
-              className="w-full min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-400"
+              onChange={(event) => {
+                const raw = event.target.value;
+                if (textEventField === "order_id") {
+                  onChange({ type: "value", value: raw });
+                  return;
+                }
+                if (raw === "" || raw === "-" || raw === "." || raw === "-." || /^-?\d+\.$/.test(raw)) {
+                  setNumericDraft(raw);
+                  return;
+                }
+                const parsed = Number(raw);
+                if (Number.isFinite(parsed)) {
+                  setNumericDraft(null);
+                  onChange({ type: "value", value: parsed });
+                } else {
+                  setNumericDraft(raw);
+                }
+              }}
+              onBlur={() => {
+                if (textEventField === "order_id" || numericDraft === null) return;
+                const parsed = Number(numericDraft);
+                if (numericDraft.trim() !== "" && Number.isFinite(parsed)) {
+                  onChange({ type: "value", value: parsed });
+                }
+                setNumericDraft(null);
+              }}
+              className="w-full min-w-0 max-w-full rounded-lg border border-[color-mix(in_srgb,var(--ds-success)_40%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-success)_12%,var(--ds-surface))] px-3 py-2 text-center text-sm font-medium text-[var(--ds-ink)] focus-ring"
               aria-label={`${label} ${textEventField === "order_id" ? "주문번호" : "숫자 값"}`}
             />,
           )
@@ -2165,7 +2184,10 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
   const shownAlias = String(aliasShown.value ?? "");
   const aliasNote = operand.type === "indicator" ? aliasShown.label : null;
   const selectedIndicator = indicators.find(i => i.alias === shownAlias);
-  const indicatorDef = selectedIndicator ? getIndicatorById(selectedIndicator.indicatorId) : null;
+  const resolvedSelectedIndicatorId = selectedIndicator
+    ? String(resolveParamForDisplay(selectedIndicator.indicatorId, runtimeParams, "strategy.indicators[].id"))
+    : "";
+  const indicatorDef = resolvedSelectedIndicatorId ? getIndicatorById(resolvedSelectedIndicatorId) : null;
   const output = resolveParamRef(location.replace(/[^.]+$/, location.endsWith(".indicator") ? "output" : "compare_output"), operand.indicatorOutput ?? "value", runtimeParams, { outputs: indicatorDef?.outputs.map(o => o.id) });
   const outputNote = output.label ?? (indicatorDef && !indicatorDef.outputs.some(o => o.id === (operand.indicatorOutput ?? "value")) ? `${operand.indicatorOutput ?? "value"}(목록에 없음)` : null);
   const hasMultiOutput = indicatorDef && (indicatorDef.outputs.length > 1 || outputNote);
@@ -2200,7 +2222,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
             fundamentalField: e.target.value as ConditionOperand["fundamentalField"],
           })
         }
-        className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-violet-200 dark:border-violet-800 rounded-lg bg-violet-50 dark:bg-violet-900/20 text-violet-700 dark:text-violet-300 focus-ring"
+        className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-[color-mix(in_srgb,var(--ds-sticker-purple)_45%,var(--ds-hairline))] rounded-lg bg-[color-mix(in_srgb,var(--ds-sticker-purple)_12%,var(--ds-surface))] text-[var(--ds-ink)] focus-ring"
         aria-label={`${label} 펀더멘털 지표`}
       >
         {!FUNDAMENTAL_FIELD_OPTIONS.some(f => f.value === operand.fundamentalField) ? <option value={operand.fundamentalField}>{operand.fundamentalField}(목록에 없음)</option> : null}
@@ -2208,7 +2230,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
           <option key={f.value} value={f.value}>{f.label}</option>
         ))}
       </select>
-      <div data-testid="fundamental-pit-notice" role="note" className="text-xs rounded-md border border-amber-300 bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200 px-2 py-1.5">
+      <div data-testid="fundamental-pit-notice" role="note" className="text-xs rounded-md border border-[color-mix(in_srgb,var(--ds-warning)_45%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-warning)_12%,var(--ds-surface))] text-[var(--ds-ink)] px-2 py-1.5">
         <span className="font-semibold">{FUNDAMENTAL_PIT_BADGE}</span>
         <p className="mt-0.5">{FUNDAMENTAL_PIT_NOTICE}</p>
       </div>
@@ -2226,7 +2248,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
             sessionField: e.target.value as ConditionOperand["sessionField"],
           })
         }
-        className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-amber-200 dark:border-amber-800 rounded-lg bg-amber-50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-300 focus-ring"
+        className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-[color-mix(in_srgb,var(--ds-warning)_45%,var(--ds-hairline))] rounded-lg bg-[color-mix(in_srgb,var(--ds-warning)_12%,var(--ds-surface))] text-[var(--ds-ink)] focus-ring"
         aria-label={`${label} 당일 세션 항목`}
       >
         {!SESSION_FIELD_OPTIONS.some(f => f.value === operand.sessionField) ? <option value={operand.sessionField}>{operand.sessionField}(목록에 없음)</option> : null}
@@ -2259,7 +2281,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
           onChange={(e) =>
             onChange({ type: "event", eventField: e.target.value as RuntimeEventField })
           }
-          className="w-full min-w-0 max-w-full rounded-lg border border-cyan-200 bg-cyan-50 px-3 py-2 text-sm text-cyan-800 focus-ring dark:border-cyan-800 dark:bg-cyan-900/20 dark:text-cyan-300"
+          className="w-full min-w-0 max-w-full rounded-lg border border-[color-mix(in_srgb,var(--ds-sticker-sky)_45%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-sticker-sky)_12%,var(--ds-surface))] px-3 py-2 text-sm text-[var(--ds-ink)] focus-ring"
           aria-label={`${label} 체결 사건 항목`}
         >
           {EVENT_FIELD_OPTIONS.map((field) => (
@@ -2294,7 +2316,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
       >
         {aliasNote || outputNote ? <option value={currentKey}>{aliasNote ?? outputNote}</option> : null}
         {indicators.map((ind) => {
-          const def = getIndicatorById(ind.indicatorId);
+          const def = getIndicatorById(String(resolveParamForDisplay(ind.indicatorId, runtimeParams, "strategy.indicators[].id")));
           if (def && def.outputs.length > 1) {
             // 각 출력별로 옵션 생성
             return def.outputs.map((out) => (
@@ -2393,7 +2415,7 @@ function CandlestickConditionCard({
       onDragOver={onDragOver}
       onDragEnd={onDragEnd}
       className={cn(
-        "condition-card border-rose-200 dark:border-rose-800 bg-rose-50/30 dark:bg-rose-900/10",
+        "condition-card border-[color-mix(in_srgb,var(--ds-danger)_35%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-danger)_8%,var(--ds-surface))]",
         isDragging && "dragging",
         isDragOver && "drag-over"
       )}
@@ -2437,8 +2459,14 @@ function CandlestickConditionCard({
         {/* Pattern select */}
         <select
           value={condition.candlestickAlias || ""}
-          onChange={(e) => onUpdate({ candlestickAlias: e.target.value })}
-          className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-rose-200 dark:border-rose-800 rounded-lg bg-white focus-ring"
+          onChange={(e) => {
+            const nextAlias = e.target.value;
+            onUpdate({
+              candlestickAlias: nextAlias,
+              left: { ...condition.left, type: "indicator", indicatorAlias: nextAlias, indicatorOutput: "value" },
+            });
+          }}
+          className="w-full min-w-0 max-w-full px-3 py-2 text-sm border border-[color-mix(in_srgb,var(--ds-danger)_35%,var(--ds-hairline))] rounded-lg bg-[var(--ds-surface)] text-[var(--ds-ink)] focus-ring"
           aria-label="캔들스틱 패턴"
         >
           {candlestickIndicators.length === 0 ? (
@@ -2464,9 +2492,9 @@ function CandlestickConditionCard({
           onChange={(e) => onUpdate({ candlestickSignal: e.target.value as CandlestickSignal })}
           className={cn(
             "w-full px-3 py-2 text-sm font-medium border rounded-lg cursor-pointer focus-ring",
-            condition.candlestickSignal === "bullish" && "bg-green-50 text-green-700 border-green-200 dark:bg-green-900/20 dark:text-green-400 dark:border-green-800",
-            condition.candlestickSignal === "bearish" && "bg-red-50 text-red-700 border-red-200 dark:bg-red-900/20 dark:text-red-400 dark:border-red-800",
-            (!condition.candlestickSignal || condition.candlestickSignal === "detected") && "bg-gray-50 text-gray-700 border-gray-200"
+            condition.candlestickSignal === "bullish" && "bg-[color-mix(in_srgb,var(--ds-success)_12%,var(--ds-surface))] text-[var(--ds-ink)] border-[color-mix(in_srgb,var(--ds-success)_40%,var(--ds-hairline))]",
+            condition.candlestickSignal === "bearish" && "bg-[color-mix(in_srgb,var(--ds-danger)_12%,var(--ds-surface))] text-[var(--ds-ink)] border-[color-mix(in_srgb,var(--ds-danger)_40%,var(--ds-hairline))]",
+            (!condition.candlestickSignal || condition.candlestickSignal === "detected") && "bg-[var(--ds-surface-sunken)] text-[var(--ds-ink)] border-[var(--ds-hairline)]"
           )}
           aria-label="캔들스틱 신호"
         >

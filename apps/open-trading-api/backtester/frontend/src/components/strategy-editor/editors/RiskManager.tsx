@@ -1402,7 +1402,7 @@ function NumericField({
           onChange={(e) => onChange(parseFloat(e.target.value) || 0)}
           className="w-full rounded border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus-ring"
         />
-        {suffix ? <span className="text-sm text-slate-500">{suffix}</span> : null}
+        {suffix ? <span className="shrink-0 whitespace-nowrap text-sm text-slate-500">{suffix}</span> : null}
       </div>
     </LabeledField>
   );
@@ -1444,7 +1444,7 @@ function OptionalNumericField({
           }}
           className="w-full rounded border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus-ring"
         />
-        {suffix ? <span className="text-sm text-slate-500">{suffix}</span> : null}
+        {suffix ? <span className="shrink-0 whitespace-nowrap text-sm text-slate-500">{suffix}</span> : null}
       </div>
       {hint ? <span className="mt-1 block text-xs text-slate-500">{hint}</span> : null}
     </LabeledField>

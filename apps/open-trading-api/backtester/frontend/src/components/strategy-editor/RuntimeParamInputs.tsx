@@ -24,8 +24,18 @@ export function runtimeParamLabel(param: Pick<BuilderRuntimeParam, "name" | "lab
   return friendly || param.name;
 }
 
-export function RuntimeParamInputs({ params, values, onChange }: { params: BuilderRuntimeParam[]; values: Record<string, number | string | boolean>; onChange: (name: string, value: number | string | boolean) => void }) {
-  return <div className="ds-card ds-stack"><h3 className="ds-prose-title">실행 매개변수</h3><p className="ds-caption">이번 실행에만 적용하며 전략 정의는 바뀌지 않습니다. 선택 목록에 없는 값도 입력할 수 있습니다.</p>{params.map(p => {
+export function RuntimeParamInputs({
+  params,
+  values,
+  onChange,
+  description = "이번 실행에만 적용하며 전략 정의는 바뀌지 않습니다. 선택 목록에 없는 값도 입력할 수 있습니다.",
+}: {
+  params: BuilderRuntimeParam[];
+  values: Record<string, number | string | boolean>;
+  onChange: (name: string, value: number | string | boolean) => void;
+  description?: string;
+}) {
+  return <div className="ds-card ds-stack"><h3 className="ds-prose-title">실행 매개변수</h3><p className="ds-caption">{description}</p>{params.map(p => {
     const value = values[p.name] ?? p.defaultValue ?? "";
     return <label className="ds-field" key={p.name}><span className="ds-label">{runtimeParamLabel(p)}</span>
       {p.type === "boolean" ? <select className="ds-select" value={String(value)} onChange={e => onChange(p.name, e.target.value === "true")}><option value="true">참</option><option value="false">거짓</option></select>

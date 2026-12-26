@@ -52,6 +52,6 @@ export interface RiskConfig {
   trailing_stop?: { enabled: boolean; percent: number };
 }
 
-export interface StrategyListResponse extends SharedStrategyListResponse<Strategy> {}
+export type StrategyListResponse = SharedStrategyListResponse<Strategy>;
 
-export interface StrategyDetailResponse extends SharedStrategyDetailResponse<StrategyDetail> {}
+export type StrategyDetailResponse = SharedStrategyDetailResponse<StrategyDetail>;

@@ -296,3 +296,65 @@ test("Wave 1 UI 계약: 프리셋 중복·원시 JSON 덤프·창 양화사 제�
   assert.match(backtest, /backtest-kpi-grid/);
   assert.match(screener, /당시 상장 종목 기준/);
 });
+
+test("BB-FE-018: 순수 AND 비부정 진입 조건만 모순을 탐지하고 OR·중첩 OR·부정 그룹은 거짓 경고를 내지 않는다", () => {
+  const rsiIndicator: BuilderIndicator[] = [
+    { id: "rsi_1", indicatorId: "rsi", alias: "rsi_1", params: { period: 14 }, output: "value" },
+  ];
+  const lowRsi = condition({ id: "c_low", operator: "less_than", right: { type: "value", value: 30 } });
+  const highRsi = condition({ id: "c_high", operator: "greater_than", right: { type: "value", value: 70 } });
+  const risk = structuredClone(DEFAULT_RISK_MANAGEMENT);
+  risk.stopLoss = { ...risk.stopLoss, enabled: true, percent: 5 };
+
+  // 1) 순수 AND 경로: rsi < 30 AND rsi > 70 -> 모순 경고 발생
+  const pureAnd = makeState({
+    indicators: rsiIndicator,
+    entry: { logic: "AND", conditions: [lowRsi, highRsi] },
+    risk,
+  });
+  assert.equal(
+    summarizeStrategyIntent(pureAnd, null).warnings.some((w) => w.code === "entry_contradiction"),
+    true,
+  );
+
+  // 2) 루트 OR: rsi < 30 OR rsi > 70 -> 모순 아님
+  const rootOr = makeState({
+    indicators: rsiIndicator,
+    entry: { logic: "OR", conditions: [lowRsi, highRsi] },
+    risk,
+  });
+  assert.equal(
+    summarizeStrategyIntent(rootOr, null).warnings.some((w) => w.code === "entry_contradiction"),
+    false,
+  );
+
+  // 3) 중첩 OR 그룹: AND( OR(rsi < 30, rsi > 70) ) -> 모순 아님
+  const nestedOr = makeState({
+    indicators: rsiIndicator,
+    entry: {
+      logic: "AND",
+      conditions: [],
+      groups: [{ logic: "OR", conditions: [lowRsi, highRsi] }],
+    },
+    risk,
+  });
+  assert.equal(
+    summarizeStrategyIntent(nestedOr, null).warnings.some((w) => w.code === "entry_contradiction"),
+    false,
+  );
+
+  // 4) 부정 그룹: AND( NOT(AND(rsi < 30, rsi > 70)) ) -> 모순 아님
+  const negatedGroup = makeState({
+    indicators: rsiIndicator,
+    entry: {
+      logic: "AND",
+      conditions: [],
+      groups: [{ logic: "AND", negate: true, conditions: [lowRsi, highRsi] }],
+    },
+    risk,
+  });
+  assert.equal(
+    summarizeStrategyIntent(negatedGroup, null).warnings.some((w) => w.code === "entry_contradiction"),
+    false,
+  );
+});

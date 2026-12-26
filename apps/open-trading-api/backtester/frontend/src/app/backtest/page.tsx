@@ -108,6 +108,7 @@ import {
   formatTradeTimestamp,
   isDailyBacktestInterval,
   normalizeTradeMarkerDate,
+  shiftMonthsYmd,
 } from "@/lib/backtest-time";
 import { SignalPreviewPanel } from "@/components/charts/SignalPreviewPanel";
 import { buildBacktestCheckRequest, buildBacktestSettingsKey } from "./check-request";
@@ -473,12 +474,7 @@ export default function BacktestPage() {
   const [selectedStocks, setSelectedStocks] = useState<string[]>([]);
   const [startDate, setStartDate] = useState("");
   useEffect(() => {
-    setStartDate((previous) => {
-      if (previous) return previous;
-      const d = new Date();
-      d.setMonth(d.getMonth() - 6);
-      return dateInput(d);
-    });
+    setStartDate((previous) => previous || shiftMonthsYmd(dateInput(new Date()), -6));
   }, []);
   const [endDate, setEndDate] = useState("");
   const endDateEdited = useRef(false);
@@ -563,7 +559,7 @@ export default function BacktestPage() {
   const [paramOverrides, setParamOverrides] = useState<Record<string, number | string | boolean>>(
     {},
   );
-  const [runPopover, setRunPopover] = useState<"strategy" | "stock" | "period" | "settings" | null>(null);
+  const [runPopover, setRunPopover] = useState<"strategy" | "stock" | "period" | "settings" | "history" | null>(null);
   const [executionDetailsOpen, setExecutionDetailsOpen] = useState(false);
   const pendingRerunRef = useRef(false);
 
@@ -598,6 +594,10 @@ export default function BacktestPage() {
     const url = new URL(window.location.href);
     const queryMarket = url.searchParams.get("market");
     const querySymbol = url.searchParams.get("symbol")?.trim();
+    const queryRun = url.searchParams.get("run")?.trim();
+    if ((queryMarket === "kr" || queryMarket === "us" || querySymbol) && !queryRun) {
+      handoffRequested.current = true;
+    }
     if (queryMarket === "kr" || queryMarket === "us") {
       setMarket(queryMarket);
       setInitialCapital(DEFAULT_INITIAL_CAPITAL[queryMarket]);
@@ -1524,13 +1524,9 @@ export default function BacktestPage() {
 
   const applyPeriodPreset = (months: number) => {
     const anchorText = endDate || dateInput(new Date());
-    const [year, month, day] = anchorText.split("-").map(Number);
-    const anchor = new Date(Date.UTC(year, (month || 1) - 1, day || 1));
-    const start = new Date(anchor);
-    start.setUTCMonth(start.getUTCMonth() - months);
     endDateEdited.current = true;
     if (!endDate) setEndDate(anchorText);
-    setStartDate(start.toISOString().slice(0, 10));
+    setStartDate(shiftMonthsYmd(anchorText, -months));
   };
 
   const focusTradeOnChart = useCallback((trade: NonNullable<BacktestResult["trades"]>[number]) => {
@@ -1755,6 +1751,7 @@ export default function BacktestPage() {
 
           <RunPopover
             id="period"
+            align="right"
             dialogLabel="기간과 봉 주기"
             open={runPopover === "period"}
             onOpenChange={(next) => setRunPopover(next ? "period" : null)}
@@ -1809,6 +1806,7 @@ export default function BacktestPage() {
 
           <RunPopover
             id="settings"
+            align="right"
             dialogLabel="매개변수와 비용 설정"
             open={runPopover === "settings"}
             onOpenChange={(next) => setRunPopover(next ? "settings" : null)}
@@ -1973,6 +1971,8 @@ export default function BacktestPage() {
           <RecentBacktests
             currentRun={result?.run_id}
             busy={isRunning}
+            open={runPopover === "history"}
+            onOpenChange={(next) => setRunPopover(next ? "history" : null)}
             onOpen={jobId => {
               pendingResultScrollRef.current = true;
               const url = new URL(window.location.href);
@@ -2105,9 +2105,6 @@ export default function BacktestPage() {
                     <span className="ds-eyebrow">성과 요약</span>
                     <p className="ds-prose-title se-verdict-headline" data-testid="backtest-verdict-headline">{verdictSummary.headline}</p>
                   </div>
-                  <button type="button" className="ds-btn ds-btn--sm ds-btn--secondary" onClick={() => void handleFactsheetDownload()}>
-                    <Download className="ds-icon ds-icon--sm" /> PDF
-                  </button>
                 </div>
                 <p className="ds-prose-sm se-verdict-detail" data-testid="backtest-verdict-detail">{verdictSummary.detail}</p>
                 {verdictSummary.isZeroTrade && (
@@ -2279,14 +2276,14 @@ export default function BacktestPage() {
                 </div>
 
                 <div role="tabpanel" id="se-bt-panel-signals" hidden={resultTab !== "signals"} className="ds-stack se-bt-chart-stage">
-                  {activeYaml && (
+                  {resultTab === "signals" && activeYaml && (
                     <div className="ds-card ds-backtest-signal-card" data-testid="backtest-signal-preview" id="backtest-signal-preview">
                       <SignalPreviewPanel
                         key={`${result.run_id ?? ""}:${market}:${selectedStocks[0] ?? ""}:${interval}:${startDate}:${endDate}`}
                         yaml={activeYaml}
                         symbols={selectedStocks}
                         initial={{ market, symbol: selectedStocks[0], timeframe: interval, startDate, endDate, venue: resolveBacktestVenue(market, venue), session: resolveBacktestSession(market, venue, usSession) }}
-                        autoRun
+                        autoRun={resultTab === "signals"}
                         focusRange={focusedTrade}
                       />
                     </div>
@@ -2294,7 +2291,7 @@ export default function BacktestPage() {
                   <p className="ds-caption">거래 내역 표에서 매수·매도 행을 클릭하면 해당 거래의 진입~청산 구간으로 차트가 자동 확대됩니다.</p>
                 </div>
 
-                <div role="tabpanel" id="se-bt-panel-monthly" hidden={resultTab !== "monthly"} className="ds-stack se-bt-chart-stage">
+                <div role="tabpanel" id="se-bt-panel-monthly" hidden={resultTab !== "monthly"} className="ds-stack se-bt-chart-stage se-bt-chart-stage--compact">
                   <MonthlyReturnsHeatmap monthly={result.monthly_returns} yearly={result.yearly_returns} />
                   <RebalanceHistoryTable events={result.rebalance_events} symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)} />
                   <OpenPositionsTable positions={result.open_positions} market={resultMarket(result)} symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)} />
@@ -2402,13 +2399,6 @@ export default function BacktestPage() {
                         종목·기간·시장·시간대·비용·체결·상장 여부 조건이 모두 같은 결과를 비교합니다.
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      className="ds-btn ds-btn--sm ds-btn--utility"
-                      onClick={() => void handleFactsheetDownload()}
-                    >
-                      <Download className="ds-icon ds-icon--sm" /> PDF 팩트시트
-                    </button>
                   </div>
                   <div className="ds-row ds-backtest-wrap">
                     <label className="ds-field ds-backtest-compare-select">
@@ -2612,7 +2602,7 @@ export default function BacktestPage() {
                       },
                       {
                         label: "추정 수용 규모",
-                        value: formatMarketMoney(result.metrics.other.estimated_capacity, resultMarket(result)),
+                        value: formatCurrency(result.metrics.other.estimated_capacity),
                       },
                       {
                         label: "회전율",
