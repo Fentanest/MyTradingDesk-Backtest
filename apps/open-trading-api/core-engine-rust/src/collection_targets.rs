@@ -218,13 +218,20 @@ pub(crate) enum MinuteLegDecision {
 }
 
 impl MinuteLegDecision {
+    fn as_admission(&self) -> Admission {
+        match self {
+            Self::Admitted => Admission::Admitted,
+            Self::NotTarget => Admission::NotTarget,
+            Self::Trashed => Admission::Trashed,
+            Self::Unknown(_) => Admission::Unknown(String::new()),
+            Self::MinuteDisabled(_) => Admission::Admitted,
+        }
+    }
+
     pub(crate) fn refusal(&self) -> Option<&'static str> {
         match self {
-            Self::Admitted => None,
-            Self::NotTarget => Some("수집 대상 아님"),
-            Self::Trashed => Some("휴지통"),
-            Self::Unknown(_) => Some(TARGET_UNKNOWN_REASON),
             Self::MinuteDisabled(reason) => Some(reason),
+            _ => self.as_admission().refusal(),
         }
     }
 }
@@ -1177,6 +1184,32 @@ pub(crate) fn add_symbols(
     Ok((doc, added, already))
 }
 
+fn mutate_normalized_symbol(
+    data_root: &str,
+    market: Market,
+    raw: &str,
+    edit: impl FnOnce(&mut CollectionTargets, &str) -> Result<bool, TargetError>,
+    after: impl FnOnce(&CollectionTargets) -> Result<(), TargetError>,
+) -> Result<(CollectionTargets, String), TargetError> {
+    let code = normalize_code(market, raw)
+        .ok_or_else(|| TargetError::BadRequest("종목 코드 형식 오류".into()))?;
+    let (doc, _) = mutate(data_root, market, |doc| edit(doc, &code), after)?;
+    Ok((doc, code))
+}
+
+fn retain_or_not_listed<T>(
+    rows: &mut Vec<T>,
+    code: &str,
+    row_code: impl Fn(&T) -> &str,
+) -> Result<(), TargetError> {
+    let before = rows.len();
+    rows.retain(|row| row_code(row) != code);
+    if rows.len() == before {
+        return Err(TargetError::NotListed(code.to_owned()));
+    }
+    Ok(())
+}
+
 /// 빼기. `retire` 는 바뀐 문서로 불린다(목록 모드면 그 종목 요청 은퇴, 전체 모드면
 /// 여전히 대상이라 은퇴할 것이 없다).
 pub(crate) fn remove_symbol(
@@ -1185,18 +1218,13 @@ pub(crate) fn remove_symbol(
     raw: &str,
     retire: impl FnOnce(&CollectionTargets) -> Result<(), TargetError>,
 ) -> Result<CollectionTargets, TargetError> {
-    let code = normalize_code(market, raw)
-        .ok_or_else(|| TargetError::BadRequest("종목 코드 형식 오류".into()))?;
-    let (doc, _) = mutate(
+    let (doc, _) = mutate_normalized_symbol(
         data_root,
         market,
-        |doc| {
-            let before = doc.symbols.len();
-            doc.symbols.retain(|row| row.code != code);
-            if doc.symbols.len() == before {
-                return Err(TargetError::NotListed(code.clone()));
-            }
-            doc.symbol_minute_overrides.remove(&code);
+        raw,
+        |doc, code| {
+            retain_or_not_listed(&mut doc.symbols, code, |row| &row.code)?;
+            doc.symbol_minute_overrides.remove(code);
             Ok(true)
         },
         retire,
@@ -1275,22 +1303,16 @@ pub(crate) fn include_symbol(
     raw: &str,
     before_write: impl FnOnce(&CollectionTargets) -> Result<(), TargetError>,
 ) -> Result<(CollectionTargets, String), TargetError> {
-    let code = normalize_code(market, raw)
-        .ok_or_else(|| TargetError::BadRequest("종목 코드 형식 오류".into()))?;
-    let (doc, _) = mutate(
+    mutate_normalized_symbol(
         data_root,
         market,
-        |doc| {
-            let before = doc.excluded_symbols.len();
-            doc.excluded_symbols.retain(|row| row.code != code);
-            if doc.excluded_symbols.len() == before {
-                return Err(TargetError::NotListed(code.clone()));
-            }
+        raw,
+        |doc, code| {
+            retain_or_not_listed(&mut doc.excluded_symbols, code, |row| &row.code)?;
             Ok(true)
         },
         before_write,
-    )?;
-    Ok((doc, code))
+    )
 }
 
 // ---------------------------------------------------------------------------

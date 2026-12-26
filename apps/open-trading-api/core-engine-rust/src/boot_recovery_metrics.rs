@@ -59,6 +59,13 @@ struct Active {
     validation_depth: usize,
 }
 thread_local! { static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) }; }
+fn with_active(f: impl FnOnce(&mut Active)) {
+    ACTIVE.with(|a| {
+        if let Some(a) = a.borrow_mut().as_mut() {
+            f(a);
+        }
+    });
+}
 static BOOT: OnceLock<(Instant, String)> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 fn boot() -> &'static (Instant, String) {
@@ -151,39 +158,19 @@ pub(crate) fn reason(reason: &str) {
         "storage_unavailable" => 5,
         _ => 6,
     };
-    ACTIVE.with(|a| {
-        if let Some(a) = a.borrow_mut().as_mut() {
-            a.counts.reasons[index] += 1;
-        }
-    });
+    with_active(|a| a.counts.reasons[index] += 1);
 }
 pub(crate) fn full_attempted() {
-    ACTIVE.with(|a| {
-        if let Some(a) = a.borrow_mut().as_mut() {
-            a.counts.full_attempted += 1;
-        }
-    });
+    with_active(|a| a.counts.full_attempted += 1);
 }
 pub(crate) fn redo_applied() {
-    ACTIVE.with(|a| {
-        if let Some(a) = a.borrow_mut().as_mut() {
-            a.counts.redo_applied += 1;
-        }
-    });
+    with_active(|a| a.counts.redo_applied += 1);
 }
 pub(crate) fn scope_failed() {
-    ACTIVE.with(|a| {
-        if let Some(a) = a.borrow_mut().as_mut() {
-            a.counts.scope_failed += 1;
-        }
-    });
+    with_active(|a| a.counts.scope_failed += 1);
 }
 pub(crate) fn current_coordinate(c: &str) {
-    ACTIVE.with(|a| {
-        if let Some(a) = a.borrow_mut().as_mut() {
-            a.coordinate = c.to_owned();
-        }
-    });
+    with_active(|a| a.coordinate = c.to_owned());
 }
 pub(crate) fn detail_warning() -> bool {
     ACTIVE.with(|a| {
@@ -196,18 +183,10 @@ pub(crate) fn detail_warning() -> bool {
     })
 }
 pub(crate) fn total(n: u64) {
-    ACTIVE.with(|a| {
-        if let Some(a) = a.borrow_mut().as_mut() {
-            a.counts.total = Some(n);
-        }
-    });
+    with_active(|a| a.counts.total = Some(n));
 }
 pub(crate) fn add(source: Source, bytes: usize) {
-    ACTIVE.with(|a| {
-        if let Some(a) = a.borrow_mut().as_mut() {
-            a.counts.bytes[source as usize] += bytes as u64;
-        }
-    });
+    with_active(|a| a.counts.bytes[source as usize] += bytes as u64);
 }
 pub(crate) struct CountRead<R> {
     pub inner: R,
@@ -222,21 +201,15 @@ impl<R: Read> Read for CountRead<R> {
     }
 }
 pub(crate) fn skipped_settled() {
-    ACTIVE.with(|a| {
-        if let Some(a) = a.borrow_mut().as_mut() {
-            a.counts.skipped_settled += 1;
-        }
-    });
+    with_active(|a| a.counts.skipped_settled += 1);
     progress(false, "settled_for_startup");
 }
 pub(crate) fn coordinate(ok: bool) {
-    ACTIVE.with(|a| {
-        if let Some(a) = a.borrow_mut().as_mut() {
-            if ok {
-                a.counts.verified += 1;
-            } else {
-                a.counts.pending += 1;
-            }
+    with_active(|a| {
+        if ok {
+            a.counts.verified += 1;
+        } else {
+            a.counts.pending += 1;
         }
     });
     progress(false, "coordinate");
@@ -335,13 +308,11 @@ impl Validation {
 impl Drop for Validation {
     fn drop(&mut self) {
         if let Some(started) = self.started {
-            ACTIVE.with(|a| {
-                if let Some(a) = a.borrow_mut().as_mut() {
-                    a.validation_depth -= 1;
-                    if a.validation_depth == 0 {
-                        a.counts.validation_ns += started.elapsed().as_nanos() as u64;
-                        a.counts.validation_calls += 1;
-                    }
+            with_active(|a| {
+                a.validation_depth -= 1;
+                if a.validation_depth == 0 {
+                    a.counts.validation_ns += started.elapsed().as_nanos() as u64;
+                    a.counts.validation_calls += 1;
                 }
             });
         }

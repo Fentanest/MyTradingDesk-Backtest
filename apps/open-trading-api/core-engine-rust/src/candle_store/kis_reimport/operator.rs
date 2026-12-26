@@ -54,10 +54,7 @@ pub(crate) fn clear_stop(run: &Path) -> Result<()> {
     Ok(())
 }
 fn digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::util::is_valid_lowercase_sha256_hex(value)
 }
 pub(crate) fn parent(root: &Path) -> Result<PathBuf> {
     let root = root.canonicalize()?;

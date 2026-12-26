@@ -176,13 +176,7 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 fn num(value: &Value, keys: &[&str]) -> f64 {
-    keys.iter()
-        .find_map(|key| match value.get(*key) {
-            Some(Value::String(value)) => value.trim().parse::<f64>().ok(),
-            Some(Value::Number(value)) => value.as_f64(),
-            _ => None,
-        })
-        .unwrap_or(0.0)
+    strict_num(value, keys).unwrap_or(0.0)
 }
 
 const T3518_REPAIR_CONTRACT: &str = include_str!("../../contracts/index-us-t3518-repairs.json");

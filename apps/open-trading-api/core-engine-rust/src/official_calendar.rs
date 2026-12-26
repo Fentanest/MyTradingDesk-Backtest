@@ -853,25 +853,23 @@ struct IntervalBuilder {
     warning_ends: Vec<i64>,
 }
 
+fn push_readiness_interval(starts: &mut Vec<i64>, ends: &mut Vec<i64>, start: i64, end: i64) -> bool {
+    if start >= end {
+        return false;
+    }
+    starts.push(start);
+    if end < READINESS_MAX_TIME {
+        ends.push(end);
+    }
+    true
+}
+
 impl IntervalBuilder {
     fn push_admitted(&mut self, start: i64, end: i64) -> bool {
-        if start >= end {
-            return false;
-        }
-        self.admitted_starts.push(start);
-        if end < READINESS_MAX_TIME {
-            self.admitted_ends.push(end);
-        }
-        true
+        push_readiness_interval(&mut self.admitted_starts, &mut self.admitted_ends, start, end)
     }
     fn push_warning(&mut self, start: i64, end: i64) {
-        if start >= end {
-            return;
-        }
-        self.warning_starts.push(start);
-        if end < READINESS_MAX_TIME {
-            self.warning_ends.push(end);
-        }
+        push_readiness_interval(&mut self.warning_starts, &mut self.warning_ends, start, end);
     }
     fn sort(&mut self) {
         self.admitted_starts.sort_unstable();

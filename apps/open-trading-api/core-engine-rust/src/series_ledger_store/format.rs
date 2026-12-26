@@ -744,61 +744,95 @@ impl<'de, 'a> Visitor<'de> for SeriesDateEntrySeed<'a> {
     }
 }
 
-struct DatesElementSeed<'a, 'b> {
+trait BudgetedElementSeed: Sized {
+    const EXPECTING: &'static str;
+    const CAP_ERROR: &'static str;
+    fn deserialize_element<'de, D: de::Deserializer<'de>>(
+        budget: &mut ParseBudget,
+        d: D,
+    ) -> std::result::Result<Self, D::Error>;
+}
+
+struct BoundedVecElementSeed<'a, 'b, T> {
     budget: &'a mut ParseBudget,
     count: &'b mut usize,
     max: usize,
+    _marker: std::marker::PhantomData<T>,
 }
-impl<'de, 'a, 'b> DeserializeSeed<'de> for DatesElementSeed<'a, 'b> {
-    type Value = SeriesDateEntry;
+impl<'de, 'a, 'b, T: BudgetedElementSeed> DeserializeSeed<'de>
+    for BoundedVecElementSeed<'a, 'b, T>
+{
+    type Value = T;
     fn deserialize<D: de::Deserializer<'de>>(
         self,
         d: D,
-    ) -> std::result::Result<SeriesDateEntry, D::Error> {
+    ) -> std::result::Result<T, D::Error> {
         if *self.count >= self.max {
-            return Err(de::Error::custom("coordinate dates cap"));
+            return Err(de::Error::custom(T::CAP_ERROR));
         }
         *self.count += 1;
-        SeriesDateEntrySeed(self.budget).deserialize(d)
+        T::deserialize_element(self.budget, d)
     }
 }
 
-struct DatesSeed<'a> {
+struct BoundedVecSeed<'a, T> {
     budget: &'a mut ParseBudget,
     max: usize,
+    _marker: std::marker::PhantomData<T>,
 }
-impl<'de, 'a> DeserializeSeed<'de> for DatesSeed<'a> {
-    type Value = Vec<SeriesDateEntry>;
+impl<'a, T> BoundedVecSeed<'a, T> {
+    fn new(budget: &'a mut ParseBudget, max: usize) -> Self {
+        Self {
+            budget,
+            max,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+impl<'de, 'a, T: BudgetedElementSeed> DeserializeSeed<'de> for BoundedVecSeed<'a, T> {
+    type Value = Vec<T>;
     fn deserialize<D: de::Deserializer<'de>>(
         self,
         d: D,
-    ) -> std::result::Result<Vec<SeriesDateEntry>, D::Error> {
+    ) -> std::result::Result<Vec<T>, D::Error> {
         d.deserialize_seq(self)
     }
 }
-impl<'de, 'a> Visitor<'de> for DatesSeed<'a> {
-    type Value = Vec<SeriesDateEntry>;
+impl<'de, 'a, T: BudgetedElementSeed> Visitor<'de> for BoundedVecSeed<'a, T> {
+    type Value = Vec<T>;
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("series dates array")
+        f.write_str(T::EXPECTING)
     }
     fn visit_seq<S: SeqAccess<'de>>(
         self,
         mut seq: S,
-    ) -> std::result::Result<Vec<SeriesDateEntry>, S::Error> {
-        let DatesSeed { budget, max } = self;
+    ) -> std::result::Result<Vec<T>, S::Error> {
+        let BoundedVecSeed { budget, max, .. } = self;
         let mut count = 0usize;
         let mut out = Vec::new();
         loop {
-            let next = seq.next_element_seed(DatesElementSeed {
+            let next = seq.next_element_seed(BoundedVecElementSeed::<T> {
                 budget: &mut *budget,
                 count: &mut count,
                 max,
+                _marker: std::marker::PhantomData,
             })?;
             let Some(entry) = next else { break };
-            budget.charge::<S::Error>(std::mem::size_of::<SeriesDateEntry>())?;
+            budget.charge::<S::Error>(std::mem::size_of::<T>())?;
             out.push(entry);
         }
         Ok(out)
+    }
+}
+
+impl BudgetedElementSeed for SeriesDateEntry {
+    const EXPECTING: &'static str = "series dates array";
+    const CAP_ERROR: &'static str = "coordinate dates cap";
+    fn deserialize_element<'de, D: de::Deserializer<'de>>(
+        budget: &mut ParseBudget,
+        d: D,
+    ) -> std::result::Result<Self, D::Error> {
+        SeriesDateEntrySeed(budget).deserialize(d)
     }
 }
 
@@ -862,10 +896,9 @@ impl<'de, 'a> Visitor<'de> for SeriesLedgerSeriesSeed<'a> {
                 }
                 B6 => store_ref = Some(map.next_value_seed(StringSeed(&mut *budget))?),
                 _ => {
-                    dates = Some(map.next_value_seed(DatesSeed {
-                        budget: &mut *budget,
-                        max: max_dates,
-                    })?)
+                    dates = Some(map.next_value_seed(
+                        BoundedVecSeed::<SeriesDateEntry>::new(&mut *budget, max_dates),
+                    )?)
                 }
             }
         }
@@ -1128,61 +1161,14 @@ impl<'de, 'a> Visitor<'de> for MetadataEntrySeed<'a> {
     }
 }
 
-struct PageEntriesElementSeed<'a, 'b> {
-    budget: &'a mut ParseBudget,
-    count: &'b mut usize,
-    max: usize,
-}
-impl<'de, 'a, 'b> DeserializeSeed<'de> for PageEntriesElementSeed<'a, 'b> {
-    type Value = MetadataEntryV2;
-    fn deserialize<D: de::Deserializer<'de>>(
-        self,
+impl BudgetedElementSeed for MetadataEntryV2 {
+    const EXPECTING: &'static str = "metadata entries array";
+    const CAP_ERROR: &'static str = "page bucket/series cap";
+    fn deserialize_element<'de, D: de::Deserializer<'de>>(
+        budget: &mut ParseBudget,
         d: D,
-    ) -> std::result::Result<MetadataEntryV2, D::Error> {
-        if *self.count >= self.max {
-            return Err(de::Error::custom("page bucket/series cap"));
-        }
-        *self.count += 1;
-        MetadataEntrySeed(self.budget).deserialize(d)
-    }
-}
-
-struct PageEntriesSeed<'a> {
-    budget: &'a mut ParseBudget,
-    max: usize,
-}
-impl<'de, 'a> DeserializeSeed<'de> for PageEntriesSeed<'a> {
-    type Value = Vec<MetadataEntryV2>;
-    fn deserialize<D: de::Deserializer<'de>>(
-        self,
-        d: D,
-    ) -> std::result::Result<Vec<MetadataEntryV2>, D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-impl<'de, 'a> Visitor<'de> for PageEntriesSeed<'a> {
-    type Value = Vec<MetadataEntryV2>;
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("metadata entries array")
-    }
-    fn visit_seq<S: SeqAccess<'de>>(
-        self,
-        mut seq: S,
-    ) -> std::result::Result<Vec<MetadataEntryV2>, S::Error> {
-        let PageEntriesSeed { budget, max } = self;
-        let mut count = 0usize;
-        let mut out = Vec::new();
-        loop {
-            let next = seq.next_element_seed(PageEntriesElementSeed {
-                budget: &mut *budget,
-                count: &mut count,
-                max,
-            })?;
-            let Some(entry) = next else { break };
-            budget.charge::<S::Error>(std::mem::size_of::<MetadataEntryV2>())?;
-            out.push(entry);
-        }
-        Ok(out)
+    ) -> std::result::Result<Self, D::Error> {
+        MetadataEntrySeed(budget).deserialize(d)
     }
 }
 
@@ -1232,10 +1218,9 @@ impl<'de, 'a> Visitor<'de> for MetadataPageSeed<'a> {
                 B1 => ledger_epoch = Some(map.next_value_seed(StringSeed(&mut *budget))?),
                 B2 => bucket = Some(map.next_value_seed(StringSeed(&mut *budget))?),
                 _ => {
-                    entries = Some(map.next_value_seed(PageEntriesSeed {
-                        budget: &mut *budget,
-                        max: max_series,
-                    })?)
+                    entries = Some(map.next_value_seed(
+                        BoundedVecSeed::<MetadataEntryV2>::new(&mut *budget, max_series),
+                    )?)
                 }
             }
         }

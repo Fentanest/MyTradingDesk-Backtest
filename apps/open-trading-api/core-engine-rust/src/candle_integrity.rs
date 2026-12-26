@@ -122,7 +122,7 @@ struct QuarantineRecord<'a> {
 }
 
 #[derive(Serialize)]
-struct ProviderSkipRecord<'a> {
+struct ProviderIntegrityRecord<'a, P: Serialize> {
     schema_version: u32,
     reason: &'static str,
     classification: &'static str,
@@ -130,19 +130,24 @@ struct ProviderSkipRecord<'a> {
     source: &'a str,
     request_id: &'a str,
     recorded_at: String,
+    #[serde(flatten)]
+    payload: P,
+}
+
+#[derive(Serialize)]
+struct SkippedRowsPayload<'a> {
     skipped_rows: &'a [ProviderRowSkip],
 }
 
 #[derive(Serialize)]
-struct ProviderRepairRecord<'a> {
-    schema_version: u32,
+struct RepairsPayload<'a> {
+    repairs: &'a [ProviderRowRepair],
+}
+
+struct IntegrityRecordSpec {
+    lane: &'static str,
     reason: &'static str,
     classification: &'static str,
-    target: &'a str,
-    source: &'a str,
-    request_id: &'a str,
-    recorded_at: String,
-    repairs: &'a [ProviderRowRepair],
 }
 
 pub fn violations(rows: &[Candle]) -> Vec<CandleViolation> {
@@ -307,53 +312,56 @@ fn write_integrity_record<T: Serialize>(
     Ok(path)
 }
 
-/// Record exact source-row replacements before the canonical writer runs.
-pub fn record_provider_repairs(
+fn write_non_empty_integrity_record<P: Serialize>(
     data_root: &str,
     target: &str,
     source: &str,
     request_id: &str,
-    repairs: &[ProviderRowRepair],
+    spec: IntegrityRecordSpec,
+    is_empty: bool,
+    payload: P,
 ) -> Result<Option<PathBuf>, IntegrityError> {
-    if repairs.is_empty() {
+    if is_empty {
         return Ok(None);
     }
-    let record = ProviderRepairRecord {
+    let record = ProviderIntegrityRecord {
         schema_version: 2,
-        reason: "independent_provider_row_replacement",
-        classification: "repaired",
+        reason: spec.reason,
+        classification: spec.classification,
         target,
         source,
         request_id,
         recorded_at: chrono::Utc::now().to_rfc3339(),
-        repairs,
+        payload,
     };
-    write_integrity_record(data_root, target, "provider-repairs", &record).map(Some)
+    write_integrity_record(data_root, target, spec.lane, &record).map(Some)
+}
+
+const REPAIR_RECORD_SPEC: IntegrityRecordSpec = IntegrityRecordSpec {
+    lane: "provider-repairs",
+    reason: "independent_provider_row_replacement",
+    classification: "repaired",
+};
+
+const SKIP_RECORD_SPEC: IntegrityRecordSpec = IntegrityRecordSpec {
+    lane: "skipped-provider-rows",
+    reason: "provider_non_market_rows_skipped",
+    classification: "expected_empty",
+};
+
+/// Record exact source-row replacements before the canonical writer runs.
+pub fn record_provider_repairs(
+    data_root: &str, target: &str, source: &str, request_id: &str, repairs: &[ProviderRowRepair],
+) -> Result<Option<PathBuf>, IntegrityError> {
+    write_non_empty_integrity_record(data_root, target, source, request_id, REPAIR_RECORD_SPEC, repairs.is_empty(), RepairsPayload { repairs })
 }
 
 /// Persist every explicitly skippable provider placeholder before ingestion
 /// continues. A recording failure is fatal so a skip can never be silent.
 pub fn quarantine_provider_skips(
-    data_root: &str,
-    target: &str,
-    source: &str,
-    request_id: &str,
-    skipped_rows: &[ProviderRowSkip],
+    data_root: &str, target: &str, source: &str, request_id: &str, skipped_rows: &[ProviderRowSkip],
 ) -> Result<Option<PathBuf>, IntegrityError> {
-    if skipped_rows.is_empty() {
-        return Ok(None);
-    }
-    let record = ProviderSkipRecord {
-        schema_version: 2,
-        reason: "provider_non_market_rows_skipped",
-        classification: "expected_empty",
-        target,
-        source,
-        request_id,
-        recorded_at: chrono::Utc::now().to_rfc3339(),
-        skipped_rows,
-    };
-    write_integrity_record(data_root, target, "skipped-provider-rows", &record).map(Some)
+    write_non_empty_integrity_record(data_root, target, source, request_id, SKIP_RECORD_SPEC, skipped_rows.is_empty(), SkippedRowsPayload { skipped_rows })
 }
 
 fn quarantine_path(data_root: &str, target: &str) -> PathBuf {

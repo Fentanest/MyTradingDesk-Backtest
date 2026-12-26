@@ -965,15 +965,24 @@ impl CandleIngestionService {
         persist_locked(&self.path, &ledger)
     }
 
-    pub fn start(&self, scope: &ControlScope) -> Result<usize> {
+    fn transition_state(
+        &self,
+        scope: &ControlScope,
+        from: RequestState,
+        to: RequestState,
+    ) -> Result<usize> {
         self.transition(scope, |request| {
-            if request.state == RequestState::New {
-                request.state = RequestState::Queued;
+            if request.state == from {
+                request.state = to;
                 true
             } else {
                 false
             }
         })
+    }
+
+    pub fn start(&self, scope: &ControlScope) -> Result<usize> {
+        self.transition_state(scope, RequestState::New, RequestState::Queued)
     }
 
     // P4a keeps mutation HTTP private; S3 will wire this already-tested method.
@@ -995,14 +1004,7 @@ impl CandleIngestionService {
     // P4a keeps mutation HTTP private; S3 will wire this already-tested method.
     #[allow(dead_code)]
     pub fn resume(&self, scope: &ControlScope) -> Result<usize> {
-        self.transition(scope, |request| {
-            if request.state == RequestState::Paused {
-                request.state = RequestState::Queued;
-                true
-            } else {
-                false
-            }
-        })
+        self.transition_state(scope, RequestState::Paused, RequestState::Queued)
     }
 
     pub fn restart(&self, scope: &ControlScope, mode: RestartMode) -> Result<Vec<String>> {
