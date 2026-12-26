@@ -28,7 +28,9 @@ mod selected_oscillators;
 pub use selected_oscillators::{kst, ppo, regression, schaff, stochrsi, tsi, ultosc};
 #[path = "indicators_volume.rs"]
 mod volume_volatility;
-pub use volume_volatility::{ad, adxr, adx_output, cho, cmf, force, kvo, mfi, natr, supertrend, supertrend_components, supertrend_direction};
+pub use volume_volatility::{ad, adxr, adx_output, cho, cmf, force, kvo, mfi, natr, supertrend, supertrend_direction};
+#[cfg(test)]
+pub use volume_volatility::supertrend_components;
 
 /// Simple Moving Average over `period` bars.
 pub fn sma(values: &[f64], period: usize) -> Vec<f64> {

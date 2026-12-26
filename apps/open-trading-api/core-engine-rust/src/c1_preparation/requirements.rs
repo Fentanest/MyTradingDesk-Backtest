@@ -125,7 +125,11 @@ pub fn builder(
         }
         "change" => return req(1, offset, false, false, false),
         "price_source" => {
-            return if ["open", "high", "low", "close", "volume", "change"].contains(&output) {
+            return if [
+                "open", "high", "low", "close", "volume", "change", "price", "value",
+            ]
+            .contains(&output)
+            {
                 req(1, offset, false, false, false)
             } else {
                 Err(Unavailable::InvalidInput)
@@ -266,6 +270,11 @@ pub fn native(name: &str, params: &[f64], offset: u64) -> Checked<Requirement> {
     let mut authority = false;
     let mut grouped = false;
     let n = match name {
+        "price_source" | "open" | "high" | "low" | "close" | "volume" | "change" => 1,
+        "beta" | "alpha" => {
+            let period = params.first().copied().unwrap_or(252.0);
+            add(integer(period, 1)?, 1)?
+        }
         "ad" | "adl" => 1,
         "adxr" => mul(p(0)?, 3)? - 1,
         "adx_plus_di" | "adx_minus_di" => mul(p(0)?, 2)?,
@@ -344,10 +353,13 @@ pub fn native(name: &str, params: &[f64], offset: u64) -> Checked<Requirement> {
         "ma" | "sma" | "ema" | "volume_sma" | "std" | "variance" | "midpoint" | "midprice"
         | "cci" | "williams_r" | "disparity" | "ema_distance_pct" | "vwap" | "vwma"
         | "bb_upper" | "bb_middle" | "bb_lower" | "bb_percent_b" | "bb_bandwidth"
-        | "volume_ema" | "turnover" | "foreign_net_buy" | "inst_net_buy" | "retail_net_buy"
-        | "foreign_net_buy_qty" | "inst_net_buy_qty" | "retail_net_buy_qty"
-        | "foreign_net_buy_consecutive" | "inst_net_buy_consecutive"
-        | "retail_net_buy_consecutive" | "donchian_upper" | "donchian_lower"
+        | "volume_ema" | "turnover" | "donchian_upper" | "donchian_lower"
+        | "foreign_net_buy" | "foreign_net_buy_qty"
+        | "foreign_net_buy_consecutive" | "foreign_net_buy_days"
+        | "inst_net_buy" | "inst_net_buy_qty"
+        | "inst_net_buy_consecutive" | "inst_net_buy_days"
+        | "retail_net_buy" | "retail_net_buy_qty"
+        | "retail_net_buy_consecutive" | "retail_net_buy_days"
         | "keltner_upper" | "keltner_middle" | "keltner_lower" | "accbands_upper"
         | "accbands_middle" | "accbands_lower" | "highest" | "lowest" | "max" | "min"
         | "maximum" | "minimum" | "atr" => p(0)?,
@@ -363,10 +375,13 @@ pub fn native(name: &str, params: &[f64], offset: u64) -> Checked<Requirement> {
         }
         "macd_signal" | "macd_hist" => add(p(0)?.max(p(1)?), p(2)? - 1)?,
         "stoch_k" | "stoch_d" => {
-            let d = if params.len() > 1 { p(1)? } else { 3 };
             let smooth_k = if params.len() > 2 { p(2)? } else { 1 };
-            let slow_k = add(p(0)?, smooth_k - 1)?;
-            if name == "stoch_k" { slow_k } else { add(slow_k, d - 1)? }
+            let k = add(p(0)?, smooth_k - 1)?;
+            if name == "stoch_k" {
+                k
+            } else {
+                add(k, if params.len() > 1 { p(1)? } else { 3 } - 1)?
+            }
         }
         "aroon_up" | "aroon_down" => add(p(0)?, 1)?,
         "aroon" => add(p(0)?.max(p(1)?), 1)?,
@@ -718,6 +733,31 @@ fn minute_rule_table() {
 #[test]
 fn visible_prefix_count_limit() {
     assert_eq!(count(100001), Err(Unavailable::RequirementLimit));
+}
+
+#[test]
+fn d579_builder_price_source_and_native_d575_sync() {
+    let empty = BTreeMap::new();
+    for out in ["open", "high", "low", "close", "volume", "change", "price", "value"] {
+        assert_eq!(builder("price_source", out, &empty, 0).unwrap().bars, 1, "output={out}");
+    }
+    assert_eq!(builder("price_source", "bogus", &empty, 0), Err(Unavailable::InvalidInput));
+
+    for name in ["price_source", "open", "high", "low", "close", "volume", "change"] {
+        assert_eq!(native(name, &[], 0).unwrap().bars, 1, "native={name}");
+    }
+    for name in ["beta", "alpha"] {
+        assert_eq!(native(name, &[], 0).unwrap().bars, 253, "default {name}");
+        assert_eq!(native(name, &[60.0], 0).unwrap().bars, 61, "period {name}");
+        assert_eq!(native(name, &[0.0], 0), Err(Unavailable::Parameter));
+    }
+    for name in ["foreign_net_buy_days", "inst_net_buy_days", "retail_net_buy_days"] {
+        assert_eq!(native(name, &[5.0], 0).unwrap().bars, 5, "native={name}");
+    }
+    // stoch_k does not validate unused d parameter; stoch_d does.
+    assert_eq!(native("stoch_k", &[14.0, 0.0, 3.0], 0).unwrap().bars, 16);
+    assert_eq!(native("stoch_d", &[14.0, 0.0, 3.0], 0), Err(Unavailable::Parameter));
+    assert_eq!(native("stoch_d", &[14.0, 3.0, 3.0], 0).unwrap().bars, 18);
 }
 
 }

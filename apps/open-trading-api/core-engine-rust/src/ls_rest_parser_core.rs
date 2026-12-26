@@ -31,13 +31,11 @@ pub(crate) fn ls_period_gubun(period: &str) -> &'static str {
 
 /// YYYYMMDD -> Unix-second epoch at 00:00 UTC, matching the KIS daily candle basis.
 pub(crate) fn parse_yyyymmdd(s: &str) -> i64 {
-    if s.len() != 8 {
+    if s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return 0;
     }
-    let y: i32 = s[0..4].parse().unwrap_or(1970);
-    let m: u32 = s[4..6].parse().unwrap_or(1);
-    let d: u32 = s[6..8].parse().unwrap_or(1);
-    chrono::NaiveDate::from_ymd_opt(y, m, d)
+    chrono::NaiveDate::parse_from_str(s, "%Y%m%d")
+        .ok()
         .and_then(|nd| nd.and_hms_opt(0, 0, 0))
         .map(|dt| dt.and_utc().timestamp())
         .unwrap_or(0)
@@ -375,4 +373,30 @@ pub fn parse_g3204_candles(payload: &Value) -> Vec<OverseasCandle> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_yyyymmdd_validates_ascii_digits_and_calendar_date() {
+        let expected = chrono::NaiveDate::from_ymd_opt(2026, 12, 24)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        assert_eq!(parse_yyyymmdd("20261224"), expected);
+        // Non-ASCII 8-byte string must not panic on byte slicing.
+        assert_eq!("가나다ab".len(), 11); // sanity check: 3*3+2
+        assert_eq!(parse_yyyymmdd("가나다ab"), 0);
+        // Exact 8-byte non-ASCII string (2*3 + 2 = 8 bytes): must not panic.
+        assert_eq!("가나ab".len(), 8);
+        assert_eq!(parse_yyyymmdd("가나ab"), 0);
+        // Non-digit 8-byte ASCII must return 0 rather than falling back to 1970.
+        assert_eq!(parse_yyyymmdd("XXXX0501"), 0);
+        // Invalid calendar date must return 0.
+        assert_eq!(parse_yyyymmdd("20260230"), 0);
+    }
 }

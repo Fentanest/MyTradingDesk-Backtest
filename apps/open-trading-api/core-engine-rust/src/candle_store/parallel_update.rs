@@ -203,12 +203,15 @@ pub(super) fn cleanup_obsolete(root: &str, campaign: &str) {
             report(&path, std::fs::remove_file(&path));
         }
     }
-    // write_atomic uses _update.json.<pid>-<sequence>.tmp. Keep other writers'
+    // write_atomic uses _update.json.<pid>-<sequence>.tmp or
+    // ._update.json.<pid>-<sequence>.tmp. Keep other writers'
     // temporaries (CSV, calendar markers, etc.) outside this ownership boundary.
     for entry in entries(&store_dir(root)) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("_update.json.") && name.ends_with(".tmp") {
+        if (name.starts_with("_update.json.") || name.starts_with("._update.json."))
+            && name.ends_with(".tmp")
+        {
             report(&entry.path(), std::fs::remove_file(entry.path()));
         }
     }
@@ -1069,3 +1072,31 @@ pub(super) fn row_in_target(row: &crate::candle_csv::Row, task: &UpdateTask, tar
 #[cfg(test)]
 #[path = "parallel_update_fix1_tests.rs"]
 mod fix1_tests;
+
+#[cfg(test)]
+mod cleanup_tmp_tests {
+    use super::*;
+
+    #[test]
+    fn d579_cleanup_obsolete_removes_dot_and_plain_update_json_tmp_only() {
+        let dir = crate::test_temp::TestTempDir::new("d579-cleanup-tmp");
+        let root = dir.as_str();
+        let store = store_dir(root);
+        std::fs::create_dir_all(&store).unwrap();
+
+        let plain_tmp = store.join("_update.json.1234-1.tmp");
+        let dot_tmp = store.join("._update.json.1234-2.tmp");
+        let live_checkpoint = store.join("_update.json");
+        let other_tmp = store.join("005930.csv.tmp");
+        for path in [&plain_tmp, &dot_tmp, &live_checkpoint, &other_tmp] {
+            std::fs::write(path, b"test").unwrap();
+        }
+
+        cleanup_obsolete(root, "active-campaign");
+
+        assert!(!plain_tmp.exists(), "_update.json.*.tmp must be removed");
+        assert!(!dot_tmp.exists(), "._update.json.*.tmp must be removed");
+        assert!(live_checkpoint.exists(), "_update.json must be preserved");
+        assert!(other_tmp.exists(), "unrelated .tmp must be preserved");
+    }
+}

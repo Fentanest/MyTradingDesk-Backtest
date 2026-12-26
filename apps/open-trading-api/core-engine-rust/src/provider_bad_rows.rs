@@ -332,6 +332,7 @@ struct SummaryCacheKey {
     period: Option<String>,
     security_key: Option<String>,
     status: Option<Status>,
+    segment: Option<String>,
     violation_kind: Option<String>,
     date_from: Option<String>,
     date_to: Option<String>,
@@ -350,6 +351,7 @@ impl SummaryCacheKey {
             period: f.period.clone(),
             security_key: f.security_key.clone(),
             status: f.status.clone(),
+            segment: f.segment.clone(),
             violation_kind: f.violation_kind.clone(),
             date_from: f.date_from.clone(),
             date_to: f.date_to.clone(),
@@ -1974,13 +1976,14 @@ pub(crate) struct Filter {
     pub period: Option<String>,
     pub security_key: Option<String>,
     pub status: Option<Status>,
+    pub segment: Option<String>,
     pub violation_kind: Option<String>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub page: Option<usize>,
     pub page_size: Option<usize>,
 }
-fn matches(item: &Item, f: &Filter) -> bool {
+fn matches_at(item: &Item, f: &Filter, now: DateTime<Utc>) -> bool {
     let o = &item.observation;
     [
         (f.market.as_ref(), &o.market),
@@ -1995,6 +1998,26 @@ fn matches(item: &Item, f: &Filter) -> bool {
             .as_ref()
             .is_none_or(|w| o.security_key.as_ref() == Some(w))
         && f.status.as_ref().is_none_or(|s| s == &item.status)
+        && match f.segment.as_deref() {
+            None => true,
+            Some("needs") => {
+                item.status == Status::DetectedUnhandled
+                    && instant(&item.first_detected_at)
+                        .map_or(true, |dt| now.signed_duration_since(dt).num_days() >= 7)
+            }
+            Some("auto") => {
+                item.status == Status::DetectedUnhandled
+                    && instant(&item.first_detected_at)
+                        .is_ok_and(|dt| now.signed_duration_since(dt).num_days() < 7)
+            }
+            Some("done") => {
+                matches!(
+                    item.status,
+                    Status::ApprovedExcluded | Status::ResolvedByProvider
+                )
+            }
+            Some(_) => false,
+        }
         && f.violation_kind
             .as_ref()
             .is_none_or(|v| o.violation_kinds.contains(v))
@@ -2036,6 +2059,10 @@ fn validate_filter(f: &Filter) -> Result<()> {
         ensure!(safe(v), "invalid_filter");
     }
     ensure!(
+        matches!(f.segment.as_deref(), None | Some("needs" | "auto" | "done")),
+        "invalid_filter"
+    );
+    ensure!(
         f.market.as_deref().is_none_or(|v| matches!(v, "kr" | "us"))
             && f.period
                 .as_deref()
@@ -2049,7 +2076,8 @@ pub(crate) fn list(root: &str, f: &Filter) -> Result<Value> {
     let size = f.page_size.unwrap_or(50);
     let page = f.page.unwrap_or(1);
     let doc = load_cached_witnessed(root)?;
-    let items: Vec<_> = doc.items.values().filter(|i| matches(i, f)).collect();
+    let now = Utc::now();
+    let items: Vec<_> = doc.items.values().filter(|i| matches_at(i, f, now)).collect();
     let mut lookup = CanonicalLookup::default();
     let view = items
         .iter()
@@ -3091,7 +3119,7 @@ pub(crate) fn list_for_http_cached(root: &str, f: &Filter, now: DateTime<Utc>) -
         let mut total = 0usize;
         let mut page_items: Vec<&Item> = Vec::with_capacity(size);
         for item in doc.items.values() {
-            if !matches(item, f) {
+            if !matches_at(item, f, now) {
                 continue;
             }
             if total >= offset && page_items.len() < size {
@@ -3193,9 +3221,9 @@ fn metadata_bucket_hex(root: &str, path: &Path) -> String {
         .unwrap_or_else(|_| "00".to_owned())
 }
 
-fn collect_coords(root: &str, doc: &Snapshot, f: &Filter) -> Result<Vec<CoordWork>> {
+fn collect_coords(root: &str, doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -> Result<Vec<CoordWork>> {
     let mut map: HashMap<(PathBuf, String), CoordWork> = HashMap::new();
-    for i in doc.items.values().filter(|i| matches(i, f)) {
+    for i in doc.items.values().filter(|i| matches_at(i, f, now)) {
         let Some(wanted) = bucket(&i.observation)? else {
             continue;
         };
@@ -3228,7 +3256,7 @@ fn aggregate_summary(
         (0, 0, 0, 0, 0, 0, 0);
     let mut unhandled_keys = BTreeSet::new();
     let mut approved_keys = BTreeSet::new();
-    for i in doc.items.values().filter(|i| matches(i, f)) {
+    for i in doc.items.values().filter(|i| matches_at(i, f, now)) {
         let present = present_of(&i.observation)?;
         match i.status {
             Status::DetectedUnhandled => {
@@ -3313,7 +3341,7 @@ fn recheck_summary(root: &str, doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -
         coordinate_cooldown_seconds: REFETCH_COOLDOWN_SECONDS,
     };
     let (mut queued, mut running) = (BTreeSet::new(), BTreeSet::new());
-    for item in doc.items.values().filter(|i| matches(i, f)) {
+    for item in doc.items.values().filter(|i| matches_at(i, f, now)) {
         let due = item.status != Status::ResolvedByProvider
             && item.observation.date.is_some()
             && item.observation.timestamp.is_some()
@@ -3812,7 +3840,7 @@ fn compute_summary_incremental(
     full_mode: bool,
 ) -> Result<(Value, usize)> {
     use crate::series_ledger_store::{ErrorKind as StoreErrorKind, StoreHandle, StoreSelection};
-    let work = collect_coords(root, doc, f)?;
+    let work = collect_coords(root, doc, f, now)?;
     let coord_count = work.len();
     let canonical_root = canonical_root_string(root);
     let now_str = time(now);

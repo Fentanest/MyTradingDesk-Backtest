@@ -3831,3 +3831,194 @@ fn d571_policy_current_reuses_cached_snapshot_without_repeated_decode() {
         "warm witness/policy paths must not re-decode the snapshot"
     );
 }
+
+#[test]
+fn d579_segment_filter_pagination_validation_and_cache_key_isolation() {
+    let (fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    let _keep = fixture;
+    TEST_STAMP_NOW_OFFSETS
+        .lock()
+        .unwrap()
+        .insert(canonical_root_string(&root), 10);
+    initialize(&root);
+    let now = bt129_now();
+    let old_detected = now - chrono::Duration::days(7);
+    let recent_detected = now - chrono::Duration::days(6);
+
+    // 2 "needs" items (DetectedUnhandled, age >= 7d)
+    let mut needs_ids = Vec::new();
+    for (idx, sym) in ["SEG01", "SEG02"].iter().enumerate() {
+        let obs = l9_us_bad_observation(&root, sym, &format!("2026-09-0{}", idx + 1));
+        record(&root, obs.clone(), old_detected).unwrap();
+        bt129_commit(&owner, &root, &obs, &[(1, 100.0)]);
+        needs_ids.push(sym.to_string());
+    }
+    // 2 "auto" items (DetectedUnhandled, age < 7d)
+    for (idx, sym) in ["SEG03", "SEG04"].iter().enumerate() {
+        let obs = l9_us_bad_observation(&root, sym, &format!("2026-09-0{}", idx + 3));
+        record(&root, obs.clone(), recent_detected).unwrap();
+        bt129_commit(&owner, &root, &obs, &[(1, 100.0)]);
+    }
+    // 2 "done" items: approve SEG05 and SEG06 through the real mutation path.
+    let obs_approved1 = l9_us_bad_observation(&root, "SEG05", "2026-09-05");
+    let item5 = record(&root, obs_approved1.clone(), old_detected).unwrap();
+    bt129_commit(&owner, &root, &obs_approved1, &[(1, 100.0)]);
+    let obs_approved2 = l9_us_bad_observation(&root, "SEG06", "2026-09-06");
+    let item6 = record(&root, obs_approved2.clone(), recent_detected).unwrap();
+    bt129_commit(&owner, &root, &obs_approved2, &[(1, 100.0)]);
+
+    for (idx, item) in [&item5, &item6].iter().enumerate() {
+        mutate(
+            &root,
+            "approve",
+            &Mutation {
+                items: vec![Selection {
+                    id: item.id.clone(),
+                    revision: item.revision,
+                    raw_row_sha256: item.observation.raw_row_sha256.clone(),
+                }],
+                reason: "d579 segment test".into(),
+                ledger_request_id: format!("op-d579-approve-{idx}"),
+            },
+            now,
+        )
+        .unwrap();
+    }
+    evict_root_summary_caches(&canonical_root_string(&root));
+
+    // Invalid segment rejected with "invalid_filter".
+    for bad in ["", "unknown", "NEEDS", "auto ", "done/1"] {
+        let f = Filter {
+            segment: Some(bad.into()),
+            ..Default::default()
+        };
+        let err = validate_filter(&f).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("invalid_filter"),
+            "segment={bad:?} must fail with invalid_filter, got {err:#}"
+        );
+    }
+
+    // Valid segments pass validation and produce distinct SummaryCacheKey / ListCacheKey entries.
+    let f_all = Filter {
+        market: Some("us".into()),
+        page: Some(1),
+        page_size: Some(10),
+        ..Default::default()
+    };
+    let f_needs = Filter {
+        segment: Some("needs".into()),
+        ..f_all.clone()
+    };
+    let f_auto = Filter {
+        segment: Some("auto".into()),
+        ..f_all.clone()
+    };
+    let f_done = Filter {
+        segment: Some("done".into()),
+        ..f_all.clone()
+    };
+    assert_ne!(SummaryCacheKey::new(&root, &f_all), SummaryCacheKey::new(&root, &f_needs));
+    assert_ne!(SummaryCacheKey::new(&root, &f_needs), SummaryCacheKey::new(&root, &f_auto));
+    assert_ne!(SummaryCacheKey::new(&root, &f_auto), SummaryCacheKey::new(&root, &f_done));
+
+    // Call list_for_http_cached back-to-back on the same state stamp to verify cache key isolation + segment accuracy.
+    let all_res = list_for_http_cached(&root, &f_all, now).unwrap();
+    assert_eq!(all_res["total"].as_u64(), Some(6));
+
+    let needs_res = list_for_http_cached(&root, &f_needs, now).unwrap();
+    assert_eq!(needs_res["total"].as_u64(), Some(2));
+    let mut needs_syms: Vec<String> = needs_res["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["symbol"].as_str().unwrap().to_string())
+        .collect();
+    needs_syms.sort();
+    assert_eq!(needs_syms, needs_ids);
+
+    let auto_res = list_for_http_cached(&root, &f_auto, now).unwrap();
+    assert_eq!(auto_res["total"].as_u64(), Some(2));
+    let mut auto_syms: Vec<String> = auto_res["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["symbol"].as_str().unwrap().to_string())
+        .collect();
+    auto_syms.sort();
+    assert_eq!(auto_syms, vec!["SEG03", "SEG04"]);
+
+    let done_res = list_for_http_cached(&root, &f_done, now).unwrap();
+    assert_eq!(done_res["total"].as_u64(), Some(2));
+    let mut done_syms: Vec<String> = done_res["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["symbol"].as_str().unwrap().to_string())
+        .collect();
+    done_syms.sort();
+    assert_eq!(done_syms, vec!["SEG05", "SEG06"]);
+
+    // Segment + explicit status AND combination.
+    let f_done_approved = Filter {
+        status: Some(Status::ApprovedExcluded),
+        ..f_done.clone()
+    };
+    let done_approved_res = list_for_http_cached(&root, &f_done_approved, now).unwrap();
+    assert_eq!(done_approved_res["total"].as_u64(), Some(2));
+    let f_done_resolved = Filter {
+        status: Some(Status::ResolvedByProvider),
+        ..f_done.clone()
+    };
+    let done_resolved_res = list_for_http_cached(&root, &f_done_resolved, now).unwrap();
+    assert_eq!(done_resolved_res["total"].as_u64(), Some(0));
+
+    // ResolvedByProvider also matches "done" (and respects explicit status AND).
+    let mut resolved_item = item6.clone();
+    resolved_item.status = Status::ResolvedByProvider;
+    assert!(matches_at(&resolved_item, &f_done, now));
+    assert!(matches_at(&resolved_item, &f_done_resolved, now));
+    assert!(!matches_at(&resolved_item, &f_done_approved, now));
+    assert!(!matches_at(&resolved_item, &f_needs, now));
+    assert!(!matches_at(&resolved_item, &f_auto, now));
+
+    // Per-segment pagination: total stays 2, page 1 and page 2 slice 1 item each without overlap.
+    let p1 = list_for_http_cached(
+        &root,
+        &Filter {
+            page: Some(1),
+            page_size: Some(1),
+            ..f_needs.clone()
+        },
+        now,
+    )
+    .unwrap();
+    let p2 = list_for_http_cached(
+        &root,
+        &Filter {
+            page: Some(2),
+            page_size: Some(1),
+            ..f_needs.clone()
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(p1["total"].as_u64(), Some(2));
+    assert_eq!(p2["total"].as_u64(), Some(2));
+    assert_eq!(p1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(p2["items"].as_array().unwrap().len(), 1);
+    assert_ne!(p1["items"][0]["symbol"], p2["items"][0]["symbol"]);
+
+    // Malformed first_detected_at on DetectedUnhandled maps to "needs" (not "auto").
+    let snap = load_cached_witnessed(&root).unwrap();
+    let mut broken_item = snap
+        .items
+        .values()
+        .find(|i| i.observation.symbol == "SEG03")
+        .unwrap()
+        .clone();
+    broken_item.first_detected_at = "not-a-timestamp".into();
+    assert!(matches_at(&broken_item, &f_needs, now));
+    assert!(!matches_at(&broken_item, &f_auto, now));
+}
+

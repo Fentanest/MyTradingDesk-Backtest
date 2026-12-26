@@ -46,7 +46,8 @@ pub(crate) fn tail_read_offsets(plan: &RuntimeGraphPlan) -> HashMap<String, usiz
                     node.data
                         .get("candle_offset_bars")
                         .and_then(Value::as_u64)
-                        .unwrap_or(1) as usize
+                        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+                        .unwrap_or(1)
                 } else {
                     0
                 };
@@ -68,8 +69,11 @@ pub(crate) fn tail_read_offsets(plan: &RuntimeGraphPlan) -> HashMap<String, usiz
                         for (indicator, name) in &divergence {
                             if *name == alias {
                                 let slot = offsets.entry(indicator.id.clone()).or_default();
-                                *slot = (*slot)
-                                    .max(candle_offset + values.last().copied().unwrap_or(0) + 1);
+                                *slot = (*slot).max(
+                                    candle_offset
+                                        .saturating_add(values.last().copied().unwrap_or(0))
+                                        .saturating_add(1),
+                                );
                             }
                         }
                     }
@@ -80,7 +84,12 @@ pub(crate) fn tail_read_offsets(plan: &RuntimeGraphPlan) -> HashMap<String, usiz
                     for (indicator, _) in &divergence {
                         if condition_uses_indicator(node, indicator) {
                             let slot = offsets.entry(indicator.id.clone()).or_default();
-                            *slot = (*slot).max(candle_offset + usize::from(cross) + reach + 1);
+                            *slot = (*slot).max(
+                                candle_offset
+                                    .saturating_add(usize::from(cross))
+                                    .saturating_add(reach)
+                                    .saturating_add(1),
+                            );
                         }
                     }
                 }
@@ -95,4 +104,56 @@ pub(crate) fn tail_read_offsets(plan: &RuntimeGraphPlan) -> HashMap<String, usiz
         }
     }
     offsets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph_runtime::model::{build_plan, RuntimeRiskSettings};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn tail_read_offsets_saturates_on_u64_max_candle_offset_bars() {
+        let mut ind_data = Map::new();
+        ind_data.insert("indicator_id".into(), Value::String("rsi_divergence".into()));
+        ind_data.insert("alias".into(), Value::String("div1".into()));
+
+        let mut cond_data = Map::new();
+        cond_data.insert(
+            "candle_reference".into(),
+            Value::String("closed_offset".into()),
+        );
+        cond_data.insert("candle_offset_bars".into(), Value::from(u64::MAX));
+        cond_data.insert("left_indicator_alias".into(), Value::String("div1".into()));
+        cond_data.insert("operator".into(), Value::String("cross_above".into()));
+        cond_data.insert("right_operand".into(), Value::String("0".into()));
+
+        let nodes = vec![
+            RuntimeGraphNode {
+                id: "ind1".into(),
+                kind: "indicator".into(),
+                title: "RSI Divergence".into(),
+                data: ind_data,
+            },
+            RuntimeGraphNode {
+                id: "cond1".into(),
+                kind: "condition".into(),
+                title: "Cond".into(),
+                data: cond_data,
+            },
+        ];
+
+        let plan = build_plan(
+            "bar_close".into(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            RuntimeRiskSettings::default(),
+            nodes,
+            Vec::new(),
+        )
+        .expect("plan");
+
+        let offsets = tail_read_offsets(&plan);
+        assert_eq!(offsets.get("ind1"), Some(&usize::MAX));
+    }
 }

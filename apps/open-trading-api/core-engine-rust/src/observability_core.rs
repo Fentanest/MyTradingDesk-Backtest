@@ -175,9 +175,7 @@ pub fn render() -> String {
         let Some(histogram) = guard.durations.get(&key) else {
             continue;
         };
-        let mut cumulative = 0_u64;
         for (index, bucket) in DURATION_BUCKETS.iter().enumerate() {
-            cumulative += histogram.buckets[index];
             let _ = writeln!(
                 out,
                 "open_trading_api_engine_kis_request_duration_seconds_bucket{{origin=\"{}\",mode=\"{}\",method=\"{}\",category=\"{}\",tr_id=\"{}\",le=\"{}\"}} {}",
@@ -187,7 +185,7 @@ pub fn render() -> String {
                 key.category,
                 key.tr_id,
                 format_bucket(*bucket),
-                cumulative
+                histogram.buckets[index]
             );
         }
         let _ = writeln!(
@@ -251,4 +249,44 @@ fn sort_counter_key(l: &CounterKey, r: &CounterKey) -> std::cmp::Ordering {
 
 fn sort_histogram_key(l: &HistogramKey, r: &HistogramKey) -> std::cmp::Ordering {
     cmp_key_prefix((&l.origin, &l.category, &l.tr_id, &l.method, &l.mode), (&r.origin, &r.category, &r.tr_id, &r.method, &r.mode))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn histogram_buckets_are_not_double_accumulated() {
+        let tr_id = "BB_BE_024_HIST_TEST";
+        record_call(
+            "unit_test",
+            "vps",
+            "GET",
+            "chart",
+            tr_id,
+            200,
+            Some("0"),
+            Duration::from_millis(10),
+        );
+        let rendered = render();
+        let expected_les = ["0.05", "0.1", "0.25", "0.5", "1", "2", "5", "10", "+Inf"];
+        let mut prev = 0u64;
+        for le in expected_les {
+            let prefix = format!(
+                "open_trading_api_engine_kis_request_duration_seconds_bucket{{origin=\"unit_test\",mode=\"vps\",method=\"GET\",category=\"chart\",tr_id=\"{tr_id}\",le=\"{le}\"}} "
+            );
+            let line = rendered
+                .lines()
+                .find(|l| l.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("missing bucket line for le={le}"));
+            let val: u64 = line[prefix.len()..].trim().parse().unwrap();
+            assert_eq!(val, 1, "bucket le={le} must be 1, got {val}");
+            assert!(val >= prev, "histogram buckets must be monotonic");
+            prev = val;
+        }
+        let count_line = format!(
+            "open_trading_api_engine_kis_request_duration_seconds_count{{origin=\"unit_test\",mode=\"vps\",method=\"GET\",category=\"chart\",tr_id=\"{tr_id}\"}} 1"
+        );
+        assert!(rendered.lines().any(|l| l == count_line));
+    }
 }

@@ -4598,7 +4598,7 @@ tokio::task_local! { pub(crate) static LEG_TIMING: Arc<LegTiming>; }
 pub(crate) fn leg_timing(f: impl FnOnce(&LegTiming)) {
     let _ = LEG_TIMING.try_with(|timing| f(timing));
 }
-pub(crate) fn emit_leg_timing(task: &UpdateTask, timing: &LegTiming, require_target: bool) {
+fn emit_leg_timing(task: &UpdateTask, timing: &LegTiming, require_target: bool) {
     let mode = if require_target { "update" } else { "backfill" };
     tracing::info!(
         event = "kr_update_leg_timing",

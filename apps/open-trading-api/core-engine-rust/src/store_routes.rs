@@ -459,7 +459,7 @@ fn update_status_summary_requested(raw: Option<&str>) -> bool {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct UpdateSummaryStamp {
     len: u64,
     modified: Option<(u64, u32)>,
@@ -467,21 +467,25 @@ struct UpdateSummaryStamp {
     inode: (u64, u64),
 }
 
-fn update_summary_stamp(path: &std::path::Path) -> Option<UpdateSummaryStamp> {
+fn update_summary_stamp_from_metadata(metadata: &std::fs::Metadata) -> UpdateSummaryStamp {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::metadata(path).ok()?;
     let modified = metadata
         .modified()
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| (d.as_secs(), d.subsec_nanos()));
-    Some(UpdateSummaryStamp {
+    UpdateSummaryStamp {
         len: metadata.len(),
         modified,
         #[cfg(unix)]
         inode: (metadata.dev(), metadata.ino()),
-    })
+    }
+}
+
+fn update_summary_stamp(path: &std::path::Path) -> Option<UpdateSummaryStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(update_summary_stamp_from_metadata(&metadata))
 }
 
 /// Field-for-field superset of the scalar update-checkpoint fields across KR
@@ -537,17 +541,28 @@ fn update_summary_path(market: &str, root: &str) -> std::path::PathBuf {
     }
 }
 
-fn parse_update_summary_file(path: &std::path::Path) -> Option<UpdateSummaryFile> {
+fn parse_update_summary_file_with_stamp(
+    path: &std::path::Path,
+) -> Option<(Option<UpdateSummaryStamp>, UpdateSummaryFile)> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Some(UpdateSummaryFile::default())
+            return Some((None, UpdateSummaryFile::default()))
         }
         Err(_) => return None,
     };
+    let stamp = file
+        .metadata()
+        .ok()
+        .map(|metadata| update_summary_stamp_from_metadata(&metadata));
     // Streaming reader: serde skips unknown large fields without buffering the
     // whole 115 MiB `_update.json` in memory.
-    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+    let data = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    Some((stamp, data))
+}
+
+fn parse_update_summary_file(path: &std::path::Path) -> Option<UpdateSummaryFile> {
+    parse_update_summary_file_with_stamp(path).map(|(_, data)| data)
 }
 
 fn store_update_summary_cache(
@@ -566,10 +581,7 @@ fn store_update_summary_cache(
     );
 }
 
-fn spawn_update_summary_refresh(
-    path: std::path::PathBuf,
-    stamp: Option<UpdateSummaryStamp>,
-) {
+fn spawn_update_summary_refresh(path: std::path::PathBuf) {
     struct RefreshSlotGuard(std::path::PathBuf);
     impl Drop for RefreshSlotGuard {
         fn drop(&mut self) {
@@ -590,15 +602,11 @@ fn spawn_update_summary_refresh(
         let _guard = guard;
         let p = path.clone();
         let parsed = tokio::task::spawn_blocking(move || {
-            let data = parse_update_summary_file(&p);
-            let after = update_summary_stamp(&p);
-            (data, after)
+            parse_update_summary_file_with_stamp(&p)
         })
         .await;
-        if let Ok((Some(data), after)) = parsed {
-            if after == stamp {
-                store_update_summary_cache(path, stamp, data);
-            }
+        if let Ok(Some((file_stamp, data))) = parsed {
+            store_update_summary_cache(path, file_stamp, data);
         }
     });
 }
@@ -616,7 +624,7 @@ async fn load_update_summary(market: &'static str, root: &str) -> UpdateSummaryF
         }
         // Stale while revalidate: return the cached summary immediately while
         // one background task streams the changed file.
-        spawn_update_summary_refresh(path.clone(), stamp);
+        spawn_update_summary_refresh(path.clone());
         return entry.data.clone();
     }
     let p = path.clone();
@@ -4067,6 +4075,49 @@ mod u28b_tests {
             calendar.0.retain(|(_, venue, _), entry| venue != "krx" || entry.date != if period == "W" { "20260909" } else { "20251229" });
             let hole = ExpectationEngine::with_calendar(calendar, &crate::calendar_contract::contract_dir(), 0).unwrap();
             assert!(!domestic_period_closed(&hole, ts, period, "krx", at(after)), "historical calendar hole");
+        }
+    }
+
+    #[tokio::test]
+    async fn d579_spawn_update_summary_refresh_stores_fd_stamp_in_cache() {
+        let dir = crate::test_temp::TestTempDir::new("d579-summary-fd-stamp");
+        let root = dir.as_str();
+        let path = update_summary_path("kr", root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"running":true,"done":1,"total":10,"campaign_id":"c1"}"#).unwrap();
+
+        let first = load_update_summary("kr", root).await;
+        assert_eq!(first.done, 1);
+        assert_eq!(first.campaign_id, "c1");
+
+        // Atomically replace with a new inode + content; stale-while-revalidate spawns refresh.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, r#"{"running":false,"done":10,"total":10,"campaign_id":"c2"}"#).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let expected_stamp = update_summary_stamp(&path);
+
+        let stale = load_update_summary("kr", root).await;
+        assert_eq!(stale.campaign_id, "c1");
+
+        // Wait for background refresh to populate cache with the open-FD stamp.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let cached = UPDATE_SUMMARY_CACHE
+                .lock()
+                .ok()
+                .and_then(|c| c.get(&path).cloned());
+            if let Some(entry) = cached {
+                if entry.data.campaign_id == "c2" {
+                    assert_eq!(entry.stamp, expected_stamp);
+                    assert_eq!(entry.data.done, 10);
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "spawn_update_summary_refresh did not update cache with FD stamp"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
 }

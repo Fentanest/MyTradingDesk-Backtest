@@ -1689,6 +1689,7 @@ async fn d573_d_lane_slice_yields_to_due_daily_retry_then_update_alternates() {
         &["1m".into()],
         now.timestamp(),
     );
+    legs.retain(|leg| leg.symbol.symbol == "AAA" && matches!(leg.period.as_str(), "D" | "1m"));
     legs.sort_by_key(|leg| leg.period != "D");
     let minute_start = legs
         .iter()
@@ -1908,5 +1909,131 @@ async fn bt_ui_12_us_period_and_daily_resume_preserve_campaign_started_at() {
         assert_eq!(after.started_at_et, expected_et, "{tag}");
         bt_ui_12_assert_updated_recently(&after.updated_at, run_started, &started_at);
     }
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn d579_d_lane_yields_without_minute_work_and_retry_budget_exhaustion_marks_yielded_turn() {
+    let _serial = crate::test_update_gate::us().await;
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let dir = crate::test_temp::TestTempDir::new("d579-d-lane-no-min");
+    let root = dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["AAA", "BBB"]);
+    let now = Utc::now();
+    let target = full_session_settled_date(now.timestamp());
+    let retry_date = daily_storage_settled_date(now.timestamp());
+    let row_date = retry_date.replace('-', "");
+    let date = NaiveDate::parse_from_str(&target, "%Y-%m-%d").unwrap();
+    let plan = target_plan(vec![us_symbol("AAA")]);
+    // No minute legs at all -> has_minute_work == false.
+    let mut legs = build_update_legs_for_periods(
+        &plan,
+        date,
+        &plan.hot,
+        &[],
+        now.timestamp(),
+    );
+    legs.retain(|leg| leg.symbol.symbol == "AAA" && leg.period == "D");
+    assert_eq!(legs.len(), 1);
+    let mut st = UsUpdateState {
+        campaign_id: "d579-d-only".into(),
+        target_date: target.clone(),
+        running: true,
+        resume_pending: true,
+        execution_settled: false,
+        coverage_complete: false,
+        regular_zero_scope_checked: true,
+        frozen_work_ref: crate::candle_due::freeze_work(&root, &(&plan, &legs)).unwrap(),
+        denominator: Some(crate::candle_due::Denominator {
+            coordinates_count: legs.len(),
+            coordinates_hash: crate::calendar_contract::hash(
+                &serde_json::to_vec(&legs).unwrap(),
+            ),
+            ..Default::default()
+        }),
+        next_leg: 0,
+        legs_total: legs.len(),
+        daily_retries: vec![
+            UsDailyRetry {
+                symbol: "AAA".into(),
+                exchcd: "82".into(),
+                exchange: "NAS".into(),
+                trading_date: retry_date.clone(),
+                retry_at: "2000-01-01T00:00:00Z".into(),
+                ..Default::default()
+            },
+            UsDailyRetry {
+                symbol: "BBB".into(),
+                exchcd: "82".into(),
+                exchange: "NAS".into(),
+                trading_date: retry_date.clone(),
+                retry_at: "2000-01-01T00:00:00Z".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    st.journal.campaign = st.campaign_id.clone();
+    save_update_state(&root, &st);
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (url, server) = serve_d_rows(row_date.clone(), requests.clone()).await;
+    let state = Arc::new(EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+        candle_ingestion: Arc::new(
+            crate::candle_ingestion::CandleIngestionService::open(&root).unwrap(),
+        ),
+        data_root: root.clone(),
+        gateway_internal_url: url,
+        backtest_jobs: crate::backtester::JobStore::new(),
+    });
+    struct LaneSliceGuard(std::path::PathBuf);
+    impl Drop for LaneSliceGuard {
+        fn drop(&mut self) {
+            D_LANE_SLICE_OVERRIDES.lock().unwrap().remove(&self.0);
+        }
+    }
+    let canonical_root = crate::candle_store::collection_gate::canonical_root_path(&root);
+    D_LANE_SLICE_OVERRIDES.lock().unwrap().insert(canonical_root.clone(), 0);
+    let _slice_guard = LaneSliceGuard(canonical_root);
+
+    // Defect A: D-only campaign (no minute work) still yields at slice boundary.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        run_daily_update(state.clone(), 20, now),
+    )
+    .await
+    .expect("D-only update yields at slice boundary");
+    let after = checked_update_state(&root, false).unwrap();
+    assert_eq!(after.stopped_because, "window_exceeded");
+    assert!(after.resume_pending);
+    assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
+    assert!(requests.lock().unwrap().is_empty(), "D-only slice yielded before provider call");
+
+    // Defect B: run_due_daily_retries with max_calls=1 exhausts budget while BBB remains pending
+    // and must mark_yielded_turn so the next tick alternates back to us_update.
+    let starts = crate::backfill_util::test_watch_worker_starts(&root);
+    assert!(daily_retry_tick(state.clone(), 1, true, now));
+    wait_update_idle().await;
+    assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&1));
+    let after_retry = checked_update_state(&root, false).unwrap();
+    assert_eq!(
+        after_retry.daily_retries.len(),
+        1,
+        "one retry must remain pending after max_calls=1 budget exhaustion"
+    );
+    assert!(daily_retry_tick(state.clone(), 20, true, Utc::now()));
+    wait_update_idle().await;
+    assert_eq!(
+        starts.snapshot().get("us_update"),
+        Some(&1),
+        "next tick must alternate to us_update after budget-exhausted daily retry yielded turn"
+    );
+    server.abort();
+    let _ = server.await;
     DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
 }
