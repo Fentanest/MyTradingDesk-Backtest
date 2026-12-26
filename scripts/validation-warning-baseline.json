@@ -72,7 +72,7 @@
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
-          "file": "src/c1_preparation/observation.rs",
+          "file": "src/c1_preparation/observation_core.rs",
           "symbol": "SourceIdentity",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
@@ -80,7 +80,7 @@
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
-          "file": "src/c1_preparation/observation.rs",
+          "file": "src/c1_preparation/observation_core.rs",
           "symbol": "canonical",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
@@ -88,7 +88,7 @@
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
-          "file": "src/c1_preparation/observation.rs",
+          "file": "src/c1_preparation/observation_core.rs",
           "symbol": "digest",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
@@ -96,7 +96,7 @@
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
-          "file": "src/c1_preparation/observation.rs",
+          "file": "src/c1_preparation/observation_core.rs",
           "symbol": "source_key",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
@@ -104,7 +104,7 @@
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
-          "file": "src/c1_preparation/observation.rs",
+          "file": "src/c1_preparation/observation_core.rs",
           "symbol": "Anchor",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
@@ -432,7 +432,7 @@
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
-          "file": "src/series_fetch.rs",
+          "file": "src/series_fetch_core.rs",
           "symbol": "candle_cache_key",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
@@ -440,7 +440,7 @@
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
-          "file": "src/series_fetch.rs",
+          "file": "src/series_fetch_core.rs",
           "symbol": "session_candle_cache_key",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
@@ -464,7 +464,7 @@
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
-          "file": "src/series_fetch.rs",
+          "file": "src/series_fetch_core.rs",
           "symbol": "CandleBatchPolicy",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
@@ -520,7 +520,7 @@
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
-          "file": "src/series_fetch.rs",
+          "file": "src/series_fetch_core.rs",
           "symbol": "candle_batch_policy",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
@@ -528,7 +528,7 @@
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
-          "file": "src/series_fetch.rs",
+          "file": "src/series_fetch_core.rs",
           "symbol": "validate_candle_batch_policy",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
@@ -536,7 +536,7 @@
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
-          "file": "src/series_fetch.rs",
+          "file": "src/series_fetch_core.rs",
           "symbol": "batch_axis",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",

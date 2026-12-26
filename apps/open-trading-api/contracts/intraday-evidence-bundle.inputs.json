@@ -6,6 +6,7 @@
     "core-engine-rust/src/intraday_evidence.rs",
     "core-engine-rust/src/intraday_json.rs",
     "core-engine-rust/src/intraday_generation.rs",
+    "core-engine-rust/src/intraday_generation_core.rs",
     "core-engine-rust/src/intraday_adapter.rs",
     "contracts/intraday-evidence-bundle.inputs.json",
     "tools/codegen/gen_intraday_evidence_bundle.py"

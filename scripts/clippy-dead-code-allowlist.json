@@ -488,6 +488,30 @@
       "owner": "D577 W3-RUST-CROSS",
       "purpose": "현재 코드에서 소비자 없는 dead_code 진단을 정확히 허용해 clippy dead_code allowlist를 실제 진단과 일치시킨다.",
       "release_condition": "해당 심볼의 소비자를 배선하거나 제거해 진단이 사라지면 이 항목을 삭제한다."
+    },
+    {
+      "file": "src/series_fetch_core.rs",
+      "symbol": "validate_checked_batch_bars",
+      "code": "dead_code",
+      "owner": "D578 WB-RUST-CORE",
+      "purpose": "Shared 0-diff checked batch bar validator retained byte-identical with WTS.",
+      "release_condition": "Remove when BT production code calls this helper or series_fetch_core is moved to a shared crate."
+    },
+    {
+      "file": "src/series_fetch_core.rs",
+      "symbol": "session_venue",
+      "code": "dead_code",
+      "owner": "D578 WB-RUST-CORE",
+      "purpose": "Shared 0-diff freshness session venue helper retained byte-identical with WTS.",
+      "release_condition": "Remove when BT production code calls this helper or series_fetch_core is moved to a shared crate."
+    },
+    {
+      "file": "src/series_fetch_core.rs",
+      "symbol": "trading_date",
+      "code": "dead_code",
+      "owner": "D578 WB-RUST-CORE",
+      "purpose": "Shared 0-diff freshness trading date helper retained byte-identical with WTS.",
+      "release_condition": "Remove when BT production code calls this helper or series_fetch_core is moved to a shared crate."
     }
   ]
 }

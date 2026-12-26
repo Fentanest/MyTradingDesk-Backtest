@@ -7,6 +7,7 @@
 #[allow(dead_code)]
 pub(crate) mod index_observation;
 pub(crate) mod observation;
+pub(crate) mod observation_core;
 pub(crate) mod preparation;
 pub(crate) mod requirements;
 #[cfg(test)]

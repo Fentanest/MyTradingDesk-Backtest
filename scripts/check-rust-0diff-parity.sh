@@ -105,6 +105,12 @@ PATHS=(
     "${CORE}/src/indicator_context.rs"
     "${CORE}/src/master_parser_core.rs"
     "${CORE}/src/observability_core.rs"
+    # D578 CP-3 Wave B (RUST-009..011) newly promoted 0-diff modules.
+    "${CORE}/src/c1_preparation/observation_core.rs"
+    "${CORE}/src/tail_offsets_core.rs"
+    "${CORE}/src/candle_cache_budget.rs"
+    "${CORE}/src/intraday_generation_core.rs"
+    "${CORE}/src/series_fetch_core.rs"
 )
 
 FAILURES=0
