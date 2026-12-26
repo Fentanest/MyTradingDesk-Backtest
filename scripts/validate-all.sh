@@ -106,6 +106,7 @@ script_python_tests=(
   test_core_startup_recovery.py
   test_ls_minute_request_inputs.py
   test_market_calendar_import.py
+  test_mtd_common.py
   test_n14_r13_replay.py
   test_nxt_archive_ua.py
   test_official_calendar_c2.py

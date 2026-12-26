@@ -87,8 +87,15 @@ def atomic_write_bytes(
     *,
     mode: int | None = None,
     dir_mode: int | None = None,
+    immutable: bool = False,
 ) -> None:
-    """Write via a same-directory temp file, fsync, replace and fsync the dir."""
+    """Write via a same-directory temp file, fsync, replace and fsync the dir.
+
+    When ``immutable=True``, atomically link the temp file into place via
+    ``os.link`` so an existing target is never overwritten. If the target
+    already exists with identical bytes, return cleanly; if bytes differ,
+    raise ``RuntimeError``.
+    """
     target = Path(path)
     if dir_mode is not None:
         target.parent.mkdir(parents=True, exist_ok=True, mode=dir_mode)
@@ -105,8 +112,17 @@ def atomic_write_bytes(
             os.fsync(handle.fileno())
         if mode is not None:
             os.chmod(temporary, mode)
-        os.replace(temporary, target)
-        _fsync_directory(target.parent)
+        if immutable:
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                if target.read_bytes() != data:
+                    raise RuntimeError(f"immutable file conflict: {target}") from None
+                return
+            _fsync_directory(target.parent)
+        else:
+            os.replace(temporary, target)
+            _fsync_directory(target.parent)
     finally:
         try:
             temporary.unlink()

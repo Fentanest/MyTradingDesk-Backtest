@@ -61,11 +61,7 @@ def encode(value: object) -> bytes:
 
 
 def atomic(path: Path, raw: bytes, immutable: bool = False) -> None:
-    if immutable and path.exists():
-        if path.read_bytes() != raw:
-            raise RuntimeError(f"immutable calendar conflict: {path}")
-        return
-    atomic_write_bytes(path, raw)
+    atomic_write_bytes(path, raw, immutable=immutable)
 
 
 
