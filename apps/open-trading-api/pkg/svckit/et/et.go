@@ -1,10 +1,12 @@
-// Package et is the single America/New_York (ET) clock source for the Go
-// services. tzdata is embedded so loading the zone never depends on the host
-// image and never panics when system zoneinfo is missing.
+// Package et provides the shared market-zone resolver and America/New_York
+// clock helpers. tzdata is embedded so loading ET never depends on host zoneinfo.
 package et
 
 import (
+	"strings"
 	"time"
+
+	"github.com/fentanest/mytradingdesk/pkg/svckit/kst"
 
 	// Embed the IANA database so Location() works even on minimal containers
 	// without system tzdata or with ZONEINFO pointing at a missing directory.
@@ -45,4 +47,21 @@ func DateISO(t time.Time) string { return In(t).Format("2006-01-02") }
 // Parse parses value using layout in ET.
 func Parse(layout, value string) (time.Time, error) {
 	return time.ParseInLocation(layout, value, location)
+}
+
+// MarketLocation resolves the market zones used by gateway and feed timestamps.
+func MarketLocation(zone string) *time.Location {
+	trimmed := strings.TrimSpace(zone)
+	switch trimmed {
+	case "Asia/Seoul":
+		return kst.Location()
+	case "America/New_York":
+		return location
+	default:
+		loc, err := time.LoadLocation(trimmed)
+		if err != nil {
+			return nil
+		}
+		return loc
+	}
 }

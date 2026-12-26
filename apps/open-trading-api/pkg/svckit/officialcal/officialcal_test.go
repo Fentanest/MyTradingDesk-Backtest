@@ -675,3 +675,31 @@ func TestReplayErrors(t *testing.T) {
 		t.Fatalf("forged official entry err = %v", err)
 	}
 }
+
+func TestResolveLedger(t *testing.T) {
+	verifiedAt := "2026-01-02T00:00:00Z"
+	calendar := &Calendar{
+		Doc: Object{"generation_sha256": "generation-1", "failures": Object{}},
+		Entries: map[[2]string]Object{
+			{"krx", "20260102"}: {
+				"state": "rule_projected_open",
+				"proof": Object{"last_verified_at": verifiedAt, "kind": "official_explicit_v1", "proof_sha256": "proof-id"},
+			},
+		},
+		Status: Object{},
+	}
+	now := time.Date(2026, 1, 2, 1, 0, 0, 0, time.UTC)
+	got := calendar.ResolveLedger("krx", "20260102", now, "unverified")
+	if !got.Verified || got.State != "rule_projected_open" || got.Source != PublishedScheduleSource ||
+		got.ProofKind != "official_explicit_v1" || got.ProofID != "proof-id" || got.Entry["state"] != "rule_projected_open" ||
+		got.Generation != "generation-1" || got.Health["date_admissible"] != true {
+		t.Fatalf("verified ResolveLedger = %#v", got)
+	}
+
+	unverified := calendar.ResolveLedger("nxt", "20260102", now, "not_verified")
+	if unverified.Verified || unverified.State != "not_verified" || unverified.Source != PublishedScheduleSource ||
+		unverified.ProofKind != DefaultScheduleProofKind || unverified.ProofID != "" || unverified.Entry != nil ||
+		unverified.Generation != "generation-1" || unverified.Health["date_admissible"] != false {
+		t.Fatalf("unverified ResolveLedger = %#v", unverified)
+	}
+}

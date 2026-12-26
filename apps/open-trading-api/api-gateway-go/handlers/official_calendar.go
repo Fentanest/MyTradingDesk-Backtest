@@ -105,20 +105,8 @@ func officialTagged(e marketCalendarLedgerEntry) bool {
 	return e.Proof.Official != nil || strings.HasPrefix(e.Source, "official:") || strings.HasPrefix(e.Proof.Kind, "official_")
 }
 func (c *officialCalendar) ledgerEntry(venue, day string, now time.Time) marketCalendarLedgerEntry {
-	r := c.Entries[[2]string{venue, day}]
-	h := c.decision(venue, day, now)
-	e := marketCalendarLedgerEntry{Market: "kr", Venue: venue, Date: day, State: calendarUnverified, Source: "official:published_schedule"}
-	p := oo(r["proof"])
-	e.Proof = canonicalCalendarProof(marketCalendarProof{Kind: "official_schedule_v1"})
-	e.Proof.Official = &officialEvidence{Generation: osText(c.Doc["generation_sha256"]), Entry: r}
-	if h["date_admissible"] == true {
-		e.State = osText(r["state"])
-		e.Proof.Kind = osText(p["kind"])
-		e.Proof.ProofID = osText(p["proof_sha256"])
-		e.Proof.Official.verified = true
-	}
-	e.Basis = calendarBasis(e.State)
-	return e
+	res := c.Calendar.ResolveLedger(venue, day, now, calendarUnverified)
+	return marketCalendarLedgerEntry{Market: "kr", Venue: venue, Date: day, State: res.State, Basis: calendarBasis(res.State), Source: res.Source, Proof: newOfficialCalendarProof(res, &officialEvidence{Generation: res.Generation, Entry: res.Entry})}
 }
 
 // Only a clean, self-consistent published copy may cross generations. Its old
