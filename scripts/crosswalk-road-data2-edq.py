@@ -10,24 +10,21 @@ the store and quarantine but writes only the requested diagnostic manifest.
 """
 
 from __future__ import annotations
-import sys
 
 import argparse
 import csv
 import hashlib
 import json
-import os
-import tempfile
+import sys
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from _mtd_common.utils import atomic_write_json  # noqa: E402
-
-from typing import Any
+from _mtd_common.utils import atomic_write_json
 
 ROAD_REASONS = ("negative_price", "negative_volume", "ohlc_envelope")
 EXPECTED_COUNTS = {
@@ -188,15 +185,7 @@ def build_manifest(journal: Path, quarantine: Path, store: Path) -> dict[str, An
 
 
 def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
-    atomic_write_json(
-        path,
-        payload,
-        indent=2,
-        sort_keys=True,
-        ensure_ascii=False,
-        newline="\n",
-    )
-
+    atomic_write_json(path, payload, indent=2, sort_keys=True, ensure_ascii=False, newline="\n")
 
 
 def main() -> int:

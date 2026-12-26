@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import sys
 from pathlib import Path
 from typing import Any
@@ -13,7 +12,11 @@ if str(BACKTESTER_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKTESTER_ROOT))
 
 import validation.index_intraday_validation_baselines as baselines_index  # type: ignore
-from validation._common import render_status as _status  # type: ignore
+from validation._common import (  # type: ignore
+    render_status,
+    run_dashboard_markdown_cli,
+    write_dashboard_markdown,
+)
 
 
 def build_markdown(*, baselines_dir: Path, index_payload: dict[str, Any]) -> str:
@@ -30,7 +33,7 @@ def build_markdown(*, baselines_dir: Path, index_payload: dict[str, Any]) -> str
         f"- **Baselines dir**: `{baselines_dir.resolve()}`",
         f"- **Total baselines**: `{index_payload.get('total_baselines', 0)}`",
         f"- **Latest baseline**: `{latest.get('baseline_name') or '-'}`",
-        f"- **Latest baseline status**: `{_status(latest.get('overall_status'))}`",
+        f"- **Latest baseline status**: `{render_status(latest.get('overall_status'))}`",
         f"- **Latest report dir**: `{latest.get('report_dir') or '-'}`",
     ]
     if status_counts:
@@ -52,7 +55,7 @@ def build_markdown(*, baselines_dir: Path, index_payload: dict[str, Any]) -> str
             lines.append(
                 "| {name} | {status} | {promoted_at} | {strategy_count} | {report_dir} |".format(
                     name=entry.get("baseline_name") or "-",
-                    status=_status(entry.get("overall_status")),
+                    status=render_status(entry.get("overall_status")),
                     promoted_at=entry.get("promoted_at") or "-",
                     strategy_count=len(entry.get("strategy_ids") or []),
                     report_dir=entry.get("report_dir") or "-",
@@ -96,29 +99,17 @@ def build_markdown(*, baselines_dir: Path, index_payload: dict[str, Any]) -> str
     return "\n".join(lines) + "\n"
 
 
+def _render_baselines(directory: Path) -> str:
+    return build_markdown(baselines_dir=directory, index_payload=baselines_index.build_index(directory))
+
+
 def write_baselines_markdown(*, baselines_dir: Path) -> Path:
-    index_payload = baselines_index.build_index(baselines_dir)
-    output_path = baselines_dir / "DASHBOARD.md"
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        build_markdown(baselines_dir=baselines_dir, index_payload=index_payload),
-        encoding="utf-8",
-    )
-    return output_path
+    return write_dashboard_markdown(baselines_dir / "DASHBOARD.md", _render_baselines(baselines_dir))
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Render a markdown dashboard for committed validation baselines")
-    parser.add_argument("--baselines-dir", required=True, help="Directory containing committed baseline snapshots")
-    parser.add_argument("--output", help="Optional markdown output path; defaults to <baselines-dir>/DASHBOARD.md")
-    args = parser.parse_args()
-
-    baselines_dir = Path(args.baselines_dir).resolve()
-    index_payload = baselines_index.build_index(baselines_dir)
-    markdown = build_markdown(baselines_dir=baselines_dir, index_payload=index_payload)
-    output_path = Path(args.output).resolve() if args.output else baselines_dir / "DASHBOARD.md"
-    output_path.write_text(markdown, encoding="utf-8")
-    return 0
+def main(argv: list[str] | None = None) -> int:
+    desc = "Render a markdown dashboard for committed validation baselines"
+    return run_dashboard_markdown_cli(flag="--baselines-dir", description=desc, renderer=_render_baselines, argv=argv)
 
 
 if __name__ == "__main__":

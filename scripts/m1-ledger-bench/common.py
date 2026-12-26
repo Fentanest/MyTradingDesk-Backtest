@@ -12,17 +12,16 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import tempfile
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
-import sys
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from _mtd_common.utils import atomic_write_json, sha256_bytes, sha256_file  # noqa: E402
+from _mtd_common.utils import atomic_write_json
 
 REPO_ROOT = _REPO_ROOT
 TMP_ROOT = Path("/tmp")
@@ -138,14 +137,7 @@ def write_json_new(path: Path, value: object) -> None:
 
 
 def write_json_atomic(path: Path, value: object) -> None:
-    atomic_write_json(
-        path,
-        value,
-        indent=2,
-        sort_keys=True,
-        ensure_ascii=False,
-        newline="\n",
-    )
+    atomic_write_json(path, value, indent=2, sort_keys=True, ensure_ascii=False, newline="\n")
 
 
 def append_jsonl(path: Path, value: object) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,34 @@ def write_json_cli(
     else:
         path = Path(output)
         path.write_text(text + ("\n" if not text.endswith("\n") else ""), encoding="utf-8")
+
+
+def write_dashboard_markdown(output_path: Path, markdown: str) -> Path:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(markdown, encoding="utf-8")
+    return output_path
+
+
+def run_dashboard_markdown_cli(
+    *,
+    flag: str,
+    description: str,
+    renderer: Callable[[Path], str],
+    argv: Sequence[str] | None = None,
+) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument(flag, required=True, help="Directory containing dashboard inputs")
+    parser.add_argument(
+        "--output",
+        help="Optional markdown output path; defaults to <directory>/DASHBOARD.md",
+    )
+    args = parser.parse_args(argv)
+    target = Path(getattr(args, flag[2:].replace("-", "_"))).resolve()
+    output_path = Path(args.output).resolve() if args.output else target / "DASHBOARD.md"
+    write_dashboard_markdown(output_path, renderer(target))
+    return 0
 
 
 def resolve_summary_path(path: Path, *, report_dir_only: bool = False) -> Path:
