@@ -2016,56 +2016,19 @@ fn ls_token_invalid(body: &str) -> bool {
     body.contains("IGW00121") || body.contains("유효하지 않은 token")
 }
 
-/// t3518 조회구분: 0=일, 1=주, 2=월, 3=N분.
-pub(crate) fn ls_overseas_index_query(timeframe: &str) -> Option<(&'static str, u32)> {
-    match timeframe.trim().to_ascii_lowercase().as_str() {
-        "1d" | "d" | "daily" => Some(("0", 0)),
-        "1w" | "w" | "weekly" => Some(("1", 0)),
-        "1mo" | "m" | "monthly" => Some(("2", 0)),
-        value => value
-            .strip_suffix('m')
-            .and_then(|minutes| minutes.parse::<u32>().ok())
-            .filter(|minutes| *minutes >= 1)
-            .map(|minutes| ("3", minutes)),
-    }
-}
-
-/// LS t8451 period code: 2=일 3=주 4=월 5=년 (verified live for daily).
-pub(crate) fn ls_period_gubun(period: &str) -> &'static str {
-    match period.to_ascii_uppercase().as_str() {
-        "W" => "3",
-        "M" => "4",
-        "Y" => "5",
-        _ => "2", // D / default
-    }
-}
-
-/// YYYYMMDD → Unix-second epoch at 00:00 (UTC basis), matching the KIS candle
-/// parser so LS and KIS candles share the same `ts` for a given date.
-fn parse_yyyymmdd(s: &str) -> i64 {
-    if s.len() != 8 {
-        return 0;
-    }
-    let y: i32 = s[0..4].parse().unwrap_or(1970);
-    let m: u32 = s[4..6].parse().unwrap_or(1);
-    let d: u32 = s[6..8].parse().unwrap_or(1);
-    // 일봉 ts 는 **그 날짜의 UTC 자정**이다 — 절대 시각이 아니라 "날짜" 표현이라
-    // 어느 타임존에서 읽어도 날짜가 안 바뀌어야 한다. 분봉과 달리 KST 오프셋을
-    // 적용하지 않는다. KST 자정으로 바꾸면 `toISOString().slice(0,10)` 로 날짜를
-    // 뽑는 차트가 하루씩 밀린다(2026-05-04 -> 05-03).
-    chrono::NaiveDate::from_ymd_opt(y, m, d)
-        .and_then(|nd| nd.and_hms_opt(0, 0, 0))
-        .map(|dt| dt.and_utc().timestamp())
-        .unwrap_or(0)
-}
-
-fn num(row: &Value, key: &str) -> f64 {
-    match row.get(key) {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-        Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
-        _ => 0.0,
-    }
-}
+pub use crate::ls_rest_parser_core::{
+    EndSignal, OverseasCandle, parse_g3203_candles, parse_g3204_candles,
+};
+#[cfg(test)]
+pub use crate::ls_rest_parser_core::{
+    T8451MetadataState, parse_t8451_session_metadata,
+};
+#[allow(unused_imports)]
+pub(crate) use crate::ls_rest_parser_core::{
+    block_text, continuation_after_page, cursor_is_sentinel, g3203_parse_errors,
+    ls_overseas_index_query, ls_period_gubun, num, parse_yyyymmdd, text, tr_cont_header,
+    tr_cont_key_header,
+};
 
 /// Parse LS `t3518` overseas-index rows. Daily+ timestamps are the represented
 /// market date at UTC midnight; intraday timestamps are ET wall-clock values
@@ -2146,108 +2109,7 @@ pub fn parse_t8451_candles(payload: &Value) -> Vec<Candle> {
     parse_ls_daily_candles(payload, "t8451OutBlock1")
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-#[cfg(test)]
-pub enum T8451MetadataState {
-    Missing,
-    Blank,
-    Zero,
-    Valid,
-    Invalid,
-}
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[cfg(test)]
-pub struct T8451MetadataField {
-    pub state: T8451MetadataState,
-    pub raw: Option<String>,
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[cfg(test)]
-pub struct T8451SessionMetadata {
-    pub header_present: bool,
-    pub krx_fm_s_time: T8451MetadataField,
-    pub krx_fm_e_time: T8451MetadataField,
-    pub krx_fm_dshmin: T8451MetadataField,
-    pub krx_am_s_time: T8451MetadataField,
-    pub krx_am_e_time: T8451MetadataField,
-    pub krx_am_dshmin: T8451MetadataField,
-}
-
-/// Reads only t8451's response header block. This metadata does not change the
-/// candle rows and is not copied to t8452/t8453 before their wire is verified.
-#[cfg(test)]
-pub fn parse_t8451_session_metadata(payload: &Value) -> T8451SessionMetadata {
-    let header = payload.get("t8451OutBlock").and_then(Value::as_object);
-    let field = |name, kind| parse_t8451_metadata_field(header.and_then(|h| h.get(name)), kind);
-    T8451SessionMetadata {
-        header_present: header.is_some(),
-        krx_fm_s_time: field("krx_fm_s_time", T8451MetadataKind::Hhmmss),
-        krx_fm_e_time: field("krx_fm_e_time", T8451MetadataKind::Hhmmss),
-        krx_fm_dshmin: field("krx_fm_dshmin", T8451MetadataKind::Dshmin),
-        krx_am_s_time: field("krx_am_s_time", T8451MetadataKind::Hhmmss),
-        krx_am_e_time: field("krx_am_e_time", T8451MetadataKind::Hhmmss),
-        krx_am_dshmin: field("krx_am_dshmin", T8451MetadataKind::Dshmin),
-    }
-}
-
-#[derive(Clone, Copy)]
-#[cfg(test)]
-enum T8451MetadataKind {
-    Hhmmss,
-    Dshmin,
-}
-
-#[cfg(test)]
-
-fn parse_t8451_metadata_field(
-    value: Option<&Value>,
-    kind: T8451MetadataKind,
-) -> T8451MetadataField {
-    let Some(value) = value else {
-        return T8451MetadataField {
-            state: T8451MetadataState::Missing,
-            raw: None,
-        };
-    };
-    let Some(raw) = value.as_str() else {
-        return T8451MetadataField {
-            state: T8451MetadataState::Invalid,
-            raw: Some(value.to_string()),
-        };
-    };
-    let state = if raw.trim().is_empty() {
-        T8451MetadataState::Blank
-    } else {
-        match kind {
-            T8451MetadataKind::Hhmmss if raw == "000000" => T8451MetadataState::Zero,
-            T8451MetadataKind::Dshmin if raw == "00" => T8451MetadataState::Zero,
-            T8451MetadataKind::Hhmmss if valid_hhmmss(raw) => T8451MetadataState::Valid,
-            T8451MetadataKind::Dshmin
-                if raw.len() == 2 && raw.bytes().all(|byte| byte.is_ascii_digit()) =>
-            {
-                T8451MetadataState::Valid
-            }
-            _ => T8451MetadataState::Invalid,
-        }
-    };
-    T8451MetadataField {
-        state,
-        raw: Some(raw.to_string()),
-    }
-}
-
-#[cfg(test)]
-
-fn valid_hhmmss(raw: &str) -> bool {
-    raw.len() == 6
-        && raw.bytes().all(|byte| byte.is_ascii_digit())
-        && raw[0..2].parse::<u8>().is_ok_and(|hour| hour <= 23)
-        && raw[2..4].parse::<u8>().is_ok_and(|minute| minute <= 59)
-        && raw[4..6].parse::<u8>().is_ok_and(|second| second <= 59)
-}
 
 /// YYYYMMDD + HHMMSS → Unix-second epoch, matching the minute-bucket `ts` the live
 /// path builds (main.rs aggregate_intraday_candles) so store and live minute bars
@@ -2312,13 +2174,7 @@ pub fn parse_t8452_candles(payload: &Value) -> Vec<Candle> {
     parse_ls_minute_candles(payload, "t8452OutBlock1")
 }
 
-fn text(row: &Value, key: &str) -> String {
-    match row.get(key) {
-        Some(Value::String(s)) => s.trim().to_string(),
-        Some(Value::Number(n)) => n.to_string(),
-        _ => String::new(),
-    }
-}
+
 
 // ---------------------------------------------------------------------------
 // 해외주식(미장) 차트 타입 + 파서 — g3203 / g3204
@@ -2371,124 +2227,6 @@ enum OverseasPageOutcome {
     Throttled { message: String, attempts: u32 },
 }
 
-/// 해외 차트 walk 이 "더 없다"로 끝난 **근거**. 값의 순서가 곧 신뢰도 순서다.
-///
-/// 이 열거형이 있어야 백필 체크포인트가 "왜 완료인가"를 검증 가능한 형태로
-/// 남긴다 — 종전에는 `truncated: bool` 하나뿐이라 "데이터는 다 받았는데 라벨만
-/// 절단"인 상태를 구분할 수 없었다(2026-08-09 43키 오라벨 사고).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EndSignal {
-    /// **1급.** 응답 헤더 `tr_cont=N`. 명세(`docs/broker-apis/`
-    /// `ls-sec-openapi-tr-field-spec-ko.md` g3204 응답 "연속거래여부 Y:연속○ N:연속×")
-    /// 가 정의한 유일한 공식 필드다.
-    TrContN,
-    /// **2급.** 커서 센티널 `99999999`/`999999` — 해외 TR(g3203/g3204) 전용.
-    CursorSentinel,
-    /// 구 원장 역직렬화 호환 전용. N1부터 빈 커서는 종료 증명으로 생성하지 않는다.
-    CursorEmpty,
-    /// 구 원장 역직렬화 호환 전용. N1부터 정체 커서는 종료 증명으로 생성하지 않는다.
-    CursorStalled,
-    /// 0행 응답 또는 `IGW40011`("해당 자료가 없습니다").
-    NoData,
-}
-
-/// 응답 헤더에서 `tr_cont`(연속거래여부)를 꺼낸다. 없으면 빈 문자열 —
-/// **"계속하라"가 아니라 "LS 가 말하지 않았다"** 이고, 판정은 커서로 넘어간다.
-///
-/// 순수 함수로 떼어 둔 이유: 본문이 아니라 헤더를 읽는다는 사실 자체가 이번
-/// 수정의 핵심인데, 네트워크 없이는 그 경로를 테스트할 수 없기 때문이다.
-pub(crate) fn tr_cont_header(headers: &reqwest::header::HeaderMap) -> String {
-    headers
-        .get("tr_cont")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .trim()
-        .to_string()
-}
-
-fn tr_cont_key_header(headers: &reqwest::header::HeaderMap) -> String {
-    headers
-        .get("tr_cont_key")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .trim()
-        .to_string()
-}
-
-/// 이 연속키가 "더 없다"를 뜻하는 **센티널**인가.
-///
-/// 실측(2026-08-09): g3204/g3203 은 마지막 페이지에서 `cts_date="99999999"` 를
-/// 준다. t8451/t8452 는 빈 문자열이다.
-///
-/// # 판정은 `cts_date` 에만 적용한다 — 보조 커서는 신호가 아니다
-/// 같은 실측에서 **`cts_info` 는 계속 페이지에서도 `999999`** 였다:
-/// `D 1985~today page1` 은 `rows=500`, 헤더 `tr_cont='Y'`, `cts_date='20240808'`
-/// 인데 `cts_info='999999'` 다. 보조 커서까지 센티널로 보면 **모든 g3204 walk 이
-/// 1페이지(500행)에서 끝나** 일봉이 조용히 2년치로 잘린다. `cts_time` 도 같은
-/// 이유로 신뢰하지 않는다(마지막 페이지에서 `999999` 인 것은 관측했지만 계속
-/// 페이지에서 무엇인지 확인된 바 없다 — 확인 안 된 값을 종료 신호로 쓰지 않는다).
-/// 추가 실측(g3203 82AAPL 1m, `sdate=20070101`): 계속 페이지의 `cts_time` 은
-/// `092900` 이라 애초에 센티널 모양이 아니다.
-///
-/// # 이 판정이 없으면 무한 루프다
-/// 센티널을 그대로 되돌려 보내면 LS 는 그것을 "처음부터"로 읽어 **요청 구간의 첫
-/// 페이지를 다시 준다.** AAPL D `[19850101, 20140401]` walk 실측:
-/// `500행(20120404..20140401) → 316행(20110103..20120403) → 500행 → 316행 …`
-/// 이고 커서는 `20120403 ↔ 99999999` 로 **번갈아** 온다. 그래서 종전의
-/// "빈 커서 / 제자리 커서" 판정에는 영원히 걸리지 않고 `max_pages` 를 전부 태운 뒤
-/// `truncated=true` 로 나갔다 — 데이터는 이미 다 받았는데 라벨만 거짓인 상태다.
-pub(crate) fn cursor_is_sentinel(v: &str) -> bool {
-    let t = v.trim();
-    // 6자리 이상 전부 '9'. 실제 값은 8자리(cts_date) / 6자리(cts_info·cts_time)다.
-    !t.is_empty() && t.len() >= 6 && t.bytes().all(|b| b == b'9')
-}
-
-/// 한 페이지를 받은 뒤의 계속/종료 판정. **네 walk(t8451/t8452/g3203/g3204)가
-/// 공유할 수 있는 순수 함수**라 고정 픽스처로 테스트한다.
-///
-/// 우선순위:
-///  1. 0행 → `NoData`(커서를 볼 것도 없다).
-///  2. 응답 헤더 `tr_cont=N` → LS 가 명세 필드로 끝을 알렸다.
-///  3. `cts_date` 센티널 → 되돌려 보내면 리셋되므로 **반드시 여기서 끊는다.**
-///  4. 빈 커서 / 제자리 커서 → 오류. 둘은 응답 불완전 또는 pagination 결함이며
-///     N1 진실성 계약상 유효한 종료 증명을 만들 수 없다.
-///
-/// `next_cursor`/`prev_cursor` 는 `(주 커서, 보조 커서)` = `(cts_date, cts_info)`
-/// 또는 `(cts_date, cts_time)` 이다. **센티널은 주 커서에서만 본다**
-/// ([`cursor_is_sentinel`] 문서: 보조 커서는 계속 페이지에서도 `999999` 다).
-/// 보조 커서는 "제자리" 판정에만 참여한다.
-///
-/// `tr_cont_header` 가 비면 2번을 **건너뛴다** — 헤더가 없다는 사실만으로
-/// 계속/종료를 단정하지 않고 커서 규칙으로 폴백한다.
-pub(crate) fn continuation_after_page(
-    tr_cont_header: &str,
-    rows_len: usize,
-    next_cursor: (&str, &str),
-    prev_cursor: (&str, &str),
-) -> Result<Option<EndSignal>> {
-    if rows_len == 0 {
-        return Ok(Some(EndSignal::NoData));
-    }
-    if tr_cont_header.trim().eq_ignore_ascii_case("N") {
-        return Ok(Some(EndSignal::TrContN));
-    }
-    if cursor_is_sentinel(next_cursor.0) {
-        return Ok(Some(EndSignal::CursorSentinel));
-    }
-    if next_cursor.0.trim().is_empty() {
-        return Err(anyhow!(
-            "positive-row page lost its primary continuation cursor"
-        ));
-    }
-    if next_cursor == prev_cursor {
-        return Err(anyhow!(
-            "positive-row page returned a stalled continuation cursor"
-        ));
-    }
-    Ok(None)
-}
-
 /// 해외 차트 walk 이 **같은 커서 재시도를 소진**해 끝났다 — 히스토리의 끝이 아니라
 /// 일시 장애다. 호출부(`us_candle_store`)가 `anyhow` 체인에서 downcast 해
 /// `TransientExhausted` 로 분류하고 **완료로 찍지 않는다.**
@@ -2526,39 +2264,6 @@ impl std::fmt::Display for OverseasThrottleExhausted {
 }
 
 impl std::error::Error for OverseasThrottleExhausted {}
-
-/// 해외 차트 봉 한 개. **국장 [`Candle`] 과 달리 현지 벽시계 원문을 함께 들고 간다.**
-///
-/// 프론트가 타임존을 다시 계산하지 않게 하려는 것이다 — 지금 미장 상세차트는
-/// `overseas-market.ts:383-396 toKstTimestamp()` 가 KIS `xhms`(현지=ET)를 `+09:00`
-/// 으로 붙여 13/14시간 어긋난 epoch 를 만든다. 서버가 `ts`(절대 시각)와
-/// `local_date`/`local_time`(현지 원문)을 **둘 다** 주면 그 계산 자체가 사라진다.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct OverseasCandle {
-    /// 절대 epoch(초). 분봉은 현지 벽시계를 `America/New_York` 로 환산한 값,
-    /// 일봉 계열은 그 날짜의 UTC 자정(국장 일봉과 같은 규약).
-    pub ts: i64,
-    /// LS 가 준 `date` 원문(현지 일자 YYYYMMDD).
-    pub local_date: String,
-    /// LS 가 준 `loctime` 원문(현지 시각 HHMMSS). 일봉 계열은 빈 문자열.
-    pub local_time: String,
-    /// 거래일(YYYY-MM-DD). 야간 주간거래(ET 20:00~)는 **익일 거래일**에 속하므로
-    /// `local_date` 와 다를 수 있다 — 그래야 오버나이트 시계열이 자정에서 두 조각
-    /// 나지 않는다(계약본 `trading_date` 규약).
-    pub trading_date: String,
-    /// 현지 시각으로 판정한 세션 코드
-    /// (`daytime`/`premarket`/`regular`/`after`/`closed`, 계약본 값).
-    /// 일봉 계열이거나 시각이 깨졌으면 `None` — **추측해서 채우지 않는다.**
-    pub session: Option<&'static str>,
-    pub open: f64,
-    pub high: f64,
-    pub low: f64,
-    pub close: f64,
-    /// 분봉 `exevol`(체결량) / 일봉 `volume`(거래량).
-    pub volume: f64,
-    /// 거래대금(`amount`). g3203/g3204 모두 제공.
-    pub amount: f64,
-}
 
 /// 해외 차트 조회 1회의 결과 — 봉 + **그 종목·그 날의 장 운영 구간 헤더**.
 ///
@@ -2619,16 +2324,13 @@ impl OverseasChartFetch {
     /// OutBlock 헤더(장 운영 구간·시차)를 처음 본 값으로 채운다. 연속 페이지가
     /// 같은 값을 반복해도 덮어쓰지 않는다.
     fn absorb_header(&mut self, payload: &Value, block: &str) {
-        let ob = payload.get(block);
-        if self.market_open_local.is_empty() {
-            self.market_open_local = block_text(ob, "s_time");
-        }
-        if self.market_close_local.is_empty() {
-            self.market_close_local = block_text(ob, "e_time");
-        }
-        if self.timediff.is_empty() {
-            self.timediff = block_text(ob, "timediff");
-        }
+        crate::ls_rest_parser_core::absorb_header(
+            &mut self.market_open_local,
+            &mut self.market_close_local,
+            &mut self.timediff,
+            payload,
+            block,
+        );
     }
 
     /// 오름차순 정렬 + ts 중복 제거. 연속 페이지가 겹쳐도 같은 분이 두 번 실리지
@@ -2664,111 +2366,7 @@ impl OverseasChartFetch {
     }
 }
 
-/// OutBlock(객체) 안의 문자열 필드. 블록이 없으면 빈 문자열.
-fn block_text(block: Option<&Value>, key: &str) -> String {
-    block.map(|b| text(b, key)).unwrap_or_default()
-}
 
-/// `g3203OutBlock1`(해외 N분) → 봉. `date` + `loctime`(현지) 을 그대로 보존하고
-/// `ts` 만 `America/New_York` 로 환산한다. 거래량 필드는 `exevol` 이다 —
-/// 국장 파서의 `jdiff_vol` 을 쓰면 전 행이 0 이 된다.
-pub fn parse_g3203_candles(payload: &Value) -> Vec<OverseasCandle> {
-    let Some(rows) = payload.get("g3203OutBlock1").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let local_date = text(row, "date");
-        let local_time = text(row, "loctime");
-        let ts = crate::us_session::local_yyyymmdd_hhmmss_to_epoch(&local_date, &local_time);
-        if ts <= 0 {
-            continue;
-        }
-        // 세션·거래일은 계약본 판정기 하나로만 만든다(us_session). 여기서 시각을
-        // 다시 비교하면 그게 곧 다섯 번째 시간표가 된다.
-        let state = crate::us_session::from_local(&local_date, &local_time);
-        out.push(OverseasCandle {
-            ts,
-            session: state.as_ref().map(|s| s.code),
-            trading_date: state
-                .map(|s| s.trading_date)
-                .unwrap_or_else(|| local_date.clone()),
-            local_date,
-            local_time,
-            open: num(row, "open"),
-            high: num(row, "high"),
-            low: num(row, "low"),
-            close: num(row, "close"),
-            volume: num(row, "exevol"),
-            amount: num(row, "amount"),
-        });
-    }
-    out
-}
-
-// Raw shape and numeric failures must survive the permissive legacy parser.
-pub(crate) fn g3203_parse_errors(payload: &Value, rows: &[OverseasCandle]) -> usize {
-    let Some(raw) = payload["g3203OutBlock1"].as_array() else {
-        return 1;
-    };
-    let malformed = raw
-        .iter()
-        .filter(|r| {
-            ["open", "high", "low", "close", "exevol"].iter().any(|k| {
-                let v = &r[*k];
-                v.as_f64()
-                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-                    .is_none_or(|v| !v.is_finite())
-            })
-        })
-        .count();
-    raw.len().saturating_sub(rows.len())
-        + malformed
-        + rows
-            .iter()
-            .filter(|r| {
-                r.open <= 0.0
-                    || r.low <= 0.0
-                    || r.close <= 0.0
-                    || r.high < r.low
-                    || r.high < r.open.max(r.close)
-                    || r.low > r.open.min(r.close)
-                    || r.volume < 0.0
-            })
-            .count()
-}
-
-/// `g3204OutBlock1`(해외 일·주·월·년) → 봉. 시각이 없으므로 `local_time` 은 빈
-/// 문자열이고 `session` 은 `None` 이다(일봉에 세션 라벨을 지어내지 않는다).
-pub fn parse_g3204_candles(payload: &Value) -> Vec<OverseasCandle> {
-    let Some(rows) = payload.get("g3204OutBlock1").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let local_date = text(row, "date");
-        let ts = crate::us_session::local_yyyymmdd_hhmmss_to_epoch(&local_date, "");
-        if ts <= 0 {
-            continue;
-        }
-        // 일봉 계열의 거래일은 그 날짜 자체다(야간 이월 개념이 없다).
-        let trading_date = crate::us_session::hyphenate_yyyymmdd(&local_date);
-        out.push(OverseasCandle {
-            ts,
-            local_date,
-            local_time: String::new(),
-            trading_date,
-            session: None,
-            open: num(row, "open"),
-            high: num(row, "high"),
-            low: num(row, "low"),
-            close: num(row, "close"),
-            volume: num(row, "volume"),
-            amount: num(row, "amount"),
-        });
-    }
-    out
-}
 
 /// 주체별 매매 값 묶음. t1702(tjj00xx)와 t1665(sv_xx/sa_xx)가 같은 주체 슬롯
 /// 체계를 쓰므로 응답 스키마를 하나로 통일한다 — 게이트웨이가 KIS 투자자별

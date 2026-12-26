@@ -608,15 +608,7 @@
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
-          "file": "src/session_evaluation.rs",
-          "symbol": "session_storage_axis",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "유지·배선 확인: 현역 거래일·세션 계약과 backtest session context의 시험 입력이다. 실시간 생성자/live calendar 배선은 없으며 normalize·boundary·unknown 판정 시험을 보존한다. 근거: src/session_evaluation.rs:boundary_requires_exact_axis_completion_grace_and_no_retroactive_fire; unknown_blocks_entry_but_does_not_claim_exit_policy; daily_us_storage_is_official_regular_while_intraday_is_selected",
-          "release_condition": "현역 시험 소비가 없어지거나 운영 배선되어 진단이 사라지면 이 exact 항목만 제거한다."
-        },
-        {
-          "file": "src/session_evaluation.rs",
+          "file": "src/session_eval_core.rs",
           "symbol": "KnownClosed",
           "code": "dead_code",
           "owner": "BT-P2-F5 (Codx)",
@@ -624,7 +616,7 @@
           "release_condition": "현역 시험 소비가 없어지거나 운영 배선되어 진단이 사라지면 이 exact 항목만 제거한다."
         },
         {
-          "file": "src/session_evaluation.rs",
+          "file": "src/session_eval_core.rs",
           "symbol": "Unknown",
           "code": "dead_code",
           "owner": "BT-P2-F5 (Codx)",
@@ -640,7 +632,7 @@
           "release_condition": "현역 시험 소비가 없어지거나 운영 배선되어 진단이 사라지면 이 exact 항목만 제거한다."
         },
         {
-          "file": "src/session_evaluation.rs",
+          "file": "src/session_eval_core.rs",
           "symbol": "local_minutes",
           "code": "dead_code",
           "owner": "BT-P2-F5 (Codx)",

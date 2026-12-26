@@ -2,6 +2,62 @@
   "schema_version": 1,
   "entries": [
     {
+      "file": "src/ls_rest_parser_core.rs",
+      "symbol": "T8451MetadataKind",
+      "code": "dead_code",
+      "owner": "D578 WB-RUST-CORE",
+      "purpose": "Shared 0-diff t8451 metadata kind enum retained byte-identical with WTS.",
+      "release_condition": "Remove when t8451 metadata is wired into production consumers."
+    },
+    {
+      "file": "src/ls_rest_parser_core.rs",
+      "symbol": "T8451MetadataState",
+      "code": "dead_code",
+      "owner": "D578 WB-RUST-CORE",
+      "purpose": "Shared 0-diff t8451 metadata state enum retained byte-identical with WTS.",
+      "release_condition": "Remove when t8451 metadata is wired into production consumers."
+    },
+    {
+      "file": "src/ls_rest_parser_core.rs",
+      "symbol": "parse_t8451_metadata_field",
+      "code": "dead_code",
+      "owner": "D578 WB-RUST-CORE",
+      "purpose": "Shared 0-diff t8451 metadata field parser retained byte-identical with WTS.",
+      "release_condition": "Remove when t8451 metadata is wired into production consumers."
+    },
+    {
+      "file": "src/ls_rest_parser_core.rs",
+      "symbol": "parse_t8451_session_metadata",
+      "code": "dead_code",
+      "owner": "D578 WB-RUST-CORE",
+      "purpose": "Shared 0-diff t8451 session metadata parser retained byte-identical with WTS.",
+      "release_condition": "Remove when t8451 metadata is wired into production consumers."
+    },
+    {
+      "file": "src/ls_rest_parser_core.rs",
+      "symbol": "valid_hhmmss",
+      "code": "dead_code",
+      "owner": "D578 WB-RUST-CORE",
+      "purpose": "Shared 0-diff HHMMSS validator retained byte-identical with WTS.",
+      "release_condition": "Remove when t8451 metadata is wired into production consumers."
+    },
+    {
+      "file": "src/ls_rest_parser_core.rs",
+      "symbol": "T8451MetadataField",
+      "code": "dead_code",
+      "owner": "D578 WB-RUST-CORE",
+      "purpose": "Shared 0-diff t8451 metadata field struct retained byte-identical with WTS.",
+      "release_condition": "Remove when t8451 metadata is wired into production consumers."
+    },
+    {
+      "file": "src/ls_rest_parser_core.rs",
+      "symbol": "T8451SessionMetadata",
+      "code": "dead_code",
+      "owner": "D578 WB-RUST-CORE",
+      "purpose": "Shared 0-diff t8451 session metadata struct retained byte-identical with WTS.",
+      "release_condition": "Remove when t8451 metadata is wired into production consumers."
+    },
+    {
       "file": "src/candle_wal.rs",
       "symbol": "migration_has_prepared_abort",
       "code": "dead_code",

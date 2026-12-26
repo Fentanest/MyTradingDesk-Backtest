@@ -94,6 +94,12 @@ PATHS=(
     "${CORE}/src/strategy_runtime_types.rs"
     "${CORE}/src/us_minute_core.rs"
     "${CORE}/src/session_authority_core.rs"
+    # D578 CP-3 Wave B (RUST-001..004) newly promoted 0-diff modules.
+    "${CORE}/src/ls_rest_parser_core.rs"
+    "${CORE}/src/ls_overseas_chart_core.rs"
+    "${CORE}/src/us_session_core.rs"
+    "${CORE}/src/session_eval_core.rs"
+    "${CORE}/src/calendar_contract_core.rs"
 )
 
 FAILURES=0

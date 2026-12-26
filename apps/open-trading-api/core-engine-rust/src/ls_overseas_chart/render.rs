@@ -3,33 +3,10 @@ use super::*;
 /// 봉 하나를 응답 JSON 으로. `ts`(시작)와 `ts_end`/`local_time_end`(= LS 원문 라벨)를
 /// **함께** 실어, 소비자가 "이 라벨이 시작이냐 끝이냐"를 다시 추측하지 않게 한다.
 /// 필드 이름은 게이트웨이 디코더(`market_overseas_chart.go`)와 짝이라 바꾸면 안 된다.
-pub(crate) fn candle_json(c: &OverseasCandle, span_secs: Option<i64>, origin: Option<&str>) -> Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("ts".into(), json!(c.ts));
-    obj.insert("local_date".into(), json!(c.local_date));
-    obj.insert("local_time".into(), json!(c.local_time));
-    obj.insert("trading_date".into(), json!(c.trading_date));
-    obj.insert("session".into(), json!(c.session));
-    // 분봉만 구간 끝을 갖는다. 일봉 계열은 구간이 "그 거래일"이라 시각이 없다.
-    if let Some(span) = span_secs {
-        if !c.local_time.is_empty() {
-            let ts_end = c.ts + span;
-            let (end_date, end_time) = us_session::local_yyyymmdd_hhmmss_from_epoch(ts_end);
-            obj.insert("ts_end".into(), json!(ts_end));
-            obj.insert("local_date_end".into(), json!(end_date));
-            obj.insert("local_time_end".into(), json!(end_time));
-        }
-    }
-    obj.insert("open".into(), json!(c.open));
-    obj.insert("high".into(), json!(c.high));
-    obj.insert("low".into(), json!(c.low));
-    obj.insert("close".into(), json!(c.close));
-    obj.insert("volume".into(), json!(c.volume));
-    obj.insert("amount".into(), json!(c.amount));
-    if let Some(origin) = origin {
-        obj.insert("origin".into(), json!(origin));
-    }
-    Value::Object(obj)
+pub(crate) use crate::ls_overseas_chart_core::{candle_json, daytime_window_source};
+
+pub(crate) fn market_hours_note(market_open_local: &str, market_close_local: &str) -> String {
+    crate::ls_overseas_chart_core::market_hours_note(market_open_local, market_close_local, true)
 }
 
 /// 세션 필터 적용 + `limit` 절삭(최신 우선) 후 JSON 조립.
@@ -311,59 +288,5 @@ pub(crate) fn render(
     body
 }
 
-pub(crate) fn daytime_window_source(market_open_local: &str) -> Value {
-    let s_time = market_open_local.trim();
-    let confirmed = s_time == us_session::DAYTIME_START_LOCAL;
-    json!({
-        "start_local": us_session::DAYTIME_START_LOCAL,
-        "basis": if confirmed { "ls_g3203_s_time" } else { "contract_table_only" },
-        "ls_s_time": s_time,
-        "confirmed_by_ls_header": confirmed,
-        // 브로커 주문 창은 세션 표와 다른 축이다. 실측 2026-08-06~07 AAPL:
-        // LS ET 20:03~03:21 / KIS BAQ ET 21:00~03:54 — KIS 가 한 시간 좁다.
-        "note": "주간거래 봉은 ET 20:00(=LS s_time)부터다. KIS 주간거래(BAQ/BAY/BAA) \
-                 주문 접수는 KST 10:00(≈ET 21:00 EDT / 22:00 EST) 개시라 앞 한 시간은 \
-                 조회만 되고 주문은 안 된다 — 그건 브로커 주문 창이지 시장 경계가 \
-                 아니라서 세션 표에 넣지 않는다(실측 2026-08-06~07 AAPL: LS ET \
-                 20:03~03:21 / KIS BAQ ET 21:00~03:54).",
-    })
-}
 
-/// LS 헤더의 장 운영 구간을 화면이 그대로 읽을 문장으로. 값이 비면 빈 문자열이다
-/// (없는 사실을 지어내지 않는다).
-pub(crate) fn market_hours_note(market_open_local: &str, market_close_local: &str) -> String {
-    let open = market_open_local.trim();
-    let close = market_close_local.trim();
-    if open.is_empty() && close.is_empty() {
-        return String::new();
-    }
-    let fmt = |v: &str| -> String {
-        if v.len() == 6 {
-            format!("{}:{}", &v[0..2], &v[2..4])
-        } else {
-            v.to_string()
-        }
-    };
-    // 실측(2026-08-07 AAPL): s_time=200000, e_time=180000. 종료가 시작보다 이르므로
-    // 한 거래일이 자정을 넘긴다는 뜻이다 — 그 사실을 문장이 직접 말하게 한다.
-    let overnight = open.len() == 6 && close.len() == 6 && close < open;
-    let mut note = format!(
-        "LS 헤더 장 운영 구간(현지 ET): 시작 {} / 종료 {}{}.",
-        if open.is_empty() {
-            "-".to_string()
-        } else {
-            fmt(open)
-        },
-        if close.is_empty() {
-            "-".to_string()
-        } else {
-            fmt(close)
-        },
-        if overnight { "(익일)" } else { "" }
-    );
-    // A header is one observation, not a provider-wide, all-date absence
-    // policy. The dated g3203 policy supplies any stronger window verdict.
-    note.push_str(" 헤더 밖 빈 슬롯의 원인은 별도 정책 증거가 없으면 미확인이다.");
-    note
-}
 
