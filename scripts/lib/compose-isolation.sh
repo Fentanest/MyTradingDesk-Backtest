@@ -47,3 +47,18 @@ for name, service in services.items():
     assert service.get("read_only") is True, f"{name}: read_only rootfs is required"
 PY
 }
+
+# Cleanup trap helper for isolated Compose runs: dump diagnostics on failure,
+# tear down containers/volumes, remove the isolated root, and propagate exit code.
+mtd_compose_isolation_cleanup() {
+  local status="$1" root="$2" pattern="$3" image="$4" refused_message="$5"
+  shift 5
+  trap - EXIT INT TERM
+  if (( status != 0 )); then
+    "$@" ps || true
+    "$@" logs --no-color --tail 200 || true
+  fi
+  "$@" down --volumes --remove-orphans || true
+  mtd_remove_isolated_root "${root}" "${pattern}" "${image}" "${refused_message}" || status=1
+  exit "${status}"
+}

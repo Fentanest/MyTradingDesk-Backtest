@@ -10,9 +10,7 @@ actual output set for comparison with that fixed manifest.
 
 from __future__ import annotations
 
-import json
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -111,16 +109,6 @@ from _mtd_common.generated_drift import (  # noqa: E402
 
 def load_contract(name: str) -> dict[str, Any]:
     return _load_contract(name, OPEN_API_ROOT, REPO_ROOT)
-
-
-def load_contract(name: str) -> dict[str, Any]:
-    path = OPEN_API_ROOT / "contracts" / name
-    require(path.is_file(), f"필수 계약 파일이 없습니다: {path.relative_to(REPO_ROOT)}")
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ContractError(f"{path.relative_to(REPO_ROOT)}: 유효한 JSON이 아닙니다: {exc}") from exc
-    return require_object(payload, name)
 
 def validate_us_minute_sibling_contracts() -> None:
     _validate_us_minute_sibling_contracts(OPEN_API_ROOT, REPO_ROOT)
@@ -449,26 +437,26 @@ def run(label: str, *command: str, cwd: Path = OPEN_API_ROOT, quiet: bool = Fals
     _run(label, *command, cwd=cwd, quiet=quiet)
 
 
+SINGLE_OUTPUTS = (
+    OPEN_API_ROOT / "contracts/generated/intraday-evidence-policy-v1.json",
+    OPEN_API_ROOT / "core-engine-rust/src/generated_intraday_bundle.rs",
+)
+
+DIRECTORY_PATTERNS = (
+    ("contracts/generated", "intraday-evidence-*"),
+    ("core-engine-rust/src", "generated_intraday*"),
+    ("api-gateway-go/handlers", "generated_*.go"),
+)
+
+OUTPUT_TREES = (
+    OPEN_API_ROOT / "backtester/frontend/src/generated/frontend-shared",
+)
+
+
 def collect_actual_outputs() -> set[str]:
-    single_outputs = (
-        OPEN_API_ROOT / "contracts/generated/intraday-evidence-policy-v1.json",
-        OPEN_API_ROOT / "core-engine-rust/src/generated_intraday_bundle.rs",
+    return _collect_actual_outputs(
+        REPO_ROOT, OPEN_API_ROOT, SINGLE_OUTPUTS, DIRECTORY_PATTERNS, OUTPUT_TREES
     )
-    directory_patterns = (
-        ("contracts/generated", "intraday-evidence-*"),
-        ("core-engine-rust/src", "generated_intraday*"),
-    )
-    trees = (
-        OPEN_API_ROOT / "backtester/frontend/src/generated/frontend-shared",
-    )
-    actual = _collect_actual_outputs(
-        REPO_ROOT, OPEN_API_ROOT, single_outputs, directory_patterns, trees
-    )
-    handlers = OPEN_API_ROOT / "api-gateway-go/handlers"
-    for path in handlers.glob("generated_*.go"):
-        if path.is_file():
-            actual.add(path.relative_to(REPO_ROOT).as_posix())
-    return actual
 
 
 def validate_output_manifest() -> None:

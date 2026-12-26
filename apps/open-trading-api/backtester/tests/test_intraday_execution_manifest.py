@@ -14,8 +14,12 @@ TEMPLATES_DIR = BACKTESTER_ROOT / "templates_experimental"
 MANIFEST_SCRIPT = BACKTESTER_ROOT / "validation" / "build_intraday_execution_manifest.py"
 
 
+def _load_manifest_module():
+    return load_validation_module(MANIFEST_SCRIPT, "intraday_execution_manifest")
+
+
 def _load_build_manifest():
-    return load_validation_module(MANIFEST_SCRIPT, "intraday_execution_manifest").build_manifest
+    return _load_manifest_module().build_manifest
 
 
 def test_intraday_execution_manifest_preserves_risk_and_time_metadata() -> None:
@@ -33,3 +37,21 @@ def test_intraday_execution_manifest_preserves_risk_and_time_metadata() -> None:
 
     for case in manifest["watchbot_invariant_runs"]:
         assert case["symbols"]
+
+
+def test_backtest_costs_from_pct_does_not_zero_fill_missing_keys() -> None:
+    mod = _load_manifest_module()
+    assert mod.backtest_costs_from_pct({}) == {}
+    assert mod.backtest_costs_from_pct({"commission_rate_pct": 0.015}) == {
+        "commission_rate": 0.015 / 100.0,
+    }
+
+
+def test_build_manifest_propagates_broker_to_backtest_costs() -> None:
+    matrix = load_intraday_validation_matrix()
+    manifest = _load_build_manifest()(matrix, TEMPLATES_DIR, broker="kiwoom")
+
+    for section in ("backtest_smoke_runs", "watchbot_invariant_runs"):
+        assert manifest[section]
+        for case in manifest[section]:
+            assert case["backtest_costs"]["broker"] == "kiwoom"

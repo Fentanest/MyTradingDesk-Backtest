@@ -9,10 +9,6 @@ routes are WTS-only and deliberately excluded from this repository.
 
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
-import re
 import sys
 from pathlib import Path
 
@@ -219,6 +215,8 @@ if str(SCRIPT_DIR) not in sys.path:
 from _mtd_common.spec_index import (  # noqa: E402
     ContractError,
     require,
+    run_check as _run_check,
+    run_cli as _run_cli,
     section_body,
     verify_fixed_files as _verify_fixed_files,
     verify_frozen_pairs as _verify_frozen_pairs,
@@ -271,33 +269,14 @@ def verify_toss_snapshot(index: str) -> None:
 
 
 def check() -> None:
-    verify_fixed_files()
-    index = INDEX_PATH.read_text(encoding="utf-8-sig")
-    verify_index_rows(index)
-    verify_frozen_pairs()
-    verify_local_links()
-    verify_toss_snapshot(index)
-    counts = ", ".join(
-        f"{heading.lstrip('# ')} {len(files)}"
-        for heading, files in CLASSIFIED_FILES.items()
+    _run_check(
+        INDEX_PATH, EXPECTED_FILES, CLASSIFIED_FILES,
+        (verify_fixed_files, verify_index_rows, verify_frozen_pairs, verify_local_links, verify_toss_snapshot),
     )
-    print(f"broker API 명세 인덱스 통과: {len(EXPECTED_FILES)} files ({counts})")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--check", action="store_true", help="고정 허용목록과 인덱스를 검증"
-    )
-    args = parser.parse_args()
-    if not args.check:
-        parser.error("--check가 필요합니다")
-    try:
-        check()
-    except (ContractError, OSError, json.JSONDecodeError) as exc:
-        print(f"broker API 명세 인덱스 실패: {exc}", file=sys.stderr)
-        return 1
-    return 0
+    return _run_cli(__doc__, check)
 
 
 if __name__ == "__main__":

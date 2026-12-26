@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import json
-from pathlib import Path
 import re
-from typing import Any, Iterable
+import sys
+from collections.abc import Callable, Iterable
+from pathlib import Path
+from typing import Any
 
 from .utils import ContractError, require, sha256_bytes
 
@@ -166,3 +169,45 @@ def verify_toss_snapshot(
     )
     for source_url in source_urls:
         require(source_url in index, f"Toss LLM 원본 포인터 흡수 누락: {source_url}")
+
+
+def run_check(
+    index_path: Path,
+    expected_files: frozenset[str],
+    classified_files: dict[str, Iterable[str]],
+    verifiers: tuple[
+        Callable[[], None],
+        Callable[[str], None],
+        Callable[[], None],
+        Callable[[], None],
+        Callable[[str], None],
+    ],
+) -> None:
+    verify_fixed, verify_rows, verify_frozen, verify_links, verify_toss = verifiers
+    verify_fixed()
+    index = index_path.read_text(encoding="utf-8-sig")
+    verify_rows(index)
+    verify_frozen()
+    verify_links()
+    verify_toss(index)
+    counts = ", ".join(
+        f"{heading.lstrip('# ')} {len(tuple(files))}"
+        for heading, files in classified_files.items()
+    )
+    print(f"broker API 명세 인덱스 통과: {len(expected_files)} files ({counts})")
+
+
+def run_cli(description: str | None, check_fn: Callable[[], None]) -> int:
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument(
+        "--check", action="store_true", help="고정 허용목록과 인덱스를 검증"
+    )
+    args = parser.parse_args()
+    if not args.check:
+        parser.error("--check가 필요합니다")
+    try:
+        check_fn()
+    except (ContractError, OSError, json.JSONDecodeError) as exc:
+        print(f"broker API 명세 인덱스 실패: {exc}", file=sys.stderr)
+        return 1
+    return 0
