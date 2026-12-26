@@ -263,24 +263,14 @@ pub(crate) fn validate_live_entry(contract: &Contract, entry: &MarketCalendarEnt
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct TestRoot(std::path::PathBuf);
+    struct TestRoot(crate::test_temp::TestTempDir);
     impl TestRoot {
         fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for TestRoot {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            self.0.path()
         }
     }
     fn setup() -> TestRoot {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let temp = TestRoot(std::env::temp_dir().join(format!(
-            "n1-rule-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        )));
+        let temp = TestRoot(crate::test_temp::TestTempDir::new("n1-rule"));
         let root = temp.path().join("nxt-archiver");
         fs::create_dir_all(root.join("calendar-raw")).unwrap();
         let fixtures = calendar_contract::contract_dir().join("fixtures/nxt-calendar");

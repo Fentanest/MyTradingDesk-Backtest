@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/testkit"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -87,15 +88,6 @@ func doOpsSessionRequest(
 	return response, payload
 }
 
-func decodeOpsSessionJSON(t *testing.T, body []byte) map[string]any {
-	t.Helper()
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
-		t.Fatalf("decode response %q: %v", body, err)
-	}
-	return payload
-}
-
 func sessionCookieFromResponse(t *testing.T, response *http.Response) *http.Cookie {
 	t.Helper()
 	for _, cookie := range response.Cookies() {
@@ -117,7 +109,7 @@ func issueOpsSessionCookie(t *testing.T, app *fiber.App, extraHeaders map[string
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("ops-session status=%d body=%s", response.StatusCode, body)
 	}
-	return sessionCookieFromResponse(t, response), decodeOpsSessionJSON(t, body)
+	return sessionCookieFromResponse(t, response), testkit.DecodeJSON(t, body)
 }
 
 func cookieAuthHeaders(cookieValue string, csrf bool) map[string]string {
@@ -403,7 +395,7 @@ func TestOperatorSessionCSRFAndSameOriginDefense(t *testing.T) {
 				"Origin": tc.origin, "Sec-Fetch-Site": "same-origin",
 				"Cookie": operatorSessionCookieName + "=" + cookie.Value,
 			})
-		if response.StatusCode != http.StatusOK || decodeOpsSessionJSON(t, body)["authenticated"] != true {
+		if response.StatusCode != http.StatusOK || testkit.DecodeJSON(t, body)["authenticated"] != true {
 			t.Fatalf("host=%q origin=%q rejected: status=%d body=%s", tc.host, tc.origin, response.StatusCode, body)
 		}
 	}
@@ -544,7 +536,7 @@ func TestOperatorSessionRejectsTamperedAndExpiredCookies(t *testing.T) {
 			if response.StatusCode != http.StatusOK {
 				t.Fatalf("GET status=%d body=%s", response.StatusCode, body)
 			}
-			payload := decodeOpsSessionJSON(t, body)
+			payload := testkit.DecodeJSON(t, body)
 			if payload["authenticated"] != false || payload["mode"] != operatorSessionModeLocalAuto || payload["expires_at"] != nil {
 				t.Fatalf("tampered cookie authenticated: %#v", payload)
 			}
@@ -560,7 +552,7 @@ func TestOperatorSessionRejectsTamperedAndExpiredCookies(t *testing.T) {
 	control.now = func() time.Time { return fixedNow.Add(operatorSessionTTL - time.Second) }
 	response, body := doOpsSessionRequest(t, app, http.MethodGet, "/api/system/ops-session", "localhost:8081", nil,
 		map[string]string{"Cookie": operatorSessionCookieName + "=" + cookie.Value})
-	if payload := decodeOpsSessionJSON(t, body); response.StatusCode != http.StatusOK || payload["authenticated"] != true {
+	if payload := testkit.DecodeJSON(t, body); response.StatusCode != http.StatusOK || payload["authenticated"] != true {
 		t.Fatalf("near-expiry session rejected: status=%d body=%s", response.StatusCode, body)
 	}
 	response, body = doOpsSessionRequest(t, app, http.MethodPost, "/api/system/ops/challenges", "localhost:8081", bindingBody,
@@ -574,7 +566,7 @@ func TestOperatorSessionRejectsTamperedAndExpiredCookies(t *testing.T) {
 		control.now = func() time.Time { return currentNow }
 		response, body = doOpsSessionRequest(t, app, http.MethodGet, "/api/system/ops-session", "localhost:8081", nil,
 			map[string]string{"Cookie": operatorSessionCookieName + "=" + cookie.Value})
-		payload := decodeOpsSessionJSON(t, body)
+		payload := testkit.DecodeJSON(t, body)
 		if response.StatusCode != http.StatusOK || payload["authenticated"] != false || payload["expires_at"] != nil {
 			t.Fatalf("expired session reported authenticated at +%s: status=%d body=%s", advance, response.StatusCode, body)
 		}

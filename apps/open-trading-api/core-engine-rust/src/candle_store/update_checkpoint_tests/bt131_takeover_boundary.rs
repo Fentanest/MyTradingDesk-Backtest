@@ -1,6 +1,7 @@
 //! BT #131: an overdue campaign yields to the next scheduled fire (checkpoint kept),
 //! a same-day run is never preempted, and expired crash checkpoints are not resumed.
 use super::*;
+use super::common::{fire, kst, sched};
 use std::sync::atomic::AtomicUsize;
 
 /// Executor whose `block_key` coordinate parks until the test releases it.
@@ -66,26 +67,11 @@ fn krx() -> Vec<String> {
 fn d() -> Vec<String> {
     vec!["D".to_string()]
 }
-fn fire() -> NaiveDate {
-    fixture_now().with_timezone(&crate::util::kst_offset()).date_naive()
-}
 fn yesterday_now() -> DateTime<Utc> {
     fixture_now() - Duration::days(1)
 }
-fn kst(hour: u32, minute: u32) -> chrono::NaiveDateTime {
-    fire().and_hms_opt(hour, minute, 0).unwrap()
-}
 async fn released() {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while update_is_running() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("update gate released");
-}
-fn sched(root: &str) -> Value {
-    crate::backfill_util::scheduler_status("kr", root)
+    crate::test_support::wait_until(std::time::Duration::from_secs(10), || !update_is_running()).await;
 }
 /// Hold UPDATE_RUNNING with a production-shaped admitted run on `exec`.
 fn hold_gate(root: &str, venues: &[&str], now: DateTime<Utc>, exec: Gx) {

@@ -14,15 +14,9 @@ impl Calendar for MemoryCalendar {
             .context("calendar_unverified")
     }
 }
-fn date(s: &str) -> NaiveDate {
-    NaiveDate::parse_from_str(s, "%Y%m%d").unwrap()
-}
-fn epoch(s: &str) -> i64 {
-    DateTime::parse_from_rfc3339(s).unwrap().timestamp()
-}
-fn instant(s: &str) -> DateTime<Utc> {
-    DateTime::from_timestamp(epoch(s), 0).unwrap()
-}
+use crate::test_support::time::date;
+use crate::test_support::time::epoch;
+use crate::test_support::time::instant;
 fn contract() -> Contract {
     Contract::load().unwrap()
 }

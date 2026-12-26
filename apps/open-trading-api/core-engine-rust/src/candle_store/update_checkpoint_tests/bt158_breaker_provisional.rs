@@ -3,11 +3,7 @@
 use super::super::{kis_pages, merge_write_kis};
 use super::*;
 
-fn utc(raw: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(raw)
-        .unwrap()
-        .with_timezone(&Utc)
-}
+use crate::test_support::time::utc;
 
 fn kst_date() -> NaiveDate {
     Utc::now()
@@ -54,13 +50,7 @@ impl UpdateExecutor for NoopFork {
                 + 'a,
         >,
     > {
-        Box::pin(async move {
-            self.calls.lock().unwrap().push(task.key.clone());
-            Ok(UpdateProviderSuccess::Complete {
-                rows: 1,
-                proof_ids: vec![task.code.clone()],
-            })
-        })
+        Box::pin(async move { Ok(super::common::fixture_complete(task, &self.calls)) })
     }
 }
 
@@ -160,16 +150,7 @@ impl UpdateExecutor for KisFork {
                 + 'a,
         >,
     > {
-        Box::pin(async {
-            Err(UpdateAttemptError {
-                kind: UpdateErrorKind::Deterministic,
-                error_class: "provider_response_invalid".into(),
-                message: "fixture uses execute_kis".into(),
-                retry_after_secs: None,
-                proof_ids: vec![],
-                basis_change: None,
-            })
-        })
+        Box::pin(async { Err(super::common::fixture_execute_error()) })
     }
     fn execute_kis<'a>(
         &'a mut self,

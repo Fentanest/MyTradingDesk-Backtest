@@ -1983,6 +1983,7 @@ async fn seed_legacy_kis_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::us_candle_store::test_common::policy;
     use chrono::DateTime;
     use std::collections::BTreeSet;
     use std::sync::atomic::Ordering;
@@ -2501,12 +2502,6 @@ mod tests {
             assert_eq!(disposition, Disposition::Settled(new_observation));
             assert_eq!(executor.calls, [("NFLX".into(), Provider::Ls)]);
             std::fs::remove_dir_all(root).unwrap();
-        }
-    }
-    pub(super) fn policy() -> Policy {
-        Policy {
-            deadline: None,
-            delays: [StdDuration::ZERO; 2],
         }
     }
     #[derive(Default)]

@@ -1012,13 +1012,14 @@ mod tests {
         release_response: Arc<tokio::sync::Notify>,
         first_date: String,
         server: tokio::task::JoinHandle<()>,
+        _temp: crate::test_temp::TestTempDir,
     }
 
     impl AutoFixture {
         async fn new(hold_first: bool) -> Self {
-            let dir = std::env::temp_dir().join(format!("ifs-auto-{}", crate::candle_wal::tx_id()));
-            let root = dir.to_str().unwrap();
-            let master = dir.join("shared/catalog/kr/symbols.json");
+            let temp = crate::test_temp::TestTempDir::new("ifs-auto");
+            let root = temp.as_str();
+            let master = temp.path().join("shared/catalog/kr/symbols.json");
             std::fs::create_dir_all(master.parent().unwrap()).unwrap();
             std::fs::write(
                 master,
@@ -1085,7 +1086,7 @@ mod tests {
                 gateway_internal_url,
                 backtest_jobs: crate::backtester::JobStore::new(),
             });
-            Self { state, calls, first_request, release_response, first_date, server }
+            Self { state, calls, first_request, release_response, first_date, server, _temp: temp }
         }
 
         fn root(&self) -> &str {
@@ -1106,20 +1107,13 @@ mod tests {
         }
 
         async fn wait_for_worker(&self) {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while is_running() {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("the investor worker must finish");
+            crate::test_support::wait_until(std::time::Duration::from_secs(5), || !is_running()).await;
         }
     }
 
     impl Drop for AutoFixture {
         fn drop(&mut self) {
             self.server.abort();
-            let _ = std::fs::remove_dir_all(self.root());
         }
     }
 

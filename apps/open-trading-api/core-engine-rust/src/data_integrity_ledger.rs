@@ -3571,14 +3571,7 @@ mod tests {
         crate::test_temp::TestTempDir::new(&format!("mtd-n1-ledger-{name}"))
     }
 
-    fn day_ts(date: &str) -> i64 {
-        NaiveDate::parse_from_str(date, "%Y%m%d")
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp()
-    }
+    use crate::test_support::time::day_ts;
 
     fn candle_line(date: &str, volume: f64) -> String {
         format!("{},10,11,9,10,{volume}\n", day_ts(date))

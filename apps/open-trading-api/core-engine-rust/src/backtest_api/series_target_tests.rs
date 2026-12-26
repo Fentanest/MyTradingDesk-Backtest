@@ -3,16 +3,15 @@ use super::*;
 use crate::candle::Candle;
 use crate::graph_runtime::model::RuntimeSeriesRef;
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 pub(super) struct Fixture {
-    root: PathBuf,
+    root: crate::test_temp::TestTempDir,
     _owner: Arc<crate::series_ledger_store::StoreHandle>,
 }
 impl Fixture {
     pub(super) fn new() -> Self {
-        let root = crate::test_temp::unique_path("krus4-target");
-        let owner = crate::series_ledger_store::test_owner(&root);
+        let root = crate::test_temp::TestTempDir::new("krus4-target");
+        let owner = crate::series_ledger_store::test_owner(root.path());
         let f = Self { root, _owner: owner };
         let calendar = crate::candle_expectations::tests::period_calendar("20260701", "20260703");
         f.write("shared/market-calendar/market-ledger.json", &json!({"schema_version":2,
@@ -23,7 +22,7 @@ impl Fixture {
         f.write("shared/catalog/kr/symbols.json", r#"[{"code":"005930","name":"삼성전자","market":"KOSPI","security_group":"01","etf_gubun":"0","is_spac":false}]"#);
         f
     }
-    pub(super) fn root(&self) -> &str { self.root.to_str().unwrap() }
+    pub(super) fn root(&self) -> &str { self.root.as_str() }
     pub(super) fn write(&self, path: &str, text: &str) {
         let path = self.root.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -37,13 +36,7 @@ impl Fixture {
         Arc::new(crate::series_fetch::tests::n7f_test_state(&self.root, "http://127.0.0.1:9"))
     }
 }
-impl Drop for Fixture {
-    fn drop(&mut self) { std::fs::remove_dir_all(&self.root).unwrap(); }
-}
-pub(super) fn day(date: &str) -> i64 {
-    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap()
-        .and_hms_opt(0,0,0).unwrap().and_utc().timestamp()
-}
+pub(super) use crate::test_support::time::day_ts as day;
 pub(super) fn bar(ts: i64, close: f64) -> Candle { Candle::new(ts, close, close, close, close, 1000.) }
 fn document(target: &str) -> parser::KisStrategy {
     parser::parse_yaml_str(&serde_yaml::to_string(&json!({

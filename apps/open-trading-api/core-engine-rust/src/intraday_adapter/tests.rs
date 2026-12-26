@@ -2,25 +2,13 @@
 //! or access the live data directory; IDs map to production-manifest.json.
 use super::*;
 use std::fs;
-struct Temporary(std::path::PathBuf);
+struct Temporary(crate::test_temp::TestTempDir);
 impl Temporary {
     fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "n160a-production-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::create_dir(&p).unwrap();
-        Self(p)
+        Self(crate::test_temp::TestTempDir::new("n160a-production"))
     }
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for Temporary {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+        self.0.path()
     }
 }
 

@@ -6,11 +6,8 @@ use crate::graph_runtime::model::{
 };
 use serde_json::json;
 
-fn date(s: &str) -> chrono::NaiveDate {
-    chrono::NaiveDate::parse_from_str(s, "%Y%m%d").unwrap()
-}
 fn ts(s: &str) -> i64 {
-    date(s).and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
+    crate::test_support::time::day_ts(s)
 }
 fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::parse_from_rfc3339(s)
@@ -21,16 +18,14 @@ fn bar(ts: i64, close: f64) -> Candle {
     Candle::new(ts, close, close, close, close, 10000.)
 }
 
-struct Fixture(PathBuf);
+struct Fixture(crate::test_temp::TestTempDir);
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("u28c-{}", crate::candle_wal::tx_id()));
-        std::fs::create_dir_all(&root).unwrap();
-        Self(root)
+        Self(crate::test_temp::TestTempDir::new("u28c"))
     }
 
     fn root(&self) -> &str {
-        self.0.to_str().unwrap()
+        self.0.as_str()
     }
     fn write(&self, relative: &str, content: &str) {
         let path = self.0.join(relative);
@@ -50,11 +45,6 @@ impl Fixture {
         self.bars("candle-store/krx/D/005930.csv", bars);
     }
 
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
 }
 
 fn request(interval: &str, end: &str) -> RunRequest {

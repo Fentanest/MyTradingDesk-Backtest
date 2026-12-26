@@ -13,21 +13,7 @@ fn bar(day: &str, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Ca
 }
 
 fn write_manifest(root: &str, entries: &[(&str, &str)]) {
-    let rows: Vec<serde_json::Value> = entries
-        .iter()
-        .map(|(symbol, exchange)| {
-            serde_json::json!({
-                "symbol": symbol,
-                "exchcd": if *exchange == "NYS" { "81" } else { "82" },
-                "exchange": exchange,
-                "active": true,
-                "source": ["test"],
-            })
-        })
-        .collect();
-    let path = manifest_path(root);
-    crate::backfill_util::create_parent(&path).unwrap();
-    std::fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    crate::us_candle_store::test_common::write_us_manifest(root, entries);
 }
 
 async fn write_with_proof(

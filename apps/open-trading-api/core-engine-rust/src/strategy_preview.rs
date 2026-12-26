@@ -484,7 +484,6 @@ fn candle_rows_len(visible: &[usize]) -> usize {
 mod tests {
     use super::*;
 
-    const DAY: i64 = 86_400;
     const YAML: &str = r#"
 metadata:
   name: "preview test"
@@ -535,7 +534,7 @@ strategy:
         closes
             .iter()
             .zip(offsets)
-            .map(|(close, off)| Candle::new(base + off * DAY, *close, *close + 1.0, *close - 1.0, *close, 100.0))
+            .map(|(close, off)| Candle::new(base + off * crate::test_support::time::DAY, *close, *close + 1.0, *close - 1.0, *close, 100.0))
             .collect()
     }
 

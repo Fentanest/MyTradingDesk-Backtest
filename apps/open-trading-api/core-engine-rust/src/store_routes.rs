@@ -2594,8 +2594,7 @@ mod tests {
     async fn bt164_memory_error_lanes_are_isolated_across_status_apis() {
         let _serial = crate::test_update_gate::kr().await;
         let _us_progress_serial = crate::us_candle_store::progress_test_guard();
-        crate::candle_store::reset_progress_cache_for_tests();
-        crate::us_candle_store::reset_progress_cache_for_tests();
+        crate::us_candle_store::test_common::reset_progress_caches();
         let root_dir = crate::test_temp::TestTempDir::new("bt164-memory-lanes");
         let root = root_dir.to_path_buf();
         let root_s = root.to_str().unwrap();
@@ -2677,8 +2676,7 @@ mod tests {
             crate::backfill_util::StartupTask::UsUpdate,
         )
         .is_some(), "KR backfill admission must not clear US update reason");
-        crate::candle_store::reset_progress_cache_for_tests();
-        crate::us_candle_store::reset_progress_cache_for_tests();
+        crate::us_candle_store::test_common::reset_progress_caches();
     }
 
     #[tokio::test]
@@ -3025,37 +3023,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn n7s9_2f_tree_bytes(
-        root: &std::path::Path,
-    ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
-        fn walk(
-            root: &std::path::Path,
-            at: &std::path::Path,
-            out: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
-        ) {
-            let Ok(entries) = std::fs::read_dir(at) else {
-                return;
-            };
-            let mut entries = entries
-                .filter_map(std::result::Result::ok)
-                .collect::<Vec<_>>();
-            entries.sort_by_key(std::fs::DirEntry::path);
-            for entry in entries {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(root, &path, out);
-                } else if path.is_file() {
-                    out.insert(
-                        path.strip_prefix(root).unwrap().to_path_buf(),
-                        std::fs::read(path).unwrap(),
-                    );
-                }
-            }
-        }
-        let mut out = std::collections::BTreeMap::new();
-        walk(root, root, &mut out);
-        out
-    }
+    use crate::test_temp::dir_tree_bytes as n7s9_2f_tree_bytes;
 
     fn n7s9_2f_engine(
         root: &std::path::Path,
@@ -3314,18 +3282,9 @@ mod tests {
     }
 
     /// 일봉 계열 ts 규약(그 날짜의 UTC 자정)으로 테스트용 ts를 만든다.
-    fn day_ts(y: i32, m: u32, d: u32) -> i64 {
-        chrono::NaiveDate::from_ymd_opt(y, m, d)
-            .and_then(|nd| nd.and_hms_opt(0, 0, 0))
-            .map(|dt| dt.and_utc().timestamp())
-            .expect("ts")
-    }
+    use crate::test_support::time::day_ts_ymd as day_ts;
 
-    fn kst(y: i32, m: u32, d: u32, hh: u32, mi: u32) -> chrono::NaiveDateTime {
-        chrono::NaiveDate::from_ymd_opt(y, m, d)
-            .and_then(|nd| nd.and_hms_opt(hh, mi, 0))
-            .expect("kst")
-    }
+    use crate::test_support::time::kst;
 
     /// **장중** 오늘 봉은 `include_today=0`에서 걸러진다 — 스토어 미적재 종목의
     /// 온디맨드 LS 페치(end=오늘)가 흘리던 구멍, 그리고 장중 수동 백필이 스토어에
@@ -3577,9 +3536,7 @@ mod tests {
     }
 
     /// 분봉 ts 규약(절대 시각). KST 벽시계 분 → UTC epoch.
-    fn minute_ts(y: i32, m: u32, d: u32, hh: u32, mi: u32) -> i64 {
-        crate::candle_time::kst_naive_to_epoch(kst(y, m, d, hh, mi))
-    }
+    use crate::test_support::time::minute_ts;
 
     /// **일봉 규칙을 분봉에 쓰면 안 된다.** 09:00~15:20 한 분 버킷에서는 두 축이
     /// 동시에 체결되므로 "NXT가 KRX를 시간적으로 감싼다"는 일봉 논리가 성립하지

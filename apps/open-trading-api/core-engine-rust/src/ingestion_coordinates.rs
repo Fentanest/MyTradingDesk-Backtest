@@ -3207,31 +3207,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn n7s9_2f_tree_bytes(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
-        fn walk(root: &Path, at: &Path, out: &mut BTreeMap<std::path::PathBuf, Vec<u8>>) {
-            let Ok(entries) = std::fs::read_dir(at) else {
-                return;
-            };
-            let mut entries = entries
-                .filter_map(std::result::Result::ok)
-                .collect::<Vec<_>>();
-            entries.sort_by_key(std::fs::DirEntry::path);
-            for entry in entries {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(root, &path, out);
-                } else if path.is_file() {
-                    out.insert(
-                        path.strip_prefix(root).unwrap().to_path_buf(),
-                        std::fs::read(path).unwrap(),
-                    );
-                }
-            }
-        }
-        let mut out = BTreeMap::new();
-        walk(root, root, &mut out);
-        out
-    }
+    use crate::test_temp::dir_tree_bytes as n7s9_2f_tree_bytes;
 
     #[tokio::test]
     async fn n7s9_2f_l_get_preserves_files_workers_and_broker_calls() {
@@ -3351,18 +3327,9 @@ mod tests {
     }
 
     fn bt28_scope_blocked_checkpoint() -> Value {
-        let mut v = serde_json::to_value(crate::candle_store::UpdateProgress::default()).unwrap();
-        v["campaign_id"] = json!("kr-equity-2026-12-11-1796987400001");
-        v["target_date"] = json!("2026-12-11");
-        v["updated_at"] = json!("2026-12-11T11:10:00.001481158+00:00");
-        v["unresolved_count"] = json!(1);
-        v["stopped_because"] = json!("scope_blocked");
-        v["scope_blocks"] = json!({"universe:listing_validity":{"scope":"universe:listing_validity",
-            "reason":"listing_validity_unavailable:GenerationBusy: parser occupied /secret/path appsecret=X"}});
-        v["denominator"] = Value::Null;
-        v["frozen_work_ref"] = json!("");
-        v["coordinates"] = json!({});
-        v
+        crate::test_support::scope_blocked_checkpoint(
+            "listing_validity_unavailable:GenerationBusy: parser occupied /secret/path appsecret=X",
+        )
     }
 
     fn bt28_write(root: &Path, value: &Value) {

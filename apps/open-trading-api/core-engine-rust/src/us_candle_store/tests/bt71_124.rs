@@ -32,9 +32,7 @@ fn leg(key: &str) -> UpdateLeg {
     }
 }
 
-fn day(s: &str) -> NaiveDate {
-    NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
-}
+use crate::test_support::time::date as day;
 
 #[test]
 fn by_id_collection_path_never_falls_back_to_legacy_ticker_file() {

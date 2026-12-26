@@ -122,7 +122,6 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
-        let _ = std::fs::remove_dir_all(&self.state.data_root);
     }
 }
 fn at(hour: u32) -> chrono::DateTime<Utc> {
@@ -175,13 +174,7 @@ async fn requested_daily_run_freezes_date_and_minute_legs_without_due_calendar()
     assert_eq!(st.denominator.unwrap().coordinates_count, legs.len());
 }
 async fn finished() {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while update_is_running() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("daily task releases shared gate");
+    crate::test_support::wait_until(std::time::Duration::from_secs(10), || !update_is_running()).await;
 }
 
 #[tokio::test]

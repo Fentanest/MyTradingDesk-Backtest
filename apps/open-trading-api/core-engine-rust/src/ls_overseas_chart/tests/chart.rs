@@ -1,4 +1,6 @@
-    use super::*;
+    pub(super) mod common;
+use super::*;
+    use self::common::bar;
 
     async fn bt124_r1_miss_threads(symbol: &'static str, ncnt: Option<u32>, seed: Option<(&str, &str)>) -> (std::thread::ThreadId, Vec<std::thread::ThreadId>, String) {
         let runtime_tid = std::thread::current().id();
@@ -73,37 +75,7 @@
         assert!(threads.iter().all(|tid| *tid != runtime_tid));
     }
 
-    fn n7s9_2f_h_tree_bytes(
-        root: &std::path::Path,
-    ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
-        fn walk(
-            root: &std::path::Path,
-            at: &std::path::Path,
-            out: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
-        ) {
-            let Ok(entries) = std::fs::read_dir(at) else {
-                return;
-            };
-            let mut entries = entries
-                .filter_map(std::result::Result::ok)
-                .collect::<Vec<_>>();
-            entries.sort_by_key(std::fs::DirEntry::path);
-            for entry in entries {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(root, &path, out);
-                } else if path.is_file() {
-                    out.insert(
-                        path.strip_prefix(root).unwrap().to_path_buf(),
-                        std::fs::read(path).unwrap(),
-                    );
-                }
-            }
-        }
-        let mut out = std::collections::BTreeMap::new();
-        walk(root, root, &mut out);
-        out
-    }
+    use crate::test_temp::dir_tree_bytes as n7s9_2f_h_tree_bytes;
 
     /// 단일 비행 잠금은 **캐시 키별**이다 — 같은 키는 하나를 공유해 중복 LS 콜을
     /// 접고, **다른 키는 서로를 기다리지 않는다.**
@@ -173,29 +145,6 @@
         // UC-2 own-prefix route skips the provider-D and quote-seed legs.
         let forming = 4;
         assert!(cost(forming) <= MINUTE_BUDGET.as_secs_f64());
-    }
-
-    /// Only an opted-in D request carries F. W/M/Y, minutes and the desk minute
-    /// view stay free of it; legacy callers (no token) keep the old body.
-
-    fn bar(date: &str, time: &str) -> OverseasCandle {
-        let state = us_session::from_local(date, time);
-        OverseasCandle {
-            ts: us_session::local_yyyymmdd_hhmmss_to_epoch(date, time),
-            local_date: date.to_string(),
-            local_time: time.to_string(),
-            trading_date: state
-                .as_ref()
-                .map(|s| s.trading_date.clone())
-                .unwrap_or_default(),
-            session: state.as_ref().map(|s| s.code),
-            open: 1.0,
-            high: 2.0,
-            low: 0.5,
-            close: 1.5,
-            volume: 10.0,
-            amount: 15.0,
-        }
     }
 
     /// 조립 결과 한 개. 출처는 "스토어 없이 LS 전 구간"(= 스토어 도입 전과 같은
@@ -2060,14 +2009,7 @@
     }
 
     /// 일봉 ts = 그 ET 날짜의 UTC 자정.
-    fn day_ts(y: i32, m: u32, d: u32) -> i64 {
-        chrono::NaiveDate::from_ymd_opt(y, m, d)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp()
-    }
+    use crate::test_support::time::day_ts_ymd as day_ts;
 
     /// 2011-01-03 ~ 2026-08-07 의 평일(주말만 제외). 실측 3,922행에 가까운 규모이며,
     /// 검증에 필요한 성질은 "1,200일 창보다 훨씬 깊다"이다.

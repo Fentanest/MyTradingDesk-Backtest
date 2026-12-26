@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/testkit"
 	"os"
 	"path/filepath"
 	"strings"
@@ -181,7 +182,7 @@ func TestMarketLedgerCacheSignatureFailureAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Equal size and mtime still detect an atomic replacement by inode.
-	cal0ReplaceRuleFile(t, path, []byte(strings.Replace(string(raw), "confirmed_open", "confirmed_bad ", 1)), info.ModTime())
+	testkit.ReplaceFileContent(t, path, []byte(strings.Replace(string(raw), "confirmed_open", "confirmed_bad ", 1)), info.ModTime())
 	if _, err := s.readMarketLedger(); err != nil {
 		t.Fatal(err)
 	}
@@ -288,16 +289,3 @@ func TestMarketLedgerCacheConcurrent(t *testing.T) {
 
 // Same-size replacements preserve mtime deliberately: inode identity must also
 // invalidate a warm cache. All writes are confined to the fixture's temp root.
-func cal0ReplaceRuleFile(t *testing.T, path string, raw []byte, stamp time.Time) {
-	t.Helper()
-	next := path + ".next"
-	if err := os.WriteFile(next, raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(next, stamp, stamp); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(next, path); err != nil {
-		t.Fatal(err)
-	}
-}

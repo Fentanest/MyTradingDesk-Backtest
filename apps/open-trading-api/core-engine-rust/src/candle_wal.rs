@@ -7741,9 +7741,7 @@ mod tests {
     #[test]
     fn bt168_stage2_krx_finality_dedups_minute_proof_verification_per_call() {
         use chrono::{Datelike, NaiveDate};
-        fn day(text: &str) -> NaiveDate {
-            NaiveDate::parse_from_str(text, "%Y%m%d").unwrap()
-        }
+        use crate::test_support::time::date as day;
         fn write_calendar(root: &str) {
             let mut entries = Vec::new();
             let mut date = day("20260831");

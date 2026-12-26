@@ -3280,8 +3280,7 @@ risk:
     }
 
     fn et(hour: u32, minute: u32) -> i64 {
-        use chrono::TimeZone;
-        chrono_tz::America::New_York.with_ymd_and_hms(2024, 1, 8, hour, minute, 0).single().unwrap().timestamp()
+        crate::test_support::time::et_ymd(2024, 1, 8, hour, minute, 0)
     }
 
     fn four_session_bars() -> Vec<Candle> {

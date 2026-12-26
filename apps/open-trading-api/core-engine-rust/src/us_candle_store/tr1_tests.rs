@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn tr1_all_us_writer_entries_reject_previous_security() {
     let temp = crate::us_ticker_identity::tests::TempRoot::new();
-    let root = temp.0.clone();
+    let root = temp.0.path().to_path_buf();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let root = root.to_str().unwrap();
     let fresh = [

@@ -521,7 +521,7 @@ mod tests {
     use super::*;
 
     fn req(v: Value) -> ScreenRequest { serde_json::from_value(v).unwrap() }
-    fn day_ts(d: &str) -> i64 { NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() }
+    use crate::test_support::time::day_ts;
 
     #[test]
     fn pit_rejects_current_snapshot_only_filters_and_unknown_fields() {

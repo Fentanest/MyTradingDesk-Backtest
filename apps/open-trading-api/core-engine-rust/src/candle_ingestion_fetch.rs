@@ -1940,12 +1940,7 @@ mod tests {
     }
 
     fn et(date: (i32, u32, u32), hm: (u32, u32)) -> i64 {
-        crate::us_session::local_naive_to_epoch(
-            NaiveDate::from_ymd_opt(date.0, date.1, date.2)
-                .unwrap()
-                .and_hms_opt(hm.0, hm.1, 0)
-                .unwrap(),
-        )
+        crate::test_support::time::et_ymd(date.0, date.1, date.2, hm.0, hm.1, 0)
     }
 
     const NCNT_STARTS: [(&str, u32, (u32, u32)); 6] = [

@@ -421,14 +421,21 @@ pub fn lower(strategy: &crate::parser::KisStrategy) -> Result<crate::parser::Kis
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[test]
-    fn lean17744_fourteen_pattern_sequences() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../contracts/strategy/fixtures/f07-u10a.json"
-        ))
-        .unwrap();
-        assert_eq!(fixture["cases"].as_array().unwrap().len(), 14);
+    fn lean17744_u10_pattern_sequences() {
+        crate::candlestick::test_helpers::assert_pattern_sequences(
+            serde_json::from_str(include_str!("../../../../contracts/strategy/fixtures/f07-u10a.json")).unwrap(),
+            14,
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use super::*;
+
+    pub(crate) fn assert_pattern_sequences(fixture: serde_json::Value, expected_cases: usize) {
+        assert_eq!(fixture["cases"].as_array().unwrap().len(), expected_cases);
         for case in fixture["cases"].as_array().unwrap() {
             let id = case["id"].as_str().unwrap();
             let bars: Vec<_> = case["ohlc"]

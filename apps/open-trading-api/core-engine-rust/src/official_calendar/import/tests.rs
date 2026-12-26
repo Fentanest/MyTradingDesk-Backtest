@@ -729,6 +729,14 @@ fn producer_switch_failure_retention_and_legacy_reconcile_guard() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn empty_history(root: &Path) {
+    let mut f = json!({"kind":FROZEN,"cutoff":"20260101","migrated_at":"2026-01-01T00:00:00Z",
+        "original_binding_raw":"{}","original_binding_sha256":hash(b"{}"),
+        "slot_contract_sha256":Contract::load().unwrap().sha256,"entries":[]});
+    f["content_sha256"] = json!(sha(&f));
+    write(root.join(FREEZE), &f);
+}
+
 mod f1;
 mod f2;
 mod bootstrap;

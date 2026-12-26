@@ -4,20 +4,15 @@
 //! Real freeze/thaw/progress and runners use a credential-free mock executor.
 
 use super::*;
-struct FixtureCleanup(
-    std::path::PathBuf,
-    #[allow(dead_code)] std::sync::Arc<crate::series_ledger_store::StoreHandle>,
-);
-impl Drop for FixtureCleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+struct FixtureCleanup {
+    _temp: crate::test_temp::TestTempDir,
+    #[allow(dead_code)] _owner: std::sync::Arc<crate::series_ledger_store::StoreHandle>,
 }
 fn fixture_root(label: &str) -> (String, FixtureCleanup) {
-    let p = crate::test_temp::unique_path(&format!("us-zero-scope-{label}"));
-    std::fs::create_dir_all(&p).unwrap();
-    let owner = crate::series_ledger_store::test_owner(&p);
-    (p.to_str().unwrap().into(), FixtureCleanup(p, owner))
+    let temp = crate::test_temp::TestTempDir::new(&format!("us-zero-scope-{label}"));
+    let root = temp.as_str().to_owned();
+    let owner = crate::series_ledger_store::test_owner(temp.path());
+    (root, FixtureCleanup { _temp: temp, _owner: owner })
 }
 fn symbol(name: &str) -> UsSymbol {
     UsSymbol {
@@ -42,12 +37,7 @@ fn leg(name: &str, period: &str, date: &str) -> UpdateLeg {
         bucket_id: date.into(),
     }
 }
-fn policy() -> Policy {
-    Policy {
-        deadline: None,
-        delays: [StdDuration::ZERO; 2],
-    }
-}
+use crate::us_candle_store::test_common::policy;
 fn bind(root: &str, legs: &[UpdateLeg], legacy: Option<&str>) -> UsUpdateState {
     let symbols: Vec<_> = legs.iter().map(|leg| leg.symbol.symbol.as_str()).collect();
     crate::collection_targets::test_admit(root, &[], &symbols);
@@ -1048,7 +1038,7 @@ async fn cal0_pre_runner_exits_emit_reasons_without_run_start() {
         save_update_state(&root, &st);
         if admission_pending {
             cleanup
-                .1
+                ._owner
                 .block_startup_writes("synthetic-private-admission-error".into());
         }
         let events = update_metrics::capture::Events::default();

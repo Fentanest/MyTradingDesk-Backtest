@@ -823,12 +823,7 @@ mod tests {
     use super::*;
     use crate::graph_runtime::model::RuntimeSeriesRef;
 
-    fn day_ts(y: i32, m: u32, d: u32) -> i64 {
-        NaiveDate::from_ymd_opt(y, m, d)
-            .and_then(|dt| dt.and_hms_opt(0, 0, 0))
-            .map(|dt| dt.and_utc().timestamp())
-            .unwrap()
-    }
+    use crate::test_support::time::day_ts_ymd as day_ts;
 
     #[test]
     fn daily_series_shifted_past_close_for_intraday_base() {

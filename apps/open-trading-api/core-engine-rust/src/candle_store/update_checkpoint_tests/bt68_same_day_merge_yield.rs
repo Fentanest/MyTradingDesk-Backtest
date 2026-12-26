@@ -2,6 +2,7 @@
 //! crash-safe boot/resume of the yielded checkpoint, and secondary starvation
 //! prevention order for same-day merged manifests.
 use super::*;
+use super::common::{fire, kst, sched};
 
 /// Executor whose `block_key` coordinate parks until the test releases it.
 #[derive(Clone)]
@@ -63,23 +64,8 @@ impl UpdateExecutor for YieldExec {
 fn d() -> Vec<String> {
     vec!["D".to_string()]
 }
-fn fire() -> NaiveDate {
-    fixture_now().with_timezone(&crate::util::kst_offset()).date_naive()
-}
-fn kst(hour: u32, minute: u32) -> chrono::NaiveDateTime {
-    fire().and_hms_opt(hour, minute, 0).unwrap()
-}
-fn sched(root: &str) -> Value {
-    crate::backfill_util::scheduler_status("kr", root)
-}
 async fn released() {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while update_is_running() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("update gate released");
+    crate::test_support::wait_until(std::time::Duration::from_secs(10), || !update_is_running()).await;
 }
 fn settled(p: &UpdateProgress, venue: &str, symbol: &str) -> bool {
     p.coordinates.values().any(|c| {

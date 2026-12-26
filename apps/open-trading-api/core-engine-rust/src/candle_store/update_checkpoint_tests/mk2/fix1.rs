@@ -1,17 +1,11 @@
 use super::*;
+use crate::test_support::frozen_io;
 
-struct Cleanup(String);
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 #[tokio::test(start_paused = true)]
 async fn mk2_fix1_coordinate_publications_do_not_rewrite_full_snapshot() {
     let root_dir = temp_data_root("mk2-fix1-incremental");
     let root = root_dir.as_str().to_owned();
-    let _cleanup = Cleanup(root.clone());
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 3);
     let initial = std::fs::read(update_progress_path(&root)).unwrap();
@@ -60,7 +54,6 @@ async fn mk2_fix1_coordinate_publications_do_not_rewrite_full_snapshot() {
 async fn mk2_fix1_fifo_waiters_prevent_campaign_reacquisition_and_cancel_cleanly() {
     let root_dir = temp_data_root("mk2-fix1-fifo");
     let root = root_dir.as_str().to_owned();
-    let _cleanup = Cleanup(root.clone());
     let (state, _, _, server, _, _) = provider(&root, 1).await;
     let mut campaign: Vec<_> = (0..4)
         .map(|_| collection_gate::try_enter(&root, "D", 4, 4).unwrap())
@@ -103,16 +96,6 @@ async fn mk2_fix1_fifo_waiters_prevent_campaign_reacquisition_and_cancel_cleanly
 /// `spawn_blocking` task inhibits Tokio's auto-advance (documented test-util
 /// behavior), so neither the 1s health cache nor the 2s request timeout sees
 /// virtual time pass during real socket I/O.
-async fn frozen_io<F: std::future::Future>(io: F) -> F::Output {
-    let (release, held) = std::sync::mpsc::channel::<()>();
-    let hold = tokio::task::spawn_blocking(move || {
-        let _ = held.recv();
-    });
-    let out = io.await;
-    drop(release);
-    hold.await.unwrap();
-    out
-}
 
 #[tokio::test(start_paused = true)]
 async fn mk2_fix1_capabilities_singleflight_ttl_and_health_recovery() {
@@ -197,8 +180,7 @@ async fn mk2_fix1_transient_breaker_and_window_keep_existing_alert_contract() {
     for breaker in [true, false] {
         let root_dir = temp_data_root("mk2-fix1-alerts");
         let root = root_dir.as_str().to_owned();
-        let _cleanup = Cleanup(root.clone());
-        let _owner = crate::series_ledger_store::test_owner(&root);
+            let _owner = crate::series_ledger_store::test_owner(&root);
         write_master(
             &root,
             &[
@@ -280,7 +262,6 @@ async fn mk2_fix1_transient_breaker_and_window_keep_existing_alert_contract() {
 async fn mk2_fix1_zero_health_cpu_8612() {
     let root_dir = temp_data_root("mk2-fix1-cpu");
     let root = root_dir.as_str().to_owned();
-    let _cleanup = Cleanup(root.clone());
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 8612);
     let exec = ParallelFixture::new(&root, 0);

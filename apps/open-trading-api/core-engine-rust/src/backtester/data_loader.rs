@@ -18,7 +18,7 @@ use arrow_array::{Float64Array, Int64Array};
 #[cfg(test)]
 use arrow_schema::{DataType, Field, Schema};
 #[cfg(test)]
-use chrono::{Datelike, Timelike};
+use chrono::Timelike;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 #[cfg(test)]
 use parquet::arrow::ArrowWriter;
@@ -903,76 +903,6 @@ fn aggregate_candles(candles: &[Candle], interval_minutes: u32) -> Vec<Candle> {
 }
 
 #[cfg(test)]
-fn aggregate_calendar_candles(candles: &[Candle], interval: CandleInterval) -> Vec<Candle> {
-    if candles.is_empty() {
-        return Vec::new();
-    }
-
-    let mut aggregated = Vec::new();
-    let mut current_bucket: Option<Candle> = None;
-    let mut current_key: Option<(i32, u32, u32)> = None;
-
-    for candle in candles {
-        let Some(bucket_key) = calendar_bucket_key(candle.ts, interval) else {
-            continue;
-        };
-        match current_bucket.take() {
-            Some(mut bucket) if current_key == Some(bucket_key) => {
-                bucket.high = bucket.high.max(candle.high);
-                bucket.low = bucket.low.min(candle.low);
-                bucket.close = candle.close;
-                bucket.volume += candle.volume;
-                current_bucket = Some(bucket);
-            }
-            Some(bucket) => {
-                aggregated.push(bucket);
-                current_key = Some(bucket_key);
-                current_bucket = Some(Candle::new(
-                    candle.ts,
-                    candle.open,
-                    candle.high,
-                    candle.low,
-                    candle.close,
-                    candle.volume,
-                ));
-            }
-            None => {
-                current_key = Some(bucket_key);
-                current_bucket = Some(Candle::new(
-                    candle.ts,
-                    candle.open,
-                    candle.high,
-                    candle.low,
-                    candle.close,
-                    candle.volume,
-                ));
-            }
-        }
-    }
-
-    if let Some(bucket) = current_bucket.take() {
-        aggregated.push(bucket);
-    }
-
-    aggregated
-}
-
-#[cfg(test)]
-fn calendar_bucket_key(ts: i64, interval: CandleInterval) -> Option<(i32, u32, u32)> {
-    let dt = chrono::DateTime::from_timestamp(ts, 0)?;
-    let date = dt.date_naive();
-    match interval {
-        CandleInterval::Weekly => {
-            let iso = date.iso_week();
-            Some((iso.year(), iso.week(), 0))
-        }
-        CandleInterval::Monthly => Some((date.year(), date.month(), 0)),
-        CandleInterval::Yearly => Some((date.year(), 0, 0)),
-        _ => Some((date.year(), date.month(), date.day())),
-    }
-}
-
-#[cfg(test)]
 fn bucket_start_ts(ts: i64, interval_minutes: u32) -> i64 {
     let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) else {
         return ts;
@@ -1209,19 +1139,13 @@ fn parse_date_time(date: &str, time: &str) -> Result<i64> {
 mod tests {
     use super::*;
 
-    struct PrerollFixture(PathBuf);
+    struct PrerollFixture(crate::test_temp::TestTempDir);
 
     impl PrerollFixture {
         fn new() -> Self {
-            Self(std::env::temp_dir().join(format!("sol-bt1-preroll-{}", crate::candle_wal::tx_id())))
+            Self(crate::test_temp::TestTempDir::new("sol-bt1-preroll"))
         }
-        fn path(&self) -> &Path { &self.0 }
-    }
-
-    impl Drop for PrerollFixture {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
+        fn path(&self) -> &Path { self.0.path() }
     }
 
     #[tokio::test]
@@ -2003,9 +1927,9 @@ mod tests {
             Candle::new(daily_ts("2025-01-02"), 12.5, 14.0, 12.0, 13.5, 130.0),
         ];
 
-        let weekly = aggregate_calendar_candles(&candles, CandleInterval::Weekly);
-        let monthly = aggregate_calendar_candles(&candles, CandleInterval::Monthly);
-        let yearly = aggregate_calendar_candles(&candles, CandleInterval::Yearly);
+        let weekly = crate::test_support::aggregate_calendar_candles(&candles, "1w");
+        let monthly = crate::test_support::aggregate_calendar_candles(&candles, "1mo");
+        let yearly = crate::test_support::aggregate_calendar_candles(&candles, "1y");
 
         assert_eq!(weekly.len(), 2);
         assert_eq!(monthly.len(), 3);
@@ -2028,21 +1952,17 @@ mod b33b_s2b_tests {
     };
     use crate::us_ticker_identity::UsSecurityKey;
 
-    struct ByIdFixture(PathBuf);
+    struct ByIdFixture(crate::test_temp::TestTempDir);
 
     impl ByIdFixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "sol-b33b-s2b-{}",
-                crate::candle_wal::tx_id()
-            ));
-            std::fs::create_dir_all(&root).unwrap();
-            coords::initialize_by_id_layout(root.to_str().unwrap(), "generation-1").unwrap();
+            let root = crate::test_temp::TestTempDir::new("sol-b33b-s2b");
+            coords::initialize_by_id_layout(root.as_str(), "generation-1").unwrap();
             Self(root)
         }
 
         fn root(&self) -> &str {
-            self.0.to_str().unwrap()
+            self.0.as_str()
         }
 
         fn store(&self) -> IdentityMapStore {
@@ -2076,18 +1996,13 @@ mod b33b_s2b_tests {
         }
     }
 
-    impl Drop for ByIdFixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn date(day: &str) -> chrono::NaiveDate {
-        chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap()
+        crate::test_support::time::date(day)
     }
 
     fn day_ts(day: &str) -> i64 {
-        date(day).and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
+        crate::test_support::time::day_ts(day)
     }
 
     fn day_candle(day: &str) -> Candle {

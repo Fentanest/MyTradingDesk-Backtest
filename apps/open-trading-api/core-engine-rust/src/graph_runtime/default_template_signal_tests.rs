@@ -13,7 +13,6 @@ use crate::graph_runtime::model::{
 };
 use crate::graph_runtime::replay::replay_execute_preview_with_context;
 
-const DAY: i64 = 86_400;
 
 fn orders(yaml: &str, candles: &[Candle], ctx: Option<&RuntimeSeriesContext>) -> usize {
     let strategy = crate::parser::parse_yaml_str(yaml).expect("template parses");
@@ -155,12 +154,12 @@ fn consecutive_moves_enters_after_five_up_days() {
         "consecutive_moves",
         &bars(
             0,
-            DAY,
+            crate::test_support::time::DAY,
             &then(flat(10, 100.0), &[101.0, 102.0, 103.0, 104.0, 105.0, 106.0]),
         ),
         &bars(
             0,
-            DAY,
+            crate::test_support::time::DAY,
             &then(flat(10, 100.0), &[101.0, 102.0, 101.0, 102.0, 103.0, 102.0]),
         ),
         None,
@@ -172,8 +171,8 @@ fn false_breakout_enters_on_a_new_twenty_day_high() {
     // 반례(Astra r2): 직전 20일 종가 100, 오늘 110 — 오늘을 포함한 최고가와 비교하면 110 > 110 은 거짓이었다.
     assert_entry(
         "false_breakout",
-        &bars(0, DAY, &then(flat(25, 100.0), &[110.0])),
-        &bars(0, DAY, &flat(26, 100.0)),
+        &bars(0, crate::test_support::time::DAY, &then(flat(25, 100.0), &[110.0])),
+        &bars(0, crate::test_support::time::DAY, &flat(26, 100.0)),
         None,
     );
 }
@@ -182,8 +181,8 @@ fn false_breakout_enters_on_a_new_twenty_day_high() {
 fn week52_high_enters_on_a_new_252_day_high() {
     assert_entry(
         "week52_high",
-        &bars(0, DAY, &then(flat(260, 100.0), &[110.0])),
-        &bars(0, DAY, &flat(261, 100.0)),
+        &bars(0, crate::test_support::time::DAY, &then(flat(260, 100.0), &[110.0])),
+        &bars(0, crate::test_support::time::DAY, &flat(261, 100.0)),
         None,
     );
 }
@@ -192,8 +191,8 @@ fn week52_high_enters_on_a_new_252_day_high() {
 fn ma_divergence_enters_below_ninety_disparity() {
     assert_entry(
         "ma_divergence",
-        &bars(0, DAY, &then(flat(25, 100.0), &[85.0])),
-        &bars(0, DAY, &then(flat(25, 100.0), &[95.0])),
+        &bars(0, crate::test_support::time::DAY, &then(flat(25, 100.0), &[85.0])),
+        &bars(0, crate::test_support::time::DAY, &then(flat(25, 100.0), &[95.0])),
         None,
     );
 }
@@ -202,8 +201,8 @@ fn ma_divergence_enters_below_ninety_disparity() {
 fn short_term_reversal_enters_three_percent_below_average() {
     assert_entry(
         "short_term_reversal",
-        &bars(0, DAY, &then(flat(10, 100.0), &[95.0])),
-        &bars(0, DAY, &then(flat(10, 100.0), &[99.0])),
+        &bars(0, crate::test_support::time::DAY, &then(flat(10, 100.0), &[95.0])),
+        &bars(0, crate::test_support::time::DAY, &then(flat(10, 100.0), &[99.0])),
         None,
     );
 }
@@ -212,8 +211,8 @@ fn short_term_reversal_enters_three_percent_below_average() {
 fn momentum_enters_on_positive_sixty_day_return() {
     assert_entry(
         "momentum",
-        &bars(0, DAY, &ramp(70, 100.0, 0.5)),
-        &bars(0, DAY, &ramp(70, 135.0, -0.5)),
+        &bars(0, crate::test_support::time::DAY, &ramp(70, 100.0, 0.5)),
+        &bars(0, crate::test_support::time::DAY, &ramp(70, 135.0, -0.5)),
         None,
     );
 }
@@ -222,18 +221,18 @@ fn momentum_enters_on_positive_sixty_day_return() {
 fn sma_crossover_enters_on_golden_cross() {
     assert_entry(
         "sma_crossover",
-        &bars(0, DAY, &then(ramp(30, 130.0, -1.0), &ramp(15, 101.0, 2.0))),
-        &bars(0, DAY, &ramp(45, 130.0, -1.0)),
+        &bars(0, crate::test_support::time::DAY, &then(ramp(30, 130.0, -1.0), &ramp(15, 101.0, 2.0))),
+        &bars(0, crate::test_support::time::DAY, &ramp(45, 130.0, -1.0)),
         None,
     );
 }
 
 #[test]
 fn strong_close_enters_when_close_sits_near_the_high() {
-    let mut fires = bars(0, DAY, &flat(5, 100.0));
-    fires.push(Candle::new(5 * DAY, 100.0, 110.0, 100.0, 109.0, 1_000.0));
-    let mut quiet = bars(0, DAY, &flat(5, 100.0));
-    quiet.push(Candle::new(5 * DAY, 105.0, 110.0, 100.0, 104.0, 1_000.0));
+    let mut fires = bars(0, crate::test_support::time::DAY, &flat(5, 100.0));
+    fires.push(Candle::new(5 * crate::test_support::time::DAY, 100.0, 110.0, 100.0, 109.0, 1_000.0));
+    let mut quiet = bars(0, crate::test_support::time::DAY, &flat(5, 100.0));
+    quiet.push(Candle::new(5 * crate::test_support::time::DAY, 105.0, 110.0, 100.0, 104.0, 1_000.0));
     // 종가 = (고가+저가)/2 인 평봉은 위치 0.5 — 매수 기준 0.8 미만.
     assert_entry("strong_close", &fires, &quiet, None);
 }
@@ -262,8 +261,8 @@ fn surge_breakout_trailing_enters_on_a_two_percent_minute_bar() {
 fn trend_filter_signal_enters_on_an_up_day_above_trend() {
     assert_entry(
         "trend_filter_signal",
-        &bars(0, DAY, &ramp(70, 100.0, 0.5)),
-        &bars(0, DAY, &ramp(70, 135.0, -0.5)),
+        &bars(0, crate::test_support::time::DAY, &ramp(70, 100.0, 0.5)),
+        &bars(0, crate::test_support::time::DAY, &ramp(70, 135.0, -0.5)),
         None,
     );
 }
@@ -271,12 +270,12 @@ fn trend_filter_signal_enters_on_an_up_day_above_trend() {
 #[test]
 fn volatility_breakout_enters_on_a_jump_after_quiet_days() {
     // 조용한 20일(변동 폭 ±0.5, 정규화 ATR ≈ 1%) 뒤 +4% → 축소 AND 돌파.
-    let fires = bars(0, DAY, &then(flat(20, 100.0), &[104.0]));
+    let fires = bars(0, crate::test_support::time::DAY, &then(flat(20, 100.0), &[104.0]));
     // 변동이 큰 20일(±6, 정규화 ATR ≈ 12%) 뒤 +4% → 축소 조건이 거짓.
     let quiet: Vec<Candle> = (0..20)
-        .map(|i| Candle::new(i * DAY, 100.0, 106.0, 94.0, 100.0, 1_000.0))
+        .map(|i| Candle::new(i * crate::test_support::time::DAY, 100.0, 106.0, 94.0, 100.0, 1_000.0))
         .chain(std::iter::once(Candle::new(
-            20 * DAY,
+            20 * crate::test_support::time::DAY,
             100.0,
             104.5,
             99.5,
@@ -306,14 +305,14 @@ fn index_context(
 #[test]
 fn kospi_regime_15m_entry_enters_on_a_golden_cross_in_an_up_market() {
     // 코스피 일봉 30일 상승 뒤(마지막 일봉 마감 = 15분봉 시작 전), 종목 15분봉 하락→상승 골든크로스.
-    let session = 40 * DAY;
+    let session = 40 * crate::test_support::time::DAY;
     let minutes = bars(
         session,
         900,
         &then(ramp(25, 130.0, -1.0), &ramp(15, 106.0, 2.0)),
     );
-    let up = index_context("15m", bars(0, DAY, &ramp(30, 2_500.0, 10.0)), None);
-    let down = index_context("15m", bars(0, DAY, &ramp(30, 2_800.0, -10.0)), None);
+    let up = index_context("15m", bars(0, crate::test_support::time::DAY, &ramp(30, 2_500.0, 10.0)), None);
+    let down = index_context("15m", bars(0, crate::test_support::time::DAY, &ramp(30, 2_800.0, -10.0)), None);
     assert!(
         orders(template("kospi_regime_15m_entry"), &minutes, Some(&up)) >= 1,
         "kospi_regime_15m_entry: never enters"
@@ -341,15 +340,15 @@ fn kospi_daily_breakout_enters_on_a_reclaim_of_the_daily_ma20_in_an_aligned_uptr
     let last = *daily.last().unwrap();
     daily.push(last * 0.90);
     daily.push(last * 1.01);
-    let stock_daily = bars(0, DAY, &daily);
+    let stock_daily = bars(0, crate::test_support::time::DAY, &daily);
     // 보조 일봉은 시작 시각이 현재 봉 이하인 마지막 봉으로 맞춘다(interpreter.rs aligned_source_index).
-    let reclaim_day = (daily.len() as i64 - 1) * DAY;
-    let minutes: Vec<Candle> = bars(reclaim_day - DAY, 900, &flat(8, last * 0.90))
+    let reclaim_day = (daily.len() as i64 - 1) * crate::test_support::time::DAY;
+    let minutes: Vec<Candle> = bars(reclaim_day - crate::test_support::time::DAY, 900, &flat(8, last * 0.90))
         .into_iter()
         .chain(bars(reclaim_day, 900, &flat(8, last * 1.01)))
         .collect();
-    let kospi_up = bars(0, DAY, &ramp(daily.len(), 2_500.0, 5.0));
-    let kospi_down = bars(0, DAY, &ramp(daily.len(), 3_500.0, -5.0));
+    let kospi_up = bars(0, crate::test_support::time::DAY, &ramp(daily.len(), 2_500.0, 5.0));
+    let kospi_down = bars(0, crate::test_support::time::DAY, &ramp(daily.len(), 3_500.0, -5.0));
     let up = index_context("15m", kospi_up, Some(stock_daily.clone()));
     let down = index_context("15m", kospi_down, Some(stock_daily));
     let id = "kospi_daily_breakout_15m_scale_in";

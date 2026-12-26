@@ -7,15 +7,15 @@ use std::sync::{
 };
 
 struct Fixture {
-    root: std::path::PathBuf,
+    root: crate::test_temp::TestTempDir,
     canonical: std::path::PathBuf,
     staging: std::path::PathBuf,
 }
 impl Fixture {
     fn new() -> Self {
-        let root = crate::test_temp::unique_path("p5f1");
-        let canonical = root.join("canonical");
-        let staging = root.join("staging");
+        let root = crate::test_temp::TestTempDir::new("p5f1");
+        let canonical = root.path().join("canonical");
+        let staging = root.path().join("staging");
         std::fs::create_dir_all(&canonical).unwrap();
         std::fs::create_dir_all(&staging).unwrap();
         for path in [
@@ -56,11 +56,6 @@ impl Fixture {
             })
             .collect::<String>();
         std::fs::write(path, bytes).unwrap();
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -707,7 +702,7 @@ async fn reimport_immutable_collision_records_kind_without_local_paths() {
     assert_eq!(c.comparison.reasons, ["candidate_integrity_or_proof_failed"]);
     let detail = c.failure_detail.as_deref().unwrap();
     assert_eq!(detail, "candidate seal failed: immutable evidence collision");
-    assert!(!detail.contains(f.root.to_str().unwrap()) && !detail.contains('/'), "{detail}");
+    assert!(!detail.contains(f.root.as_str()) && !detail.contains('/'), "{detail}");
     assert!(detail.chars().count() <= 512);
 
     let persisted: Manifest = serde_json::from_slice(&std::fs::read(run.join("manifest.json")).unwrap()).unwrap();

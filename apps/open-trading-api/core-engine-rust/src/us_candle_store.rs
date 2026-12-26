@@ -155,6 +155,8 @@ use crate::candle_store::collection_gate as shutdown_gate;
 mod collection_gate;
 #[path = "us_candle_update.rs"]
 mod incremental;
+#[cfg(test)]
+pub(crate) mod test_common;
 #[path = "us_candle_store/load_alert.rs"]
 mod load_alert;
 #[path = "us_candle_store/minute_cohort.rs"]
@@ -9047,6 +9049,7 @@ pub fn et_wall_clock(now_ts: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::frozen_io;
     use crate::ls_rest::parse_g3203_candles;
     use chrono::NaiveDateTime;
 
@@ -9179,21 +9182,7 @@ mod tests {
     /// on its first write, and the writer takes the manifest exchange for a
     /// ticker outside the SEC registry seed (it never guesses one).
     fn write_us_manifest(root: &str, entries: &[(&str, &str)]) {
-        let rows: Vec<serde_json::Value> = entries
-            .iter()
-            .map(|(symbol, exchange)| {
-                serde_json::json!({
-                    "symbol": symbol,
-                    "exchcd": if *exchange == "NYS" { "81" } else { "82" },
-                    "exchange": exchange,
-                    "active": true,
-                    "source": ["test"],
-                })
-            })
-            .collect();
-        let path = manifest_path(root);
-        crate::backfill_util::create_parent(&path).unwrap();
-        std::fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
+        crate::us_candle_store::test_common::write_us_manifest(root, entries);
     }
 
     /// Physical file a writer/reader uses for a symbol under either layout.
@@ -9841,15 +9830,7 @@ mod tests {
     // ---- 요구 2/5: 티어 범위 · 회전 · 예산 -----------------------------------
 
     fn usym(symbol: &str, active: bool) -> UsSymbol {
-        UsSymbol {
-            security_key: None,
-            symbol: symbol.to_string(),
-            exchcd: "82".to_string(),
-            exchange: "NAS".to_string(),
-            active,
-            source: vec!["test".to_string()],
-            extra: BTreeMap::new(),
-        }
+        crate::us_candle_store::test_common::us_symbol(symbol, active, "test")
     }
 
     /// 목요일 = D + 1m 만 (W/M/Y 경계가 아니다).
@@ -9862,16 +9843,6 @@ mod tests {
     /// Await loopback HTTP on a paused clock without letting it move: a running
     /// `spawn_blocking` task inhibits Tokio's auto-advance (documented
     /// test-util behavior; same helper as mk2 fix1).
-    async fn frozen_io<F: std::future::Future>(io: F) -> F::Output {
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let hold = tokio::task::spawn_blocking(move || {
-            let _ = held.recv();
-        });
-        let out = io.await;
-        drop(release);
-        hold.await.unwrap();
-        out
-    }
 
     #[test]
     fn w1_missing_ls_credentials_warn_on_transitions() {
@@ -14440,16 +14411,7 @@ mod bt137_tests {
     use std::sync::atomic::AtomicUsize;
 
     fn state_for(root: &str, url: &str) -> Arc<EngineState> {
-        Arc::new(EngineState {
-            candles: crate::candle::CandleStore::new(),
-            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            http: reqwest::Client::new(),
-            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(url)),
-            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root).unwrap()),
-            data_root: root.to_owned(),
-            gateway_internal_url: url.to_owned(),
-            backtest_jobs: crate::backtester::JobStore::new(),
-        })
+        crate::us_candle_store::test_common::state_for(root, url)
     }
 
     /// `/v2/capabilities` answers after `caps_delay_ms`; `/v2/execute` after `exec_delay_ms`.

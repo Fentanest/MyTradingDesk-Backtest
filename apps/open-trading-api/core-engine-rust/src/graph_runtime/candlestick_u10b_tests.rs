@@ -2,18 +2,16 @@
 use super::*;
 use crate::graph_runtime::model::build_plan_from_strategy;
 
-#[test]
-fn candlestick_u10b_yaml_graph_legacy_codegen_bool() {
-    let strategy = crate::parser::parse_yaml_str(include_str!(
-        "../../../../../contracts/strategy/fixtures/f07-u10b.kis.yaml"
-    ))
-    .unwrap();
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../../../../contracts/strategy/fixtures/f07-u10b.json"
-    ))
-    .unwrap();
+pub(super) fn assert_candlestick_codegen_bool(
+    strategy_yaml: &str,
+    fixture_json: &str,
+    expected_id: &str,
+    output_env: &str,
+) {
+    let strategy = crate::parser::parse_yaml_str(strategy_yaml).unwrap();
+    let fixture: Value = serde_json::from_str(fixture_json).unwrap();
     let case = &fixture["cases"][0];
-    assert_eq!(case["id"], "engulfing");
+    assert_eq!(case["id"], expected_id);
     let bars: Vec<_> = case["ohlc"]
         .as_array()
         .unwrap()
@@ -73,7 +71,7 @@ fn candlestick_u10b_yaml_graph_legacy_codegen_bool() {
     assert_eq!(replay.replayed_bars, bars.len());
     assert_eq!(replay.simulated_orders, 1);
     assert!(replay.position_open);
-    if let Ok(path) = std::env::var("MTD_U10B_BOOL_OUTPUT") {
+    if let Ok(path) = std::env::var(output_env) {
         std::fs::write(
             path,
             serde_json::to_vec(&serde_json::json!({
@@ -83,4 +81,14 @@ fn candlestick_u10b_yaml_graph_legacy_codegen_bool() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn candlestick_u10b_yaml_graph_legacy_codegen_bool() {
+    assert_candlestick_codegen_bool(
+        include_str!("../../../../../contracts/strategy/fixtures/f07-u10b.kis.yaml"),
+        include_str!("../../../../../contracts/strategy/fixtures/f07-u10b.json"),
+        "engulfing",
+        "MTD_U10B_BOOL_OUTPUT",
+    );
 }

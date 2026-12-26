@@ -3,56 +3,11 @@
 //! deterministic backoff, preserving the checkpoint. Persistent/non-transient
 //! failures still stop at once with `last_error` (#141).
 use super::*;
+use super::common::{kst, next_at_naive, ParserHold};
 use std::time::Duration as StdDuration;
 
-fn fire() -> NaiveDate {
-    fixture_now().with_timezone(&crate::util::kst_offset()).date_naive()
-}
-fn kst(hour: u32, minute: u32) -> chrono::NaiveDateTime {
-    fire().and_hms_opt(hour, minute, 0).unwrap()
-}
 
-struct ParserHold {
-    release: std::sync::mpsc::Sender<()>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-impl ParserHold {
-    fn new(owner: &Arc<crate::series_ledger_store::StoreHandle>) -> Self {
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let owner = owner.clone();
-        let handle = std::thread::spawn(move || {
-            let _parse = owner.parse.lock().unwrap();
-            ready_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(StdDuration::from_secs(30));
-        });
-        ready_rx
-            .recv_timeout(StdDuration::from_secs(5))
-            .expect("parser holder acquired");
-        Self { release: release_tx, handle: Some(handle) }
-    }
-    fn release(mut self) {
-        let _ = self.release.send(());
-        if let Some(handle) = self.handle.take() {
-            handle.join().unwrap();
-        }
-    }
-}
-impl Drop for ParserHold {
-    fn drop(&mut self) {
-        let _ = self.release.send(());
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
 
-fn next_at_naive(value: &str) -> chrono::NaiveDateTime {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .expect("retry deadline is RFC3339")
-        .with_timezone(&crate::util::kst_offset())
-        .naive_local()
-}
 
 async fn wait_progress(
     root: &str,
@@ -82,13 +37,7 @@ async fn wait_progress(
 }
 
 async fn wait_backfill_idle() {
-    tokio::time::timeout(StdDuration::from_secs(60), async {
-        while is_running() {
-            tokio::time::sleep(StdDuration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("backfill worker ended");
+    crate::test_support::wait_until(StdDuration::from_secs(60), || !is_running()).await;
 }
 
 async fn wait_retry_spawns(at_least: usize) {

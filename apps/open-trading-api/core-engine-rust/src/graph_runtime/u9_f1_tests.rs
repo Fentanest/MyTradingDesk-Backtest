@@ -1,14 +1,7 @@
 // Sol independent.rs inputs; expectations now assert the repaired contract.
 use super::*;
 use serde_json::json;
-fn node(id: &str, kind: &str, data: Value) -> RuntimeGraphNode {
-    RuntimeGraphNode {
-        id: id.into(),
-        kind: kind.into(),
-        title: id.into(),
-        data: data.as_object().unwrap().clone(),
-    }
-}
+use crate::graph_runtime_test_fixtures::node;
 fn plan(nodes: Vec<RuntimeGraphNode>) -> RuntimeGraphPlan {
     RuntimeGraphPlan {
         entrypoints: vec![],
@@ -22,9 +15,7 @@ fn plan(nodes: Vec<RuntimeGraphNode>) -> RuntimeGraphPlan {
         outgoing: HashMap::new(),
     }
 }
-fn bar(ts: i64, close: f64) -> Candle {
-    Candle::new(ts, close, close, close, close, 10.)
-}
+use crate::graph_runtime_test_fixtures::bar;
 fn ctx(source: Vec<Candle>) -> RuntimeSeriesContext {
     RuntimeSeriesContext {
         base_timeframe: "1m".into(),

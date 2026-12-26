@@ -1,33 +1,9 @@
 //! U36 invalid inputs: HMA(1), MassIndex sumPeriod=0, and Sol's CHOP(1).
 use std::collections::BTreeMap;
-use serde_json::{json, Value};
-use crate::parser;
+use serde_json::json;
 
-fn assert_preflight_rejected(yaml: &str, overrides: BTreeMap<String, Value>, native: &str) {
-    let doc = parser::parse_yaml_str(yaml).unwrap();
-    let error = crate::backtest_api::prepare_strategy(&doc, &overrides, "1d", "kr").unwrap_err();
-    assert!(error.starts_with("INDICATOR_PARAMETER_INVALID: strategy.indicators[0].params"), "{error}");
-    assert!(error.contains("Parameter"), "{error}");
-    assert_eq!(crate::strategy::conditions_from_strategy_staged_with_params(&doc, &overrides).unwrap_err(), error);
-    assert!(crate::strategy_build::build_custom_strategy_artifact("invalid", native, None)
-        .unwrap_err().starts_with("INDICATOR_PARAMETER_INVALID: entry.conditions[0].left"));
+use crate::test_support::assert_preflight_rejected;
 
-    // Use the original unresolved params in the builder graph, including the override.
-    let indicator = &doc.strategy.indicators.as_ref().unwrap()[0];
-    let graph = json!({"entry_trigger":"bar_close", "nodes":[
-        {"id":"trigger_bar_close", "kind":"trigger", "data":{"trigger":"bar_close"}},
-        {"id":"i", "kind":"indicator", "data":{"indicator_id":indicator.id, "params":indicator.params}}
-    ], "edges":[]});
-    let builder = json!({"algorithm":{"runtimeParams":[{"name":"p","defaultValue":25}], "graph":graph}});
-    let graph_error = crate::graph_runtime::model::build_plan_from_builder_state(&builder, &overrides).unwrap_err();
-    assert!(graph_error.starts_with("INDICATOR_PARAMETER_INVALID: graph.nodes.i.data.params"), "{graph_error}");
-    let mut graph_doc = doc.clone();
-    graph_doc.strategy.indicators = None;
-    graph_doc.strategy.entry = None;
-    graph_doc.strategy.graph = Some(serde_json::from_value(graph).unwrap());
-    assert_eq!(crate::backtest_api::prepare_strategy(&graph_doc, &overrides, "1d", "kr").unwrap_err(), graph_error);
-
-}
 
 #[test]
 fn u36_preflight_hma_sol_counterexample() {

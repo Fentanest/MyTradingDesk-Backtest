@@ -248,23 +248,11 @@ fn bt72_empty_store_and_paused_collectors_block_all_broker_calls() {
 // ── TZ boundaries ───────────────────────────────────────────────────────────
 // Explicit instants only: no host clock and no `Local` conversion is consulted.
 
-fn utc(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> i64 {
-    chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .unwrap()
-        .and_hms_opt(hour, minute, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp()
-}
+use crate::test_support::time::utc_ts as utc;
 
 /// KST wall clock for an explicit instant (KST has no DST). The value is a
 /// naive wall clock, exactly what the venue window contract consumes.
-fn kst(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> chrono::NaiveDateTime {
-    chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .unwrap()
-        .and_hms_opt(hour, minute, 0)
-        .unwrap()
-}
+use crate::test_support::time::kst;
 
 /// 2026-09-10 is a Thursday in EDT (UTC-4), so ET 09:30 is 13:30Z and ET 20:00
 /// is 00:00Z on 09-11.

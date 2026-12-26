@@ -33,15 +33,7 @@ impl Ctl {
     }
 }
 
-async fn wait_until(label: &str, mut ready: impl FnMut() -> bool) {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !ready() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
-}
+
 
 async fn serve(ctl: Arc<Ctl>, healthy: u64) -> (String, tokio::task::JoinHandle<()>) {
     let tr = collection_tr("D");
@@ -68,29 +60,11 @@ async fn serve(ctl: Arc<Ctl>, healthy: u64) -> (String, tokio::task::JoinHandle<
 }
 
 fn state_for(root: &str, url: &str) -> Arc<EngineState> {
-    Arc::new(EngineState {
-        candles: crate::candle::CandleStore::new(),
-        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-        http: reqwest::Client::new(),
-        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(url)),
-        candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root).unwrap()),
-        data_root: root.to_owned(),
-        gateway_internal_url: url.to_owned(),
-        backtest_jobs: crate::backtester::JobStore::new(),
-    })
+    crate::us_candle_store::test_common::state_for(root, url)
 }
 
 fn state_without_ls_auth(root: &str, url: &str) -> Arc<EngineState> {
-    Arc::new(EngineState {
-        candles: crate::candle::CandleStore::new(),
-        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-        http: reqwest::Client::new(),
-        ls_auth: None,
-        candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root).unwrap()),
-        data_root: root.to_owned(),
-        gateway_internal_url: url.to_owned(),
-        backtest_jobs: crate::backtester::JobStore::new(),
-    })
+    crate::us_candle_store::test_common::state_without_ls_auth(root, url)
 }
 
 fn retry_entry(symbol: &str, date: &str) -> UsDailyRetry {
@@ -106,7 +80,7 @@ fn settled_row_date() -> String {
 }
 
 async fn wait_update_idle() {
-    wait_until("update run to release the gate", || !update_is_running()).await;
+    crate::test_support::wait_until_named("update run to release the gate", std::time::Duration::from_secs(10), || !update_is_running()).await;
 }
 
 fn canonical(root: &str) -> std::path::PathBuf {
@@ -250,13 +224,13 @@ async fn bt67_r2_fetch_and_commit_pipeline_overlaps_slow_commit_without_breaking
     });
     let run = tokio::spawn(run_due_daily_retries(state.clone(), 0));
 
-    wait_until("A storage stage", || ctl.entered_of("A") == 1).await;
+    crate::test_support::wait_until_named("A storage stage", std::time::Duration::from_secs(10), || ctl.entered_of("A") == 1).await;
     // A's storage stage is parked. The single TR slot is already free, so B's
     // LS request must arrive while A is still uncommitted.
-    wait_until("B request while A is uncommitted", || ctl.requests_of("B") == 1).await;
+    crate::test_support::wait_until_named("B request while A is uncommitted", std::time::Duration::from_secs(10), || ctl.requests_of("B") == 1).await;
     assert!(!ctl.open.lock().unwrap().contains("A"));
 
-    wait_until("C(T1) storage stage", || ctl.entered_of("C") == 1).await;
+    crate::test_support::wait_until_named("C(T1) storage stage", std::time::Duration::from_secs(10), || ctl.entered_of("C") == 1).await;
     assert_eq!(ctl.requests_of("C"), 1, "C(T2) must not start before C(T1) is committed");
     let date = chrono::NaiveDate::from_ymd_opt(2099, 1, 2).unwrap();
     let c_lock = collection_lock_path(&root, "D", "C", None, date, date).with_extension("collection-lock");

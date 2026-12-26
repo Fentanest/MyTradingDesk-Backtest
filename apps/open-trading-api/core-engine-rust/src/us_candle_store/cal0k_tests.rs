@@ -1,5 +1,6 @@
 //! Offline scheduler/byte equivalence fixture; no broker endpoint is reachable.
 use super::*;
+use crate::us_candle_store::test_common::{hold_parser, ParserHold as ParserBlock};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -220,12 +221,12 @@ const CAL0K_RAW: &str = "{\"rsp_cd\":\"00000\",\"g3203OutBlock1\":[],\"g3204OutB
 struct Store {
     root: String,
     _owner: Arc<crate::series_ledger_store::StoreHandle>,
+    _temp: crate::test_temp::TestTempDir,
 }
 impl Store {
     fn new() -> Self {
-        let root = crate::test_temp::unique_path("cal0k")
-            .to_string_lossy()
-            .into_owned();
+        let temp = crate::test_temp::TestTempDir::new("cal0k");
+        let root = temp.as_str().to_owned();
         let owner = crate::series_ledger_store::test_owner(&root);
         crate::provider_bad_rows::tests::initialize(&root);
         // These are legacy-coordinate scheduler/WAL fixtures; an existing
@@ -237,43 +238,11 @@ impl Store {
         Self {
             root,
             _owner: owner,
+            _temp: temp,
         }
     }
 }
-impl Drop for Store {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
 
-struct ParserBlock {
-    release: Option<std::sync::mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-impl Drop for ParserBlock {
-    fn drop(&mut self) {
-        drop(self.release.take());
-        let _ = self.thread.take().unwrap().join();
-    }
-}
-// Keep contention through every assertion, regardless of scheduler load.
-fn hold_parser(root: &str) -> ParserBlock {
-    let owner =
-        crate::series_ledger_store::StoreHandle::for_registered_root(std::path::Path::new(root))
-            .unwrap();
-    let (ready, started) = std::sync::mpsc::channel();
-    let (release, released) = std::sync::mpsc::channel();
-    let thread = std::thread::spawn(move || {
-        let _guard = owner.parse.lock().unwrap();
-        ready.send(()).unwrap();
-        let _ = released.recv();
-    });
-    started.recv().unwrap();
-    ParserBlock {
-        release: Some(release),
-        thread: Some(thread),
-    }
-}
 fn campaign(root: &str, legs: &[UpdateLeg]) -> UsUpdateState {
     let minute_symbols: Vec<_> = legs.iter()
         .filter(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
@@ -335,7 +304,7 @@ async fn cal0k_profile_and_serial_parallel_bytes_denominator_summary() {
             &legs,
             &mut executor,
             &mut RunBudget::new(0),
-            &super::tests::policy(),
+            &crate::us_candle_store::test_common::policy(),
         ))
         .await;
         result.unwrap();
@@ -378,7 +347,7 @@ async fn cal0k_restart_uses_out_of_order_journal_and_wal_without_duplicate_send(
         executor.crash_after_store = after_store;
         let notify = executor.stored.clone();
         let mut budget = RunBudget::new(0);
-        let policy = super::tests::policy();
+        let policy = crate::us_candle_store::test_common::policy();
         {
             let run = run_inner(&f.root, &mut st, &legs, &mut executor, &mut budget, &policy);
             tokio::pin!(run);
@@ -443,7 +412,7 @@ async fn cal0k_busy_exhaustion_and_breaker_match_serial() {
                 &legs,
                 &mut e,
                 &mut RunBudget::new(0),
-                &super::tests::policy(),
+                &crate::us_candle_store::test_common::policy(),
             )
             .await
             .unwrap();
@@ -468,7 +437,7 @@ async fn usbusy_admission_once_retries_without_provider_resend() {
     let calls = e.calls.clone();
     let mut budget = RunBudget::new(0);
     let parser = hold_parser(&f.root);
-    let policy = super::tests::policy();
+    let policy = crate::us_candle_store::test_common::policy();
     {
         let run = incremental::one(&f.root, &mut st, &leg, &mut e, &mut budget, &policy);
         tokio::pin!(run);
@@ -499,7 +468,7 @@ async fn usbusy_persistent_admission_isolates_and_replays_coordinate() {
             &leg,
             &mut e,
             &mut budget,
-            &super::tests::policy()
+            &crate::us_candle_store::test_common::policy()
         )
         .await
         .unwrap(),
@@ -538,7 +507,7 @@ async fn usbusy_persistent_admission_isolates_and_replays_coordinate() {
         &[],
         &mut e,
         &mut budget,
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await
     .unwrap();
@@ -571,7 +540,7 @@ async fn usbusy_admission_preserves_interrupted_provider_intent() {
             &leg,
             &mut e,
             &mut budget,
-            &super::tests::policy()
+            &crate::us_candle_store::test_common::policy()
         )
         .await
         .unwrap(),
@@ -610,7 +579,7 @@ async fn usbusy_non_busy_admission_error_keeps_inflight_intent() {
         &leg,
         &mut e,
         &mut budget,
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await;
     assert!(result.is_err());
@@ -638,7 +607,7 @@ async fn usbusy_four_parallel_workers_isolate_without_duplicate_writes() {
         &legs,
         &mut e,
         &mut budget,
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await
     .unwrap();
@@ -672,7 +641,7 @@ async fn usbusy_four_parallel_workers_isolate_without_duplicate_writes() {
                 leg,
                 &mut e,
                 &mut budget,
-                &super::tests::policy()
+                &crate::us_candle_store::test_common::policy()
             )
             .await
             .unwrap(),
@@ -708,7 +677,7 @@ async fn usbusy_two_parallel_workers_continue_after_simultaneous_busy() {
     let parser = e.parser.clone();
     let calls = e.calls.clone();
     let mut budget = RunBudget::new(0);
-    let policy = super::tests::policy();
+    let policy = crate::us_candle_store::test_common::policy();
     {
         let run = run_inner(&f.root, &mut st, &legs, &mut e, &mut budget, &policy);
         tokio::pin!(run);
@@ -764,7 +733,7 @@ async fn cal0k_health_zero_one_two_and_fifo_cancel() {
         keys.store(2, Ordering::SeqCst);
     };
     let mut budget = RunBudget::new(0);
-    let policy = super::tests::policy();
+    let policy = crate::us_candle_store::test_common::policy();
     let (result, ()) = tokio::join!(
         run_inner(&f.root, &mut st, &legs, &mut e, &mut budget, &policy),
         control
@@ -812,7 +781,7 @@ async fn cal0k_parallel_breaker_and_shared_finite_budget_are_bounded() {
             &legs,
             &mut e,
             &mut budget,
-            &super::tests::policy(),
+            &crate::us_candle_store::test_common::policy(),
         )
         .await
         .unwrap();
@@ -854,7 +823,7 @@ async fn cal0k_period_exhaustion_legacy_normalization_and_supersession() {
         &legs,
         &mut e,
         &mut RunBudget::new(0),
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await
     .unwrap();
@@ -875,7 +844,7 @@ async fn cal0k_period_exhaustion_legacy_normalization_and_supersession() {
         &legacy,
         &mut e,
         &mut RunBudget::new(0),
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await
     .unwrap();
@@ -916,7 +885,7 @@ async fn cal0k_slow_daily_finishes_before_minute_stage() {
         &legs,
         &mut e,
         &mut RunBudget::new(0),
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await
     .unwrap();
@@ -946,7 +915,7 @@ async fn cal0k_checkpoint_write_amplification_with_carried_isolations() {
             &legs,
             &mut e,
             &mut RunBudget::new(0),
-            &super::tests::policy(),
+            &crate::us_candle_store::test_common::policy(),
         ))
         .await;
         result.unwrap();
@@ -981,7 +950,7 @@ async fn cal0k_crash_child() {
         &legs,
         &mut e,
         &mut RunBudget::new(0),
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await
     .unwrap();
@@ -1029,7 +998,7 @@ async fn cal0k_hard_process_restart_has_zero_duplicate_sends() {
             &legs,
             &mut e,
             &mut RunBudget::new(0),
-            &super::tests::policy(),
+            &crate::us_candle_store::test_common::policy(),
         ),
     )
     .await
@@ -1131,7 +1100,7 @@ async fn review_usbusy_resume_uses_frozen_campaign_dispatch() {
     let mut e = Profile::new(&f.root, 4, true);
     e.parser_busy_on_dispatch = true;
     let keys = e.keys.clone();
-    let policy = super::tests::policy();
+    let policy = crate::us_candle_store::test_common::policy();
     let mut budget = RunBudget::new(0);
     {
         let run = run_inner(&f.root, &mut st, &legs, &mut e, &mut budget, &policy);
@@ -1174,7 +1143,7 @@ async fn review_usbusy_resume_uses_frozen_campaign_dispatch() {
         &frozen_legs,
         &mut e,
         &mut RunBudget::new(0),
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await
     .unwrap();
@@ -1211,7 +1180,7 @@ async fn review_usbusy_admission_keeps_exhausted_ls_budget() {
         &leg,
         &mut e,
         &mut budget,
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await
     .unwrap();
@@ -1226,7 +1195,7 @@ async fn review_usbusy_admission_keeps_exhausted_ls_budget() {
         &leg,
         &mut e,
         &mut budget,
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await
     .unwrap();
@@ -1363,7 +1332,7 @@ async fn review_usbusy_preserves_provider_wait_states_and_reservations() {
             &leg,
             &mut e,
             &mut budget,
-            &super::tests::policy(),
+            &crate::us_candle_store::test_common::policy(),
         )
         .await
         .unwrap();
@@ -1401,7 +1370,7 @@ async fn review_usbusy_preserves_provider_wait_states_and_reservations() {
             &leg,
             &mut e,
             &mut budget,
-            &super::tests::policy(),
+            &crate::us_candle_store::test_common::policy(),
         )
         .await
         .unwrap();
@@ -1444,7 +1413,7 @@ async fn review_usbusy_serial_and_period_frozen_members_retry_once() {
             &legs,
             &mut e,
             &mut RunBudget::new(10),
-            &super::tests::policy(),
+            &crate::us_candle_store::test_common::policy(),
         )
         .await
         .unwrap();
@@ -1469,7 +1438,7 @@ async fn review_usbusy_serial_and_period_frozen_members_retry_once() {
             &frozen,
             &mut e,
             &mut RunBudget::new(10),
-            &super::tests::policy(),
+            &crate::us_candle_store::test_common::policy(),
         )
         .await
         .unwrap();
@@ -1494,7 +1463,7 @@ async fn review_usbusy_serial_and_period_frozen_members_retry_once() {
             &frozen,
             &mut e,
             &mut RunBudget::new(10),
-            &super::tests::policy(),
+            &crate::us_candle_store::test_common::policy(),
         )
         .await
         .unwrap();
@@ -1537,7 +1506,7 @@ async fn review_usbusy_resumed_intent_survives_another_slice_and_crash() {
         &legs,
         &mut e,
         &mut empty,
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await
     .unwrap();
@@ -1555,7 +1524,7 @@ async fn review_usbusy_resumed_intent_survives_another_slice_and_crash() {
         &frozen,
         &mut e,
         &mut RunBudget::new(10),
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await
     .unwrap();
@@ -1599,7 +1568,7 @@ async fn review_fix1_crash_after_carry_success_checkpoint() {
             &legs[0],
             &mut e,
             &mut RunBudget::new(10),
-            &super::tests::policy()
+            &crate::us_candle_store::test_common::policy()
         )
         .await
         .unwrap(),
@@ -1620,7 +1589,7 @@ async fn review_fix1_crash_after_carry_success_checkpoint() {
             &frozen,
             &mut e,
             &mut RunBudget::new(10),
-            &super::tests::policy(),
+            &crate::us_candle_store::test_common::policy(),
         )
         .await
         .unwrap();
@@ -1691,7 +1660,7 @@ async fn review_fix1_completed_carry_recovery_checks_identity_and_proof() {
             std::slice::from_ref(&leg),
             &mut e,
             &mut RunBudget::new(10),
-            &super::tests::policy(),
+            &crate::us_candle_store::test_common::policy(),
         )
         .await
         .unwrap_err();
@@ -1744,7 +1713,7 @@ async fn review_fix1_completed_carry_recovery_is_frozen_and_idempotent() {
                     &frozen,
                     &mut e,
                     &mut budget,
-                    &super::tests::policy(),
+                    &crate::us_candle_store::test_common::policy(),
                 )
                 .await
                 .unwrap();
@@ -1847,7 +1816,7 @@ async fn us_update_speed_historical_isolation_follows_current_campaign() {
         &legs,
         &mut executor,
         &mut RunBudget::new(8),
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     )
     .await
     .unwrap();
@@ -2037,7 +2006,7 @@ async fn bt147_resumed_parallel_period_slice_writes_at_most_one_snapshot_and_few
         &legs,
         &mut executor,
         &mut RunBudget::new(0),
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     ))
     .await;
     result.unwrap();
@@ -2082,7 +2051,7 @@ async fn bt147_resumed_period_slice_mid_slice_journals_restore_inflight_and_sett
 
     let mut executor = Profile::new(&f.root, 3, true);
     executor.pause_before_store = true;
-    let policy = super::tests::policy();
+    let policy = crate::us_candle_store::test_common::policy();
     let recovered = {
         let mut budget = RunBudget::new(0);
         let run = run_inner(&f.root, &mut st, &legs, &mut executor, &mut budget, &policy);
@@ -2163,7 +2132,7 @@ async fn bt147_zero_budget_worker_settle_writes_coordinate_journal_once() {
         &legs,
         &mut executor,
         &mut RunBudget::new(0),
-        &super::tests::policy(),
+        &crate::us_candle_store::test_common::policy(),
     ))
     .await;
     result.unwrap();
@@ -2197,7 +2166,7 @@ async fn bt147_daily_parallel_run_writes_entry_and_exit_snapshots_only() {
     executor.wait_for_peer_commits = 1;
     parallel_update::test_reset_write_counts();
     let mut budget = RunBudget::new(0);
-    let policy = super::tests::policy();
+    let policy = crate::us_candle_store::test_common::policy();
     let mut saw_running_before_finish = false;
     {
         let run = run_inner(&f.root, &mut st, &legs, &mut executor, &mut budget, &policy);

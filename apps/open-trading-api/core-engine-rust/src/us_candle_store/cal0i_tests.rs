@@ -5,17 +5,11 @@ use crate::data_integrity_ledger::{
 struct Fixture {
     root: String,
     _owner: Arc<crate::series_ledger_store::StoreHandle>,
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
+    _temp: crate::test_temp::TestTempDir,
 }
 fn fixture(symbols: usize) -> (Fixture, UpdatePlan) {
-    let root = crate::test_temp::unique_path("cal0i")
-        .to_string_lossy()
-        .into_owned();
-    std::fs::create_dir_all(&root).unwrap();
+    let temp = crate::test_temp::TestTempDir::new("cal0i");
+    let root = temp.as_str().to_owned();
     let owner = crate::series_ledger_store::test_owner(&root);
     // Legacy-coordinate WAL/rebase fixture: keep `LegacyV0` explicit.
     let anchor = Path::new(&root).join("candle-store/us/D/SEED.csv");
@@ -91,6 +85,7 @@ fn fixture(symbols: usize) -> (Fixture, UpdatePlan) {
         Fixture {
             root,
             _owner: owner,
+            _temp: temp,
         },
         plan,
     )
@@ -658,10 +653,8 @@ fn bt149_fixture_with_layout(
     calendar_end: &str,
     initialize_layout: bool,
 ) -> (Fixture, String) {
-    let root = crate::test_temp::unique_path(&format!("bt149-{tag}"))
-        .to_string_lossy()
-        .into_owned();
-    std::fs::create_dir_all(&root).unwrap();
+    let temp = crate::test_temp::TestTempDir::new(&format!("cal0i-{tag}"));
+    let root = temp.as_str().to_owned();
     let owner = crate::series_ledger_store::test_owner(&root);
     let mut entries = Vec::new();
     let end = date(calendar_end).unwrap();
@@ -717,7 +710,7 @@ fn bt149_fixture_with_layout(
         crate::provider_bad_rows::tests::initialize(&root);
     }
     let root_for_test = root.clone();
-    (Fixture { root, _owner: owner }, root_for_test)
+    (Fixture { root, _owner: owner, _temp: temp }, root_for_test)
 }
 
 fn bt149_register_life(
@@ -918,18 +911,11 @@ async fn bt149_ls_mock(
 }
 
 fn bt149_state(root: &str, url: &str) -> Arc<EngineState> {
-    Arc::new(EngineState {
-        candles: crate::candle::CandleStore::new(),
-        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-        http: reqwest::Client::new(),
-        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(url)),
-        candle_ingestion: Arc::new(
-            crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
-        ),
-        data_root: root.to_string(),
-        gateway_internal_url: "http://127.0.0.1:1".into(),
-        backtest_jobs: crate::backtester::JobStore::new(),
-    })
+    crate::us_candle_store::test_common::engine_state(
+        root,
+        Some(url),
+        "http://127.0.0.1:1",
+    )
 }
 
 fn bt149_plan_leg(root: &str, sym: &UsSymbol, period: &str, target: &str) -> PeriodCompletion {

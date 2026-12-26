@@ -3,23 +3,12 @@
 //! campaign is handed to the next fire), and `same_day_merge` never persists a
 //! denominator-inconsistent intermediate checkpoint.
 use super::*;
+use super::common::{fire, kst};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration as StdDuration;
 
-fn fire() -> NaiveDate {
-    fixture_now().with_timezone(&crate::util::kst_offset()).date_naive()
-}
-fn kst(hour: u32, minute: u32) -> chrono::NaiveDateTime {
-    fire().and_hms_opt(hour, minute, 0).unwrap()
-}
 async fn update_released() {
-    tokio::time::timeout(StdDuration::from_secs(30), async {
-        while update_is_running() {
-            tokio::time::sleep(StdDuration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("update gate released");
+    crate::test_support::wait_until(StdDuration::from_secs(30), || !update_is_running()).await;
 }
 
 /// (denominator count, total, coordinates, observability availability, reason).

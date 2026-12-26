@@ -10,33 +10,11 @@ fn tmp_root(tag: &str) -> crate::test_temp::TestTempDir {
 }
 
 fn usym(symbol: &str, exchange: &str, key: Option<&str>) -> UsSymbol {
-    UsSymbol {
-        symbol: symbol.into(),
-        exchcd: if exchange == "NYS" { "81" } else { "82" }.into(),
-        exchange: exchange.into(),
-        active: false,
-        source: vec!["test".into()],
-        security_key: key.map(str::to_owned),
-        extra: BTreeMap::new(),
-    }
+    crate::us_candle_store::test_common::us_symbol_for_exchange(symbol, exchange, key)
 }
 
 fn write_manifest(root: &str, entries: &[(&str, &str)]) {
-    let rows: Vec<serde_json::Value> = entries
-        .iter()
-        .map(|(symbol, exchange)| {
-            serde_json::json!({
-                "symbol": symbol,
-                "exchcd": if *exchange == "NYS" { "81" } else { "82" },
-                "exchange": exchange,
-                "active": false,
-                "source": ["test"],
-            })
-        })
-        .collect();
-    let path = manifest_path(root);
-    crate::backfill_util::create_parent(&path).unwrap();
-    std::fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    crate::us_candle_store::test_common::write_us_manifest_inactive(root, entries);
 }
 
 fn bars() -> Vec<Candle> {

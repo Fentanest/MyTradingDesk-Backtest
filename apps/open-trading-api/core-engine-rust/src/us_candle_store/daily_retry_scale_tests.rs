@@ -9,16 +9,7 @@ fn new_stats() -> Arc<Stats> {
 }
 
 fn state_for(root: &str, url: &str) -> Arc<EngineState> {
-    Arc::new(EngineState {
-        candles: crate::candle::CandleStore::new(),
-        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-        http: reqwest::Client::new(),
-        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(url)),
-        candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root).unwrap()),
-        data_root: root.to_owned(),
-        gateway_internal_url: url.to_owned(),
-        backtest_jobs: crate::backtester::JobStore::new(),
-    })
+    crate::us_candle_store::test_common::state_for(root, url)
 }
 
 /// Deterministic overlap barrier for `same_symbol_two_trading_dates_never_overlap`.

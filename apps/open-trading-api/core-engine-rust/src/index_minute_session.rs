@@ -198,23 +198,9 @@ mod tests {
         proof
     }
 
-    fn et_ts(date: &str, time: &str) -> i64 {
-        crate::us_session::local_yyyymmdd_hhmmss_to_epoch(date, time)
-    }
+    use crate::test_support::time::et_date_time as et_ts;
 
-    fn kst_ts(date: &str, time: &str) -> i64 {
-        chrono::DateTime::parse_from_rfc3339(&format!(
-            "{}-{}-{}T{}:{}:{}+09:00",
-            &date[0..4],
-            &date[4..6],
-            &date[6..8],
-            &time[0..2],
-            &time[2..4],
-            &time[4..6]
-        ))
-        .unwrap()
-        .timestamp()
-    }
+    use crate::test_support::time::kst_ts;
 
     fn empty_entry(market: &str, venue: &str, date: &str) -> MarketCalendarEntry {
         MarketCalendarEntry {
