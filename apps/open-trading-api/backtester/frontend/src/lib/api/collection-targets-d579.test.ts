@@ -135,8 +135,11 @@ test("BB-BT-UI-003 / 005 / 008 / 017 / 018: mobile CSS, shell badge, RosterTable
   assert.match(marketsCss, /\.mr-chip-row\s*\{[^}]*align-items:\s*center;/);
   assert.match(marketsCss, /@media \(max-width: 640px\)[\s\S]*?\.mr-row--end\s*\{[^}]*align-items:\s*flex-end;/);
 
-  assert.match(shellTsx, /style=\{\{ position: "absolute", top: -7, right: -12 \}\}/);
-  assert.match(shellCss, /\.ds-backtester-mobile-nav-badge\s*\{[^}]*transform:\s*translate\(6px,\s*-2px\);/);
+  assert.doesNotMatch(shellTsx, /top:\s*-7,\s*right:\s*-12/);
+  assert.match(
+    shellCss,
+    /\.ds-backtester-mobile-nav-badge\s*\{[^}]*top:\s*-6px;[^}]*left:\s*calc\(100%\s*\+\s*2px\);[^}]*pointer-events:\s*none;/,
+  );
 
   const rosterHtml = renderToStaticMarkup(React.createElement(RosterTable, {
     market: "kr",

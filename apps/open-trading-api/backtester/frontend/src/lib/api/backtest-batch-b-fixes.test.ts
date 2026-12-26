@@ -76,6 +76,10 @@ test("BB-FE-007 / BB-FE-012 / BB-FE-038 / BB-BT-UI-001..015: globals.css stackin
   assert.match(css, /\.se-studio\.se-studio--graph\s*\{\s*grid-template-columns:\s*minmax\(0, 1fr\);\s*\}/);
   assert.match(css, /\.se-graph-node\s*\{\s*scroll-margin-top:\s*120px;\s*\}/);
   assert.match(css, /\.se-exec-tf-select\s*\{[^}]*width:\s*auto;/);
+  assert.match(
+    css,
+    /\.se-page select\.se-exec-tf-select,\s*\.ds-select\.se-exec-tf-select\s*\{[^}]*width:\s*auto;\s*min-width:\s*110px;\s*max-width:\s*180px;\s*margin-left:\s*auto;/,
+  );
   assert.match(css, /\.ds-empty \.ds-row\s*\{\s*justify-content:\s*center;\s*\}/);
   assert.match(css, /\.se-bt-chart-stage--compact\s*\{\s*min-height:\s*0;\s*\}/);
   assert.doesNotMatch(css, /\.ds-backtest-equity-chart\s*\{\s*margin-top:\s*(210|280)px;/);
