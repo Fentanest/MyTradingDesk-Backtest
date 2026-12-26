@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
 import json
 import sys
 from datetime import datetime, timezone
@@ -9,36 +8,27 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts/scan-candle-integrity.py"
-REPAIR = ROOT / "scripts/repair-candle-integrity.py"
-BUCKET_REPAIR = ROOT / "scripts/repair-candle-bucket-duplicates.py"
+SCRIPTS_DIR = ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _common.utils import load_script_module  # noqa: E402
+
+SCRIPT = SCRIPTS_DIR / "scan-candle-integrity.py"
+REPAIR = SCRIPTS_DIR / "repair-candle-integrity.py"
+BUCKET_REPAIR = SCRIPTS_DIR / "repair-candle-bucket-duplicates.py"
 
 
 def _module():
-    spec = importlib.util.spec_from_file_location("scan_candle_integrity", SCRIPT)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_script_module(SCRIPT, "scan_candle_integrity")
 
 
 def _repair_module():
-    spec = importlib.util.spec_from_file_location("repair_candle_integrity", REPAIR)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_script_module(REPAIR, "repair_candle_integrity")
 
 
 def _bucket_repair_module():
-    spec = importlib.util.spec_from_file_location("repair_candle_bucket_duplicates", BUCKET_REPAIR)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_script_module(BUCKET_REPAIR, "repair_candle_bucket_duplicates")
 
 
 def test_scanner_recurses_new_asset_families_and_classifies_required_failures(tmp_path: Path):
@@ -80,12 +70,7 @@ def test_scanner_recurses_new_asset_families_and_classifies_required_failures(tm
         ("candle_csv_validation", "candle_csv_validation.py"),
         ("monitor_candle_store_quality", "monitor-candle-store-quality.py"),
     ):
-        spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / filename)
-        assert spec and spec.loader
-        consumer = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = consumer
-        spec.loader.exec_module(consumer)
-        consumers[name] = consumer
+        consumers[name] = load_script_module(ROOT / "scripts" / filename, name)
     validator = consumers["candle_csv_validation"]
     monitor = consumers["monitor_candle_store_quality"]
     zero_store = tmp_path / "zerovol"

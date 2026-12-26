@@ -87,242 +87,43 @@ ALLOW = {
 
 RAW_MODULES = {"candle_store", "us_candle_store"}
 RAW_READERS = {"read_for_timeframe", "read_for_timeframe_tail"}
-RUST_FUNCTION = re.compile(
-    r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?"
-    r"fn[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
+from ._helpers import (
+    RUST_FUNCTION,
+    collect_raw_module_aliases,
+    is_raw_module_path,
+    raw_reader_references,
+    rust_function,
+    rust_function_at,
+    rust_module_path,
+    rust_tokens,
+    use_entries,
 )
 
-
-@lru_cache(maxsize=None)
-def _rust_tokens(source: str) -> tuple[tuple[str, int], ...]:
-    """Return Rust identifiers and punctuation, excluding comments/literals."""
-    tokens: list[tuple[str, int]] = []
-    index = 0
-    length = len(source)
-    while index < length:
-        if source[index].isspace():
-            index += 1
-            continue
-        if source.startswith("//", index):
-            newline = source.find("\n", index + 2)
-            index = length if newline < 0 else newline + 1
-            continue
-        if source.startswith("/*", index):
-            depth = 1
-            index += 2
-            while index < length and depth:
-                if source.startswith("/*", index):
-                    depth += 1
-                    index += 2
-                elif source.startswith("*/", index):
-                    depth -= 1
-                    index += 2
-                else:
-                    index += 1
-            continue
-
-        raw = re.match(r'(?:br|r)(?P<hashes>#+)?"', source[index:])
-        if raw:
-            hashes = raw.group("hashes") or ""
-            terminator = '"' + hashes
-            end = source.find(terminator, index + raw.end())
-            index = length if end < 0 else end + len(terminator)
-            continue
-
-        literal_prefix = 2 if source.startswith('b"', index) else 1
-        quote = source[index + literal_prefix - 1]
-        if quote == '"':
-            cursor = index + literal_prefix
-            while cursor < length:
-                if source[cursor] == "\\":
-                    cursor += 2
-                elif source[cursor] == quote:
-                    cursor += 1
-                    break
-                else:
-                    cursor += 1
-            index = cursor
-            continue
-
-        character = re.match(r"(?:b)?'(?:\\.|[^'\\])'", source[index:])
-        if character:
-            index += character.end()
-            continue
-
-        identifier = re.match(r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*", source[index:])
-        if identifier:
-            value = identifier.group(0).removeprefix("r#")
-            tokens.append((value, index))
-            index += identifier.end()
-            continue
-        if source.startswith("::", index):
-            tokens.append(("::", index))
-            index += 2
-            continue
-        tokens.append((source[index], index))
-        index += 1
-    return tuple(tokens)
-
-
-@lru_cache(maxsize=None)
-def _use_entries(
-    source: str,
-) -> tuple[tuple[tuple[str, ...], str | None, bool, bool], ...]:
-    """Expand Rust use trees into target, binding, explicit-alias and glob entries."""
-
-    def split_top_level(values: tuple[str, ...]) -> list[tuple[str, ...]]:
-        parts: list[tuple[str, ...]] = []
-        start = 0
-        depth = 0
-        for index, value in enumerate(values):
-            if value == "{":
-                depth += 1
-            elif value == "}":
-                depth -= 1
-            elif value == "," and depth == 0:
-                parts.append(values[start:index])
-                start = index + 1
-        parts.append(values[start:])
-        return [part for part in parts if part]
-
-    def identifiers(values: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(
-            value
-            for value in values
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value)
-        )
-
-    def expand(
-        values: tuple[str, ...],
-        prefix: tuple[str, ...] = (),
-    ) -> list[tuple[tuple[str, ...], str | None, bool, bool]]:
-        depth = 0
-        group_start = None
-        group_end = None
-        for index, value in enumerate(values):
-            if value == "{":
-                if depth == 0:
-                    group_start = index
-                depth += 1
-            elif value == "}":
-                depth -= 1
-                if depth == 0:
-                    group_end = index
-                    break
-        if group_start is not None:
-            assert group_end is not None, "unterminated Rust use tree"
-            branch_prefix = prefix + identifiers(values[:group_start])
-            expanded: list[tuple[tuple[str, ...], str | None, bool, bool]] = []
-            for branch in split_top_level(values[group_start + 1:group_end]):
-                expanded.extend(expand(branch, branch_prefix))
-            return expanded
-
-        if values and values[-1] == "*":
-            return [(prefix + identifiers(values[:-1]), None, False, True)]
-
-        explicit_alias = "as" in values
-        if explicit_alias:
-            alias_index = values.index("as")
-            target_values = values[:alias_index]
-            binding = values[alias_index + 1]
-        else:
-            target_values = values
-            binding = None
-        target_suffix = identifiers(target_values)
-        if target_suffix == ("self",):
-            target = prefix
-        else:
-            target = prefix + target_suffix
-        if binding is None and target:
-            binding = target[-1]
-        return [(target, binding, explicit_alias, False)]
-
-    tokens = _rust_tokens(source)
-    entries: list[tuple[tuple[str, ...], str | None, bool, bool]] = []
-    for start, (token, _) in enumerate(tokens):
-        if token != "use":
-            continue
-        end = start + 1
-        while end < len(tokens) and tokens[end][0] != ";":
-            end += 1
-        entries.extend(expand(tuple(value for value, _ in tokens[start + 1:end])))
-    return tuple(entries)
-
-
-def _rust_module_path(path: str) -> tuple[str, ...]:
-    parts = list(Path(path).with_suffix("").parts)
-    if "src" in parts:
-        parts = parts[len(parts) - 1 - parts[::-1].index("src") + 1:]
-    if parts and parts[-1] in {"lib", "main", "mod"}:
-        parts.pop()
-    return tuple(parts)
+_rust_tokens = rust_tokens
+_use_entries = use_entries
+_rust_module_path = rust_module_path
 
 
 def _is_raw_module_path(
     path: tuple[str, ...],
     exported_alias_paths: set[tuple[str, ...]] | frozenset[tuple[str, ...]],
 ) -> bool:
-    if path and path[-1] in RAW_MODULES:
-        return True
-    variants = {path}
-    if path and path[0] == "crate":
-        variants.add(path[1:])
-    for alias in exported_alias_paths:
-        alias_variants = {alias}
-        if alias and alias[0] == "crate":
-            alias_variants.add(alias[1:])
-        if variants & alias_variants:
-            return True
-    return False
+    return is_raw_module_path(path, exported_alias_paths, RAW_MODULES)
 
 
 def _is_exported_raw_alias_path(
     path: tuple[str, ...],
     exported_alias_paths: frozenset[tuple[str, ...]],
 ) -> bool:
-    variants = {path}
-    if path and path[0] == "crate":
-        variants.add(path[1:])
-    for alias in exported_alias_paths:
-        alias_variants = {alias}
-        if alias and alias[0] == "crate":
-            alias_variants.add(alias[1:])
-        if variants & alias_variants:
-            return True
-    return False
+    from ._helpers import is_exported_raw_alias_path
+
+    return is_exported_raw_alias_path(path, exported_alias_paths)
 
 
 def _collect_raw_module_aliases(
     sources: dict[str, str],
 ) -> tuple[frozenset[tuple[str, ...]], dict[str, frozenset[str]]]:
-    """Resolve local bindings and file-addressable paths for raw module aliases."""
-    entries = {
-        path: _use_entries(source) if Path(path).suffix == ".rs" else ()
-        for path, source in sources.items()
-    }
-    exported_alias_paths: set[tuple[str, ...]] = set()
-    local_aliases: dict[str, set[str]] = {path: set() for path in sources}
-
-    changed = True
-    while changed:
-        changed = False
-        for path, source_entries in entries.items():
-            for target, binding, _, glob in source_entries:
-                if glob or binding is None:
-                    continue
-                if not _is_raw_module_path(target, exported_alias_paths):
-                    continue
-                if binding not in local_aliases[path]:
-                    local_aliases[path].add(binding)
-                    changed = True
-                exported_path = ("crate", *_rust_module_path(path), binding)
-                if exported_path not in exported_alias_paths:
-                    exported_alias_paths.add(exported_path)
-                    changed = True
-
-    return frozenset(exported_alias_paths), {
-        path: frozenset(bindings) for path, bindings in local_aliases.items()
-    }
+    return collect_raw_module_aliases(sources, RAW_MODULES)
 
 
 def _raw_reader_references(
@@ -331,87 +132,17 @@ def _raw_reader_references(
     exported_alias_paths: frozenset[tuple[str, ...]],
     local_aliases: dict[str, frozenset[str]],
 ) -> tuple[tuple[int, ...], tuple[str, ...]]:
-    """Find raw reader path values/calls and forbidden import aliases by identifier."""
-    if Path(path).suffix != ".rs":
-        return (), ()
-    tokens = _rust_tokens(source)
-    bypasses: list[str] = []
-    has_raw_glob_import = False
-    has_raw_reader = any(reader in source for reader in RAW_READERS)
-    for target, _, explicit_alias, glob in _use_entries(source):
-        if target and target[-1] in RAW_READERS and _is_raw_module_path(
-            target[:-1], exported_alias_paths
-        ):
-            bypasses.append("raw function import")
-            continue
-        if not _is_raw_module_path(target, exported_alias_paths):
-            continue
-        if has_raw_reader and explicit_alias:
-            bypasses.append("raw module path alias")
-        if glob:
-            has_raw_glob_import = True
-            bypasses.append("raw module glob import")
-
-    references: list[int] = []
-    for reader_index, (token, offset) in enumerate(tokens):
-        if token not in RAW_READERS:
-            continue
-
-        is_unprefixed_glob_call = (
-            has_raw_glob_import
-            and (reader_index == 0 or tokens[reader_index - 1][0] != "::")
-            and reader_index + 1 < len(tokens)
-            and tokens[reader_index + 1][0] == "("
-        )
-        if is_unprefixed_glob_call:
-            references.append(offset)
-            continue
-
-        if reader_index < 2 or tokens[reader_index - 1][0] != "::":
-            continue
-        path_identifiers: list[str] = []
-        cursor = reader_index - 2
-        while cursor >= 0:
-            value = tokens[cursor][0]
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
-                break
-            path_identifiers.append(value)
-            if cursor < 2 or tokens[cursor - 1][0] != "::":
-                break
-            cursor -= 2
-        reader_path = tuple(reversed(path_identifiers))
-        uses_exported_alias = _is_exported_raw_alias_path(
-            reader_path,
-            exported_alias_paths,
-        )
-        if uses_exported_alias:
-            bypasses.append("raw exported path alias")
-        if uses_exported_alias or (
-            _is_raw_module_path(reader_path, exported_alias_paths)
-            or bool(set(reader_path) & set(local_aliases.get(path, ())))
-        ):
-            references.append(offset)
-    return tuple(references), tuple(bypasses)
+    return raw_reader_references(
+        path, source, exported_alias_paths, local_aliases, RAW_MODULES, RAW_READERS
+    )
 
 
 def _function_at(source: str, offset: int) -> tuple[str, str]:
-    markers = list(RUST_FUNCTION.finditer(source, 0, offset + 1))
-    assert markers, "raw access is outside a named Rust function"
-    marker = markers[-1]
-    following = RUST_FUNCTION.search(source, marker.end())
-    end = following.start() if following else len(source)
-    return marker.group(1), source[marker.start():end]
+    return rust_function_at(source, offset)
 
 
 def _function(source: str, name: str) -> str:
-    marker = re.search(
-        RUST_FUNCTION.pattern.replace("([A-Za-z_][A-Za-z0-9_]*)", re.escape(name)),
-        source,
-    )
-    assert marker, f"missing function: {name}"
-    following = RUST_FUNCTION.search(source, marker.end())
-    end = following.start() if following else len(source)
-    return source[marker.start():end]
+    return rust_function(source, name)
 
 
 def _check_sources(sources: dict[str, str]) -> tuple[set[tuple[str, str]], int]:

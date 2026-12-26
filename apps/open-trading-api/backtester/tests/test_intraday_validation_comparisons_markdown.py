@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import importlib.util
+from intraday_validation_test_support import load_validation_module
+
 import json
 from pathlib import Path
 
@@ -10,11 +11,7 @@ SCRIPT = BACKTESTER_ROOT / "validation" / "render_intraday_validation_comparison
 
 
 def _load_module():
-    spec = importlib.util.spec_from_file_location("intraday_validation_comparisons_markdown", SCRIPT)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_validation_module(SCRIPT, "intraday_validation_comparisons_markdown")
 
 
 def test_build_markdown_lists_recent_comparisons_and_regression_counts(tmp_path: Path) -> None:

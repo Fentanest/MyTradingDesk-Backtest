@@ -164,6 +164,9 @@ fixed_files=(
   "apps/open-trading-api/tools/n160a-preparation/test_production_bundle.py"
   "apps/open-trading-api/tools/n17-cache/run-rust-cache.py"
   "scripts/tests/test_check_public_push.py"
+  "tests/architecture/_helpers.py"
+  "tests/architecture/_public_package_helpers.py"
+  "tests/agent_ops/test_agent_ops.py"
 )
 for rel in "${fixed_files[@]}"; do
   compare_file "$rel"
@@ -183,10 +186,18 @@ for rel in "${export_ignore_files[@]}"; do
     local_export_present+=("$rel")
   fi
 done
+sibling_export_present=()
+for rel in "${export_ignore_files[@]}"; do
+  if sibling_has "$rel"; then
+    sibling_export_present+=("$rel")
+  fi
+done
 if [ "${#local_export_present[@]}" -eq 0 ]; then
   echo "check-cross-repo-parity: local export-ignore dev-tooling files absent (public mirror?); skipping those 3." >&2
+elif [ "${#sibling_export_present[@]}" -eq 0 ]; then
+  echo "check-cross-repo-parity: sibling export-ignore dev-tooling files absent (public mirror?); skipping those 3." >&2
 else
-  for rel in "${local_export_present[@]}"; do
+  for rel in "${export_ignore_files[@]}"; do
     compare_file "$rel"
   done
 fi

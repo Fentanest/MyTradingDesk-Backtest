@@ -8,7 +8,6 @@ from kis_mcp_strategy_presets_support import list_strategy_runtime_presets
 
 
 BACKTESTER_ROOT = Path(__file__).resolve().parents[1]
-OPEN_TRADING_API_ROOT = BACKTESTER_ROOT.parent
 TEMPLATES_DIR = BACKTESTER_ROOT / "templates"
 
 

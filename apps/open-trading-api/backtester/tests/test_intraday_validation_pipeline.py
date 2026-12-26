@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import importlib.util
+from intraday_validation_test_support import load_validation_module
+
 from pathlib import Path
 
 
@@ -9,11 +10,7 @@ SCRIPT = BACKTESTER_ROOT / "validation" / "run_intraday_validation_pipeline.py"
 
 
 def _load_module():
-    spec = importlib.util.spec_from_file_location("intraday_validation_pipeline", SCRIPT)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_validation_module(SCRIPT, "intraday_validation_pipeline")
 
 
 def test_pipeline_passes_without_enforced_baseline_when_assertion_passes(tmp_path: Path) -> None:

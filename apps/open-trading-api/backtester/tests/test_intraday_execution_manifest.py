@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 
 from intraday_validation_test_support import (
     enabled_risk_rules,
     load_intraday_template_doc,
     load_intraday_validation_matrix,
+    load_validation_module,
 )
 
 BACKTESTER_ROOT = Path(__file__).resolve().parents[1]
@@ -15,15 +15,7 @@ MANIFEST_SCRIPT = BACKTESTER_ROOT / "validation" / "build_intraday_execution_man
 
 
 def _load_build_manifest():
-    spec = importlib.util.spec_from_file_location("intraday_execution_manifest", MANIFEST_SCRIPT)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.build_manifest
-
-
-
-
+    return load_validation_module(MANIFEST_SCRIPT, "intraday_execution_manifest").build_manifest
 
 
 def test_intraday_execution_manifest_preserves_risk_and_time_metadata() -> None:

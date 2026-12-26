@@ -23,6 +23,7 @@ def pytest_collect_file(
         file_path.parent.resolve() != ARCHITECTURE_DIR
         or file_path.suffix != ".py"
         or file_path.name in {"__init__.py", "conftest.py"}
+        or file_path.name.startswith("_")
         or file_path.name.startswith("test_")
         or parent.session.isinitpath(file_path)
     ):

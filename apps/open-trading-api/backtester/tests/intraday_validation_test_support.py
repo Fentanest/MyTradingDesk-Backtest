@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
 import yaml
-
-from kis_backtest.file.loader import StrategyFileLoader
 
 
 BACKTESTER_ROOT = Path(__file__).resolve().parents[1]
@@ -125,7 +125,25 @@ def assert_intraday_watch_bot_metadata(strategy_id: str) -> None:
 
 
 def validate_intraday_template(strategy_id: str) -> list[str]:
+    # Imported lazily: the WTS checkout has no kis_backtest package and does not call this.
+    from kis_backtest.file.loader import StrategyFileLoader
+
     return StrategyFileLoader.validate(template_path_for_strategy(strategy_id))
+
+
+def load_validation_module(
+    path: Path | str, name: str | None = None, *, register: bool = True
+) -> Any:
+    """Load a validation runner/manifest module directly from its file path."""
+    source = Path(path).resolve()
+    module_name = name or source.stem
+    spec = importlib.util.spec_from_file_location(module_name, source)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    if register:
+        sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def strategy_indicator_ids(doc: dict[str, Any]) -> set[str]:

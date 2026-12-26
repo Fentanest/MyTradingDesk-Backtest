@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 from intraday_validation_test_support import (
+    enabled_risk_rules,
     intraday_matrix_strategy_ids,
     load_intraday_template_doc,
     load_intraday_validation_matrix,
@@ -11,15 +12,6 @@ from intraday_validation_test_support import (
     validate_intraday_template,
 )
 from kis_mcp_strategy_presets_support import list_strategy_runtime_presets
-
-
-def _enabled_risk_rules(doc: dict) -> list[str]:
-    risk = doc.get("risk") or {}
-    enabled: list[str] = []
-    for name, block in risk.items():
-        if isinstance(block, dict) and block.get("enabled"):
-            enabled.append(name)
-    return enabled
 
 
 def test_intraday_validation_matrix_stays_out_of_the_default_runtime_catalog() -> None:
@@ -88,4 +80,4 @@ def test_intraday_backtest_matrix_templates_expose_risk_defaults() -> None:
         strategy_id = case["strategy_id"]
         doc = load_intraday_template_doc(strategy_id)
 
-        assert _enabled_risk_rules(doc)
+        assert enabled_risk_rules(doc)

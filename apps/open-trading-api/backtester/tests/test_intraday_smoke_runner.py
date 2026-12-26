@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 
 import httpx
 
-from intraday_validation_test_support import load_intraday_validation_matrix
+from intraday_validation_test_support import load_intraday_validation_matrix, load_validation_module
 from validation.build_intraday_execution_manifest import build_manifest
 
 
@@ -15,11 +14,7 @@ RUNNER_SCRIPT = BACKTESTER_ROOT / "validation" / "run_intraday_smoke_manifest.py
 
 
 def _load_runner_module():
-    spec = importlib.util.spec_from_file_location("intraday_smoke_runner", RUNNER_SCRIPT)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_validation_module(RUNNER_SCRIPT, "intraday_smoke_runner")
 
 
 def test_intraday_smoke_runner_builds_schema_valid_payloads() -> None:

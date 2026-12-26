@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import importlib.util
+from intraday_validation_test_support import load_validation_module
+
 import json
 from pathlib import Path
 
@@ -10,11 +11,7 @@ SCRIPT = BACKTESTER_ROOT / "validation" / "index_intraday_validation_reports.py"
 
 
 def _load_module():
-    spec = importlib.util.spec_from_file_location("intraday_validation_index", SCRIPT)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_validation_module(SCRIPT, "intraday_validation_index")
 
 
 def _write_json(path: Path, payload: dict) -> None:

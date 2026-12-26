@@ -169,7 +169,7 @@ TRANSPORT_ALLOWLIST = {
         "US equity candle-store owner",
         "scheduled US seed/backfill/update writer",
     ),
-    "apps/open-trading-api/core-engine-rust/src/ls_overseas_chart.rs": Allowance(
+    "apps/open-trading-api/core-engine-rust/src/ls_overseas_chart/native.rs": Allowance(
         "Desk US live-leg owner",
         "store-first reader; broker requests are bounded to the current trading day",
     ),

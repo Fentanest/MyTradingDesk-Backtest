@@ -22,6 +22,7 @@ from kis_backtest.lean.executor import (
 )
 from lean_backend.costs import ResolvedCosts
 from lean_backend.schemas import BacktestRunRequest
+from lean_probe_support import cleanup_lean_output, copy_lean_support
 from lean_service_service_builder_support import build_test_service
 
 CASES = {
@@ -47,17 +48,7 @@ def _strategy():
 
 
 def _copy_support(data_dir: Path, image_id: str) -> None:
-    for relative in ("symbol-properties/symbol-properties-database.csv",
-                     "market-hours/market-hours-database.json"):
-        copied = subprocess.run(
-            ["docker", "run", "--rm", "--network", "none", "--read-only", "--cpus", "1",
-             "--memory", "128m", "--pids-limit", "32", "--entrypoint", "/bin/cat",
-             image_id, "/Lean/Data/" + relative],
-            capture_output=True, timeout=30, check=True,
-        )
-        target = data_dir / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(copied.stdout)
+    copy_lean_support(data_dir, image_id)
     # Synthetic KRX instrument metadata (offline; no operational catalog).
     props = data_dir / "symbol-properties/symbol-properties-database.csv"
     with props.open("a", encoding="utf-8") as stream:
@@ -118,16 +109,7 @@ def _write_inputs(workspace, case):
     path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
-def _cleanup_output(image_id: str, tmp_path: Path) -> None:
-    """Remove the root-owned files LEAN writes into the bind-mounted results dir."""
-    if not (tmp_path / "svc").exists():
-        return
-    subprocess.run(
-        ["docker", "run", "--rm", "--network", "none", "--read-only",
-         "-v", f"{tmp_path}:/cleanup", "--entrypoint", "/bin/sh", image_id,
-         "-c", "rm -rf /cleanup/svc"],
-        capture_output=True, timeout=30, check=True,
-    )
+_cleanup_output = cleanup_lean_output
 
 
 def _run_generated_lean_cases(tmp_path, service, schema, image_id):
