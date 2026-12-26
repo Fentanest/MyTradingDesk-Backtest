@@ -120,13 +120,16 @@
   }
   .ds-backtester-shell .ds-backtester-mobile-nav .ds-backtester-mobile-nav-badge {
     position: absolute;
-    top: -7px;
-    right: -12px;
-    transform: translate(6px, -2px);
+    top: -6px;
+    left: calc(100% + 2px);
+    right: auto;
+    transform: none;
     padding: 1px 4px;
     font-size: 9px;
     line-height: 1.2;
+    letter-spacing: 0;
     white-space: nowrap;
+    pointer-events: none;
   }
   .ds-backtester-shell .mr-shell-disclaimer {
     padding: var(--ds-space-md) var(--ds-space-sm) calc(62px + env(safe-area-inset-bottom) + var(--ds-space-md));

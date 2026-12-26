@@ -223,7 +223,9 @@ test("BT-UI-R3-04: GraphEditor 하단 컨트롤은 정식 ds 클래스를 갖고
   assert.equal(formatMobileBadgeCount(42), "42");
   const shell = read("../../components/layout/BacktesterShell.tsx");
   assert.match(shell, /aria-label=\{`미처리 \$\{unhandled\}건`\}>\{formatMobileBadgeCount\(unhandled \?\? 0\)\}/);
-  assert.match(shell, /style=\{\{ position: "absolute", top: -7, right: -12 \}\}/);
+  assert.doesNotMatch(shell, /style=\{\{ position: "absolute", top: -7, right: -12 \}\}/);
+  const shellCss = read("../../components/layout/shell-redesign.css");
+  assert.match(shellCss, /\.ds-backtester-mobile-nav-badge\s*\{[^}]*top:\s*-6px;[^}]*left:\s*calc\(100%\s*\+\s*2px\);/);
 
   const css = read("../../app/globals.css");
   assert.match(css, /@media \(max-width: 900px\) \{[\s\S]*?\.ds-backtest-chart-tooltip\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/);

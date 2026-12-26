@@ -780,8 +780,42 @@ async function runBacktestChecks(browser) {
           .first();
         const button = row.getByRole("button", { name: "결과 보기", exact: true });
         await button.waitFor({ state: "visible", timeout: 10000 });
-        await button.click();
-        await page.waitForSelector('[data-testid="backtest-signal-preview"]', { state: "attached", timeout: 20000 });
+        const resultPath = `/api/backtest/${encodeURIComponent(String(job.job_id))}/result`;
+        await Promise.all([
+          page.waitForResponse(
+            (res) => res.url().includes(resultPath) && res.request().method() === "GET" && res.ok(),
+            { timeout: 20000 },
+          ),
+          button.click(),
+        ]);
+        await page.waitForFunction(
+          () => {
+            const btn = document.querySelector('[data-testid="backtest-run-button"]');
+            return !btn || !(btn.textContent || "").includes("실행 중");
+          },
+          { timeout: 20000 },
+        );
+        const signalStepTab = page.locator('.se-bt-underline-tabs [role="tab"]').filter({ hasText: "타점 차트" }).first();
+        await signalStepTab.waitFor({ state: "visible", timeout: 10000 });
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0))));
+        if ((await signalStepTab.getAttribute("aria-selected")) !== "true") {
+          await signalStepTab.click();
+        }
+        if ((await page.locator('[data-testid="backtest-signal-preview"]').count()) === 0) {
+          await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0))));
+          if ((await signalStepTab.getAttribute("aria-selected")) !== "true") {
+            await signalStepTab.click();
+          }
+        }
+        await page
+          .waitForFunction(
+            () => {
+              const panel = document.querySelector('[data-testid="backtest-signal-preview"]');
+              return Boolean(panel && panel.offsetParent !== null);
+            },
+            { timeout: 20000 },
+          )
+          .catch(() => {});
         const expected = {
           market: expectedMarket,
           symbol: String(job.symbols[0]),
@@ -790,17 +824,6 @@ async function runBacktestChecks(browser) {
           endDate: String(job.end_date),
         };
         const observed = await waitForPreviewFields(page, expected, 20000);
-        const signalStepTab = page.locator('.se-bt-underline-tabs [role="tab"]').filter({ hasText: "타점 차트" }).first();
-        if ((await signalStepTab.count()) > 0) await signalStepTab.click();
-        await page
-          .waitForFunction(
-            () => {
-              const panel = document.querySelector('[data-testid="backtest-signal-preview"]');
-              return Boolean(panel && panel.offsetParent !== null);
-            },
-            { timeout: 8000 },
-          )
-          .catch(() => {});
         const previewVisible = await page.evaluate(() => {
           const panel = document.querySelector('[data-testid="backtest-signal-preview"]');
           return Boolean(panel && panel.offsetParent !== null);

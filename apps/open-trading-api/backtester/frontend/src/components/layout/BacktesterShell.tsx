@@ -286,7 +286,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
             <span className="ds-backtester-mobile-nav-icon">
               <item.icon className="ds-icon ds-icon--md" />
               {item.href === "/markets/candle-store" && (unhandled ?? 0) > 0
-                ? <span className="ds-badge ds-badge--muted ds-backtester-mobile-nav-badge" style={{ position: "absolute", top: -7, right: -12 }} aria-label={`미처리 ${unhandled}건`}>{formatMobileBadgeCount(unhandled ?? 0)}</span>
+                ? <span className="ds-badge ds-badge--muted ds-backtester-mobile-nav-badge" aria-label={`미처리 ${unhandled}건`}>{formatMobileBadgeCount(unhandled ?? 0)}</span>
                 : null}
             </span>
             <span>{item.label}</span>
