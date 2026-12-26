@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the existing agy subscription connection with Gemini Hydrogen (gemini-4-hydrogen-high, 2026-11-28 user instruction).
+"""Run the existing agy subscription connection with Gemini Hydrogen (gemini-4-hydrogen-high).
 
 The process is synchronous so its output can feed a subsequent agy invocation. An outer harness may run this helper asynchronously, but must
 collect its terminal result before starting a dependent stage.

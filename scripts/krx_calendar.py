@@ -18,6 +18,13 @@ from pathlib import Path
 import re
 from urllib.parse import urlencode
 from urllib.request import build_opener, HTTPCookieProcessor, HTTPRedirectHandler, Request
+import sys
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import _calendar_transport  # noqa: E402
 
 import nxt_calendar as c
 
@@ -175,26 +182,22 @@ def projection_records(day: str, evidence: dict) -> list[dict]:
     return rule["editions"] + [krx["official_holidays"][day[:4]], krx["notice_monitor"]]
 
 
-class Transport:
+class Transport(_calendar_transport.Transport):
     """Only the three verified read-only endpoints; redirects are refused."""
-    def __init__(self):
-        class NoRedirect(HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                raise ValueError("KRX redirect refused")
-        self.opener = build_opener(HTTPCookieProcessor(CookieJar()), NoRedirect())
+    timeout = 30
+    max_bytes = 2_000_000
+    redirect_message = "KRX redirect refused"
+    size_message = "KRX raw size cap"
 
-    def __call__(self, url: str, form: dict) -> bytes:
+    def _validate(self, url: str) -> None:
         if url not in (OTP_URL, HOLIDAY_URL, BOARD_URL):
             raise ValueError("unverified KRX endpoint")
-        headers = {"User-Agent": "Mozilla/5.0"}
+
+    def _prepare(self, url: str, form, headers: dict):
         if url == BOARD_URL:
             headers.update({"Referer": "https://data.krx.co.kr/contents/MDC/COMS/board/MDCCOMS010_S1.cmd?boardId=MDCINFO004",
                             "X-Requested-With": "XMLHttpRequest"})
-        with self.opener.open(Request(url, urlencode(form).encode(), headers), timeout=30) as response:
-            raw = response.read(2_000_001)
-            if len(raw) > 2_000_000:
-                raise ValueError("KRX raw size cap")
-            return raw
+        return url, form, headers
 
 
 def refresh(root: Path, evidence: dict, fetch=None) -> dict:

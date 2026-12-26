@@ -23,6 +23,13 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _common.utils import git_env  # noqa: E402
+
 from typing import Iterable
 
 CORE = "apps/open-trading-api/core-engine-rust/src"
@@ -35,17 +42,6 @@ KERNELS = (
     "candlestick/three_bar.rs",
     "candlestick/multi_bar.rs",
 )
-_GIT_REPOSITORY_ENV = (
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE", "GIT_PREFIX",
-)
-
-
-def git_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k not in _GIT_REPOSITORY_ENV}
-
-
 class ParityError(Exception):
     pass
 

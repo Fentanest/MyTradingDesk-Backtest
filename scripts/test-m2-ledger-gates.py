@@ -18,6 +18,13 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _common.utils import atomic_write_json, sha256_file  # noqa: E402
+
 from typing import Any
 
 
@@ -65,18 +72,10 @@ def fail(message: str) -> "NoReturn":
 
 
 def sha256(path: Path, cap: int | None = None) -> str:
-    digest = hashlib.sha256()
-    total = 0
-    with path.open("rb") as stream:
-        while True:
-            block = stream.read(64 * 1024)
-            if not block:
-                break
-            total += len(block)
-            if cap is not None and total > cap:
-                fail(f"input exceeds cap: {path}")
-            digest.update(block)
-    return digest.hexdigest()
+    if cap is not None and path.stat().st_size > cap:
+        fail(f"input exceeds cap: {path}")
+    return sha256_file(path)
+
 
 
 def within(path: Path, parent: Path) -> bool:
@@ -98,23 +97,15 @@ def read_json(path: Path) -> Any:
 
 
 def durable_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    atomic_write_json(
+        path,
+        value,
+        indent=2,
+        sort_keys=True,
+        ensure_ascii=False,
+        newline="\n",
+    )
+
 
 
 class Gate:

@@ -13,6 +13,7 @@ but marks only ``b_ls_recollection`` records dispatchable.
 """
 
 from __future__ import annotations
+import sys
 
 import argparse
 import hashlib
@@ -23,6 +24,13 @@ import tempfile
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _common.utils import atomic_write_chunks, sha256_file  # noqa: E402
+
 from typing import Any
 
 RECOLLECTABLE_STATES = frozenset({"partial", "retry"})
@@ -55,11 +63,8 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return sha256_file(path)
+
 
 
 def _canonical_line(value: Any) -> bytes:
@@ -70,23 +75,8 @@ def _canonical_line(value: Any) -> bytes:
 
 
 def _write_atomic(path: Path, chunks: Iterable[bytes]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            for chunk in chunks:
-                handle.write(chunk)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        temporary.unlink(missing_ok=True)
+    atomic_write_chunks(path, chunks)
+
 
 
 def _request_market(asset: str, market: str, venue: str) -> str:

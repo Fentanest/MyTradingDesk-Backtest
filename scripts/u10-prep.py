@@ -13,8 +13,15 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
 import uuid
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _u10_common import HTTP as _HTTPBase, recovered_reset_application, save as _save_common  # noqa: E402
 
 
 PERMANENT_PAGE_FETCH_FAILED = "permanent_page_fetch_failed"
@@ -127,27 +134,13 @@ def plan(document, trial=False):
 
 
 def save(path, value):
-    path = Path(path)
-    temporary = path.with_suffix(".tmp")
-    with temporary.open("w") as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=2)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
-    fd = os.open(path.parent, os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    _save_common(path, value, allow_nan=True, ensure_ascii=False)
 
 
-class HTTP:
-    def __init__(self, base, config):
-        self.base, self.config = base.rstrip("/"), config
-        if not re.fullmatch(r"https?://[^/?#@]+", self.base):
-            raise Stop("base URL must be an origin without credentials")
-        if config and (Path(config).stat().st_mode & 0o077):
-            raise Stop("operator config must not be group/world readable")
+class HTTP(_HTTPBase):
+    error_cls = Stop
+    origin_error = "base URL must be an origin without credentials"
+    permission_error = "operator config must not be group/world readable"
 
     def request(self, method, path, body=None, *, deadline=None, guard=None):
         cmd = ["curl", "--disable"]
@@ -248,32 +241,6 @@ def health(path, disk, minimum, max_rps, max_error_rate, waiting=False, page_fet
     if application_recheck:
         raise ApplicationRecheck(sample.get("runs", []))
     return (idle or not pending) and not http_wait
-
-
-def recovered_reset_application(status, batch):
-    """Only bound current receipts can classify a reset failure as history.
-
-    Kept identical in the two standalone operator scripts; neither imports a
-    deployed copy of the other. This never changes the server failure result.
-    """
-    coordinates = batch.get("coordinates")
-    artifact = batch.get("artifact_sha256")
-    inspection = status.get("inspection_result") or {}
-    application = status.get("application_result") or {}
-    return (isinstance(coordinates, list) and len(coordinates) > 0
-            and all(isinstance(c, str) and c for c in coordinates)
-            and len(set(coordinates)) == len(coordinates)
-            and isinstance(batch.get("run_id"), str) and bool(batch["run_id"])
-            and status.get("run_id") == batch["run_id"]
-            and isinstance(artifact, str) and re.fullmatch(r"[a-f0-9]{64}", artifact) is not None
-            and status.get("artifact_sha256") == artifact
-            and all(type(status.get(k)) is int for k in ("coordinate_count", "settled_count", "unsettled_count"))
-            and status["coordinate_count"] == status["settled_count"] == len(coordinates)
-            and status["unsettled_count"] == 0 and status.get("failed_count", 0) == 0
-            and status.get("unsettled") == [] and status.get("unsettled_omitted") is False
-            and status.get("applying") is False
-            and inspection.get("inspection") == "complete" and not inspection.get("error")
-            and application.get("application") in ("failed", "interrupted"))
 
 
 class Runner:

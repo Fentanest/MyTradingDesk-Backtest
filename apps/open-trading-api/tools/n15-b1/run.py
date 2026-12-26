@@ -15,20 +15,41 @@ ROOT = Path(__file__).resolve().parents[4]
 BASE = ROOT / "apps/open-trading-api"
 RUST = BASE / "core-engine-rust"
 GO = BASE / "api-gateway-go"
-RUST_NAMES = ['n15_b1_actual_override_complete_replacement', 'n15_b1_actual_route_exchange_without_symbol', 'n15_b1_boundaries_and_midnight_generation', 'n15_b1_calendar_states_and_failure_nulls', 'n15_b1_closed_snapshot_fields_and_generation_at_clock_edges', 'n15_b1_dst_and_future_unknown', 'n15_b1_hash_revision_and_final_snapshot_fence', 'n15_b1_open_snapshot_keeps_session_transitions', 'n15_b1_shared_wire_and_conflicting_holiday_evidence']
+TS = BASE / "strategy_builder/frontend"
+TS_FILE = "src/lib/api/session-authority.test.ts"
+HAS_TS = (TS / TS_FILE).is_file()
+# WTS carries the reduced seven-test surface plus the TypeScript suite; BT
+# retains the nine-test Rust surface. Capability detection keeps one script.
+RUST_NAMES = (
+    ["n15_b1_actual_override_complete_replacement", "n15_b1_actual_route_exchange_without_symbol",
+     "n15_b1_boundaries_and_midnight_generation", "n15_b1_calendar_states_and_failure_nulls",
+     "n15_b1_dst_and_future_unknown", "n15_b1_hash_revision_and_final_snapshot_fence",
+     "n15_b1_shared_wire_and_conflicting_holiday_evidence"]
+    if HAS_TS else
+    ["n15_b1_actual_override_complete_replacement", "n15_b1_actual_route_exchange_without_symbol",
+     "n15_b1_boundaries_and_midnight_generation", "n15_b1_calendar_states_and_failure_nulls",
+     "n15_b1_closed_snapshot_fields_and_generation_at_clock_edges", "n15_b1_dst_and_future_unknown",
+     "n15_b1_hash_revision_and_final_snapshot_fence", "n15_b1_open_snapshot_keeps_session_transitions",
+     "n15_b1_shared_wire_and_conflicting_holiday_evidence"]
+)
 GO_NAMES = ["TestN15SessionAuthorityWireAndNullable", "TestN15SessionAuthorityActualRoutePassFailureAndNoCache",
             "TestN15SessionAuthorityTransitClockAndFailure"]
+
 
 def check(kind, text, code):
     assert code == 0, f"{kind} actual exit={code}"
     if kind == "rust":
         names = re.findall(r"^test us_session_authority::tests::(\S+) \.\.\. ok$", text, re.MULTILINE)
-        assert set(names) == set(RUST_NAMES) and len(names) == 9
-        assert "9 passed; 0 failed; 0 ignored" in text
+        expected = set(RUST_NAMES)
+        assert set(names) == expected and len(names) == len(expected)
+        assert f"{len(expected)} passed; 0 failed; 0 ignored" in text
     elif kind == "go":
         names = re.findall(r"^--- PASS: (\S+) ", text, re.MULTILINE)
         assert set(names) == set(GO_NAMES) and len(names) == 3
         assert "--- SKIP:" not in text and "--- FAIL:" not in text
+    else:
+        assert "# pass 5" in text and "# fail 0" in text and "# skipped 0" in text
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -68,21 +89,29 @@ def main():
         listed, code = run("rust-list", ["cargo", "test", "--offline", "--locked", "n15_b1_", "--", "--list"], RUST)
         assert code == 0
         names = re.findall(r"^us_session_authority::tests::(\S+): test$", listed, re.MULTILINE)
-        assert set(names) == set(RUST_NAMES) and len(names) == 9
+        expected = set(RUST_NAMES)
+        assert set(names) == expected and len(names) == len(expected)
         listed, code = run("go-list", ["go", "test", "./handlers", "-list", "^TestN15SessionAuthority"], GO)
         assert code == 0 and {s for s in listed.splitlines() if s.startswith("TestN15SessionAuthority")} == set(GO_NAMES)
         if args.list:
-            print(json.dumps({"rust": names, "go": GO_NAMES}))
+            data = {"rust": names, "go": GO_NAMES}
+            if HAS_TS:
+                data.update(ts_file=TS_FILE, ts_count=5)
+            print(json.dumps(data))
         else:
-            for kind, argv, cwd in [
+            cases = [
                 ("rust", ["cargo", "test", "--offline", "--locked", "n15_b1_", "--", "--nocapture"], RUST),
                 ("go", ["go", "test", "-race", "./handlers", "-run", "^TestN15SessionAuthority", "-count=1", "-v"], GO),
-            ]:
+            ]
+            if HAS_TS:
+                cases.append(("ts", ["node", "--import", "tsx", "--test", TS_FILE], TS))
+            for kind, argv, cwd in cases:
                 text, code = run(kind, argv, cwd)
                 check(kind, text, code)
                 print(kind, "PASS", flush=True)
     (output / "result.json").write_text(json.dumps({"TZ": env.get("TZ"), "records": records, "passed": True}, indent=2) + "\n")
     print("evidence=" + str(output))
+
 
 if __name__ == "__main__":
     main()

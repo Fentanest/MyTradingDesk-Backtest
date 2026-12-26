@@ -10,6 +10,7 @@ parsing to OHLCV so provenance columns cannot hide valid history.
 """
 
 from __future__ import annotations
+import sys
 
 import argparse
 import csv
@@ -22,22 +23,27 @@ import tempfile
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _common.utils import atomic_write_json  # noqa: E402
+
 from typing import Any
 
 
 def atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, raw = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, sort_keys=True, allow_nan=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(raw, path)
-    finally:
-        if os.path.exists(raw):
-            os.unlink(raw)
+    atomic_write_json(
+        path,
+        payload,
+        indent=None,
+        sort_keys=True,
+        ensure_ascii=False,
+        allow_nan=False,
+        newline="\n",
+    )
+
 
 
 def append_changed(path: Path, payload: dict[str, Any]) -> None:

@@ -16,10 +16,18 @@ Cutover compares an explicit NXT wire field set and diagnoses schema drift;
 ignoring unknown fields was rejected because it could hide new evidence.
 """
 from __future__ import annotations
+import sys
 import hashlib
 import json
 import os
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _common.utils import atomic_write_bytes  # noqa: E402
+
 import tempfile
 from datetime import datetime, timedelta, timezone
 KST = timezone(timedelta(hours=9), name="Asia/Seoul")
@@ -53,29 +61,12 @@ def encode(value: object) -> bytes:
 
 
 def atomic(path: Path, raw: bytes, immutable: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=".calendar-", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if immutable:
-            try:
-                os.link(name, path)
-            except FileExistsError:
-                if path.read_bytes() != raw:
-                    raise RuntimeError(f"immutable calendar conflict: {path}")
-        else:
-            os.replace(name, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
+    if immutable and path.exists():
+        if path.read_bytes() != raw:
+            raise RuntimeError(f"immutable calendar conflict: {path}")
+        return
+    atomic_write_bytes(path, raw)
+
 
 
 def save_raw(root: Path, raw: bytes) -> str:

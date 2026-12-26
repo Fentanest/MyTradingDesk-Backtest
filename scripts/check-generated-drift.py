@@ -81,29 +81,37 @@ EXPECTED_GENERATED_PATHS = (
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/utils/zoned-time.ts",
 )
 
-class ContractError(RuntimeError):
-    """A checked-in contract is absent or structurally invalid."""
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
-def require(condition: bool, message: str) -> None:
-    if not condition:
-        raise ContractError(message)
+from _common.generated_drift import (  # noqa: E402
+    ContractError,
+    require,
+    require_boolean,
+    require_integer,
+    require_list,
+    require_object,
+    require_string,
+    validate_boundary_window as _validate_boundary_window,
+    validate_us_minute_daytime_inclusion_contract as _validate_us_minute_daytime_inclusion_contract,
+    validate_us_minute_parity_contract as _validate_us_minute_parity_contract,
+    validate_us_minute_sibling_contracts as _validate_us_minute_sibling_contracts,
+    validate_window,
+    run as _run,
+    collect_actual_outputs as _collect_actual_outputs,
+    validate_output_manifest as _validate_output_manifest,
+    require_tools as _require_tools,
+    snapshot_worktree as _snapshot_worktree,
+    restore_worktree as _restore_worktree,
+    regeneration_drift as _regeneration_drift,
+    load_contract as _load_contract,
+)
 
-def require_object(value: Any, where: str) -> dict[str, Any]:
-    require(isinstance(value, dict), f"{where}: object여야 합니다")
-    return value
 
-def require_list(value: Any, where: str) -> list[Any]:
-    require(isinstance(value, list) and value, f"{where}: 비어 있지 않은 array여야 합니다")
-    return value
+def load_contract(name: str) -> dict[str, Any]:
+    return _load_contract(name, OPEN_API_ROOT, REPO_ROOT)
 
-def require_string(value: Any, where: str) -> None:
-    require(isinstance(value, str) and bool(value.strip()), f"{where}: 비어 있지 않은 string이어야 합니다")
-
-def require_integer(value: Any, where: str) -> None:
-    require(isinstance(value, int) and not isinstance(value, bool), f"{where}: integer여야 합니다")
-
-def require_boolean(value: Any, where: str) -> None:
-    require(isinstance(value, bool), f"{where}: boolean이어야 합니다")
 
 def load_contract(name: str) -> dict[str, Any]:
     path = OPEN_API_ROOT / "contracts" / name
@@ -114,92 +122,13 @@ def load_contract(name: str) -> dict[str, Any]:
         raise ContractError(f"{path.relative_to(REPO_ROOT)}: 유효한 JSON이 아닙니다: {exc}") from exc
     return require_object(payload, name)
 
-def validate_window(
-    value: Any,
-    where: str,
-    *,
-    start_key: str,
-    end_key: str,
-    upper_bound: int,
-    label_keys: tuple[str, ...],
-) -> None:
-    window = require_object(value, where)
-    for key in label_keys:
-        require_string(window.get(key), f"{where}.{key}")
-    require_integer(window.get(start_key), f"{where}.{start_key}")
-    require_integer(window.get(end_key), f"{where}.{end_key}")
-    start = window[start_key]
-    end = window[end_key]
-    require(0 <= start < end <= upper_bound, f"{where}: 시간 범위가 유효하지 않습니다")
+def validate_us_minute_sibling_contracts() -> None:
+    _validate_us_minute_sibling_contracts(OPEN_API_ROOT, REPO_ROOT)
 
-def validate_us_minute_sibling_contracts(
-    v1: dict[str, Any] | None = None, sibling: dict[str, Any] | None = None
-) -> None:
-    """BT #106 (D528): the daytime-inclusion contract may contradict the v1
-    chronological parity fixture only for order windows it explicitly supersedes."""
-    v1 = load_contract("us-minute-chronological-parity-v1.json") if v1 is None else v1
-    sibling = load_contract("us-minute-daytime-inclusion-contract.json") if sibling is None else sibling
-    require(sibling.get("version") == 1, "daytime_inclusion.version: 1이어야 합니다")
-    require(
-        sibling.get("extends") == "us-session-contract.json",
-        "daytime_inclusion.extends: us-session-contract.json",
-    )
-    modes = require_object(sibling.get("strategy_input_modes"), "daytime_inclusion.strategy_input_modes")
-    for window, mode in modes.items():
-        mode = require_object(mode, f"daytime_inclusion.strategy_input_modes.{window}")
-        require_string(mode.get("input_mode"), f"daytime_inclusion.strategy_input_modes.{window}.input_mode")
-        require_boolean(mode.get("daytime_included"), f"daytime_inclusion.strategy_input_modes.{window}.daytime_included")
-        require_integer(mode.get("minutes_per_day"), f"daytime_inclusion.strategy_input_modes.{window}.minutes_per_day")
-    supersedes = require_object(sibling.get("supersedes"), "daytime_inclusion.supersedes")
-    require(
-        supersedes.get("file") == "us-minute-chronological-parity-v1.json",
-        "daytime_inclusion.supersedes.file: us-minute-chronological-parity-v1.json이어야 합니다",
-    )
-    superseded = set(require_list(supersedes.get("order_windows"), "daytime_inclusion.supersedes.order_windows"))
-    require_string(supersedes.get("decision"), "daytime_inclusion.supersedes.decision")
-    # v1 fixtures only ever described pre/regular/after input (daytime excluded).
-    v1_windows = {window for window in require_list(v1.get("order_windows"), "minute_v1.order_windows") if window}
-    require(
-        superseded <= v1_windows,
-        "daytime_inclusion.supersedes.order_windows: v1에 없는 order window를 대체할 수 없습니다",
-    )
-    for window, mode in modes.items():
-        if mode["daytime_included"] and window in v1_windows:
-            require(
-                window in superseded,
-                f"order_window {window}: v1은 주간 제외, 형제 계약은 주간 포함인데 supersedes가 없습니다",
-            )
-        if not mode["daytime_included"]:
-            require(
-                window not in superseded,
-                f"order_window {window}: 주간 제외 창을 supersedes로 대체할 수 없습니다",
-            )
-    seen: set[str] = set()
-    for case in require_list(sibling.get("cases"), "daytime_inclusion.cases"):
-        case = require_object(case, "daytime_inclusion.cases[]")
-        case_id = case.get("id")
-        require_string(case_id, "daytime_inclusion.cases[].id")
-        require(case_id not in seen, f"daytime_inclusion.cases: 중복 id {case_id}")
-        seen.add(case_id)
-        require_boolean(case.get("include_when_daytime"), f"daytime_inclusion.cases.{case_id}.include_when_daytime")
-        require_boolean(case.get("include_when_non_daytime"), f"daytime_inclusion.cases.{case_id}.include_when_non_daytime")
-        code = case.get("expected_session_code")
-        require(
-            not case["include_when_non_daytime"] or case["include_when_daytime"],
-            f"daytime_inclusion.cases.{case_id}: 비주간 포함 봉은 주간 모드에도 포함되어야 합니다",
-        )
-        require(
-            code != "closed" or not (case["include_when_daytime"] or case["include_when_non_daytime"]),
-            f"daytime_inclusion.cases.{case_id}: closed 봉은 어느 모드에도 포함될 수 없습니다",
-        )
-        require(
-            code != "daytime" or not case["include_when_non_daytime"],
-            f"daytime_inclusion.cases.{case_id}: 주간 세션 봉은 비주간 모드에 포함될 수 없습니다",
-        )
-    parity = require_object(sibling.get("daytime_midnight_wrap_parity"), "daytime_inclusion.daytime_midnight_wrap_parity")
-    for key in ("expected_sha256_daytime", "expected_sha256_non_daytime"):
-        require_string(parity.get(key), f"daytime_inclusion.daytime_midnight_wrap_parity.{key}")
-    print("Validated US minute daytime-inclusion sibling contract")
+
+def validate_us_minute_parity_contract() -> None:
+    _validate_us_minute_parity_contract(OPEN_API_ROOT, REPO_ROOT)
+
 
 def validate_contracts() -> None:
     domestic = load_contract("domestic-session-contract.json")
@@ -237,20 +166,7 @@ def validate_contracts() -> None:
     require(require_object(rules[0], "domestic selector rule").get("effective_from") == "2026-09-14", "domestic effective date")
 
     def validate_boundary_window(value: Any, where: str, label_keys: tuple[str, ...]) -> None:
-        window = require_object(value, where)
-        for key in label_keys:
-            require_string(window.get(key), f"{where}.{key}")
-        require_string(window.get("start_boundary"), f"{where}.start_boundary")
-        require_string(window.get("end_boundary"), f"{where}.end_boundary")
-        start_name = window["start_boundary"]
-        end_name = window["end_boundary"]
-        require(start_name in boundaries, f"{where}: 없는 시작 경계 {start_name!r}")
-        require(end_name in boundaries, f"{where}: 없는 종료 경계 {end_name!r}")
-        require(boundaries[start_name] < boundaries[end_name], f"{where}: 시간 범위가 유효하지 않습니다")
-        require(
-            "start_second" not in window and "end_second" not in window,
-            f"{where}: 숫자 시간 복제를 금지합니다",
-        )
+        _validate_boundary_window(value, where, label_keys, boundaries)
 
     official = require_object(domestic.get("official_windows"), "domestic.official_windows")
     for venue in ("krx", "nxt"):
@@ -530,95 +446,50 @@ def validate_contracts() -> None:
     )
 
 def run(label: str, *command: str, cwd: Path = OPEN_API_ROOT, quiet: bool = False) -> None:
-    print(f"\n════ {label}", flush=True)
-    subprocess.run(
-        command,
-        cwd=cwd,
-        check=True,
-        stdout=subprocess.DEVNULL if quiet else None,
-    )
+    _run(label, *command, cwd=cwd, quiet=quiet)
+
 
 def collect_actual_outputs() -> set[str]:
-    actual: set[str] = set()
     single_outputs = (
         OPEN_API_ROOT / "contracts/generated/intraday-evidence-policy-v1.json",
         OPEN_API_ROOT / "core-engine-rust/src/generated_intraday_bundle.rs",
-
     )
-    for path in single_outputs:
-        if path.is_file():
-            actual.add(path.relative_to(REPO_ROOT).as_posix())
-
-    for directory, pattern in (("contracts/generated","intraday-evidence-*"),("core-engine-rust/src","generated_intraday*")):
-        for path in (OPEN_API_ROOT/directory).glob(pattern):
-            if path.is_file(): actual.add(path.relative_to(REPO_ROOT).as_posix())
-
-    # P1: gateway quote handlers are no longer generated; a reappearing file is
-    # still collected so it fails the explicit manifest as unexpected.
+    directory_patterns = (
+        ("contracts/generated", "intraday-evidence-*"),
+        ("core-engine-rust/src", "generated_intraday*"),
+    )
+    trees = (
+        OPEN_API_ROOT / "backtester/frontend/src/generated/frontend-shared",
+    )
+    actual = _collect_actual_outputs(
+        REPO_ROOT, OPEN_API_ROOT, single_outputs, directory_patterns, trees
+    )
     handlers = OPEN_API_ROOT / "api-gateway-go/handlers"
     for path in handlers.glob("generated_*.go"):
         if path.is_file():
             actual.add(path.relative_to(REPO_ROOT).as_posix())
-
-    generated_trees = (
-        OPEN_API_ROOT / "backtester/frontend/src/generated/frontend-shared",
-    )
-    for tree in generated_trees:
-        for path in tree.rglob("*"):
-            if path.is_file():
-                actual.add(path.relative_to(REPO_ROOT).as_posix())
     return actual
 
+
 def validate_output_manifest() -> None:
-    expected = set(EXPECTED_GENERATED_PATHS)
-    require(len(expected) == len(EXPECTED_GENERATED_PATHS), "생성물 허용목록에 중복 경로가 있습니다")
-    actual = collect_actual_outputs()
-    missing = sorted(expected - actual)
-    unexpected = sorted(actual - expected)
-    if missing or unexpected:
-        lines = ["생성물 명시 허용목록과 실제 파일 집합이 다릅니다."]
-        lines.extend(f"  missing: {path}" for path in missing)
-        lines.extend(f"  unexpected: {path}" for path in unexpected)
-        raise ContractError("\n".join(lines))
-    print(f"Validated explicit generated output manifest: {len(expected)} files")
+    _validate_output_manifest(EXPECTED_GENERATED_PATHS, collect_actual_outputs())
+
 
 def require_tools() -> None:
-    for tool in ("git", "node", "gofmt", "rustfmt"):
-        require(shutil.which(tool) is not None, f"필수 생성 도구를 찾을 수 없습니다: {tool}")
+    _require_tools()
 
-def snapshot_worktree(
-    paths: tuple[str, ...] | list[str], root: Path = REPO_ROOT
-) -> dict[str, bytes | None]:
-    """Capture generated paths before regeneration overwrites the worktree."""
-    return {
-        relative: (root / relative).read_bytes() if (root / relative).is_file() else None
-        for relative in paths
-    }
 
-def restore_worktree(
-    snapshot: dict[str, bytes | None], root: Path = REPO_ROOT
-) -> None:
-    """Restore the snapshot; delete files that did not exist before regeneration."""
-    for relative, content in snapshot.items():
-        target = root / relative
-        if content is None:
-            if target.exists():
-                target.unlink()
-        elif not target.is_file() or target.read_bytes() != content:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
+def snapshot_worktree(paths, root: Path = REPO_ROOT):
+    return _snapshot_worktree(paths, root)
 
-def regeneration_drift(
-    snapshot: dict[str, bytes | None], root: Path = REPO_ROOT
-) -> list[str]:
-    """Report paths whose worktree bytes regeneration changed."""
-    drift = []
-    for relative, content in snapshot.items():
-        target = root / relative
-        after = target.read_bytes() if target.is_file() else None
-        if after != content:
-            drift.append(relative)
-    return drift
+
+def restore_worktree(snapshot, root: Path = REPO_ROOT) -> None:
+    _restore_worktree(snapshot, root)
+
+
+def regeneration_drift(snapshot, root: Path = REPO_ROOT) -> list[str]:
+    return _regeneration_drift(snapshot, root)
+
 
 def regenerate() -> None:
     run("N16 schema and content binding bundle", sys.executable, "tools/codegen/gen_intraday_evidence_bundle.py")
