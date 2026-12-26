@@ -824,6 +824,19 @@ pub fn broker_order_window_at(provider: &str, utc_ts: i64) -> BrokerOrderWindow 
     window
 }
 
+pub(crate) fn settled_date_at_et_cutoff(now_ts: i64, cutoff_minute_of_day: i32) -> String {
+    let local = crate::us_session::local_naive_from_epoch(now_ts);
+    let minute_of_day = local.time().hour() as i32 * 60 + local.time().minute() as i32;
+    let date = if minute_of_day >= cutoff_minute_of_day {
+        local.date()
+    } else {
+        local.date() - Duration::days(1)
+    };
+    last_weekday_on_or_before(date)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1406,17 +1419,10 @@ pub(crate) fn period_start(date: NaiveDate, period: &str) -> Result<NaiveDate> {
 }
 
 pub fn full_session_settled_date(now_ts: i64) -> String {
-    let local = crate::us_session::local_naive_from_epoch(now_ts);
-    let minute_of_day = local.time().hour() as i32 * 60 + local.time().minute() as i32;
-    let date = if minute_of_day >= 20 * 60 {
-        local.date()
-    } else {
-        local.date() - Duration::days(1)
-    };
-    last_weekday_on_or_before(date)
-        .format("%Y-%m-%d")
-        .to_string()
+    settled_date_at_et_cutoff(now_ts, 20 * 60)
 }
+
+
 
 pub(crate) fn last_weekday_on_or_before(mut date: NaiveDate) -> NaiveDate {
     while matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {

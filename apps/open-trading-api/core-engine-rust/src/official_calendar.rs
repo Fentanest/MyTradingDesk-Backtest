@@ -313,48 +313,15 @@ impl OfficialCalendar {
         day: &str,
         now: DateTime<Utc>,
     ) -> Result<MarketCalendarEntry> {
-        let r = self
-            .entries
-            .get(&(venue.into(), day.into()))
-            .context("official date absent")?;
-        let admissible = self.decision(venue, day, now)["date_admissible"] == true;
-        let mut p = CalendarProof {
-            import: None,
-            official: Some(OfficialEvidence {
-                generation_sha256: text(&self.doc["generation_sha256"]).into(),
-                entry: r.clone(),
-                observed: None,
-                verified: admissible,
-                health_failures: self.decision(venue, day, now)["failures"].clone(),
-            }),
-            proof_id: String::new(),
-            kind: "official_schedule_v1".into(),
-            provider_record_refs: vec![],
-            raw_response_refs: vec![],
-            request_hashes: vec![],
-            response_hashes: vec![],
-            end_proofs: vec![],
-            source_refs: vec![],
-            source_row_hashes: vec![],
-        };
-        let state = if admissible {
-            p.kind = text(&r["proof"]["kind"]).into();
-            p.proof_id = text(&r["proof"]["proof_sha256"]).into();
-            serde_json::from_value(r["state"].clone())?
-        } else {
-            CalendarState::Unverified
-        };
-        Ok(MarketCalendarEntry {
-            basis: state.basis().into(),
-            market: "kr".into(),
-            venue: venue.into(),
-            date: day.into(),
-            state,
-            source: "official:published_schedule".into(),
-            proof: p,
-            boundary_overrides: None,
-            holiday_observation: None,
-        })
+        crate::official_calendar_core::ledger_entry(
+            &self.status,
+            &self.doc,
+            &self.entries,
+            &self.local_failures,
+            venue,
+            day,
+            now,
+        )
     }
 }
 pub fn admitted(e: &MarketCalendarEntry) -> bool {

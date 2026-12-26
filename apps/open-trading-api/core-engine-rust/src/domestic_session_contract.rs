@@ -1,5 +1,6 @@
 //! Domestic-session contract boundary projection and fixture DTOs shared by
 //! WTS and BT. Pure contract reader; no runtime order state.
+use anyhow::Context;
 use std::sync::OnceLock;
 
 #[allow(dead_code)]
@@ -38,6 +39,59 @@ pub(crate) fn boundary(name: &str) -> i32 {
         .boundaries
         .get(name)
         .unwrap_or_else(|| panic!("missing domestic boundary {name}"))
+}
+
+pub(crate) fn effective_windows<I, F>(
+    contract: &crate::calendar_contract::Contract,
+    entry: &crate::calendar_types::MarketCalendarEntry<I>,
+    official_windows: F,
+) -> anyhow::Result<Vec<crate::calendar_contract::Window>>
+where
+    F: FnOnce(
+        &crate::calendar_types::MarketCalendarEntry<I>,
+        &crate::calendar_contract::Contract,
+    ) -> anyhow::Result<Vec<crate::calendar_contract::Window>>,
+{
+    if entry.is_official_tagged() {
+        return official_windows(entry, contract);
+    }
+    let axis = if entry.market == "us" {
+        "us"
+    } else {
+        &entry.venue
+    };
+    let defaults = contract.axes.get(axis).context("unknown window axis")?;
+    let Some(overrides) = &entry.boundary_overrides else {
+        return Ok(defaults.clone());
+    };
+    overrides
+        .windows
+        .iter()
+        .map(|w| {
+            let declared = defaults
+                .iter()
+                .find(|d| d.code == w.window_code)
+                .context("unknown override code")?;
+            let offset = declared.start.div_euclid(86400) * 86400;
+            let start = crate::calendar_contract::clock_seconds(&w.start)? + offset;
+            let end = crate::calendar_contract::clock_seconds(&w.end)? + offset;
+            // N1 replacement windows are half-open intervals. An auction's
+            // end is its print boundary, just as source_window_ref declares.
+            // A one-second interval explicitly represents the point itself.
+            let (start, end) = if declared.emission == "SinglePrintAtBoundary" {
+                let point = if end - start == 1 { start } else { end };
+                (point, point + 1)
+            } else {
+                (start, end)
+            };
+            Ok(crate::calendar_contract::Window {
+                code: w.window_code.clone(),
+                start,
+                end,
+                emission: declared.emission.clone(),
+            })
+        })
+        .collect()
 }
 
 // Preserve typed deserialization of the full contract; order projection fields

@@ -1,6 +1,6 @@
 //! Official-calendar parser, canonicalization, entry projection and decision
 //! core shared byte-for-byte by the WTS and BT engines. No generation loading.
-use crate::calendar_types::MarketCalendarEntry;
+use crate::calendar_types::{CalendarProof, CalendarState, MarketCalendarEntry};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -585,4 +585,57 @@ pub(crate) fn decision(
 /// True when the row carries published official-calendar evidence.
 pub(crate) fn tagged<I>(e: &MarketCalendarEntry<I>) -> bool {
     e.is_official_tagged()
+}
+
+pub(crate) fn ledger_entry<I>(
+    status: &Value,
+    doc: &Value,
+    entries: &BTreeMap<(String, String), Value>,
+    local_failures: &Value,
+    venue: &str,
+    day: &str,
+    now: DateTime<Utc>,
+) -> Result<MarketCalendarEntry<I>> {
+    let r = entries
+        .get(&(venue.into(), day.into()))
+        .context("official date absent")?;
+    let decision = decision(status, doc, entries, local_failures, venue, day, now);
+    let admissible = decision["date_admissible"] == true;
+    let mut proof = CalendarProof::<I> {
+        import: None,
+        official: Some(crate::official_calendar_core::OfficialEvidence::<I> {
+            generation_sha256: text(&doc["generation_sha256"]).into(),
+            entry: r.clone(),
+            observed: None,
+            verified: admissible,
+            health_failures: decision["failures"].clone(),
+        }),
+        proof_id: String::new(),
+        kind: "official_schedule_v1".into(),
+        provider_record_refs: vec![],
+        raw_response_refs: vec![],
+        request_hashes: vec![],
+        response_hashes: vec![],
+        end_proofs: vec![],
+        source_refs: vec![],
+        source_row_hashes: vec![],
+    };
+    let state = if admissible {
+        proof.kind = text(&r["proof"]["kind"]).into();
+        proof.proof_id = text(&r["proof"]["proof_sha256"]).into();
+        serde_json::from_value(r["state"].clone())?
+    } else {
+        CalendarState::Unverified
+    };
+    Ok(MarketCalendarEntry {
+        basis: state.basis().into(),
+        market: "kr".into(),
+        venue: venue.into(),
+        date: day.into(),
+        state,
+        source: "official:published_schedule".into(),
+        proof,
+        boundary_overrides: None,
+        holiday_observation: None,
+    })
 }
