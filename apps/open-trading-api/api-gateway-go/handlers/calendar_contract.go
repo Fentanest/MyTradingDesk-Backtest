@@ -235,6 +235,7 @@ func cachedOfficialReadiness(root string, now time.Time) officialObject {
 		}
 		return officialObject{"status": "not_ready", "reason": "official_calendar_building"}
 	}
+	stale := c.facts
 	c.building = true
 	c.mu.Unlock()
 	go func() {
@@ -243,6 +244,9 @@ func cachedOfficialReadiness(root string, now time.Time) officialObject {
 		c.key, c.facts, c.building = key, facts, false
 		c.mu.Unlock()
 	}()
+	if stale != nil {
+		return stale.render(now)
+	}
 	return officialObject{"status": "not_ready", "reason": "official_calendar_building"}
 }
 

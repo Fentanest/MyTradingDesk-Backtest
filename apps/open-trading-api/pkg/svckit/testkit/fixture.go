@@ -55,7 +55,7 @@ func parseRedisFixtureURL(raw string) (string, int, error) {
 }
 
 // FixtureExecutionWindow is the stdlib-only fixture window shared by broker
-// client tests; callers adapt the two bounds to order-guard-go's window type.
+// client tests; callers adapt the two bounds to the caller's execution window type.
 func FixtureExecutionWindow() (startUTC, endUTC int64) {
 	return 1767225600, 1798761600
 }

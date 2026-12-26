@@ -53,6 +53,8 @@ func Parse(layout, value string) (time.Time, error) {
 func MarketLocation(zone string) *time.Location {
 	trimmed := strings.TrimSpace(zone)
 	switch trimmed {
+	case "":
+		return nil
 	case "Asia/Seoul":
 		return kst.Location()
 	case "America/New_York":

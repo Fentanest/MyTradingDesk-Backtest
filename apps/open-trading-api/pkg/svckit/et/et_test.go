@@ -133,6 +133,11 @@ func TestMarketLocation(t *testing.T) {
 	if got := MarketLocation("not/a-zone"); got != nil {
 		t.Errorf("MarketLocation(invalid) = %v, want nil", got)
 	}
+	for _, blank := range []string{"", "   ", "\t\n "} {
+		if got := MarketLocation(blank); got != nil {
+			t.Errorf("MarketLocation(%q) = %v, want nil", blank, got)
+		}
+	}
 	if got := MarketLocation("  Asia/Seoul  "); got != kst.Location() {
 		t.Errorf("MarketLocation(trimmed Seoul) = %v, want shared KST location", got)
 	}

@@ -10,10 +10,15 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
 	"github.com/gofiber/fiber/v2"
 )
+
+// Core readiness can take 2.2s under I/O load; reuse one IPv4 transport to avoid FD leaks.
+var healthProbeClient = &http.Client{Timeout: 4 * time.Second, Transport: netdial.IPv4Transport()}
 
 type UpstreamHealth struct {
 	Name       string         `json:"name"`
@@ -39,11 +44,24 @@ func RegisterHealth(app *fiber.App, d *Deps, configLoaded bool) {
 	}
 	ready := func(c *fiber.Ctx) error {
 		calendar := calendarReaderReadinessFor(d)
-		upstreams := []UpstreamHealth{
-			probeUpstream("rust", d.RustEngine, "/health/ready"),
-			probeUpstream("lean", d.LeanBacktest, "/health/ready"),
-			probeUpstream("ls_coordinator", d.LSCoordinator, "/health/ready"),
+		specs := [3]struct {
+			name string
+			url  string
+		}{
+			{"rust", d.RustEngine},
+			{"lean", d.LeanBacktest},
+			{"ls_coordinator", d.LSCoordinator},
 		}
+		upstreams := make([]UpstreamHealth, len(specs))
+		var wg sync.WaitGroup
+		wg.Add(len(specs))
+		for i, spec := range specs {
+			go func(idx int, name, baseURL string) {
+				defer wg.Done()
+				upstreams[idx] = probeUpstream(name, baseURL, "/health/ready")
+			}(i, spec.name, spec.url)
+		}
+		wg.Wait()
 
 		overallStatus := "healthy"
 		if calendar["status"] == "unavailable" {
@@ -86,8 +104,6 @@ func probeUpstream(name, baseURL, healthPath string) UpstreamHealth {
 		}
 	}
 
-	// Core readiness can take 2.2s under I/O load; leave room for its evidence checks.
-	client := &http.Client{Timeout: 4 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(baseURL, "/")+healthPath, nil)
 	if err != nil {
 		return UpstreamHealth{
@@ -99,7 +115,7 @@ func probeUpstream(name, baseURL, healthPath string) UpstreamHealth {
 		}
 	}
 
-	resp, err := client.Do(req)
+	resp, err := healthProbeClient.Do(req)
 	if err != nil {
 		return UpstreamHealth{
 			Name:       name,

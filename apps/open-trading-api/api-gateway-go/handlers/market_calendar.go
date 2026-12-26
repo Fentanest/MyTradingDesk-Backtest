@@ -730,6 +730,9 @@ func (s *MarketCalendarService) recordNoLedgerFailure() *generationFailure {
 	}
 	path := filepath.Join(s.root, "market-ledger.json")
 	info, statErr := os.Stat(path)
+	if statErr == nil {
+		return nil
+	}
 	recorder := &marketLedgerGeneration{files: map[string]marketLedgerFile{path: {info: info, missing: os.IsNotExist(statErr)}}}
 	s.ledgerLoading = recorder
 	snapshot := s.buildImportReadiness(nil)

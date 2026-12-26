@@ -24,6 +24,7 @@ import (
 
 	svccred "github.com/fentanest/mytradingdesk/pkg/svckit/credentialstatus"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/fsutil"
+	"github.com/fentanest/mytradingdesk/pkg/svckit/netdial"
 	"github.com/fentanest/mytradingdesk/pkg/svckit/sanitize"
 	"github.com/gofiber/fiber/v2"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/credentialstatus"
@@ -183,6 +184,8 @@ func collectSystemStatus(d *Deps, configLoaded bool, now time.Time) map[string]a
 	return status
 }
 
+var systemProbeClient = &http.Client{Transport: netdial.IPv4Transport()}
+
 func fetchSystemProbe(spec systemProbeSpec, checkedAt time.Time) probeResult {
 	probe := sanitizedProbe{Name: spec.Name, Status: "unavailable", CheckedAt: checkedAt.Format(time.RFC3339Nano)}
 	if strings.TrimSpace(spec.BaseURL) == "" {
@@ -196,7 +199,7 @@ func fetchSystemProbe(spec systemProbeSpec, checkedAt time.Time) probeResult {
 		probe.Status = "invalid_configuration"
 		return probeResult{probe: probe}
 	}
-	response, err := http.DefaultClient.Do(request)
+	response, err := systemProbeClient.Do(request)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			probe.Status = "timeout"
