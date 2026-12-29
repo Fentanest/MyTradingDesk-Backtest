@@ -185,6 +185,7 @@ export function StrategyFlowEditor({
   );
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [bgError, setBgError] = useState("");
   const [dialogError, setDialogError] = useState("");
 
   // Dialog states
@@ -249,6 +250,9 @@ export function StrategyFlowEditor({
   const lastOpenedYamlRef = useRef<string | undefined>(undefined);
   const lastApplyErrorRef = useRef<string>("");
   const lastDeletedKeyRef = useRef<number | undefined>(undefined);
+  const pendingExternalDeleteRef = useRef<
+    Map<string, { sessionAtDelete: number; stateAtDelete: BuilderState }>
+  >(new Map());
   const lastExternalKeyRef = useRef<number | undefined>(undefined);
   const lastStrategyOpenReqKeyRef = useRef<number | undefined>(undefined);
   const lastNewKeyRef = useRef<number | undefined>(undefined);
@@ -402,6 +406,8 @@ export function StrategyFlowEditor({
     () => [...new Set([...strategies.map((s) => s.id), ...templates.map((t) => t.id)])],
     [strategies, templates],
   );
+  const existingIdsRef = useRef(existingIds);
+  existingIdsRef.current = existingIds;
   const orderErrors = useMemo(() => strategyOrderErrors(state.strategyOrder), [state.strategyOrder]);
   const orderBacktestNotice = useMemo(
     () => strategyOrderBacktestOnlyNotice(state.strategyOrder),
@@ -795,18 +801,44 @@ export function StrategyFlowEditor({
     });
   }, [selectedStrategyId, selectionRequestKey]);
 
-  // Handle strategy deleted from host tree
-  useEffect(() => {
-    if (!deletedStrategyEvent || deletedStrategyEvent.key === lastDeletedKeyRef.current) return;
-    lastDeletedKeyRef.current = deletedStrategyEvent.key;
-    setLastDeleted({ id: deletedStrategyEvent.id, name: deletedStrategyEvent.id });
-    if (artifact?.id === deletedStrategyEvent.id) {
+  const finalizeDeletedStrategy = useCallback(
+    (
+      deletedId: string,
+      deletedName: string,
+      opts: {
+        sameSessionAndArtifact: boolean;
+        editedAfterDeleteStart: boolean;
+        closeInternalDialog?: boolean;
+      },
+    ) => {
+      setLastDeleted({ id: deletedId, name: deletedName });
+      if (!opts.sameSessionAndArtifact) {
+        setNotice(`'${deletedName}' 전략을 목록에서 삭제했습니다. 현재 편집 중인 내용은 유지됩니다.`);
+        return;
+      }
+      if (opts.editedAfterDeleteStart) {
+        if (opts.closeInternalDialog) {
+          setDeleteDialogOpen(false);
+          setDialogError("");
+        }
+        lastSelectedIdRef.current = null;
+        artifactRef.current = null;
+        setArtifact(null);
+        setBaseDoc(null);
+        setSavedSource("");
+        setNotice(`'${deletedName}' 서버 전략이 삭제되어 현재 수정 내용은 미저장 초안으로 유지됩니다.`);
+        return;
+      }
       ++openSeqRef.current;
       ++historySeqRef.current;
       setVersions([]);
       setFetchBusy(false);
-      const fresh = createStarterState("blank", existingIds.filter((id) => id !== deletedStrategyEvent.id));
+      const fresh = createStarterState("blank", existingIdsRef.current.filter((id) => id !== deletedId));
       const freshYaml = buildYamlString(fresh);
+      if (opts.closeInternalDialog) {
+        setDeleteDialogOpen(false);
+        setDialogError("");
+      }
       lastSelectedIdRef.current = null;
       lastValidYamlRef.current = freshYaml;
       artifactRef.current = null;
@@ -816,10 +848,44 @@ export function StrategyFlowEditor({
       setBaseDoc(null);
       bumpSessionKey();
       setSavedSource(freshYaml);
-      setNotice("삭제된 전략을 편집기에서 닫았습니다.");
+      setNotice(`'${deletedName}' 전략을 삭제했습니다. YAML · 이력 창에서 복원할 수 있습니다.`);
+    },
+    [bumpSessionKey],
+  );
+
+  // Handle strategy deleted from host tree
+  useEffect(() => {
+    if (!deletedStrategyEvent || deletedStrategyEvent.key === lastDeletedKeyRef.current) return;
+    lastDeletedKeyRef.current = deletedStrategyEvent.key;
+    if (deletedStrategyEvent.phase === "started") {
+      if (artifactRef.current?.id === deletedStrategyEvent.id) {
+        pendingExternalDeleteRef.current.set(deletedStrategyEvent.id, {
+          sessionAtDelete: sessionKeyRef.current,
+          stateAtDelete: stateRef.current,
+        });
+      }
+      return;
     }
+    if (deletedStrategyEvent.phase === "failed") {
+      pendingExternalDeleteRef.current.delete(deletedStrategyEvent.id);
+      return;
+    }
+    const snap = pendingExternalDeleteRef.current.get(deletedStrategyEvent.id);
+    pendingExternalDeleteRef.current.delete(deletedStrategyEvent.id);
+    const sameSessionAndArtifact =
+      artifactRef.current?.id === deletedStrategyEvent.id &&
+      (!snap || sessionKeyRef.current === snap.sessionAtDelete);
+    const editedAfterDeleteStart = snap ? stateRef.current !== snap.stateAtDelete : dirtyRef.current;
+    const deletedName =
+      deletedStrategyEvent.name ||
+      (artifactRef.current?.id === deletedStrategyEvent.id ? artifactRef.current.name : undefined) ||
+      deletedStrategyEvent.id;
+    finalizeDeletedStrategy(deletedStrategyEvent.id, deletedName, {
+      sameSessionAndArtifact,
+      editedAfterDeleteStart,
+    });
     void refreshLists();
-  }, [artifact?.id, bumpSessionKey, deletedStrategyEvent, existingIds, refreshLists]);
+  }, [deletedStrategyEvent, finalizeDeletedStrategy, refreshLists]);
 
   useEffect(() => {
     if (!newStrategyRequestKey || newStrategyRequestKey === lastNewKeyRef.current) return;
@@ -899,6 +965,7 @@ export function StrategyFlowEditor({
       return false;
     }
     const sessionAtSave = sessionKeyRef.current;
+    const openSeqAtSave = openSeqRef.current;
     const wasTemplate = isTemplate;
     const targetState = wasTemplate ? cloneStrategyWithNewId(state, existingIds) : state;
     const expectedHash: string | null =
@@ -947,14 +1014,16 @@ export function StrategyFlowEditor({
       return true;
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : "전략을 저장하지 못했습니다.";
-      if (options?.fromUnsavedDialog && unsavedDialogOpenRef.current && options.moveSeq === saveMoveSeqRef.current) {
-        setDialogError(rawMsg);
+      const movedOrMovingAway =
+        sessionKeyRef.current !== sessionAtSave || openSeqRef.current !== openSeqAtSave;
+      if (movedOrMovingAway) {
+        setBgError(`'${targetName}' 전략 저장에 실패했습니다: ${rawMsg}`);
+      } else {
+        if (options?.fromUnsavedDialog && unsavedDialogOpenRef.current && options.moveSeq === saveMoveSeqRef.current) {
+          setDialogError(rawMsg);
+        }
+        setError(rawMsg);
       }
-      setError(
-        sessionKeyRef.current === sessionAtSave
-          ? rawMsg
-          : `'${targetName}' 전략 저장에 실패했습니다: ${rawMsg}`,
-      );
       return false;
     } finally {
       endMutate();
@@ -1002,11 +1071,13 @@ export function StrategyFlowEditor({
     } catch (err) {
       // Never replace the currently open strategy on failed duplicate save.
       const rawMsg = err instanceof Error ? err.message : "복제에 실패했습니다.";
-      setError(
-        sessionKeyRef.current === sessionAtStart
-          ? `복제에 실패했습니다: ${rawMsg}`
-          : `'${sourceName}' 전략 복제에 실패했습니다: ${rawMsg}`,
-      );
+      const movedOrMovingAway =
+        sessionKeyRef.current !== sessionAtStart || openSeqRef.current !== seqAtStart;
+      if (movedOrMovingAway) {
+        setBgError(`'${sourceName}' 전략 복제에 실패했습니다: ${rawMsg}`);
+      } else {
+        setError(`복제에 실패했습니다: ${rawMsg}`);
+      }
     } finally {
       endMutate();
     }
@@ -1014,7 +1085,7 @@ export function StrategyFlowEditor({
 
   const handleConfirmDelete = async () => {
     if (!artifact || isTemplate) return;
-    ++openSeqRef.current;
+    const openSeqAtDelete = ++openSeqRef.current;
     setFetchBusy(false);
     const sessionAtDelete = sessionKeyRef.current;
     const stateAtDelete = stateRef.current;
@@ -1026,50 +1097,28 @@ export function StrategyFlowEditor({
     setDialogError("");
     try {
       await api.deleteStrategyYaml(deletedId, deletedSha);
-      setLastDeleted({ id: deletedId, name: deletedName });
+      const sameSessionAndArtifact =
+        sessionKeyRef.current === sessionAtDelete && artifactRef.current?.id === deletedId;
+      const editedAfterDeleteStart = stateRef.current !== stateAtDelete;
+      finalizeDeletedStrategy(deletedId, deletedName, {
+        sameSessionAndArtifact,
+        editedAfterDeleteStart,
+        closeInternalDialog: true,
+      });
       await refreshLists();
       onStrategiesMutated?.({ kind: "deleted", id: deletedId });
-      if (sessionKeyRef.current === sessionAtDelete && artifactRef.current?.id === deletedId) {
-        if (stateRef.current === stateAtDelete) {
-          const fresh = createStarterState("blank", existingIds.filter((id) => id !== deletedId));
-          const freshYaml = buildYamlString(fresh);
-          ++historySeqRef.current;
-          setVersions([]);
-          setDeleteDialogOpen(false);
-          setDialogError("");
-          lastSelectedIdRef.current = null;
-          lastValidYamlRef.current = freshYaml;
-          artifactRef.current = null;
-          setState(fresh);
-          setOrderOffsetUnit(strategyOrderOffsetModeOf(fresh.strategyOrder));
-          setArtifact(null);
-          setBaseDoc(null);
-          bumpSessionKey();
-          setSavedSource(freshYaml);
-          setNotice(`'${deletedName}' 전략을 삭제했습니다. YAML · 이력 창에서 복원할 수 있습니다.`);
-        } else {
-          setDeleteDialogOpen(false);
-          setDialogError("");
-          lastSelectedIdRef.current = null;
-          artifactRef.current = null;
-          setArtifact(null);
-          setBaseDoc(null);
-          setSavedSource("");
-          setNotice(`'${deletedName}' 서버 전략이 삭제되어 현재 수정 내용은 미저장 초안으로 유지됩니다.`);
-        }
-      } else {
-        setNotice(`'${deletedName}' 전략을 목록에서 삭제했습니다. 현재 편집 중인 내용은 유지됩니다.`);
-      }
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : "전략을 삭제하지 못했습니다.";
-      if (deleteDialogOpenRef.current && sessionKeyRef.current === sessionAtDelete) {
-        setDialogError(rawMsg);
+      const movedOrMovingAway =
+        sessionKeyRef.current !== sessionAtDelete || openSeqRef.current !== openSeqAtDelete;
+      if (movedOrMovingAway) {
+        setBgError(`'${deletedName}' 전략 삭제에 실패했습니다: ${rawMsg}`);
+      } else {
+        if (deleteDialogOpenRef.current) {
+          setDialogError(rawMsg);
+        }
+        setError(rawMsg);
       }
-      setError(
-        sessionKeyRef.current === sessionAtDelete
-          ? rawMsg
-          : `'${deletedName}' 전략 삭제에 실패했습니다: ${rawMsg}`,
-      );
     } finally {
       endMutate();
     }
@@ -1218,16 +1267,35 @@ export function StrategyFlowEditor({
           applyOpenedYaml(restored.yaml, restored, `'${restored.name}' 전략을 선택한 버전으로 복원했습니다.`);
           await loadHistoryForId(restored.id);
           setYamlDialogOpen(false);
+        } else if (
+          sessionKeyRef.current === sessionAtStart &&
+          artifactRef.current?.id === restored.id &&
+          stateRef.current !== stateAtStart
+        ) {
+          artifactRef.current = restored;
+          setArtifact(restored);
+          setSavedSource(restored.yaml);
+          try {
+            const parsed = parseYamlToBuilderState(restored.yaml);
+            setBaseDoc(parsed.validationErrors.length === 0 ? { source: restored.yaml, state: parsed.state } : null);
+          } catch {
+            setBaseDoc(null);
+          }
+          setNotice(
+            `'${restored.name}' 서버 파일이 선택한 버전으로 복원되었습니다. 현재 편집 중인 수정 내용은 유지되며 바로 [저장]하거나 [복제]할 수 있습니다.`,
+          );
         } else {
           setNotice(`'${restored.name}' 전략을 선택한 버전으로 복원했습니다. 현재 편집 중인 내용은 유지됩니다.`);
         }
       } catch (err) {
         const rawMsg = err instanceof Error ? err.message : "버전 복원에 실패했습니다.";
-        setError(
-          sessionKeyRef.current === sessionAtStart
-            ? rawMsg
-            : `'${targetLabel}' 전략 버전 복원에 실패했습니다: ${rawMsg}`,
-        );
+        const movedOrMovingAway =
+          sessionKeyRef.current !== sessionAtStart || openSeqRef.current !== seqAtStart;
+        if (movedOrMovingAway) {
+          setBgError(`'${targetLabel}' 전략 버전 복원에 실패했습니다: ${rawMsg}`);
+        } else {
+          setError(rawMsg);
+        }
       } finally {
         endMutate();
       }
@@ -1585,6 +1653,14 @@ export function StrategyFlowEditor({
         </div>
       )}
 
+      {bgError && (
+        <div className="sfe-banner sfe-banner--error" role="alert" data-testid="strategy-bg-error">
+          <span style={{ whiteSpace: "pre-wrap" }}>{bgError}</span>
+          <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setBgError("")}>
+            닫기
+          </button>
+        </div>
+      )}
       {error && (
         <div className="sfe-banner sfe-banner--error" role="alert">
           <span style={{ whiteSpace: "pre-wrap" }}>{error}</span>

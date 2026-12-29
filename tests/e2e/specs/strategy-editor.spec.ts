@@ -2222,8 +2222,8 @@ watch_bot:
     await tree.locator('button.mr-tree-select', { hasText: name }).first().click();
   };
 
-  // 3a) A saving (800ms) -> click B -> 「계속 편집」 keeps [저장] disabled (처리 중…) with 0 extra PUT / 0 409
-  putDelayById.set('strat_a', 800);
+  // 3a) A saving (1800ms) -> click B -> 「계속 편집」 keeps [저장] disabled (처리 중…) with 0 extra PUT / 0 409
+  putDelayById.set('strat_a', 1800);
   await nameInput.fill('전략 A 저장중 유지');
   const putsBefore3a = putLog.length;
   await saveBtn.click();
@@ -2788,4 +2788,405 @@ watch_bot:
   await expect(nameInput).toHaveValue('전략 B 삭제경합 미저장');
   await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
   deleteDelayMs = 0;
+});
+
+test('R10 (BT): R9-MINOR-1 사이드바 삭제 초안 보존·R9-MINOR-2 선행 503 4종 bgError 유지·참고 복원 중 수정 즉시 200 저장', async ({ page }) => {
+  test.setTimeout(90_000);
+  const stratA = `version: "1.2"
+metadata:
+  name: 전략 A
+  description: R10 BT A
+  tags: []
+strategy:
+  id: strat_a
+  category: trend
+  builder_mode: stage_builder
+  indicators:
+    - id: sma
+      alias: sma_fast
+      params: { period: 5, source: close }
+      output: value
+  entry:
+    logic: AND
+    conditions:
+      - indicator: sma_fast
+        operator: greater_than
+        value: 100
+  exit:
+    logic: OR
+    conditions: []
+risk:
+  stop_loss:
+    enabled: true
+    percent: 5
+watch_bot:
+  signal_timeframe: 1d
+`;
+  const stratB = stratA
+    .replace('전략 A', '전략 B')
+    .replace('R10 BT A', 'R10 BT B')
+    .replace('strat_a', 'strat_b')
+    .replace('value: 100', 'value: 200');
+  const stratARestored = stratA.replace('percent: 5', 'percent: 8').replace('value: 100', 'value: 777');
+
+  const docs = new Map<string, string>([
+    ['strat_a', stratA],
+    ['strat_b', stratB],
+  ]);
+  const putLog: Array<{ id: string; yaml: string; status: number }> = [];
+  const deleteLog: Array<{ id: string; status: number }> = [];
+  const putDelayById = new Map<string, number>();
+  const getDelayById = new Map<string, number>();
+  let duplicateDelayMs = 0;
+  let duplicateFail = false;
+  let deleteDelayMs = 0;
+  let deleteFail = false;
+  let restoreDelayMs = 0;
+  let restoreFail = false;
+  let failPutId: string | null = null;
+  let restoreCount = 0;
+
+  // Deterministic pre-open 503 barrier: ensures mutation fails BEFORE GET B resolves
+  let getBStartedResolve: (() => void) | null = null;
+  let getBStartedPromise: Promise<void> | null = null;
+  let mutationFailedResolve: (() => void) | null = null;
+  let mutationFailedPromise: Promise<void> | null = null;
+  const armPreOpenRace = () => {
+    getBStartedPromise = new Promise<void>((resolve) => {
+      getBStartedResolve = resolve;
+    });
+    mutationFailedPromise = new Promise<void>((resolve) => {
+      mutationFailedResolve = resolve;
+    });
+  };
+  const disarmPreOpenRace = () => {
+    getBStartedResolve = null;
+    getBStartedPromise = null;
+    mutationFailedResolve = null;
+    mutationFailedPromise = null;
+  };
+  const waitWithTimeout = (p: Promise<void> | null, ms: number) =>
+    p ? Promise.race([p, new Promise<void>((r) => setTimeout(r, ms))]) : Promise.resolve();
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const api = new URL(req.url()).pathname.replace(/^\/backtest(?=\/api\/)/, '');
+    if (!api.startsWith('/api/')) return route.fallback();
+    const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+    if (api === '/api/system/ops-session') return reply({ authenticated: true, required: false });
+    if (api === '/api/strategy/signal-preview') {
+      return reply({
+        status: 'success',
+        candles: [],
+        indicators: [],
+        signals: [],
+        meta: { market: 'kr', symbol: '005930', timeframe: '1d', timezone: 'Asia/Seoul', bar_count: 0, truncated: false, warnings: [] },
+      });
+    }
+    if (api === '/api/backtest/confirmed-end-date') return reply({ data: { end_date: '2026-06-30' } });
+    if (api === '/api/candles/provider-bad-rows/summary') return reply({ schema_version: 2, unhandled_gap_count: 0, approved_excluded_gap_count: 0 });
+    if (api === '/api/strategies') {
+      return reply({
+        strategies: [...docs.entries()].map(([id, y]) => ({
+          id,
+          name: y.match(/name:\s*(.+)/)?.[1]?.trim() ?? id,
+        })),
+      });
+    }
+    if (api === '/api/files/templates') return reply({ success: true, data: [] });
+    if (api === '/api/backtest/jobs') return reply({ success: true, data: [] });
+    if (api === '/api/files/validate') {
+      const body = req.postDataBuffer()?.toString('utf8') ?? '';
+      const y = extractMultipartField(body, 'file');
+      const ctx = extractMultipartField(body, 'context') || '{}';
+      return reply({ success: true, data: { valid: true, source_hash: sha(y), context_hash: sha(ctx), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (api === '/api/backtest/check') {
+      const rawBody = req.postData() ?? '{}';
+      const payload = req.postDataJSON() as { yaml_content?: string; strategy_id?: string };
+      const y = payload.yaml_content ?? (payload.strategy_id ? docs.get(payload.strategy_id) ?? '' : '');
+      return reply({ data: { source_hash: sha(y), context_hash: sha(rawBody), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (/\/api\/strategies\/[^/]+\/versions\/[^/]+\/restore$/.test(api)) {
+      const id = api.split('/')[3];
+      if (restoreFail && getBStartedPromise) {
+        await waitWithTimeout(getBStartedPromise, 3000);
+      }
+      if (restoreDelayMs > 0) await new Promise((r) => setTimeout(r, restoreDelayMs));
+      if (restoreFail) {
+        mutationFailedResolve?.();
+        return reply({ success: false, message: '서버 일시 오류 (503)' }, 503);
+      }
+      restoreCount += 1;
+      docs.set(id, stratARestored);
+      return reply({
+        success: true,
+        data: {
+          id,
+          storage_id: id,
+          name: '전략 A',
+          yaml: stratARestored,
+          source_sha256: sha(stratARestored),
+          readonly: false,
+          template: false,
+        },
+      });
+    }
+    if (/\/api\/strategies\/[^/]+\/versions$/.test(api)) {
+      return reply({
+        success: true,
+        data: { versions: [{ version_id: 'v_r10_1', saved_at: '2026-12-30 01:00 (R10버전)', sha256: 'a'.repeat(64) }] },
+      });
+    }
+    if (/\/api\/strategies\/[^/]+\/yaml$/.test(api)) {
+      const id = api.split('/').at(-2)!;
+      if (req.method() === 'GET') {
+        if (id === 'strat_b' && getBStartedResolve) {
+          getBStartedResolve();
+        }
+        const gDelay = getDelayById.get(id) ?? 0;
+        if (id === 'strat_b' && mutationFailedPromise) {
+          await waitWithTimeout(mutationFailedPromise, 3000);
+          await new Promise((r) => setTimeout(r, Math.max(gDelay, 200)));
+        } else if (gDelay > 0) {
+          await new Promise((r) => setTimeout(r, gDelay));
+        }
+        const y = docs.get(id) ?? '';
+        const name = y.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+        return reply({ success: true, data: { id, storage_id: id, name, yaml: y, source_sha256: sha(y), readonly: false, template: false } });
+      }
+      if (req.method() === 'DELETE') {
+        if (deleteFail && getBStartedPromise) {
+          await waitWithTimeout(getBStartedPromise, 3000);
+        }
+        if (deleteDelayMs > 0) await new Promise((r) => setTimeout(r, deleteDelayMs));
+        if (deleteFail) {
+          deleteLog.push({ id, status: 503 });
+          mutationFailedResolve?.();
+          return reply({ success: false, message: '서버 일시 오류 (503)' }, 503);
+        }
+        deleteLog.push({ id, status: 200 });
+        docs.delete(id);
+        return reply({ success: true, data: { id, deleted: true } });
+      }
+      if (req.method() === 'PUT') {
+        const body = req.postDataJSON() as { yaml_content: string; expected_sha256?: string | null };
+        const isDup = id.includes('_copy');
+        const shouldFail = (isDup && duplicateFail) || (!isDup && failPutId === id);
+        if (shouldFail && getBStartedPromise) {
+          await waitWithTimeout(getBStartedPromise, 3000);
+        }
+        const delayMs = isDup ? duplicateDelayMs : (putDelayById.get(id) ?? 0);
+        if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        if (shouldFail) {
+          putLog.push({ id, yaml: body.yaml_content, status: 503 });
+          mutationFailedResolve?.();
+          return reply({ success: false, message: '서버 일시 오류 (503)' }, 503);
+        }
+        const existing = docs.get(id);
+        if (existing && body.expected_sha256 && body.expected_sha256 !== sha(existing)) {
+          putLog.push({ id, yaml: body.yaml_content, status: 409 });
+          return reply({ success: false, message: 'CAS 충돌 (409)' }, 409);
+        }
+        docs.set(id, body.yaml_content);
+        putLog.push({ id, yaml: body.yaml_content, status: 200 });
+        const name = body.yaml_content.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+        return reply({ success: true, data: { id, storage_id: id, name, yaml: body.yaml_content, source_sha256: sha(body.yaml_content), readonly: false, template: false } });
+      }
+    }
+    return route.fallback();
+  });
+
+  const clearAndType = async (locator: import('@playwright/test').Locator, text: string) => {
+    await locator.click();
+    await locator.press('ControlOrMeta+a');
+    await locator.press('Backspace');
+    for (const ch of text) {
+      await page.keyboard.type(ch);
+    }
+  };
+  const clearOnly = async (locator: import('@playwright/test').Locator) => {
+    await locator.click();
+    await locator.press('ControlOrMeta+a');
+    await locator.press('Backspace');
+  };
+
+  await page.goto(`${base}/backtest/backtest?tab=design&id=strat_a&market=kr&symbol=005930`);
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  const nameInput = page.getByLabel('전략 이름');
+  await expect(nameInput).toHaveValue('전략 A');
+  const saveBtn = page.getByRole('button', { name: '저장', exact: true });
+  const protSection = page.locator('section[aria-label="상시 보호 규칙"]');
+  const dirtyDlg = page.getByTestId('unsaved-changes-dialog');
+  const bgErrBanner = page.getByTestId('strategy-bg-error');
+  const tree = page.locator('[aria-label="내 전략 트리"]');
+  const clickSidebar = async (label: string) => {
+    await tree.locator('button.mr-tree-select', { hasText: label }).first().click();
+  };
+
+  // --- 1. R9-MINOR-1: Left sidebar [내 전략 트리] delayed delete on A -> cancel -> edit A name & clear stop-loss % -> delete finishes -> unsaved draft kept -> fix % -> save 200 OK ---
+  await protSection.getByRole('button', { name: /^손절/ }).click();
+  const slPct = protSection.getByLabel('손절 폭 (%)');
+  await expect(slPct).toHaveValue('5');
+
+  deleteDelayMs = 600;
+  await tree.getByRole('button', { name: '전략 A 삭제', exact: true }).click();
+  const sidebarDelDlg = page.locator('dialog[open]');
+  await expect(sidebarDelDlg).toContainText('전략 삭제 확인');
+  await expect(sidebarDelDlg).toContainText('전략 A');
+  await sidebarDelDlg.getByRole('button', { name: '삭제', exact: true }).click();
+  await sidebarDelDlg.getByRole('button', { name: '취소', exact: true }).click();
+  await expect(sidebarDelDlg).toHaveCount(0);
+
+  await nameInput.fill('전략 A 사이드바삭제 초안유지');
+  await clearOnly(slPct);
+  await expect(slPct).toHaveValue('');
+  await expect(saveBtn).toBeDisabled();
+
+  await expect.poll(() => deleteLog.length).toBe(1);
+  expect(deleteLog[0]).toEqual({ id: 'strat_a', status: 200 });
+  await page.waitForTimeout(150);
+  await expect(nameInput).toHaveValue('전략 A 사이드바삭제 초안유지');
+  await expect(slPct).toHaveValue('');
+  await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
+  await expect(saveBtn).toBeDisabled();
+  deleteDelayMs = 0;
+
+  // Fix % and click [저장] -> 200 OK
+  await clearAndType(slPct, '4.5');
+  await expect(saveBtn).toBeEnabled();
+  const putsBeforeMinor1Save = putLog.length;
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBeforeMinor1Save + 1);
+  expect(putLog.at(-1)?.status).toBe(200);
+  expect(putLog.at(-1)?.yaml).toContain('전략 A 사이드바삭제 초안유지');
+  expect(putLog.at(-1)?.yaml).toMatch(/percent:\s*4\.5\b/);
+
+  // Restore clean strat_a for R9-MINOR-2 tests
+  docs.set('strat_a', stratA);
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+
+  // --- 2. R9-MINOR-2: Pre-open 503 race for all 4 mutations (save, duplicate, restoreVersion, delete) ---
+  getDelayById.set('strat_b', 500);
+
+  // (2a) save pre-open 503
+  armPreOpenRace();
+  putDelayById.set('strat_a', 150);
+  failPutId = 'strat_a';
+  await nameInput.fill('전략 A 선행저장실패');
+  const putsBefore2a = putLog.length;
+  await saveBtn.click();
+  await clickSidebar('전략 B');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(dirtyDlg).toBeHidden();
+  await expect(nameInput).toHaveValue('전략 B');
+  await expect.poll(() => putLog.length).toBe(putsBefore2a + 1);
+  expect(putLog.at(-1)?.status).toBe(503);
+  await expect(bgErrBanner).toBeVisible();
+  await expect(bgErrBanner).toHaveAttribute('role', 'alert');
+  await expect(bgErrBanner).toContainText('전략 A 선행저장실패');
+  await expect(bgErrBanner).toContainText('저장에 실패');
+  await bgErrBanner.getByRole('button', { name: '닫기', exact: true }).click();
+  await expect(bgErrBanner).toHaveCount(0);
+  putDelayById.delete('strat_a');
+  failPutId = null;
+  disarmPreOpenRace();
+
+  // (2b) duplicate pre-open 503
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+  armPreOpenRace();
+  duplicateDelayMs = 150;
+  duplicateFail = true;
+  const putsBefore2b = putLog.length;
+  await page.getByRole('button', { name: '복제', exact: true }).click();
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await expect.poll(() => putLog.length).toBe(putsBefore2b + 1);
+  expect(putLog.at(-1)?.status).toBe(503);
+  await expect(bgErrBanner).toBeVisible();
+  await expect(bgErrBanner).toHaveAttribute('role', 'alert');
+  await expect(bgErrBanner).toContainText('전략 A');
+  await expect(bgErrBanner).toContainText('복제에 실패');
+  await bgErrBanner.getByRole('button', { name: '닫기', exact: true }).click();
+  await expect(bgErrBanner).toHaveCount(0);
+  duplicateDelayMs = 0;
+  duplicateFail = false;
+  disarmPreOpenRace();
+
+  // (2c) restoreVersion pre-open 503
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+  armPreOpenRace();
+  restoreDelayMs = 150;
+  restoreFail = true;
+  await page.getByRole('button', { name: /YAML · 이력/ }).click();
+  await expect(page.locator('dialog[open]')).toContainText('R10버전');
+  await page.locator('dialog[open]').getByRole('button', { name: '이 버전 복원', exact: true }).click();
+  await page.locator('dialog[open]').getByRole('button', { name: '닫기', exact: true }).click();
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await expect(bgErrBanner).toBeVisible();
+  await expect(bgErrBanner).toHaveAttribute('role', 'alert');
+  await expect(bgErrBanner).toContainText('전략 A');
+  await expect(bgErrBanner).toContainText('버전 복원에 실패');
+  await bgErrBanner.getByRole('button', { name: '닫기', exact: true }).click();
+  await expect(bgErrBanner).toHaveCount(0);
+  restoreDelayMs = 0;
+  restoreFail = false;
+  disarmPreOpenRace();
+
+  // (2d) delete pre-open 503
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+  armPreOpenRace();
+  deleteDelayMs = 150;
+  deleteFail = true;
+  const delsBefore2d = deleteLog.length;
+  await page.getByRole('button', { name: '삭제', exact: true }).click();
+  const toolbarDelDlg = page.locator('dialog[open]');
+  await expect(toolbarDelDlg).toContainText('전략 삭제 확인');
+  await toolbarDelDlg.getByRole('button', { name: '삭제', exact: true }).click();
+  await toolbarDelDlg.getByRole('button', { name: '취소', exact: true }).click();
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await expect.poll(() => deleteLog.length).toBe(delsBefore2d + 1);
+  expect(deleteLog.at(-1)?.status).toBe(503);
+  await expect(bgErrBanner).toBeVisible();
+  await expect(bgErrBanner).toHaveAttribute('role', 'alert');
+  await expect(bgErrBanner).toContainText('전략 A');
+  await expect(bgErrBanner).toContainText('삭제에 실패');
+  await bgErrBanner.getByRole('button', { name: '닫기', exact: true }).click();
+  await expect(bgErrBanner).toHaveCount(0);
+  deleteDelayMs = 0;
+  deleteFail = false;
+  disarmPreOpenRace();
+  getDelayById.delete('strat_b');
+
+  // --- 3. R9 참고: Slow restoreVersion on A -> close YAML dialog & edit A -> restore finishes -> edit kept & [저장] returns 200 OK (zero 409!) ---
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+  restoreDelayMs = 700;
+  const restoresBefore3 = restoreCount;
+  await page.getByRole('button', { name: /YAML · 이력/ }).click();
+  await expect(page.locator('dialog[open]')).toContainText('R10버전');
+  await page.locator('dialog[open]').getByRole('button', { name: '이 버전 복원', exact: true }).click();
+  await page.locator('dialog[open]').getByRole('button', { name: '닫기', exact: true }).click();
+  await nameInput.fill('전략 A 복원중수정 즉시저장');
+  await expect.poll(() => restoreCount).toBe(restoresBefore3 + 1);
+  await page.waitForTimeout(150);
+  await expect(nameInput).toHaveValue('전략 A 복원중수정 즉시저장');
+  await expect(saveBtn).toBeEnabled();
+  restoreDelayMs = 0;
+
+  const putsBefore3 = putLog.length;
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBefore3 + 1);
+  expect(putLog.at(-1)?.id).toBe('strat_a');
+  expect(putLog.at(-1)?.status).toBe(200);
+  expect(putLog.at(-1)?.yaml).toContain('전략 A 복원중수정 즉시저장');
 });

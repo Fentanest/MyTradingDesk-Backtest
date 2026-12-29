@@ -13,7 +13,12 @@ export interface WorkbenchSyncState {
   selectedStrategyId: string | null;
   selectionRequestKey: number;
   activeStrategyId: string | null;
-  deletedStrategyEvent: { id: string; key: number } | null;
+  deletedStrategyEvent: {
+    id: string;
+    key: number;
+    name?: string;
+    phase?: "started" | "completed" | "failed";
+  } | null;
   newStrategyRequestKey: number;
   strategiesRefreshKey: number;
   activeTab: WorkbenchTab;
@@ -65,10 +70,32 @@ export const workbenchStore = {
     if (currentState.editorDirty === dirty) return;
     emit({ editorDirty: dirty });
   },
-  notifyStrategyDeleted(id: string) {
+  notifyStrategyDeleteStarted(id: string, name?: string) {
     emit({
       deletedStrategyEvent: {
         id,
+        name,
+        phase: "started",
+        key: (currentState.deletedStrategyEvent?.key ?? 0) + 1,
+      },
+    });
+  },
+  notifyStrategyDeleteFailed(id: string, name?: string) {
+    emit({
+      deletedStrategyEvent: {
+        id,
+        name,
+        phase: "failed",
+        key: (currentState.deletedStrategyEvent?.key ?? 0) + 1,
+      },
+    });
+  },
+  notifyStrategyDeleted(id: string, name?: string) {
+    emit({
+      deletedStrategyEvent: {
+        id,
+        name,
+        phase: "completed",
         key: (currentState.deletedStrategyEvent?.key ?? 0) + 1,
       },
       strategiesRefreshKey: currentState.strategiesRefreshKey + 1,

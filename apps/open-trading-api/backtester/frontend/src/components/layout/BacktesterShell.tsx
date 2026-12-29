@@ -212,15 +212,18 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   const handleConfirmDeleteFromTree = async () => {
     if (!deleteTarget) return;
     const targetId = deleteTarget.id;
+    const targetName = deleteTarget.name;
     setTreeBusyId(targetId);
     setTreeError(null);
+    workbenchStore.notifyStrategyDeleteStarted(targetId, targetName);
     try {
       const loaded = await getStrategyYaml(targetId);
       await deleteStrategyYaml(targetId, loaded.data.source_sha256);
       setDeleteTarget(null);
       await loadStrategyTree();
-      workbenchStore.notifyStrategyDeleted(targetId);
+      workbenchStore.notifyStrategyDeleted(targetId, targetName);
     } catch (err) {
+      workbenchStore.notifyStrategyDeleteFailed(targetId, targetName);
       setTreeError(err instanceof Error && err.message ? `삭제 실패: ${err.message}` : "전략을 삭제하지 못했습니다.");
       setDeleteTarget(null);
     } finally {

@@ -38,7 +38,7 @@ import type { UsOrderWindow } from "@/types";
 interface StrategyEditorProps {
   selectedStrategyId?: string | null;
   selectionRequestKey?: number;
-  deletedStrategyEvent?: { id: string; key: number } | null;
+  deletedStrategyEvent?: StrategyFlowEditorProps["deletedStrategyEvent"];
   newStrategyRequestKey?: number;
   externalOpenRequest?: StrategyFlowEditorProps["externalOpenRequest"];
   strategyOpenRequest?: StrategyFlowEditorProps["strategyOpenRequest"];

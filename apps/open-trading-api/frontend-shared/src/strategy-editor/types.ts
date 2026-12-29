@@ -98,7 +98,12 @@ export interface StrategyFlowEditorProps {
   /** Counter bumped on each sidebar click so re-selecting the same ID still reloads. */
   selectionRequestKey?: number;
   /** Event pushed when host sidebar deletes a strategy so editor closes it cleanly. */
-  deletedStrategyEvent?: { id: string; key: number } | null;
+  deletedStrategyEvent?: {
+    id: string;
+    key: number;
+    name?: string;
+    phase?: "started" | "completed" | "failed";
+  } | null;
   /** Counter bumped when host requests opening "+ 새 전략 / 템플릿". */
   newStrategyRequestKey?: number;
   /** Optional callback fired whenever active YAML/state/dirty changes. */
