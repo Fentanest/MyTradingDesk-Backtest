@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { strategyEditorDirty, strategyEditorStatusText } from "./editor-status";
 import { wtsCompatibilityView, wtsIssueText } from "./wts-compat";
 import { RuntimeParamInputs, runtimeParamLabel } from "../../components/strategy-editor/RuntimeParamInputs";
+import { IngredientsTray } from "../../generated/frontend-shared/strategy-editor/IngredientsTray";
 
 test("BT-UI-02: initial default strategy and unmodified readonly preset are not dirty", () => {
   assert.equal(strategyEditorDirty("strategy: default", "strategy: default", null), false);
@@ -56,4 +57,47 @@ test("BT-UI-11: runtime parameter keys display friendly Korean labels without ch
   assert.match(html, /장기 이동평균 기간/);
   assert.ok(!html.includes("(fast_period)"));
   assert.ok(!html.includes("(slow_period)"));
+});
+
+test("MAJOR-4: IngredientsTray preserves enum/boolean parameter types and refuses empty numeric coercion to 0", () => {
+  const html = renderToStaticMarkup(React.createElement(IngredientsTray, {
+    indicators: [],
+    runtimeParams: [
+      {
+        id: "param_src",
+        name: "src",
+        label: "가격 기준",
+        type: "select",
+        defaultValue: "close",
+        options: [
+          { value: "close", label: "종가" },
+          { value: "open", label: "시가" },
+        ],
+      },
+      {
+        id: "param_flag",
+        name: "flag",
+        label: "필터 사용",
+        type: "boolean",
+        defaultValue: true,
+      },
+    ],
+    stateVariables: [],
+    onAddIndicator: () => {},
+    onUpdateIndicator: () => {},
+    onRemoveIndicator: () => {},
+    onUpsertParam: () => {},
+    onRemoveParam: () => {},
+    onAddStateVar: () => {},
+    onRemoveStateVar: () => {},
+  }));
+  assert.match(html, /가격 기준/);
+  assert.match(html, /close/);
+  assert.match(html, /필터 사용/);
+  assert.match(html, /true/);
+
+  const traySource = fs.readFileSync(new URL("../../generated/frontend-shared/strategy-editor/IngredientsTray.tsx", import.meta.url), "utf8");
+  assert.match(traySource, /paramDraft\.type === "select"/);
+  assert.match(traySource, /paramDraft\.type === "boolean"/);
+  assert.match(traySource, /숫자 기본값을 올바르게 입력해 주세요/);
 });

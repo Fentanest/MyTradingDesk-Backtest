@@ -69,7 +69,7 @@ export interface StrategyEditorApiAdapter {
   validateYaml: (yaml: string, signal?: AbortSignal) => Promise<StrategyValidationSummary>;
   listVersions?: (id: string) => Promise<StrategyVersionMeta[]>;
   getVersionYaml?: (id: string, versionId: string) => Promise<string>;
-  restoreVersion?: (id: string, versionId: string, expectedSha256: string) => Promise<StrategyYamlArtifact>;
+  restoreVersion?: (id: string, versionId: string, expectedSha256: string | null) => Promise<StrategyYamlArtifact>;
 }
 
 export type SignalPreviewDockLayout = "top" | "right" | "collapsed";
@@ -91,6 +91,10 @@ export interface StrategyFlowEditorProps {
   renderSignalPreview?: (ctx: SignalPreviewSlotContext) => ReactNode;
   /** Controlled selection trigger from host sidebar tree (e.g. BacktesterShell). */
   selectedStrategyId?: string | null;
+  /** Counter bumped on each sidebar click so re-selecting the same ID still reloads. */
+  selectionRequestKey?: number;
+  /** Event pushed when host sidebar deletes a strategy so editor closes it cleanly. */
+  deletedStrategyEvent?: { id: string; key: number } | null;
   /** Counter bumped when host requests opening "+ 새 전략 / 템플릿". */
   newStrategyRequestKey?: number;
   /** Optional callback fired whenever active YAML/state/dirty changes. */

@@ -238,16 +238,24 @@ func getStrategyVersion(d *Deps, id, version string) (strategyVersionMeta, strin
 	return meta, string(raw), nil
 }
 
-// restoreStrategyVersion CAS-checks the live file, snapshots it, then writes the
-// chosen version back through the same atomic path used by saves.
+// restoreStrategyVersion CAS-checks the live file (or recreates a deleted strategy
+// when expected is nil/empty), validates the snapshot, snapshots any live file,
+// then writes the chosen version back through the same atomic path used by saves.
 func restoreStrategyVersion(d *Deps, id, version string, expected *string) (savedStrategy, error) {
 	strategyStoreMu.Lock()
 	defer strategyStoreMu.Unlock()
 	if !safeStrategyID.MatchString(id) {
 		return savedStrategy{}, storeError(400, "STRATEGY_ID_INVALID", "전략 이름을 확인해 주세요.")
 	}
-	if expected == nil || !strategyHash.MatchString(*expected) {
+	if expected != nil && *expected != "" && !strategyHash.MatchString(*expected) {
 		return savedStrategy{}, storeError(400, "STRATEGY_HASH_INVALID", "전략을 다시 불러온 뒤 복원해 주세요.")
+	}
+	protected, err := protectedStrategyID(d, id)
+	if err != nil {
+		return savedStrategy{}, err
+	}
+	if protected {
+		return savedStrategy{}, storeError(403, "STRATEGY_TEMPLATE_READONLY", "기본 제공 전략 예시는 복원할 수 없습니다.")
 	}
 	target, err := readStrategyVersionLocked(d, id, version)
 	if err != nil {
@@ -257,6 +265,13 @@ func restoreStrategyVersion(d *Deps, id, version string, expected *string) (save
 	if err != nil || parsed.Doc.Strategy.ID != id {
 		return savedStrategy{}, storeError(400, "STRATEGY_ID_MISMATCH", "전략 파일과 저장 이름을 확인해 주세요.")
 	}
+	validation, err := checkStrategy(d, string(target), "document", "rust", map[string]any{})
+	if err != nil {
+		return savedStrategy{}, storeError(502, "CHECK_UNAVAILABLE", "전략 검사에 연결하지 못했습니다. 잠시 후 다시 복원해 주세요.")
+	}
+	if !validation.Document.Valid {
+		return savedStrategy{}, &strategyStoreError{status: 422, code: "STRATEGY_DOCUMENT_INVALID", message: "복원하려는 전략 내용을 확인해 주세요.", detail: validation.Document.FirstError}
+	}
 	dir, err := strategyWriteDir(d)
 	if err != nil {
 		return savedStrategy{}, err
@@ -264,27 +279,35 @@ func restoreStrategyVersion(d *Deps, id, version string, expected *string) (save
 	path := filepath.Join(dir, id+".kis.yaml")
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return savedStrategy{}, storeError(409, "STRATEGY_CONFLICT", "저장된 전략을 찾을 수 없습니다. 다시 불러와 주세요.")
-	}
-	if err != nil {
-		return savedStrategy{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return savedStrategy{}, storeError(400, "STRATEGY_PATH_UNSAFE", "전략 저장 경로를 확인해 주세요.")
-	}
-	live, err := readHistoryFile(path)
-	if err != nil {
-		return savedStrategy{}, err
-	}
-	if strategySHA(string(live)) != *expected {
-		return savedStrategy{}, storeError(409, "STRATEGY_CONFLICT", "다른 곳에서 바뀐 전략입니다. 다시 불러온 뒤 복원해 주세요.")
-	}
-	if string(live) != string(target) {
-		if err = snapshotStrategyLocked(d, id, live); err != nil {
-			return savedStrategy{}, err
+		if expected != nil && *expected != "" {
+			return savedStrategy{}, storeError(409, "STRATEGY_CONFLICT", "저장된 전략을 찾을 수 없습니다. 다시 불러와 주세요.")
 		}
 		if err = atomicStrategyWrite(path, string(target)); err != nil {
 			return savedStrategy{}, err
+		}
+	} else if err != nil {
+		return savedStrategy{}, err
+	} else {
+		if !info.Mode().IsRegular() || fsutil.RejectSymlink(path) != nil {
+			return savedStrategy{}, storeError(400, "STRATEGY_PATH_UNSAFE", "전략 저장 경로를 확인해 주세요.")
+		}
+		live, err := readHistoryFile(path)
+		if err != nil {
+			return savedStrategy{}, err
+		}
+		if expected == nil || *expected == "" {
+			return savedStrategy{}, storeError(400, "STRATEGY_HASH_REQUIRED", "전략을 다시 불러온 뒤 복원해 주세요.")
+		}
+		if strategySHA(string(live)) != *expected {
+			return savedStrategy{}, storeError(409, "STRATEGY_CONFLICT", "다른 곳에서 바뀐 전략입니다. 다시 불러온 뒤 복원해 주세요.")
+		}
+		if string(live) != string(target) {
+			if err = snapshotStrategyLocked(d, id, live); err != nil {
+				return savedStrategy{}, err
+			}
+			if err = atomicStrategyWrite(path, string(target)); err != nil {
+				return savedStrategy{}, err
+			}
 		}
 	}
 	actual, err := os.ReadFile(path)
@@ -294,6 +317,7 @@ func restoreStrategyVersion(d *Deps, id, version string, expected *string) (save
 	if string(actual) != string(target) {
 		return savedStrategy{}, fmt.Errorf("strategy readback differs")
 	}
+	evictStrategyMetaCache(path)
 	parsed.Path = filepath.Base(path)
 	return savedStrategy{parsed: parsed, path: path, hash: strategySHA(string(actual))}, nil
 }

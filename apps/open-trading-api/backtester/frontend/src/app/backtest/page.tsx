@@ -796,7 +796,17 @@ export default function BacktestPage() {
   const workbenchSync = useWorkbenchSync();
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>("design");
   const [editorSelectedId, setEditorSelectedId] = useState<string | null>(null);
+  const [editorExternalOpen, setEditorExternalOpen] = useState<{
+    key: number;
+    yaml: string;
+    notice?: string;
+    asNewCopy?: boolean;
+  } | null>(null);
+  const lastEditorIdentityRef = useRef<{ id: string | null; tf: string } | null>(null);
   const lastTabReqKeyRef = useRef<number>(workbenchSync.tabRequestKey);
+  useEffect(() => {
+    workbenchStore.setActiveTab(workbenchTab);
+  }, [workbenchTab]);
   useEffect(() => {
     const url = new URL(window.location.href);
     const qpTab = url.searchParams.get("tab");
@@ -826,6 +836,24 @@ export default function BacktestPage() {
   }, [workbenchSync.selectedStrategyId]);
   const handleEditorStrategyChange = useCallback((ctx: ActiveStrategyContext) => {
     workbenchStore.setActiveStrategyId(ctx.id);
+    workbenchStore.setEditorDirty(ctx.dirty);
+    const prev = lastEditorIdentityRef.current;
+    if (prev && prev.id !== ctx.id) {
+      setParamOverrides({});
+      setParameterGridText("");
+    }
+    const hasRunParam = typeof window !== "undefined" && new URL(window.location.href).searchParams.has("run");
+    const shouldSyncTimeframe = prev
+      ? prev.id !== ctx.id || prev.tf !== ctx.effectiveTimeframe
+      : Boolean(ctx.id && !hasRunParam);
+    if (
+      shouldSyncTimeframe &&
+      ctx.effectiveTimeframe &&
+      intervalSupportOptionsRef.current.some((option) => option.value === ctx.effectiveTimeframe)
+    ) {
+      setSelectedInterval((curr) => (curr === ctx.effectiveTimeframe ? curr : ctx.effectiveTimeframe));
+    }
+    lastEditorIdentityRef.current = { id: ctx.id, tf: ctx.effectiveTimeframe };
     if (ctx.dirty || !ctx.id || ctx.template) {
       setImportedYaml(ctx.yaml);
       setHandoffName(ctx.name);
@@ -1115,11 +1143,22 @@ export default function BacktestPage() {
 
   // Import 핸들러
   const handleImport = useCallback((file: File, content: string) => {
-    setImportedYaml(content);
-    setSelectedId(null);
-    setHandoffName(""); setParamOverrides({});
+    setEditorExternalOpen({
+      key: Date.now(),
+      yaml: content,
+      notice: `'${file.name}' 파일을 편집기에 열었습니다.`,
+      asNewCopy: true,
+    });
+    if (!workbenchStore.getState().editorDirty) {
+      setImportedYaml(content);
+      setSelectedId(null);
+      setHandoffName("");
+      setParamOverrides({});
+    }
+    setRunPopover(null);
+    switchWorkbenchTab("design");
     applyStrategyTimeframe(content);
-  }, [applyStrategyTimeframe]);
+  }, [applyStrategyTimeframe, switchWorkbenchTab]);
   const handleImportReset = useCallback(() => {
     setImportedYaml(null);
     setSelectedId(null);
@@ -1527,6 +1566,7 @@ export default function BacktestPage() {
   const focusBacktestAnchor = useCallback(
     (anchor: string) => {
       if (anchor !== "backtest-results" && anchor !== "backtest-trades") return;
+      switchWorkbenchTab(anchor === "backtest-trades" ? "trades" : "results");
       setResultCollapsed(false);
       window.requestAnimationFrame(() => {
         const target =
@@ -1548,7 +1588,7 @@ export default function BacktestPage() {
         }, 1200);
       });
     },
-    [],
+    [switchWorkbenchTab],
   );
 
   useEffect(() => {
@@ -1696,11 +1736,16 @@ export default function BacktestPage() {
                   data-testid="backtest-strategy-select"
                   value={selectedId || ""}
                   onChange={(e) => {
-                    setSelectedId(e.target.value || null);
-                    setParamOverrides({});
-                    setParameterGridText("");
-                    setImportedYaml(null);
-                    setHandoffName("");
+                    const nextId = e.target.value;
+                    if (nextId) {
+                      workbenchStore.selectStrategy(nextId);
+                    } else {
+                      setSelectedId(null);
+                      setParamOverrides({});
+                      setParameterGridText("");
+                      setImportedYaml(null);
+                      setHandoffName("");
+                    }
                   }}
                   className="ds-select"
                 >
@@ -1725,7 +1770,16 @@ export default function BacktestPage() {
               </div>
             )}
             <div className="ds-row ds-backtest-wrap">
-              <Link className="ds-link" href="/strategies">전략 편집기에서 열기 ↗</Link>
+              <button
+                type="button"
+                className="ds-link"
+                onClick={() => {
+                  setRunPopover(null);
+                  switchWorkbenchTab("design");
+                }}
+              >
+                전략 편집기에서 열기 ↗
+              </button>
             </div>
             <div className="ds-backtest-yaml-import se-bt-yaml-import">
               <FileDropZone
@@ -2109,10 +2163,15 @@ export default function BacktestPage() {
       <section hidden={workbenchTab !== "design"} aria-label="전략 설계">
         <StrategyEditor
           selectedStrategyId={editorSelectedId}
+          selectionRequestKey={workbenchSync.selectionRequestKey}
+          deletedStrategyEvent={workbenchSync.deletedStrategyEvent}
           newStrategyRequestKey={workbenchSync.newStrategyRequestKey}
+          externalOpenRequest={editorExternalOpen}
           previewContext={{
             market: market === "us" ? "us" : "kr",
             symbol: selectedStocks[0] || (market === "us" ? "AAPL" : "005930"),
+            venue,
+            usSession,
             startDate,
             endDate,
           }}
@@ -2259,9 +2318,13 @@ export default function BacktestPage() {
                                 </Link>
                               )}
                               {cause.kind === "risk_pct_without_stop_loss" && (
-                                <Link className="ds-btn ds-btn--secondary ds-btn--sm" href="/strategies">
+                                <button
+                                  type="button"
+                                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                                  onClick={() => switchWorkbenchTab("design")}
+                                >
                                   전략 만들기에서 손절 켜기
-                                </Link>
+                                </button>
                               )}
                               {cause.kind === "minute_data_missing" && (
                                 <Link className="ds-btn ds-btn--secondary ds-btn--sm" href="/markets">
@@ -2748,7 +2811,13 @@ export default function BacktestPage() {
                   >
                     전략 선택 열기
                   </button>
-                  <Link className="ds-btn ds-btn--ghost" href="/strategies">새 전략 만들기 →</Link>
+                  <button
+                    type="button"
+                    className="ds-btn ds-btn--ghost"
+                    onClick={() => switchWorkbenchTab("design")}
+                  >
+                    새 전략 만들기 →
+                  </button>
                 </div>
               ) : !selectedStocks.length ? (
                 <button
@@ -2784,7 +2853,7 @@ export default function BacktestPage() {
               명시적 empty state, 거래가 있으면 기존 접이식 표를 유지한다. */}
           <div
             ref={tradesSectionRef}
-            hidden={workbenchTab !== "trades" && Boolean(result && resultCollapsed)}
+            hidden={workbenchTab !== "trades"}
             id="backtest-trades"
             tabIndex={-1}
             data-testid="backtest-trades-section"

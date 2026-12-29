@@ -20,7 +20,7 @@ import {
   toggleConditionNegate,
   toggleGroupLogic,
   toggleGroupNegate,
-  unwrapGroup,
+  tryUnwrapGroup,
   updateConditionAt,
   wrapSelectedInGroup,
   type GroupPath,
@@ -36,6 +36,7 @@ interface BooleanBracketGroupProps {
   runtimeParams: BuilderRuntimeParam[];
   showLiveOptions: boolean;
   hoveredGroupKey: string | null;
+  selectGroupControl?: { checked: boolean; onToggle: () => void };
   onHoverGroup: (key: string | null) => void;
   onChangeRoot: (next: BuilderConditionGroup) => void;
   onAddIndicator: (indicator: BuilderIndicator) => void;
@@ -71,6 +72,7 @@ export function BooleanBracketGroup({
   runtimeParams,
   showLiveOptions,
   hoveredGroupKey,
+  selectGroupControl,
   onHoverGroup,
   onChangeRoot,
   onAddIndicator,
@@ -103,6 +105,15 @@ export function BooleanBracketGroup({
     setSelected([]);
   };
 
+  const handleUnwrap = () => {
+    const res = tryUnwrapGroup(root, path);
+    if (res.error) {
+      onNotice?.(res.error);
+      return;
+    }
+    onChangeRoot(res.group);
+  };
+
   const handleAddCondition = () => {
     const nextCond = createBlankCondition(indicators);
     onChangeRoot(addConditionAt(root, path, nextCond));
@@ -126,13 +137,12 @@ export function BooleanBracketGroup({
       }}
     >
       <div className="sfe-bracket-head">
-        {depth > 0 && (
+        {depth > 0 && selectGroupControl && (
           <input
             type="checkbox"
-            aria-label={`${bracket?.label ?? "그룹"} 선택`}
-            checked={false}
-            style={{ display: "none" }}
-            readOnly
+            aria-label={`${bracket?.label ?? "그룹"} 묶기 선택`}
+            checked={selectGroupControl.checked}
+            onChange={selectGroupControl.onToggle}
           />
         )}
         {bracket && (
@@ -176,8 +186,8 @@ export function BooleanBracketGroup({
             <button
               type="button"
               className="sfe-mini-btn"
-              onClick={() => onChangeRoot(unwrapGroup(root, path))}
-              title="괄호를 풀어 상위 그룹으로 합칩니다"
+              onClick={handleUnwrap}
+              title="의미를 바꾸지 않는 경우에만 괄호를 풀어 상위 그룹으로 합칩니다"
             >
               괄호 풀기
             </button>
@@ -249,11 +259,18 @@ export function BooleanBracketGroup({
                 </button>
                 <button
                   type="button"
+                  className="sfe-mini-btn"
+                  onClick={() => setEditingId(isEditing ? null : cond.id)}
+                >
+                  {isEditing ? "닫기" : "수정"}
+                </button>
+                <button
+                  type="button"
                   className="sfe-mini-btn sfe-mini-btn--danger"
                   aria-label="조건 삭제"
                   onClick={() => {
-                    if (editingId === cond.id) setEditingId(null);
                     onChangeRoot(removeConditionAt(root, path, cond.id));
+                    if (isEditing) setEditingId(null);
                   }}
                 >
                   <Trash2 className="ds-icon ds-icon--sm" size={12} />
@@ -277,13 +294,11 @@ export function BooleanBracketGroup({
           );
         })}
 
-        {(group.groups ?? []).map((_child, childIdx) => {
-          const childPath = [...path, childIdx];
+        {(group.groups ?? []).map((_, childIdx) => {
           const selectToken = `grp:${childIdx}`;
-          const showJoin = group.conditions.length > 0 || childIdx > 0;
           return (
-            <div key={childPath.join(".")} className="sfe-cond-row">
-              {showJoin && (
+            <div key={`${groupKey}.g${childIdx}`} className="sfe-cond-row">
+              {(group.conditions.length > 0 || childIdx > 0) && (
                 <div className="sfe-join-row">
                   <button
                     type="button"
@@ -292,26 +307,24 @@ export function BooleanBracketGroup({
                   >
                     {group.logic}
                   </button>
-                  {siblingCount >= 2 && (
-                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: "var(--ds-ink-muted)" }}>
-                      <input
-                        type="checkbox"
-                        checked={selected.includes(selectToken)}
-                        onChange={() => toggleSelect(selectToken)}
-                      />
-                      묶기 선택
-                    </label>
-                  )}
                 </div>
               )}
               <BooleanBracketGroup
                 root={root}
-                path={childPath}
+                path={[...path, childIdx]}
                 stage={stage}
                 indicators={indicators}
                 runtimeParams={runtimeParams}
                 showLiveOptions={showLiveOptions}
                 hoveredGroupKey={hoveredGroupKey}
+                selectGroupControl={
+                  siblingCount >= 2
+                    ? {
+                        checked: selected.includes(selectToken),
+                        onToggle: () => toggleSelect(selectToken),
+                      }
+                    : undefined
+                }
                 onHoverGroup={onHoverGroup}
                 onChangeRoot={onChangeRoot}
                 onAddIndicator={onAddIndicator}
@@ -322,24 +335,24 @@ export function BooleanBracketGroup({
           );
         })}
 
-        <div className="sfe-join-row" style={{ marginTop: 4 }}>
-          <button type="button" className="sfe-mini-btn" onClick={handleAddCondition}>
-            <Plus className="ds-icon ds-icon--sm" size={11} /> 조건 추가
+        <div className="sfe-composer-row" style={{ marginTop: 4 }}>
+          <button type="button" className="sfe-chip-add" onClick={handleAddCondition}>
+            <Plus className="ds-icon ds-icon--sm" size={12} /> 조건 추가
           </button>
           {canAddChildGroup(path) && (
             <button
               type="button"
-              className="sfe-mini-btn"
+              className="sfe-chip-add"
               onClick={() => onChangeRoot(addChildGroup(root, path))}
             >
-              <Plus className="ds-icon ds-icon--sm" size={11} /> 괄호 그룹 ( )
+              <Plus className="ds-icon ds-icon--sm" size={12} /> 괄호 그룹 추가
             </button>
           )}
         </div>
       </div>
 
       {bracket && (
-        <div className="sfe-bracket-foot">
+        <div className="sfe-bracket-head" style={{ marginTop: 2 }}>
           <span className="sfe-bracket-glyph" aria-hidden="true">
             {bracket.close}
           </span>

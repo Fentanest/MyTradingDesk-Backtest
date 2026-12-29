@@ -262,6 +262,13 @@ func TestStrategyStorageDeleteSnapshotsAndProtectsTemplates(t *testing.T) {
 	if items, _ := listResult["strategies"].([]any); len(items) != 0 {
 		t.Fatalf("deleted strategy still listed: %+v", items)
 	}
+	// Restore deleted strategy from pre-delete snapshot with expected_sha256: null
+	if status, res := storageRequest(t, app, "POST", "/api/strategies/delme/versions/"+versions[0].VersionID+"/restore", map[string]any{"expected_sha256": nil}); status != 200 || res["success"] != true {
+		t.Fatalf("restore deleted strategy %d %+v", status, res)
+	}
+	if raw, err := os.ReadFile(saved.path); err != nil || string(raw) != source {
+		t.Fatalf("restored content mismatch: %v %q", err, string(raw))
+	}
 	// Protected template -> 403
 	templates := filepath.Join(d.DataRoot, "backtester", "templates")
 	os.MkdirAll(templates, 0755)

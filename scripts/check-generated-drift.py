@@ -75,6 +75,7 @@ EXPECTED_GENERATED_PATHS = (
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy-editor/TokenConditionComposer.tsx",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy-editor/boolean-brackets.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy-editor/flow-model.ts",
+    "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy-editor/risk-sizing-helpers.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy-editor/token-composer.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy-editor/types.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/ui/icons.tsx",

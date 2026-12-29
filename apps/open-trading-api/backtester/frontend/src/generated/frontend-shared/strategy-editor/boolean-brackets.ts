@@ -180,24 +180,57 @@ export function wrapSelectedInGroup(
   return { group: next };
 }
 
-/** Dissolves the subgroup at `path` and lifts its conditions & child groups into its parent. */
-export function unwrapGroup(root: BuilderConditionGroup, path: GroupPath): BuilderConditionGroup {
-  if (path.length === 0) return root;
+export interface UnwrapCheckResult {
+  ok: boolean;
+  reason?: string;
+}
+
+/**
+ * Checks whether dissolving the subgroup at `path` preserves boolean semantics.
+ * Negated groups or multi-item groups whose operator differs from their parent
+ * cannot be unwrapped without silently changing meaning.
+ */
+export function canUnwrapGroup(root: BuilderConditionGroup, path: GroupPath): UnwrapCheckResult {
+  if (path.length === 0) return { ok: false, reason: "최상위 그룹은 풀 수 없습니다." };
   const target = getGroupAt(root, path);
-  if (!target) return root;
+  const parent = getGroupAt(root, path.slice(0, -1));
+  if (!target || !parent) return { ok: false, reason: "대상 그룹을 찾을 수 없습니다." };
+  if (target.negate) {
+    return { ok: false, reason: "NOT 반전이 켜진 괄호는 풀면 조건 의미가 바뀌므로 먼저 NOT을 끈 뒤 풀어 주세요." };
+  }
+  const itemCount = target.conditions.length + (target.groups?.length ?? 0);
+  if (itemCount > 1 && target.logic !== parent.logic) {
+    return {
+      ok: false,
+      reason: `상위 그룹(${parent.logic})과 논리(${target.logic})가 다른 괄호는 풀면 의미가 바뀝니다. 논리를 맞춘 뒤 풀어 주세요.`,
+    };
+  }
+  return { ok: true };
+}
+
+export function tryUnwrapGroup(root: BuilderConditionGroup, path: GroupPath): WrapSelectionResult {
+  const check = canUnwrapGroup(root, path);
+  if (!check.ok) return { group: root, error: check.reason };
+  const target = getGroupAt(root, path)!;
   const parentPath = path.slice(0, -1);
   const index = path[path.length - 1];
-  return updateGroupAt(root, parentPath, (parent) => {
+  const next = updateGroupAt(root, parentPath, (parent) => {
     const otherGroups = (parent.groups ?? []).filter((_, idx) => idx !== index);
     const mergedGroups = [...otherGroups, ...(target.groups ?? [])];
-    const next: BuilderConditionGroup = {
+    const updated: BuilderConditionGroup = {
       ...parent,
       conditions: [...parent.conditions, ...target.conditions],
     };
-    if (mergedGroups.length > 0) next.groups = mergedGroups;
-    else delete next.groups;
-    return next;
+    if (mergedGroups.length > 0) updated.groups = mergedGroups;
+    else delete updated.groups;
+    return updated;
   });
+  return { group: next };
+}
+
+/** Dissolves the subgroup at `path` only when doing so preserves boolean semantics. */
+export function unwrapGroup(root: BuilderConditionGroup, path: GroupPath): BuilderConditionGroup {
+  return tryUnwrapGroup(root, path).group;
 }
 
 export function addChildGroup(

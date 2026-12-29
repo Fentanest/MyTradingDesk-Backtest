@@ -22,10 +22,25 @@ interface IngredientsTrayProps {
   onUpsertParam: (param: BuilderRuntimeParam) => void;
   onRemoveParam: (name: string) => void;
   onAddStateVar: (name: string, valueType: BuilderStateVariable["valueType"], initialValue: ParamValue) => void;
-  onRemoveStateVar: (id: string) => void;
+  onRemoveStateVar: (name: string) => void;
 }
 
 const POPULAR_INDICATOR_IDS = ["sma", "ema", "rsi", "macd", "bbands", "atr", "highest", "lowest", "adx", "stochastic"];
+
+interface ParamDraft {
+  originalName?: string;
+  name: string;
+  label: string;
+  defaultValue: string;
+  min: string;
+  max: string;
+  step: string;
+  type: BuilderRuntimeParam["type"];
+  options?: BuilderRuntimeParam["options"];
+  groupId?: string;
+  description?: string;
+  runtimeInput?: boolean;
+}
 
 export function IngredientsTray({
   indicators,
@@ -43,16 +58,17 @@ export function IngredientsTray({
   const [editingIndAlias, setEditingIndAlias] = useState<string | null>(null);
   const [indSearch, setIndSearch] = useState("");
   const [newIndId, setNewIndId] = useState("sma");
-  const [paramDraft, setParamDraft] = useState<{
-    originalName?: string;
-    name: string;
-    label: string;
-    defaultValue: string;
-    min: string;
-    max: string;
-    step: string;
-    type: "int" | "float";
-  }>({ name: "", label: "", defaultValue: "14", min: "2", max: "60", step: "1", type: "int" });
+  const [paramDraft, setParamDraft] = useState<ParamDraft>({
+    name: "",
+    label: "",
+    defaultValue: "14",
+    min: "2",
+    max: "60",
+    step: "1",
+    type: "int",
+    runtimeInput: true,
+  });
+  const [paramError, setParamError] = useState("");
   const [stateDraft, setStateDraft] = useState<{
     name: string;
     valueType: BuilderStateVariable["valueType"];
@@ -81,24 +97,102 @@ export function IngredientsTray({
     setIndSearch("");
   };
 
+  const isNumericType = (t: BuilderRuntimeParam["type"]) => t === "int" || t === "float" || t === "number";
+
   const handleSaveParam = () => {
-    const fallbackName = paramDraft.originalName || sanitizeParamName(paramDraft.name || paramDraft.label || "param", runtimeParams.map((p) => p.name));
-    const numDefault = Number(paramDraft.defaultValue);
-    const numMin = Number(paramDraft.min);
-    const numMax = Number(paramDraft.max);
-    const numStep = Number(paramDraft.step);
-    onUpsertParam({
+    setParamError("");
+    const fallbackName =
+      paramDraft.originalName ||
+      sanitizeParamName(paramDraft.name || paramDraft.label || "param", runtimeParams.map((p) => p.name));
+    const base: BuilderRuntimeParam = {
       id: `param_${fallbackName}`,
       name: fallbackName,
       label: paramDraft.label.trim() || fallbackName,
       title: paramDraft.label.trim() || fallbackName,
       type: paramDraft.type,
-      defaultValue: Number.isFinite(numDefault) ? numDefault : 0,
-      min: Number.isFinite(numMin) ? numMin : undefined,
-      max: Number.isFinite(numMax) ? numMax : undefined,
-      step: Number.isFinite(numStep) && numStep > 0 ? numStep : 1,
-      runtimeInput: true,
-    });
+      defaultValue: paramDraft.defaultValue,
+      ...(paramDraft.groupId !== undefined ? { groupId: paramDraft.groupId } : {}),
+      ...(paramDraft.description !== undefined ? { description: paramDraft.description } : {}),
+      runtimeInput: paramDraft.runtimeInput ?? true,
+    };
+
+    if (paramDraft.type === "select") {
+      const opts = paramDraft.options ?? [];
+      if (opts.length === 0) {
+        setParamError("선택형 매개변수에 선택 목록(options)이 없습니다.");
+        return;
+      }
+      const matched = opts.find((opt) => String(opt.value) === paramDraft.defaultValue);
+      base.options = opts;
+      base.defaultValue = matched ? matched.value : opts[0].value;
+      onUpsertParam(base);
+      setPopover("none");
+      return;
+    }
+
+    if (paramDraft.type === "boolean") {
+      if (paramDraft.defaultValue !== "true" && paramDraft.defaultValue !== "false") {
+        setParamError("참/거짓 매개변수 기본값은 true 또는 false여야 합니다.");
+        return;
+      }
+      base.defaultValue = paramDraft.defaultValue === "true";
+      onUpsertParam(base);
+      setPopover("none");
+      return;
+    }
+
+    if (paramDraft.type === "string") {
+      base.defaultValue = paramDraft.defaultValue;
+      onUpsertParam(base);
+      setPopover("none");
+      return;
+    }
+
+    // Numeric types: never silently coerce empty or invalid text to 0.
+    const rawDef = paramDraft.defaultValue.trim();
+    const numDefault = Number(rawDef);
+    if (rawDef === "" || !Number.isFinite(numDefault)) {
+      setParamError("숫자 기본값을 올바르게 입력해 주세요.");
+      return;
+    }
+    if (paramDraft.type === "int" && !Number.isInteger(numDefault)) {
+      setParamError("정수형(int) 매개변수 기본값은 정수여야 합니다.");
+      return;
+    }
+    base.defaultValue = numDefault;
+
+    const parseOptionalNum = (raw: string, label: string): { ok: true; value: number | undefined } | { ok: false } => {
+      const t = raw.trim();
+      if (t === "") return { ok: true, value: undefined };
+      const parsed = Number(t);
+      if (!Number.isFinite(parsed)) {
+        setParamError(`${label} 값을 올바른 숫자로 입력해 주세요.`);
+        return { ok: false };
+      }
+      return { ok: true, value: parsed };
+    };
+
+    const minRes = parseOptionalNum(paramDraft.min, "최소");
+    if (!minRes.ok) return;
+    const maxRes = parseOptionalNum(paramDraft.max, "최대");
+    if (!maxRes.ok) return;
+    const stepRes = parseOptionalNum(paramDraft.step, "간격");
+    if (!stepRes.ok) return;
+
+    if (minRes.value !== undefined && maxRes.value !== undefined && minRes.value > maxRes.value) {
+      setParamError("최소값은 최대값보다 클 수 없습니다.");
+      return;
+    }
+    if (stepRes.value !== undefined && stepRes.value <= 0) {
+      setParamError("간격은 0보다 큰 숫자여야 합니다.");
+      return;
+    }
+
+    if (minRes.value !== undefined) base.min = minRes.value;
+    if (maxRes.value !== undefined) base.max = maxRes.value;
+    if (stepRes.value !== undefined) base.step = stepRes.value;
+
+    onUpsertParam(base);
     setPopover("none");
   };
 
@@ -161,17 +255,22 @@ export function IngredientsTray({
             <button
               type="button"
               className="sfe-chip-btn"
-              title={`범위 ${param.min ?? "-"} ~ ${param.max ?? "-"}`}
+              title={isNumericType(param.type) ? `범위 ${param.min ?? "-"} ~ ${param.max ?? "-"}` : `형식: ${param.type}`}
               onClick={() => {
+                setParamError("");
                 setParamDraft({
                   originalName: param.name,
                   name: param.name,
                   label: param.label || param.title || param.name,
-                  defaultValue: String(param.defaultValue ?? 0),
+                  defaultValue: String(param.defaultValue ?? ""),
                   min: param.min !== undefined ? String(param.min) : "",
                   max: param.max !== undefined ? String(param.max) : "",
-                  step: param.step !== undefined ? String(param.step) : "1",
-                  type: param.type === "float" ? "float" : "int",
+                  step: param.step !== undefined ? String(param.step) : "",
+                  type: param.type,
+                  options: param.options,
+                  groupId: param.groupId,
+                  description: param.description,
+                  runtimeInput: param.runtimeInput,
                 });
                 setPopover("edit_param");
               }}
@@ -192,7 +291,17 @@ export function IngredientsTray({
           type="button"
           className="sfe-chip-add"
           onClick={() => {
-            setParamDraft({ name: "", label: "", defaultValue: "14", min: "2", max: "60", step: "1", type: "int" });
+            setParamError("");
+            setParamDraft({
+              name: "",
+              label: "",
+              defaultValue: "14",
+              min: "2",
+              max: "60",
+              step: "1",
+              type: "int",
+              runtimeInput: true,
+            });
             setPopover(popover === "add_param" ? "none" : "add_param");
           }}
         >
@@ -211,7 +320,7 @@ export function IngredientsTray({
               type="button"
               className="sfe-chip-remove"
               aria-label={`상태 변수 ${v.name} 제거`}
-              onClick={() => onRemoveStateVar(v.id)}
+              onClick={() => onRemoveStateVar(v.name)}
             >
               <X className="ds-icon ds-icon--sm" size={12} />
             </button>
@@ -356,45 +465,128 @@ export function IngredientsTray({
             />
           </label>
           <label className="sfe-field">
-            기본값
-            <input
-              type="number"
-              className="ds-input"
-              style={{ width: 84 }}
-              value={paramDraft.defaultValue}
-              onChange={(e) => setParamDraft((prev) => ({ ...prev, defaultValue: e.target.value }))}
-            />
+            형식
+            <select
+              className="ds-select"
+              value={paramDraft.type}
+              disabled={paramDraft.type === "select" && Boolean(paramDraft.options?.length)}
+              onChange={(e) => {
+                const nextType = e.target.value as BuilderRuntimeParam["type"];
+                setParamError("");
+                setParamDraft((prev) => ({
+                  ...prev,
+                  type: nextType,
+                  defaultValue:
+                    nextType === "boolean"
+                      ? "false"
+                      : nextType === "string"
+                        ? ""
+                        : prev.defaultValue === "true" || prev.defaultValue === "false"
+                          ? "14"
+                          : prev.defaultValue,
+                }));
+              }}
+            >
+              <option value="int">정수 (int)</option>
+              <option value="float">소수 (float)</option>
+              <option value="number">숫자 (number)</option>
+              <option value="boolean">참/거짓 (boolean)</option>
+              <option value="string">문자열 (string)</option>
+              {paramDraft.type === "select" && <option value="select">선택형 (select)</option>}
+            </select>
           </label>
-          <label className="sfe-field">
-            최소
-            <input
-              type="number"
-              className="ds-input"
-              style={{ width: 72 }}
-              value={paramDraft.min}
-              onChange={(e) => setParamDraft((prev) => ({ ...prev, min: e.target.value }))}
-            />
-          </label>
-          <label className="sfe-field">
-            최대
-            <input
-              type="number"
-              className="ds-input"
-              style={{ width: 72 }}
-              value={paramDraft.max}
-              onChange={(e) => setParamDraft((prev) => ({ ...prev, max: e.target.value }))}
-            />
-          </label>
-          <label className="sfe-field">
-            간격
-            <input
-              type="number"
-              className="ds-input"
-              style={{ width: 64 }}
-              value={paramDraft.step}
-              onChange={(e) => setParamDraft((prev) => ({ ...prev, step: e.target.value }))}
-            />
-          </label>
+
+          {paramDraft.type === "select" ? (
+            <label className="sfe-field">
+              기본값
+              <select
+                className="ds-select"
+                value={paramDraft.defaultValue}
+                onChange={(e) => setParamDraft((prev) => ({ ...prev, defaultValue: e.target.value }))}
+              >
+                {(paramDraft.options ?? []).map((opt) => (
+                  <option key={String(opt.value)} value={String(opt.value)}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : paramDraft.type === "boolean" ? (
+            <label className="sfe-field">
+              기본값
+              <select
+                className="ds-select"
+                value={paramDraft.defaultValue === "true" ? "true" : "false"}
+                onChange={(e) => setParamDraft((prev) => ({ ...prev, defaultValue: e.target.value }))}
+              >
+                <option value="true">참 (true)</option>
+                <option value="false">거짓 (false)</option>
+              </select>
+            </label>
+          ) : paramDraft.type === "string" ? (
+            <label className="sfe-field">
+              기본값
+              <input
+                type="text"
+                className="ds-input"
+                style={{ width: 120 }}
+                value={paramDraft.defaultValue}
+                onChange={(e) => setParamDraft((prev) => ({ ...prev, defaultValue: e.target.value }))}
+              />
+            </label>
+          ) : (
+            <>
+              <label className="sfe-field">
+                기본값
+                <input
+                  type="text"
+                  className="ds-input"
+                  style={{ width: 84 }}
+                  value={paramDraft.defaultValue}
+                  onChange={(e) => setParamDraft((prev) => ({ ...prev, defaultValue: e.target.value }))}
+                />
+              </label>
+              <label className="sfe-field">
+                최소
+                <input
+                  type="text"
+                  className="ds-input"
+                  style={{ width: 72 }}
+                  placeholder="제한 없음"
+                  value={paramDraft.min}
+                  onChange={(e) => setParamDraft((prev) => ({ ...prev, min: e.target.value }))}
+                />
+              </label>
+              <label className="sfe-field">
+                최대
+                <input
+                  type="text"
+                  className="ds-input"
+                  style={{ width: 72 }}
+                  placeholder="제한 없음"
+                  value={paramDraft.max}
+                  onChange={(e) => setParamDraft((prev) => ({ ...prev, max: e.target.value }))}
+                />
+              </label>
+              <label className="sfe-field">
+                간격
+                <input
+                  type="text"
+                  className="ds-input"
+                  style={{ width: 64 }}
+                  placeholder="1"
+                  value={paramDraft.step}
+                  onChange={(e) => setParamDraft((prev) => ({ ...prev, step: e.target.value }))}
+                />
+              </label>
+            </>
+          )}
+
+          {paramError && (
+            <span role="alert" style={{ fontSize: 12, color: "var(--ds-danger-ink, #dc2626)", flexBasis: "100%" }}>
+              {paramError}
+            </span>
+          )}
           <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" onClick={handleSaveParam}>
             저장
           </button>

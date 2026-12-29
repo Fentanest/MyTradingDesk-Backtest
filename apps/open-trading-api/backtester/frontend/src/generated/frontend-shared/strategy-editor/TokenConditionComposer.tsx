@@ -3,6 +3,8 @@
 import { useState } from "react";
 import { Plus } from "../ui/icons";
 import type {
+  BuilderCandleReference,
+  BuilderCandleTimeframe,
   BuilderCondition,
   BuilderIndicator,
   BuilderRuntimeParam,
@@ -11,7 +13,12 @@ import type {
   ConditionOperand,
   ConditionOperator,
 } from "../strategy/builder-types";
-import { getIndicatorById } from "../strategy/constants";
+import {
+  CANDLE_REFERENCE_OPTIONS,
+  SERIES_TARGET_OPTIONS,
+  SERIES_TIMEFRAME_OPTIONS,
+  getIndicatorById,
+} from "../strategy/constants";
 import {
   EVENT_FIELD_OPTIONS,
   FUNDAMENTAL_FIELD_OPTIONS,
@@ -270,6 +277,13 @@ export function TokenConditionComposer({
   const [scalarDraft, setScalarDraft] = useState(
     condition.compareScalar !== undefined ? String(condition.compareScalar) : "",
   );
+  const hasAdvancedScope = Boolean(
+    (condition.candleScope?.seriesTarget && condition.candleScope.seriesTarget !== "self") ||
+      (condition.candleScope?.timeframe && condition.candleScope.timeframe !== "context") ||
+      condition.candleScope?.reference === "forming" ||
+      condition.slopeBars !== undefined,
+  );
+  const [advancedOpen, setAdvancedOpen] = useState(hasAdvancedScope);
 
   const quickCreate = (side: "left" | "right" | "low" | "high", indicatorId: string) => {
     const inst = createIndicatorInstance(indicatorId, indicators);
@@ -494,6 +508,151 @@ export function TokenConditionComposer({
           </>
         )}
       </div>
+
+      {/* Advanced series / index / MTF / slope settings */}
+      <div className="sfe-composer-row" style={{ paddingTop: 6, borderTop: "1px solid var(--ds-hairline)" }}>
+        <button
+          type="button"
+          className="sfe-mini-btn"
+          aria-expanded={advancedOpen}
+          onClick={() => setAdvancedOpen((prev) => !prev)}
+        >
+          {advancedOpen ? "▾" : "▸"} 고급 봉 · 지수 · 기울기
+          {hasAdvancedScope && !advancedOpen ? " (적용됨)" : ""}
+        </button>
+      </div>
+      {advancedOpen && (
+        <div className="sfe-composer-row">
+          <label className="sfe-field">
+            비교 계열 (종목·지수)
+            <select
+              className="ds-select"
+              style={{ fontSize: 12 }}
+              value={condition.candleScope?.seriesTarget ?? "self"}
+              onChange={(e) => {
+                const target = e.target.value;
+                const tf = condition.candleScope?.timeframe ?? "context";
+                const ref = condition.candleScope?.reference ?? "last_closed";
+                if (target === "self" && tf === "context" && ref === "last_closed") {
+                  onUpdate({ candleScope: undefined });
+                } else {
+                  onUpdate({
+                    candleScope: {
+                      seriesTarget: target,
+                      timeframe: tf,
+                      reference: ref,
+                      ...(condition.candleScope?.offsetBars !== undefined ? { offsetBars: condition.candleScope.offsetBars } : {}),
+                    },
+                  });
+                }
+              }}
+            >
+              {SERIES_TARGET_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="sfe-field">
+            보조 봉 주기
+            <select
+              className="ds-select"
+              style={{ fontSize: 12 }}
+              value={condition.candleScope?.timeframe ?? "context"}
+              onChange={(e) => {
+                const tf = e.target.value as BuilderCandleTimeframe;
+                const target = condition.candleScope?.seriesTarget ?? "self";
+                const ref = condition.candleScope?.reference ?? "last_closed";
+                if (target === "self" && tf === "context" && ref === "last_closed") {
+                  onUpdate({ candleScope: undefined });
+                } else {
+                  onUpdate({
+                    candleScope: {
+                      seriesTarget: target,
+                      timeframe: tf,
+                      reference: ref,
+                      ...(condition.candleScope?.offsetBars !== undefined ? { offsetBars: condition.candleScope.offsetBars } : {}),
+                    },
+                  });
+                }
+              }}
+            >
+              {SERIES_TIMEFRAME_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="sfe-field">
+            봉 참조 시점
+            <select
+              className="ds-select"
+              style={{ fontSize: 12 }}
+              value={condition.candleScope?.reference ?? "last_closed"}
+              onChange={(e) => {
+                const ref = e.target.value as BuilderCandleReference;
+                const target = condition.candleScope?.seriesTarget ?? "self";
+                const tf = condition.candleScope?.timeframe ?? "context";
+                if (target === "self" && tf === "context" && ref === "last_closed") {
+                  onUpdate({ candleScope: undefined });
+                } else {
+                  onUpdate({
+                    candleScope: {
+                      seriesTarget: target,
+                      timeframe: tf,
+                      reference: ref,
+                      ...(ref === "closed_offset" ? { offsetBars: condition.candleScope?.offsetBars ?? 1 } : {}),
+                    },
+                  });
+                }
+              }}
+            >
+              {CANDLE_REFERENCE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {condition.candleScope?.reference === "closed_offset" && (
+            <label className="sfe-field">
+              오프셋 봉 수
+              <input
+                type="text"
+                className="ds-input"
+                style={{ width: 80 }}
+                value={String(condition.candleScope.offsetBars ?? 1)}
+                onChange={(e) =>
+                  onUpdate({
+                    candleScope: {
+                      ...condition.candleScope!,
+                      offsetBars: parseBarsInput(e.target.value) ?? 1,
+                    },
+                  })
+                }
+              />
+            </label>
+          )}
+          {condition.operator !== "rising" && condition.operator !== "falling" && (
+            <label className="sfe-field">
+              좌변 기울기 (N봉)
+              <input
+                type="text"
+                className="ds-input"
+                style={{ width: 88 }}
+                placeholder="미사용"
+                value={condition.slopeBars !== undefined ? String(condition.slopeBars) : ""}
+                onChange={(e) => {
+                  const t = e.target.value.trim();
+                  onUpdate({ slopeBars: t === "" ? undefined : parseBarsInput(t) });
+                }}
+              />
+            </label>
+          )}
+        </div>
+      )}
 
       {canEditStageAction && (
         <div className="sfe-composer-row" style={{ paddingTop: 6, borderTop: "1px solid var(--ds-hairline)" }}>

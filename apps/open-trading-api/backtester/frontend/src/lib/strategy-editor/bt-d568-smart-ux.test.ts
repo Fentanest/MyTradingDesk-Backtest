@@ -602,7 +602,7 @@ test("S9: backtest 페이지가 activeYaml을 넘기고 두 새 원인에 CTA �
   const page = read("../../app/backtest/page.tsx");
   assert.match(page, /buildBacktestVerdictSummary\(result, \{[\s\S]*?activeYaml,[\s\S]*?\}\)/);
   assert.match(page, /cause\.kind === "risk_pct_without_stop_loss"/);
-  assert.match(page, /href="\/strategies"[\s\S]*?전략 만들기에서 손절 켜기/);
+  assert.match(page, /switchWorkbenchTab\("design"\)[\s\S]*?전략 만들기에서 손절 켜기/);
   assert.match(page, /cause\.kind === "minute_data_missing"/);
   assert.match(page, /href="\/markets"[\s\S]*?내 수집 종목 확인/);
 });

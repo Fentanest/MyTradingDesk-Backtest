@@ -73,8 +73,11 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [userStrategies, setUserStrategies] = useState<{ id: string; name: string }[]>([]);
   const [templateItems, setTemplateItems] = useState<{ id: string; name: string }[]>([]);
+  const templateItemsRef = useRef<{ id: string; name: string }[]>([]);
+  templateItemsRef.current = templateItems;
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [treeBusyId, setTreeBusyId] = useState<string | null>(null);
+  const [treeError, setTreeError] = useState<string | null>(null);
 
   const [unhandled, setUnhandled] = useState<number | undefined>();
   const activeItemRef = useRef<HTMLAnchorElement | null>(null);
@@ -86,22 +89,33 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   const passwordResolve = useRef<((ok: boolean) => void) | null>(null);
 
   const loadStrategyTree = useCallback(async () => {
-    try {
-      const [sRes, tRes] = await Promise.all([
-        listStrategies().catch(() => ({ data: [] })),
-        listTemplates().catch(() => ({ data: [] })),
-      ]);
-      const templates = (tRes.data ?? []).map((t) => ({ id: t.id, name: t.name }));
-      const tplIds = new Set(templates.map((t) => t.id));
-      const mine = (sRes.data ?? [])
+    const [sSettled, tSettled] = await Promise.allSettled([
+      listStrategies(),
+      listTemplates(),
+    ]);
+    const errors: string[] = [];
+    const templates = tSettled.status === "fulfilled"
+      ? (tSettled.value.data ?? []).map((t) => ({ id: t.id, name: t.name }))
+      : null;
+    if (tSettled.status === "rejected") {
+      errors.push("기본 템플릿 목록을 불러오지 못했습니다.");
+    }
+    const mineRaw = sSettled.status === "fulfilled" ? (sSettled.value.data ?? []) : null;
+    if (sSettled.status === "rejected") {
+      errors.push("내 전략 목록을 불러오지 못했습니다.");
+    }
+    if (templates !== null) {
+      setTemplateItems(templates);
+    }
+    if (mineRaw !== null) {
+      const tplIds = new Set((templates ?? templateItemsRef.current).map((t) => t.id));
+      const mine = mineRaw
         .filter((s) => !tplIds.has(s.id))
         .map((s) => ({ id: s.id, name: s.name }))
         .sort((a, b) => a.name.localeCompare(b.name, "ko"));
-      setTemplateItems(templates);
       setUserStrategies(mine);
-    } catch {
-      // Keep previous tree snapshot on transient failure
     }
+    setTreeError(errors.length > 0 ? errors.join(" ") : null);
   }, []);
 
   useEffect(() => {
@@ -174,16 +188,22 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
 
   const handleDuplicateFromTree = async (id: string) => {
     setTreeBusyId(id);
+    setTreeError(null);
     try {
       const loaded = await getStrategyYaml(id);
       const parsed = parseYamlToBuilderState(loaded.data.yaml);
-      if (parsed.validationErrors.length > 0) return;
+      if (parsed.validationErrors.length > 0) {
+        setTreeError(`전략을 복제할 수 없습니다: ${parsed.validationErrors[0]}`);
+        return;
+      }
       const allIds = [...userStrategies.map((s) => s.id), ...templateItems.map((t) => t.id)];
       const cloned = cloneStrategyWithNewId(parsed.state, allIds);
       const saved = await saveStrategyYaml(cloned.metadata.id, buildYamlString(cloned), null);
       await loadStrategyTree();
       workbenchStore.notifyStrategiesChanged();
       handleSelectStrategy(saved.data.id);
+    } catch (err) {
+      setTreeError(err instanceof Error && err.message ? `복제 실패: ${err.message}` : "전략을 복제하지 못했습니다.");
     } finally {
       setTreeBusyId(null);
     }
@@ -191,13 +211,18 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
 
   const handleConfirmDeleteFromTree = async () => {
     if (!deleteTarget) return;
-    setTreeBusyId(deleteTarget.id);
+    const targetId = deleteTarget.id;
+    setTreeBusyId(targetId);
+    setTreeError(null);
     try {
-      const loaded = await getStrategyYaml(deleteTarget.id);
-      await deleteStrategyYaml(deleteTarget.id, loaded.data.source_sha256);
+      const loaded = await getStrategyYaml(targetId);
+      await deleteStrategyYaml(targetId, loaded.data.source_sha256);
       setDeleteTarget(null);
       await loadStrategyTree();
-      workbenchStore.notifyStrategiesChanged();
+      workbenchStore.notifyStrategyDeleted(targetId);
+    } catch (err) {
+      setTreeError(err instanceof Error && err.message ? `삭제 실패: ${err.message}` : "전략을 삭제하지 못했습니다.");
+      setDeleteTarget(null);
     } finally {
       setTreeBusyId(null);
     }
@@ -286,6 +311,14 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
 
                       {!sidebarCollapsed && item.href === "/backtest" && (
                         <div className="mr-strategy-tree" aria-label="내 전략 트리">
+                          {treeError && (
+                            <div role="alert" style={{ padding: "6px 8px", fontSize: 11, color: "var(--ds-danger)", display: "flex", flexDirection: "column", gap: 4 }}>
+                              <span>{treeError}</span>
+                              <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => void loadStrategyTree()}>
+                                다시 시도
+                              </button>
+                            </div>
+                          )}
                           <div className="mr-tree-section-label">내 전략 ({userStrategies.length})</div>
                           {userStrategies.map((st, idx) => {
                             const isLast = idx === userStrategies.length - 1;
@@ -403,7 +436,11 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
 
           <nav className="ds-backtester-mobile-nav ds-m-nav" aria-label="모바일 주요 탐색">
             {MOBILE_NAV_ITEMS.map((item) => {
-              const active = item.href === activeHref || (item.match === "/backtest:results" && activeHref === "/backtest");
+              const isDesignItem = item.match === "/backtest:design";
+              const isResultsItem = item.match === "/backtest:results";
+              const active = onBacktestPage
+                ? (isDesignItem ? sync.activeTab === "design" : isResultsItem ? sync.activeTab !== "design" : false)
+                : item.href === activeHref;
               return (
                 <Link
                   key={item.href}
@@ -411,6 +448,16 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
                   ref={active ? activeItemRef : undefined}
                   className={`ds-backtester-mobile-nav-item ds-m-nav-item${active ? " is-active" : ""}`}
                   aria-current={active ? "page" : undefined}
+                  onClick={(event) => {
+                    if (!onBacktestPage) return;
+                    if (isDesignItem) {
+                      event.preventDefault();
+                      workbenchStore.requestTab("design");
+                    } else if (isResultsItem) {
+                      event.preventDefault();
+                      workbenchStore.requestTab("results");
+                    }
+                  }}
                 >
                   <span className="ds-backtester-mobile-nav-icon">
                     <item.icon className="ds-icon ds-icon--md" />

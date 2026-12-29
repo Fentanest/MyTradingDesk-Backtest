@@ -1,11 +1,14 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import { StrategyFlowEditor } from "@/generated/frontend-shared/strategy-editor/StrategyFlowEditor";
 import type {
   ActiveStrategyContext,
   StrategyEditorApiAdapter,
+  StrategyFlowEditorProps,
 } from "@/generated/frontend-shared/strategy-editor/types";
+import { normalizeStrategyTimeframe } from "@/generated/frontend-shared/strategy/strategy-timeframes";
+import { parseYamlToBuilderState } from "@/lib/strategy-editor/document";
 import {
   deleteStrategyYaml,
   getStrategyYaml,
@@ -27,13 +30,22 @@ import type { PreviewMarket } from "@/lib/api/signal-preview";
 import { formatKstIsoDate } from "@/lib/markets/shared/desk-format";
 import { shiftMonthsYmd } from "@/lib/backtest-time";
 import { workbenchStore } from "@/lib/strategy-editor/workbench-store";
+import { strategyCheckErrorSummary } from "@/components/backtest/StrategyCheckDetails";
+import { wtsIssueText } from "@/lib/strategy-editor/wts-compat";
+import { resolveBacktestSession, resolveBacktestVenue } from "@/lib/api/backtest-run-check";
+import type { UsOrderWindow } from "@/types";
 
 interface StrategyEditorProps {
   selectedStrategyId?: string | null;
+  selectionRequestKey?: number;
+  deletedStrategyEvent?: { id: string; key: number } | null;
   newStrategyRequestKey?: number;
+  externalOpenRequest?: StrategyFlowEditorProps["externalOpenRequest"];
   previewContext?: {
     market?: PreviewMarket;
     symbol?: string;
+    venue?: string;
+    usSession?: UsOrderWindow | undefined;
     startDate?: string;
     endDate?: string;
   };
@@ -43,11 +55,22 @@ interface StrategyEditorProps {
 
 export function StrategyEditor({
   selectedStrategyId,
+  selectionRequestKey,
+  deletedStrategyEvent,
   newStrategyRequestKey,
+  externalOpenRequest,
   previewContext,
   onActiveStrategyChange,
   extraToolbarActions,
 }: StrategyEditorProps = {}) {
+  const defaultDates = useMemo(() => {
+    const endDate = formatKstIsoDate(new Date());
+    return { startDate: shiftMonthsYmd(endDate, -6), endDate };
+  }, []);
+
+  const previewContextRef = useRef(previewContext);
+  previewContextRef.current = previewContext;
+
   const api = useMemo<StrategyEditorApiAdapter>(() => {
     const validator = createStrategyValidationSession();
     return {
@@ -91,20 +114,75 @@ export function StrategyEditor({
         await deleteStrategyYaml(id, expectedSha256 ?? null);
       },
       async validateYaml(yaml, signal) {
-        const result = await validator.check(yaml, "document", "rust", {}, signal);
+        const ctx = previewContextRef.current;
+        const market: "kr" | "us" = ctx?.market === "us" ? "us" : "kr";
+        const venueRaw = ctx?.venue || (market === "us" ? "us" : "krx");
+        const symbol = ctx?.symbol || (market === "us" ? "AAPL" : "005930");
+        let effectiveTimeframe = "1d";
+        try {
+          const parsed = parseYamlToBuilderState(yaml);
+          effectiveTimeframe = normalizeStrategyTimeframe(parsed.state.signalTimeframe);
+        } catch {
+          effectiveTimeframe = "1d";
+        }
+        const session = resolveBacktestSession(market, venueRaw, ctx?.usSession ?? "regular");
+        const result = await validator.check(
+          yaml,
+          "execution",
+          "rust",
+          {
+            market,
+            interval: effectiveTimeframe,
+            symbols: [symbol],
+            venue: resolveBacktestVenue(market, venueRaw),
+            ...(session ? { session } : {}),
+            start_date: ctx?.startDate || defaultDates.startDate,
+            end_date: ctx?.endDate || defaultDates.endDate,
+          },
+          signal,
+        );
         if (!result) {
           return { valid: false, message: "검사 대기 중", errors: [], warnings: [] };
         }
         const docValid = Boolean(result.document?.valid);
-        const firstMsg =
-          result.document?.first_error?.message ??
-          result.execution?.first_error?.message ??
-          (docValid ? "검증 통과" : "전략 조건을 확인해 주세요.");
+        const execStatus = result.execution?.status;
+        const execValid = execStatus === "supported";
+        const valid = docValid && execValid;
+        const errors: string[] = [];
+        if (!docValid && result.document?.first_error) {
+          errors.push(
+            /[가-힣]/.test(result.document.first_error.message ?? "")
+              ? result.document.first_error.message
+              : strategyCheckErrorSummary(result.document.first_error, true),
+          );
+        }
+        if (docValid && !execValid) {
+          const execErr = result.execution?.first_error;
+          if (execErr) {
+            errors.push(
+              /[가-힣]/.test(execErr.message ?? "")
+                ? execErr.message
+                : strategyCheckErrorSummary(execErr, false),
+            );
+          } else {
+            errors.push(
+              execStatus === "needs_context"
+                ? "실행 가능 여부 확인에 종목·기간 정보가 필요합니다."
+                : "현재 설정으로 실행 계획을 확인하지 못했습니다.",
+            );
+          }
+        }
+        if (!valid && errors.length === 0) {
+          errors.push("전략 조건을 확인해 주세요.");
+        }
+        const warnings = (result.wts_compatibility?.warnings ?? []).map((issue) => wtsIssueText(issue));
+        const blockers = (result.wts_compatibility?.blockers ?? []).map((issue) => wtsIssueText(issue));
+        const firstMsg = valid ? "검증 통과" : errors[0] ?? "전략 조건을 확인해 주세요.";
         return {
-          valid: docValid,
+          valid,
           message: firstMsg,
-          errors: docValid ? [] : [firstMsg],
-          warnings: [],
+          errors,
+          warnings: [...blockers, ...warnings],
         };
       },
       async listVersions(id) {
@@ -118,12 +196,7 @@ export function StrategyEditor({
         return restoreStrategyVersion(id, versionId, expectedSha256);
       },
     };
-  }, []);
-
-  const defaultDates = useMemo(() => {
-    const endDate = formatKstIsoDate(new Date());
-    return { startDate: shiftMonthsYmd(endDate, -6), endDate };
-  }, []);
+  }, [defaultDates.endDate, defaultDates.startDate]);
 
   return (
     <StrategyFlowEditor
@@ -131,7 +204,10 @@ export function StrategyEditor({
       defaultShowLiveOptions={false}
       api={api}
       selectedStrategyId={selectedStrategyId}
+      selectionRequestKey={selectionRequestKey}
+      deletedStrategyEvent={deletedStrategyEvent}
       newStrategyRequestKey={newStrategyRequestKey}
+      externalOpenRequest={externalOpenRequest}
       onActiveStrategyChange={onActiveStrategyChange}
       onStrategiesMutated={() => workbenchStore.notifyStrategiesChanged()}
       extraToolbarActions={extraToolbarActions}

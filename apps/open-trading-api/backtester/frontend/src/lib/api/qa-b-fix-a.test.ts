@@ -117,7 +117,13 @@ test("B03 a failed YAML replacement clears the previous strategy and blocks exec
   const bindings = {
     setImportedYaml: (value: string | null) => { importedYaml = value; },
     setSelectedId: (value: string | null) => { selectedId = value; },
-    setHandoffName: noop, setParamOverrides: noop,
+    setHandoffName: noop,
+    setParamOverrides: noop,
+    setEditorExternalOpen: noop,
+    setRunPopover: noop,
+    switchWorkbenchTab: noop,
+    applyStrategyTimeframe: noop,
+    workbenchStore: { getState: () => ({ editorDirty: false }) },
   };
   const handleFile = compile(initializer(dropAst, "handleFile"), {
     onFileSelect: compile(initializer(ast, "handleImport"), bindings),

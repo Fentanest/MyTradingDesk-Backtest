@@ -84,7 +84,10 @@ export const POSITION_EXPRESSION_TOKENS: ReadonlyArray<{ token: string; label: s
   { token: "position.bars_held", label: "경과 봉 수", hint: "진입 후 지난 캔들 수" },
   { token: "position.pnl_pct", label: "현재 수익률 %", hint: "평균 매수가 대비 수익률" },
   { token: "position.entry_price", label: "평균 매수가", hint: "현재 보유 포지션 평균 단가" },
+  { token: "position.first_entry_price", label: "최초 매수가", hint: "추가 매수 전 최초 진입 단가" },
   { token: "position.quantity", label: "보유 수량", hint: "현재 보유 주식 수" },
+  { token: "position.highest_price", label: "진입 후 고가", hint: "보유 기간 중 최고가" },
+  { token: "position.lowest_price", label: "진입 후 저가", hint: "보유 기간 중 최저가" },
 ];
 
 export const WEEKDAY_FULL_LABELS: Record<number, string> = {
@@ -142,8 +145,10 @@ export function detectLiveOnlyFeatures(state: BuilderState): LiveOnlyFeatureRepo
 
   for (const node of state.algorithm?.graph?.nodes ?? []) {
     const expr = typeof node.data?.expression === "string" ? node.data.expression : "";
-    if (/\bfund\./.test(expr)) flags.hasFundamental = true;
-    if (/\bevent\./.test(expr)) flags.hasEvent = true;
+    const writeExpr = typeof node.data?.write_expression === "string" ? node.data.write_expression : "";
+    const combined = `${expr} ${writeExpr}`;
+    if (/\bfund\./.test(combined)) flags.hasFundamental = true;
+    if (/\bevent\./.test(combined)) flags.hasEvent = true;
   }
 
   const summary: string[] = [];

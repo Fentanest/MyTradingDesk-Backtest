@@ -40,6 +40,18 @@ const ALGORITHM_PRICE_FIELD_LABELS: Record<NonNullable<BuilderCondition["left"][
   volume: "volume",
 };
 
+export const STAGE_GROUP_NODE_IDS: Record<StrategyStage, string> = {
+  entry: "condition_entry_group",
+  trading: "condition_trading_group",
+  exit: "condition_exit_group",
+};
+
+export const STAGE_ACTION_NODE_IDS: Record<StrategyStage, string> = {
+  entry: "action_buy",
+  trading: "action_manage",
+  exit: "action_sell",
+};
+
 export const DEFAULT_ALGORITHM_CANVAS: BuilderAlgorithmCanvasState = {
   x: 0,
   y: 0,
@@ -266,7 +278,7 @@ function conditionScopeData(condition: BuilderCondition): Record<string, unknown
   };
 }
 
-function stageActionNodeData(action: BuilderStageAction): Record<string, unknown> {
+export function stageActionNodeData(action: BuilderStageAction): Record<string, unknown> {
   const data: Record<string, unknown> = {
     mode: "action",
     action: action.type,
@@ -288,11 +300,11 @@ function stageActionNodeData(action: BuilderStageAction): Record<string, unknown
   return data;
 }
 
-function hasActiveStageAction(condition: BuilderCondition): condition is BuilderCondition & { stageAction: BuilderStageAction } {
+export function hasActiveStageAction(condition: BuilderCondition): condition is BuilderCondition & { stageAction: BuilderStageAction } {
   return !!condition.stageAction && condition.stageAction.type !== "none";
 }
 
-function buildConditionNode(
+export function buildConditionNode(
   stage: StrategyStage,
   condition: BuilderCondition,
   index: number,

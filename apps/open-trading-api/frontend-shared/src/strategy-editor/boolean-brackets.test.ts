@@ -9,6 +9,7 @@ import {
   toggleConditionNegate,
   toggleGroupLogic,
   toggleGroupNegate,
+  tryUnwrapGroup,
   unwrapGroup,
   wrapSelectedInGroup,
 } from "./boolean-brackets";
@@ -69,8 +70,24 @@ test("unwrap, toggle AND/OR, toggle NOT, and depth-4 guard behave safely", () =>
   assert.equal(root.groups?.[0].conditions[0].negate, true);
   assert.equal(formatBooleanFormulaPreview(root, (c) => c.id), "NOT (NOT(c1) AND c2)");
 
-  // Unwrap lifts children back into root
-  const unwrapped = unwrapGroup(root, [0]);
+  // MAJOR-9: unwrapping a NOT group or differing multi-item logic group is refused
+  const refusedNeg = tryUnwrapGroup(root, [0]);
+  assert.ok(refusedNeg.error?.includes("NOT"));
+  assert.equal(refusedNeg.group.groups?.length, 1);
+  assert.equal(unwrapGroup(root, [0]).groups?.length, 1);
+
+  const orInsideAnd: BuilderConditionGroup = {
+    logic: "AND",
+    conditions: [cond("c0")],
+    groups: [{ logic: "OR", conditions: [cond("c1"), cond("c2")] }],
+  };
+  const refusedLogic = tryUnwrapGroup(orInsideAnd, [0]);
+  assert.ok(refusedLogic.error?.includes("논리"));
+  assert.equal(refusedLogic.group.groups?.length, 1);
+
+  // Turning off NOT (logic is already AND, matching parent) lets unwrap succeed cleanly
+  const safeRoot = toggleGroupNegate(root, [0]);
+  const unwrapped = unwrapGroup(safeRoot, [0]);
   assert.equal(unwrapped.groups, undefined);
   assert.equal(unwrapped.conditions.length, 2);
 

@@ -11,18 +11,26 @@ export type WorkbenchTab = "design" | "results" | "trades";
 
 export interface WorkbenchSyncState {
   selectedStrategyId: string | null;
+  selectionRequestKey: number;
   activeStrategyId: string | null;
+  deletedStrategyEvent: { id: string; key: number } | null;
   newStrategyRequestKey: number;
   strategiesRefreshKey: number;
+  activeTab: WorkbenchTab;
+  editorDirty: boolean;
   requestedTab: WorkbenchTab | null;
   tabRequestKey: number;
 }
 
 const initialState: WorkbenchSyncState = {
   selectedStrategyId: null,
+  selectionRequestKey: 0,
   activeStrategyId: null,
+  deletedStrategyEvent: null,
   newStrategyRequestKey: 0,
   strategiesRefreshKey: 0,
+  activeTab: "design",
+  editorDirty: false,
   requestedTab: null,
   tabRequestKey: 0,
 };
@@ -40,7 +48,7 @@ export const workbenchStore = {
   selectStrategy(id: string) {
     emit({
       selectedStrategyId: id,
-      activeStrategyId: id,
+      selectionRequestKey: currentState.selectionRequestKey + 1,
       requestedTab: "design",
       tabRequestKey: currentState.tabRequestKey + 1,
     });
@@ -48,6 +56,23 @@ export const workbenchStore = {
   setActiveStrategyId(id: string | null) {
     if (currentState.activeStrategyId === id) return;
     emit({ activeStrategyId: id });
+  },
+  setActiveTab(tab: WorkbenchTab) {
+    if (currentState.activeTab === tab) return;
+    emit({ activeTab: tab });
+  },
+  setEditorDirty(dirty: boolean) {
+    if (currentState.editorDirty === dirty) return;
+    emit({ editorDirty: dirty });
+  },
+  notifyStrategyDeleted(id: string) {
+    emit({
+      deletedStrategyEvent: {
+        id,
+        key: (currentState.deletedStrategyEvent?.key ?? 0) + 1,
+      },
+      strategiesRefreshKey: currentState.strategiesRefreshKey + 1,
+    });
   },
   requestNewStrategy() {
     emit({

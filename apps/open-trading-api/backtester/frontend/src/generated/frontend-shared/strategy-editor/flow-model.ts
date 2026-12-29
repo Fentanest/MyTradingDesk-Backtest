@@ -2,15 +2,21 @@
  * Core model & round-trip helpers for the shared Strategy Flow Editor.
  * - Automatic serialization mode (`stage_builder` ↔ `algorithm_graph`):
  *   simple flows stay `stage_builder` (LEAN+Rust compatible; nested groups[] route to Rust).
- *   Adding state writes, ELSE-IF multi-branches, or free expression nodes upgrades
- *   to `algorithm_graph` automatically, and removing them downgrades cleanly.
- * - Preserves `ui.canvas` and unknown YAML fields on round-trip via `editDocument`.
+ *   Adding state writes, ELSE-IF multi-branches, free expression nodes, or non-bar_close
+ *   triggers upgrades to a COMPLETE, executable `algorithm_graph` rebuilt cleanly on every
+ *   edit (including `entry_position_gate`, `trading_window`, active `risk_*` nodes wired to
+ *   `action_sell`, sequential `ELSE IF` chains, and post-action `state_write_*` chains).
+ * - Removing the last advanced feature downgrades cleanly back to `stage_builder`.
+ * - Preserves `ui.canvas` and unknown YAML fields on round-trip via `editFlowDocument`.
+ * - Detects foreign custom graphs (`hasUnmergeableForeignGraph`) so visual edits never
+ *   silently clobber or get swallowed by hand-crafted graphs.
  */
 import yaml from "js-yaml";
 import type { ParamValue } from "../strategy/file-types";
 import {
   DEFAULT_POSITION_SIZING,
   DEFAULT_RISK_MANAGEMENT,
+  type BuilderAlgorithmGraph,
   type BuilderAlgorithmNode,
   type BuilderCondition,
   type BuilderConditionGroup,
@@ -18,18 +24,23 @@ import {
   type BuilderIndicator,
   type BuilderState,
   type BuilderStateVariable,
+  type ConditionOperand,
 } from "../strategy/builder-types";
 import {
+  STAGE_ACTION_NODE_IDS,
+  STAGE_GROUP_NODE_IDS,
+  buildConditionNode,
   createInitialAlgorithmState,
   deriveAlgorithmGraphFromLegacy,
-  graphToStageBuilder,
+  hasActiveStageAction,
+  stageActionNodeData,
 } from "../strategy/algorithmGraph";
-import { hasAnyCondition } from "../strategy/condition-group";
+import { CANDLESTICK_IDS, getIndicatorById } from "../strategy/constants";
+import { groupHasContent, hasAnyCondition, walkConditionGroup } from "../strategy/condition-group";
 import { buildYamlStrategy, buildYamlString } from "../strategy/yamlSerializer";
 import { parseYamlToBuilderState } from "../strategy/yamlImporter";
-import { getIndicatorById } from "../strategy/constants";
 import { isPlainObject } from "../utils/runtime-guards";
-import { formatBooleanFormulaPreview, countConditionsDeep } from "./boolean-brackets";
+import { formatBooleanFormulaPreview, countConditionsDeep, filterConditionsDeep } from "./boolean-brackets";
 import { formatConditionSummary, formatIndicatorChipLabel } from "./token-composer";
 
 export { buildYamlString, parseYamlToBuilderState };
@@ -102,6 +113,16 @@ export function buildUniqueIndicatorAlias(
   let n = 2;
   while (aliases.has(`${clean}_${n}`)) n += 1;
   return `${clean}_${n}`;
+}
+
+export function sanitizeStateVariableName(rawName: string): string {
+  const clean = rawName
+    .trim()
+    .replace(/[^a-zA-Z0-9_]/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!clean) return "flag";
+  return /^[0-9]/.test(clean) ? `v_${clean}` : clean;
 }
 
 export function createStarterState(kind: StarterKind, existingIds: readonly string[] = []): BuilderState {
@@ -265,6 +286,21 @@ export interface FlowModeFeatures {
   hasNonBarCloseTrigger: boolean;
 }
 
+const FIXED_MANAGED_NODE_IDS = new Set([
+  "action_buy",
+  "action_manage",
+  "action_sell",
+  "state_position",
+  "entry_position_gate",
+  "trading_window",
+  "risk_rules",
+  "risk_stop_loss",
+  "risk_take_profit",
+  "risk_trailing_stop",
+  "risk_break_even",
+  "risk_time_stop",
+]);
+
 export function isOverlayNode(node: BuilderAlgorithmNode): boolean {
   return (
     node.id.startsWith("state_write_") ||
@@ -274,13 +310,36 @@ export function isOverlayNode(node: BuilderAlgorithmNode): boolean {
   );
 }
 
+export function isManagedFlowEditorNode(node: BuilderAlgorithmNode): boolean {
+  if (isOverlayNode(node) || FIXED_MANAGED_NODE_IDS.has(node.id)) return true;
+  if (node.kind === "trigger" && node.id.startsWith("trigger_")) return true;
+  if (node.kind === "indicator" && node.id.startsWith("indicator_")) return true;
+  if (/^condition_(entry|trading|exit)_group(_\d+)*$/.test(node.id)) return true;
+  if (/^(entry|trading|exit)_condition_/.test(node.id)) return true;
+  if (/^action_(entry|trading|exit)_/.test(node.id)) return true;
+  return false;
+}
+
+/**
+ * True when an `algorithm_graph` document contains hand-authored or external nodes
+ * outside the structured flow editor's ownership. Visual stage edits must not
+ * silently overwrite or pretend to edit such graphs.
+ */
+export function hasUnmergeableForeignGraph(state: BuilderState): boolean {
+  if (state.algorithm?.builderMode !== "algorithm_graph") return false;
+  const nodes = state.algorithm.graph?.nodes ?? [];
+  return nodes.some((node) => !isManagedFlowEditorNode(node));
+}
+
 export function detectFlowFeatures(state: BuilderState): FlowModeFeatures {
   const nodes = state.algorithm?.graph?.nodes ?? [];
   const stateUpdateNodes = nodes.filter(
     (node) => node.id.startsWith("state_write_") || (node.kind === "state" && node.data?.state_action !== undefined),
   );
   const expressionNodes = nodes.filter(
-    (node) => node.id.startsWith("expr_") || (node.kind === "condition" && node.data?.mode === "expression" && !node.id.startsWith("else_cond_")),
+    (node) =>
+      node.id.startsWith("expr_") ||
+      (node.kind === "condition" && node.data?.mode === "expression" && !node.id.startsWith("else_cond_") && node.id !== "entry_position_gate"),
   );
   const elseIfNodes = nodes.filter((node) => node.id.startsWith("else_cond_"));
   const entrypoints = state.algorithm?.graph?.entrypoints ?? [];
@@ -306,20 +365,534 @@ export function detectFlowFeatures(state: BuilderState): FlowModeFeatures {
   };
 }
 
+export function validateGraphIntegrity(graph: BuilderAlgorithmGraph): string[] {
+  const nodeIds = new Set(graph.nodes.map((n) => n.id));
+  const errors: string[] = [];
+  for (const edge of graph.edges) {
+    if (!nodeIds.has(edge.source)) {
+      errors.push(`간선(${edge.id})의 출발 노드 '${edge.source}'가 존재하지 않습니다.`);
+    }
+    if (!nodeIds.has(edge.target)) {
+      errors.push(`간선(${edge.id})의 도착 노드 '${edge.target}'가 존재하지 않습니다.`);
+    }
+  }
+  return errors;
+}
+
+function activeNativeRiskRules(risk: BuilderState["risk"]): Array<"stop_loss" | "take_profit" | "trailing_stop" | "break_even" | "time_stop"> {
+  const rules: Array<"stop_loss" | "take_profit" | "trailing_stop" | "break_even" | "time_stop"> = [];
+  if (risk.stopLoss.enabled) rules.push("stop_loss");
+  if (risk.takeProfit.enabled) rules.push("take_profit");
+  // When activationProfitPct / bullPercent is set, `plan.risk.protection.trail` executes it
+  // (matching core-engine-rust `model.rs`); avoid bypassing activation with a raw risk node.
+  if (
+    risk.trailingStop.enabled &&
+    risk.trailingStop.basis !== "atr" &&
+    risk.trailingStop.activationProfitPct == null &&
+    risk.trailingStop.bullPercent == null
+  ) {
+    rules.push("trailing_stop");
+  }
+  if (risk.breakEven.enabled) rules.push("break_even");
+  if (
+    risk.timeStop.enabled &&
+    ((risk.timeStop.maxBars ?? 0) >= 1 || (risk.timeStop.maxDays ?? 0) >= 1)
+  ) {
+    rules.push("time_stop");
+  }
+  return rules;
+}
+
+/**
+ * Builds a complete, executable `algorithm_graph` directly from `state` and
+ * flow-editor overlay nodes (`expr_*`, `else_cond_*`, `else_act_*`, `state_write_*`).
+ * Guarantees:
+ * - Matching `trigger_<entryTrigger>` node and `entrypoints`.
+ * - NO `indicator -> condition` default edges (so `entry_position_gate`/`trading_window`
+ *   cannot be bypassed by OR'd incoming edges in Rust `EvalSession::input_reached`).
+ * - Active `risk_*` nodes wired `trading_window --(true)--> risk_* --(true)--> action_sell`.
+ * - Sequential `ELSE IF` chaining on `false` branches (`wait` halts fall-through).
+ * - Post-action `state_write_*` chains attached after `buy` / `sell` action nodes.
+ */
+function buildExecutableFlowGraph(
+  state: BuilderState,
+  trigger: BuilderGraphTrigger,
+  overlayNodes: BuilderAlgorithmNode[],
+): BuilderAlgorithmGraph {
+  const nodes: BuilderAlgorithmNode[] = [];
+  const edges: BuilderAlgorithmGraph["edges"] = [];
+  const triggerId = `trigger_${trigger}`;
+  const overlayById = new Map(overlayNodes.map((n) => [n.id, n]));
+
+  nodes.push({
+    id: triggerId,
+    kind: "trigger",
+    title: trigger === "bar_close" ? "Bar Close Trigger" : `${trigger} Trigger`,
+    position: { x: 60, y: 250 },
+    data: { mode: "trigger", trigger },
+  });
+
+  const indicatorMetadata = new Map<string, { series_target?: string; series_timeframe?: string }>();
+  const indicatorAliases = new Set(state.indicators.map((ind) => ind.alias));
+  const recordIndicatorMeta = (cond: BuilderCondition) => {
+    const operands: Array<ConditionOperand | undefined> = [cond.left, cond.right, cond.low, cond.high];
+    for (const op of operands) {
+      if (op?.type !== "indicator" || !op.indicatorAlias || !indicatorAliases.has(op.indicatorAlias)) continue;
+      const target = (op.seriesTarget ?? cond.candleScope?.seriesTarget)?.trim();
+      const timeframe = (op.seriesTimeframe ?? cond.candleScope?.timeframe)?.trim();
+      const prev = indicatorMetadata.get(op.indicatorAlias) ?? {};
+      if (target && target !== "self" && !prev.series_target) prev.series_target = target;
+      if (timeframe && timeframe !== "context" && !prev.series_timeframe) prev.series_timeframe = timeframe;
+      if (prev.series_target || prev.series_timeframe) {
+        indicatorMetadata.set(op.indicatorAlias, prev);
+      }
+    }
+  };
+  for (const group of [state.entry, state.trading, state.exit]) {
+    if (group) walkConditionGroup(group, recordIndicatorMeta);
+  }
+
+  state.indicators.forEach((indicator, index) => {
+    const id = `indicator_${indicator.alias}`;
+    const meta = indicatorMetadata.get(indicator.alias);
+    nodes.push({
+      id,
+      kind: "indicator",
+      title: indicator.displayName || indicator.alias,
+      position: { x: 280 + (index % 2) * 230, y: 40 + Math.floor(index / 2) * 150 },
+      subtitle: `${indicator.indicatorId} · ${indicator.output}`,
+      data: {
+        mode: "indicator",
+        alias: indicator.alias,
+        indicator_id: CANDLESTICK_IDS.has(indicator.indicatorId)
+          ? `candle_${indicator.indicatorId}`
+          : indicator.indicatorId,
+        params: indicator.params,
+        output: indicator.output,
+        ...(indicator.benchmarkTarget !== undefined ? { benchmark_target: indicator.benchmarkTarget } : {}),
+        ...(meta?.series_target ? { series_target: meta.series_target } : {}),
+        ...(meta?.series_timeframe ? { series_timeframe: meta.series_timeframe } : {}),
+      },
+    });
+    edges.push({
+      id: `edge_${triggerId}_${indicator.alias}`,
+      source: triggerId,
+      target: id,
+      branch: "default",
+    });
+  });
+
+  const appendExecutableGroup = (
+    stage: "entry" | "trading" | "exit",
+    group: BuilderConditionGroup,
+    nodeId: string,
+    gateSource: string,
+    position: { x: number; y: number },
+    title: string,
+    extraExprNodes: BuilderAlgorithmNode[],
+  ) => {
+    const children = group.groups ?? [];
+    const totalCount = group.conditions.length + children.length + extraExprNodes.length;
+    nodes.push({
+      id: nodeId,
+      kind: "condition",
+      title,
+      position,
+      subtitle: `${group.logic} · ${totalCount} conditions`,
+      data: {
+        mode: "logic_group",
+        logic: group.logic,
+        condition_count: totalCount,
+        ...(group.negate !== undefined ? { negate: group.negate } : {}),
+      },
+    });
+    const isEmptyGroup = totalCount === 0;
+    if (isEmptyGroup) {
+      edges.push({
+        id: `edge_${gateSource}_${nodeId}`,
+        source: gateSource,
+        target: nodeId,
+        branch: "true",
+      });
+    }
+
+    group.conditions.forEach((condition, index) => {
+      const condNode = buildConditionNode(stage, condition, index);
+      nodes.push(condNode);
+      edges.push({
+        id: `edge_${gateSource}_${condNode.id}`,
+        source: gateSource,
+        target: condNode.id,
+        branch: "true",
+      });
+      edges.push({
+        id: `edge_${condNode.id}_${nodeId}`,
+        source: condNode.id,
+        target: nodeId,
+        branch: "default",
+      });
+
+      if (stage === "trading" && hasActiveStageAction(condition)) {
+        const actId = `action_${stage}_${condition.id}`;
+        nodes.push({
+          id: actId,
+          kind: "action",
+          title: condition.stageAction.type === "scale_in" ? "Scale In" : "Scale Out",
+          position: { x: condNode.position.x + 280, y: condNode.position.y },
+          data: stageActionNodeData(condition.stageAction),
+        });
+        edges.push({
+          id: `edge_${condNode.id}_${actId}`,
+          source: condNode.id,
+          target: actId,
+          branch: "true",
+        });
+      }
+    });
+
+    extraExprNodes.forEach((exprNode) => {
+      nodes.push(exprNode);
+      edges.push({
+        id: `edge_${gateSource}_${exprNode.id}`,
+        source: gateSource,
+        target: exprNode.id,
+        branch: "true",
+      });
+      edges.push({
+        id: `edge_${exprNode.id}_${nodeId}`,
+        source: exprNode.id,
+        target: nodeId,
+        branch: "default",
+      });
+    });
+
+    children.forEach((child, index) => {
+      const childId = `${nodeId}_${index}`;
+      appendExecutableGroup(
+        stage,
+        child,
+        childId,
+        gateSource,
+        { x: position.x - 240, y: position.y + (index + 1) * 90 },
+        `${title} / ${index + 1}`,
+        [],
+      );
+      edges.push({
+        id: `edge_${childId}_${nodeId}`,
+        source: childId,
+        target: nodeId,
+        branch: "default",
+      });
+    });
+  };
+
+  const entryExprs = overlayNodes.filter((n) => n.id.startsWith("expr_entry_"));
+  const exitExprs = overlayNodes.filter((n) => n.id.startsWith("expr_exit_"));
+  const entryElses = overlayNodes.filter((n) => n.id.startsWith("else_cond_entry_"));
+  const exitElses = overlayNodes.filter((n) => n.id.startsWith("else_cond_exit_"));
+  const entryWrites = overlayNodes.filter((n) => n.id.startsWith("state_write_entry_"));
+  const exitWrites = overlayNodes.filter((n) => n.id.startsWith("state_write_exit_"));
+
+  const hasPrimaryEntry = hasAnyCondition(state.entry) || entryExprs.length > 0;
+  const hasEntrySection = hasPrimaryEntry || entryElses.length > 0;
+  const buyActionIds: string[] = [];
+
+  if (hasEntrySection) {
+    nodes.push({
+      id: "entry_position_gate",
+      kind: "condition",
+      title: "Entry Position Gate",
+      position: { x: 420, y: 120 },
+      data: { mode: "expression", expression: 'state.position_state == "flat"' },
+    });
+    edges.push({
+      id: `edge_${triggerId}_entry_gate`,
+      source: triggerId,
+      target: "entry_position_gate",
+      branch: "default",
+    });
+
+    if (hasPrimaryEntry) {
+      appendExecutableGroup(
+        "entry",
+        state.entry,
+        STAGE_GROUP_NODE_IDS.entry,
+        "entry_position_gate",
+        { x: 760, y: 120 },
+        "Entry Logic",
+        entryExprs,
+      );
+      nodes.push({
+        id: STAGE_ACTION_NODE_IDS.entry,
+        kind: "action",
+        title: "Buy Action",
+        position: { x: 1080, y: 120 },
+        data: { mode: "action", action: "buy" },
+      });
+      edges.push({
+        id: `edge_${STAGE_GROUP_NODE_IDS.entry}_${STAGE_ACTION_NODE_IDS.entry}`,
+        source: STAGE_GROUP_NODE_IDS.entry,
+        target: STAGE_ACTION_NODE_IDS.entry,
+        branch: "true",
+      });
+      buyActionIds.push(STAGE_ACTION_NODE_IDS.entry);
+    }
+
+    entryElses.forEach((condNode, idx) => {
+      nodes.push(condNode);
+      if (idx === 0) {
+        edges.push({
+          id: `edge_else_in_entry_${idx}`,
+          source: hasPrimaryEntry ? STAGE_GROUP_NODE_IDS.entry : "entry_position_gate",
+          target: condNode.id,
+          branch: hasPrimaryEntry ? "false" : "true",
+        });
+      } else {
+        edges.push({
+          id: `edge_else_chain_entry_${idx}`,
+          source: entryElses[idx - 1].id,
+          target: condNode.id,
+          branch: "false",
+        });
+      }
+      const branchId = condNode.id.slice("else_cond_entry_".length);
+      const actNode = overlayById.get(`else_act_entry_${branchId}`);
+      if (actNode) {
+        nodes.push(actNode);
+        edges.push({
+          id: `edge_else_act_entry_${branchId}`,
+          source: condNode.id,
+          target: actNode.id,
+          branch: "true",
+        });
+        buyActionIds.push(actNode.id);
+      }
+    });
+
+    if (buyActionIds.length > 0 && entryWrites.length > 0) {
+      entryWrites.forEach((w, idx) => {
+        nodes.push(w);
+        if (idx > 0) {
+          edges.push({
+            id: `edge_write_chain_entry_${idx}`,
+            source: entryWrites[idx - 1].id,
+            target: w.id,
+            branch: "default",
+          });
+        }
+      });
+      buyActionIds.forEach((actId) => {
+        edges.push({
+          id: `edge_${actId}_write_entry_0`,
+          source: actId,
+          target: entryWrites[0].id,
+          branch: "default",
+        });
+      });
+    }
+  }
+
+  const tradingGroup = state.trading;
+  const hasTrading = Boolean(tradingGroup && groupHasContent(tradingGroup));
+  const hasPrimaryExit = hasAnyCondition(state.exit) || exitExprs.length > 0;
+  const hasExitElses = exitElses.length > 0;
+  const riskRules = activeNativeRiskRules(state.risk);
+  const hasHoldingSection = hasTrading || hasPrimaryExit || hasExitElses || riskRules.length > 0;
+  const sellActionIds: string[] = [];
+
+  if (hasHoldingSection) {
+    nodes.push({
+      id: "trading_window",
+      kind: "flow",
+      title: "Trading Window",
+      position: { x: 420, y: 420 },
+      data: { flow: "trading_window" },
+    });
+    edges.push({
+      id: `edge_${triggerId}_trading_window`,
+      source: triggerId,
+      target: "trading_window",
+      branch: "default",
+    });
+
+    if (hasTrading && tradingGroup) {
+      appendExecutableGroup(
+        "trading",
+        tradingGroup,
+        STAGE_GROUP_NODE_IDS.trading,
+        "trading_window",
+        { x: 760, y: 310 },
+        "Trading Logic",
+        [],
+      );
+      nodes.push({
+        id: STAGE_ACTION_NODE_IDS.trading,
+        kind: "action",
+        title: "Trading Action",
+        position: { x: 1080, y: 310 },
+        data: { mode: "action", action: "set_state" },
+      });
+      edges.push({
+        id: `edge_${STAGE_GROUP_NODE_IDS.trading}_${STAGE_ACTION_NODE_IDS.trading}`,
+        source: STAGE_GROUP_NODE_IDS.trading,
+        target: STAGE_ACTION_NODE_IDS.trading,
+        branch: "true",
+      });
+    }
+
+    if (hasPrimaryExit || riskRules.length > 0) {
+      nodes.push({
+        id: STAGE_ACTION_NODE_IDS.exit,
+        kind: "action",
+        title: "Sell Action",
+        position: { x: 1080, y: 480 },
+        data: { mode: "action", action: "sell" },
+      });
+      sellActionIds.push(STAGE_ACTION_NODE_IDS.exit);
+    }
+
+    if (hasPrimaryExit) {
+      appendExecutableGroup(
+        "exit",
+        state.exit,
+        STAGE_GROUP_NODE_IDS.exit,
+        "trading_window",
+        { x: 760, y: 480 },
+        "Exit Logic",
+        exitExprs,
+      );
+      edges.push({
+        id: `edge_${STAGE_GROUP_NODE_IDS.exit}_${STAGE_ACTION_NODE_IDS.exit}`,
+        source: STAGE_GROUP_NODE_IDS.exit,
+        target: STAGE_ACTION_NODE_IDS.exit,
+        branch: "true",
+      });
+    }
+
+    exitElses.forEach((condNode, idx) => {
+      nodes.push(condNode);
+      if (idx === 0) {
+        edges.push({
+          id: `edge_else_in_exit_${idx}`,
+          source: hasPrimaryExit ? STAGE_GROUP_NODE_IDS.exit : "trading_window",
+          target: condNode.id,
+          branch: hasPrimaryExit ? "false" : "true",
+        });
+      } else {
+        edges.push({
+          id: `edge_else_chain_exit_${idx}`,
+          source: exitElses[idx - 1].id,
+          target: condNode.id,
+          branch: "false",
+        });
+      }
+      const branchId = condNode.id.slice("else_cond_exit_".length);
+      const actNode = overlayById.get(`else_act_exit_${branchId}`);
+      if (actNode) {
+        nodes.push(actNode);
+        edges.push({
+          id: `edge_else_act_exit_${branchId}`,
+          source: condNode.id,
+          target: actNode.id,
+          branch: "true",
+        });
+        sellActionIds.push(actNode.id);
+      }
+    });
+
+    riskRules.forEach((rule, idx) => {
+      const riskId = `risk_${rule}`;
+      nodes.push({
+        id: riskId,
+        kind: "risk",
+        title: `${rule} risk`,
+        position: { x: 760, y: 600 + idx * 70 },
+        data: { rule },
+      });
+      edges.push({
+        id: `edge_trading_window_${riskId}`,
+        source: "trading_window",
+        target: riskId,
+        branch: "true",
+      });
+      edges.push({
+        id: `edge_${riskId}_action_sell`,
+        source: riskId,
+        target: STAGE_ACTION_NODE_IDS.exit,
+        branch: "true",
+      });
+    });
+
+    if (sellActionIds.length > 0 && exitWrites.length > 0) {
+      exitWrites.forEach((w, idx) => {
+        nodes.push(w);
+        if (idx > 0) {
+          edges.push({
+            id: `edge_write_chain_exit_${idx}`,
+            source: exitWrites[idx - 1].id,
+            target: w.id,
+            branch: "default",
+          });
+        }
+      });
+      sellActionIds.forEach((actId) => {
+        edges.push({
+          id: `edge_${actId}_write_exit_0`,
+          source: actId,
+          target: exitWrites[0].id,
+          branch: "default",
+        });
+      });
+    }
+  }
+
+  return {
+    entryTrigger: trigger,
+    entrypoints: [{ id: triggerId, trigger }],
+    nodes,
+    edges,
+  };
+}
+
 /**
  * Automatically chooses `stage_builder` vs `algorithm_graph` based on actual
  * constructs used in the flow, preserving `ui.canvas` metadata.
- * When upgraded via flow-editor overlay nodes, rebuilds the base graph from
- * stage fields and re-attaches overlay nodes/edges so edits stay synchronized.
+ * Rebuilds the full executable graph on every edit for editor-owned strategies
+ * so deleted conditions, risk protections, trigger changes, and sequential ELSE IF
+ * chains stay 100% synchronized with Rust execution.
  */
 export function syncBuilderModeAndGraph(state: BuilderState): BuilderState {
-  const features = detectFlowFeatures(state);
   const currentCanvas = state.algorithm.canvas;
-  const currentTrigger = state.algorithm.graph.entryTrigger ?? "bar_close";
-  const currentEntrypoints =
-    state.algorithm.graph.entrypoints?.length > 0
-      ? state.algorithm.graph.entrypoints
-      : [{ id: `trigger_${currentTrigger}`, trigger: currentTrigger }];
+  if (hasUnmergeableForeignGraph(state)) {
+    return {
+      ...state,
+      algorithm: {
+        ...state.algorithm,
+        canvas: currentCanvas,
+      },
+    };
+  }
+
+  const features = detectFlowFeatures(state);
+  const currentTrigger: BuilderGraphTrigger = state.algorithm.graph.entryTrigger ?? "bar_close";
+
+  if (features.requiresGraphMode) {
+    const overlayNodes = state.algorithm.graph.nodes.filter(isOverlayNode);
+    const graph = buildExecutableFlowGraph(state, currentTrigger, overlayNodes);
+    const integrityErrors = validateGraphIntegrity(graph);
+    if (integrityErrors.length > 0) {
+      throw new Error(integrityErrors[0]);
+    }
+    return {
+      ...state,
+      algorithm: {
+        ...state.algorithm,
+        builderMode: "algorithm_graph",
+        canvas: currentCanvas,
+        graph,
+      },
+    };
+  }
 
   const baseGraph = deriveAlgorithmGraphFromLegacy({
     metadata: state.metadata,
@@ -330,79 +903,6 @@ export function syncBuilderModeAndGraph(state: BuilderState): BuilderState {
     risk: state.risk,
   });
 
-  if (features.requiresGraphMode) {
-    const baseNodeIds = new Set(baseGraph.nodes.map((n) => n.id));
-    const currentNodes = state.algorithm.graph.nodes;
-    const overlayNodes = currentNodes.filter(isOverlayNode);
-    const hasForeignCustomNode = currentNodes.some((n) => !baseNodeIds.has(n.id) && !isOverlayNode(n));
-
-    if (!hasForeignCustomNode && overlayNodes.length > 0) {
-      const overlayIds = new Set(overlayNodes.map((n) => n.id));
-      const overlayEdges = state.algorithm.graph.edges.filter(
-        (e) => overlayIds.has(e.source) || overlayIds.has(e.target),
-      );
-      const triggerSyncedNodes = baseGraph.nodes.map((n) =>
-        n.kind === "trigger" && n.id === "trigger_bar_close" && currentTrigger !== "bar_close"
-          ? { ...n, id: `trigger_${currentTrigger}`, data: { trigger: currentTrigger } }
-          : n,
-      );
-      const triggerRemappedEdges = baseGraph.edges.map((e) =>
-        e.source === "trigger_bar_close" && currentTrigger !== "bar_close"
-          ? { ...e, source: `trigger_${currentTrigger}` }
-          : e,
-      );
-      return {
-        ...state,
-        algorithm: {
-          ...state.algorithm,
-          builderMode: "algorithm_graph",
-          canvas: currentCanvas,
-          graph: {
-            entryTrigger: currentTrigger,
-            entrypoints: currentEntrypoints,
-            nodes: [...triggerSyncedNodes, ...overlayNodes],
-            edges: [...triggerRemappedEdges, ...overlayEdges],
-          },
-        },
-      };
-    }
-
-    return {
-      ...state,
-      algorithm: {
-        ...state.algorithm,
-        builderMode: "algorithm_graph",
-        canvas: currentCanvas,
-        graph: {
-          ...state.algorithm.graph,
-          entryTrigger: currentTrigger,
-          entrypoints: currentEntrypoints,
-        },
-      },
-    };
-  }
-
-  if (state.algorithm.builderMode === "algorithm_graph") {
-    const candidate: BuilderState = {
-      ...state,
-      algorithm: {
-        ...state.algorithm,
-        builderMode: "stage_builder",
-        canvas: currentCanvas,
-        graph: {
-          ...baseGraph,
-          entryTrigger: currentTrigger,
-          entrypoints: currentEntrypoints,
-        },
-      },
-    };
-    const checked = graphToStageBuilder(state);
-    if (!checked.ok) {
-      return state;
-    }
-    return candidate;
-  }
-
   return {
     ...state,
     algorithm: {
@@ -411,8 +911,8 @@ export function syncBuilderModeAndGraph(state: BuilderState): BuilderState {
       canvas: currentCanvas,
       graph: {
         ...baseGraph,
-        entryTrigger: currentTrigger,
-        entrypoints: currentEntrypoints,
+        entryTrigger: "bar_close",
+        entrypoints: [{ id: "trigger_bar_close", trigger: "bar_close" }],
       },
     },
   };
@@ -443,17 +943,18 @@ export function upsertStateVariableWrite(
   variableName: string,
   expression: string,
 ): BuilderState {
-  const nodeId = `state_write_${stage}_${variableName}`;
+  const cleanName = sanitizeStateVariableName(variableName);
+  const nodeId = `state_write_${stage}_${cleanName}`;
   const nodes = [...state.algorithm.graph.nodes];
   const idx = nodes.findIndex((n) => n.id === nodeId);
   const node: BuilderAlgorithmNode = {
     id: nodeId,
     kind: "state",
-    title: `${variableName} = ${expression}`,
-    position: { x: 960, y: stage === "entry" ? 180 : 480 },
+    title: `${cleanName} = ${expression}`,
+    position: { x: 1260, y: stage === "entry" ? 120 : 480 },
     data: {
       state_action: "write",
-      variable: variableName,
+      variable: cleanName,
       write_mode: "overwrite",
       write_expression: expression,
     },
@@ -461,17 +962,11 @@ export function upsertStateVariableWrite(
   if (idx >= 0) nodes[idx] = node;
   else nodes.push(node);
 
-  const edgeId = `edge_write_${stage}_${variableName}`;
-  const sourceId = stage === "entry" ? "entry_group" : "exit_group";
-  const edges = state.algorithm.graph.edges.some((e) => e.id === edgeId)
-    ? state.algorithm.graph.edges
-    : [...state.algorithm.graph.edges, { id: edgeId, source: sourceId, target: nodeId, branch: "true" as const }];
-
   return syncBuilderModeAndGraph({
     ...state,
     algorithm: {
       ...state.algorithm,
-      graph: { ...state.algorithm.graph, nodes, edges },
+      graph: { ...state.algorithm.graph, nodes },
     },
   });
 }
@@ -491,9 +986,10 @@ export function removeStateVariableWrite(state: BuilderState, nodeId: string): B
 }
 
 /**
- * Represents ELSE IF using Rust-native "condition" + "action" nodes attached
- * to the "false" branch of `${stage}_group`. Only allowlisted node.data keys
- * from parser_normalization.rs are emitted.
+ * Stores ELSE IF overlay nodes (`else_cond_*` and optional `else_act_*`).
+ * `syncBuilderModeAndGraph` wires them sequentially onto the `false` chain
+ * of `condition_${stage}_group` (or directly after the stage gate when primary
+ * conditions are empty).
  */
 export function upsertElseIfBranch(
   state: BuilderState,
@@ -506,33 +1002,19 @@ export function upsertElseIfBranch(
   const condNodeId = `else_cond_${stage}_${branchId}`;
   const actNodeId = `else_act_${stage}_${branchId}`;
   const nodes = state.algorithm.graph.nodes.filter((n) => n.id !== condNodeId && n.id !== actNodeId);
-  const edges = state.algorithm.graph.edges.filter(
-    (e) =>
-      e.source !== condNodeId &&
-      e.target !== condNodeId &&
-      e.source !== actNodeId &&
-      e.target !== actNodeId,
-  );
 
-  const condNode: BuilderAlgorithmNode = {
+  nodes.push({
     id: condNodeId,
     kind: "condition",
     title:
       action === "wait"
-        ? "아니면 대기 (행동 안 함)"
+        ? `아니면 대기: ${condExpr}`
         : `ELSE IF ${action === "buy" ? "매수" : "청산"}: ${condExpr}`,
     position: { x: 840, y: stage === "entry" ? 210 : 510 },
     data: {
       mode: "expression",
       expression: condExpr,
     },
-  };
-  nodes.push(condNode);
-  edges.push({
-    id: `edge_else_false_${stage}_${branchId}`,
-    source: stage === "entry" ? "entry_group" : "exit_group",
-    target: condNodeId,
-    branch: "false",
   });
 
   if (action === "buy" || action === "sell") {
@@ -541,13 +1023,7 @@ export function upsertElseIfBranch(
       kind: "action",
       title: action === "buy" ? "보조 매수" : "보조 청산",
       position: { x: 1120, y: stage === "entry" ? 210 : 510 },
-      data: { action },
-    });
-    edges.push({
-      id: `edge_else_act_${stage}_${branchId}`,
-      source: condNodeId,
-      target: actNodeId,
-      branch: "true",
+      data: { mode: "action", action },
     });
   }
 
@@ -555,7 +1031,7 @@ export function upsertElseIfBranch(
     ...state,
     algorithm: {
       ...state.algorithm,
-      graph: { ...state.algorithm.graph, nodes, edges },
+      graph: { ...state.algorithm.graph, nodes },
     },
   });
 }
@@ -585,7 +1061,7 @@ export function addExpressionConditionNode(
   expression: string,
   title?: string,
 ): BuilderState {
-  const nodeId = `expr_${stage}_${Date.now().toString(36)}`;
+  const nodeId = `expr_${stage}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
   const node: BuilderAlgorithmNode = {
     id: nodeId,
     kind: "condition",
@@ -593,12 +1069,6 @@ export function addExpressionConditionNode(
     position: { x: 560, y: stage === "entry" ? 160 : 440 },
     data: { mode: "expression", expression },
   };
-  const groupId = `${stage}_group`;
-  const triggerId = state.algorithm.graph.entrypoints?.[0]?.id ?? "trigger_bar_close";
-  const incomingSource =
-    stage === "exit" && state.algorithm.graph.nodes.some((n) => n.id === "position_state")
-      ? "position_state"
-      : triggerId;
   return syncBuilderModeAndGraph({
     ...state,
     algorithm: {
@@ -606,11 +1076,6 @@ export function addExpressionConditionNode(
       graph: {
         ...state.algorithm.graph,
         nodes: [...state.algorithm.graph.nodes, node],
-        edges: [
-          ...state.algorithm.graph.edges,
-          { id: `edge_${incomingSource}_${nodeId}`, source: incomingSource, target: nodeId, branch: "default" },
-          { id: `edge_${nodeId}_${groupId}`, source: nodeId, target: groupId, branch: "default" },
-        ],
       },
     },
   });
@@ -636,7 +1101,7 @@ export function addStateVariable(
   valueType: BuilderStateVariable["valueType"],
   initialValue: ParamValue,
 ): BuilderState {
-  const cleanName = rawName.trim().replace(/[^a-zA-Z0-9_]/g, "_") || "flag";
+  const cleanName = sanitizeStateVariableName(rawName);
   const existing = state.algorithm.stateVariables;
   if (existing.some((v) => v.name === cleanName)) return state;
   const variable: BuilderStateVariable = {
@@ -655,6 +1120,217 @@ export function addStateVariable(
       stateVariables: [...existing, variable],
     },
   };
+}
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function conditionReferencesIndicator(cond: BuilderCondition, alias: string): boolean {
+  const operands: Array<ConditionOperand | undefined> = [cond.left, cond.right, cond.low, cond.high];
+  return (
+    (cond.isCandlestick && cond.candlestickAlias === alias) ||
+    operands.some((op) => op?.type === "indicator" && op.indicatorAlias === alias)
+  );
+}
+
+function valueReferencesParam(value: unknown, paramName: string): boolean {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed === `$${paramName}` || trimmed === `$params.${paramName}`;
+}
+
+function conditionReferencesParam(cond: BuilderCondition, paramName: string): boolean {
+  const operands: Array<ConditionOperand | undefined> = [cond.left, cond.right, cond.low, cond.high];
+  return (
+    operands.some((op) => op?.type === "value" && valueReferencesParam(op.value, paramName)) ||
+    valueReferencesParam(cond.lookbackBars, paramName) ||
+    valueReferencesParam(cond.slopeBars, paramName) ||
+    valueReferencesParam(cond.temporal?.bars, paramName) ||
+    valueReferencesParam(cond.candleScope?.offsetBars, paramName)
+  );
+}
+
+export function findIngredientUsages(
+  state: BuilderState,
+  kind: "indicator" | "param" | "state",
+  identifier: string,
+): string[] {
+  const usages: string[] = [];
+  const stageLabels: Record<"entry" | "trading" | "exit", string> = {
+    entry: "진입 조건",
+    trading: "분할매매 조건",
+    exit: "청산 조건",
+  };
+
+  if (kind === "indicator") {
+    const aliasRe = new RegExp(`(^|[^A-Za-z0-9_.$])${escapeRegExp(identifier)}([^A-Za-z0-9_]|$)`);
+    (["entry", "trading", "exit"] as const).forEach((stage) => {
+      walkConditionGroup(state[stage], (cond) => {
+        if (conditionReferencesIndicator(cond, identifier)) {
+          usages.push(`${stageLabels[stage]}: ${formatConditionSummary(cond, state.indicators, state.algorithm.runtimeParams)}`);
+        }
+      });
+    });
+    for (const ind of state.indicators) {
+      if (ind.alias !== identifier && ind.params.source === identifier) {
+        usages.push(`파생 지표: ${formatIndicatorChipLabel(ind)}`);
+      }
+    }
+    for (const node of state.algorithm.graph.nodes) {
+      if (!isOverlayNode(node)) continue;
+      const expr = `${typeof node.data?.expression === "string" ? node.data.expression : ""} ${typeof node.data?.write_expression === "string" ? node.data.write_expression : ""}`.trim();
+      if (expr && aliasRe.test(expr)) usages.push(`확장 노드: ${node.title}`);
+    }
+  } else if (kind === "param") {
+    const paramRe = new RegExp(`\\$(?:params\\.)?${escapeRegExp(identifier)}([^A-Za-z0-9_]|$)`);
+    (["entry", "trading", "exit"] as const).forEach((stage) => {
+      walkConditionGroup(state[stage], (cond) => {
+        if (conditionReferencesParam(cond, identifier)) {
+          usages.push(`${stageLabels[stage]}: ${formatConditionSummary(cond, state.indicators, state.algorithm.runtimeParams)}`);
+        }
+      });
+    });
+    for (const ind of state.indicators) {
+      if (Object.values(ind.params).some((v) => valueReferencesParam(v, identifier))) {
+        usages.push(`지표 설정: ${formatIndicatorChipLabel(ind)}`);
+      }
+    }
+    for (const node of state.algorithm.graph.nodes) {
+      if (!isOverlayNode(node)) continue;
+      const expr = `${typeof node.data?.expression === "string" ? node.data.expression : ""} ${typeof node.data?.write_expression === "string" ? node.data.write_expression : ""}`.trim();
+      if (expr && paramRe.test(expr)) usages.push(`확장 노드: ${node.title}`);
+    }
+  } else {
+    const stateRe = new RegExp(`state\\.${escapeRegExp(identifier)}([^A-Za-z0-9_]|$)`);
+    for (const node of state.algorithm.graph.nodes) {
+      if (!isOverlayNode(node)) continue;
+      const isWrite = node.data?.variable === identifier && node.id.startsWith("state_write_");
+      const expr = `${typeof node.data?.expression === "string" ? node.data.expression : ""} ${typeof node.data?.write_expression === "string" ? node.data.write_expression : ""}`.trim();
+      if (isWrite || (expr && stateRe.test(expr))) {
+        usages.push(`확장 노드: ${node.title}`);
+      }
+    }
+  }
+  return usages;
+}
+
+export function removeIngredientWithUsages(
+  state: BuilderState,
+  kind: "indicator" | "param" | "state",
+  identifier: string,
+): BuilderState {
+  if (kind === "indicator") {
+    const aliasRe = new RegExp(`(^|[^A-Za-z0-9_.$])${escapeRegExp(identifier)}([^A-Za-z0-9_]|$)`);
+    const dropNodes = new Set(
+      state.algorithm.graph.nodes
+        .filter((node) => {
+          if (!isOverlayNode(node)) return false;
+          const expr = `${typeof node.data?.expression === "string" ? node.data.expression : ""} ${typeof node.data?.write_expression === "string" ? node.data.write_expression : ""}`.trim();
+          return Boolean(expr && aliasRe.test(expr));
+        })
+        .flatMap((node) =>
+          node.id.startsWith("else_cond_")
+            ? [node.id, `else_act_${node.id.slice("else_cond_".length)}`]
+            : [node.id],
+        ),
+    );
+    return syncBuilderModeAndGraph({
+      ...state,
+      indicators: state.indicators
+        .filter((i) => i.alias !== identifier)
+        .map((i) =>
+          i.params.source === identifier
+            ? { ...i, params: { ...i.params, source: "close" } }
+            : i,
+        ),
+      entry: filterConditionsDeep(state.entry, (c) => !conditionReferencesIndicator(c, identifier)),
+      exit: filterConditionsDeep(state.exit, (c) => !conditionReferencesIndicator(c, identifier)),
+      trading: state.trading ? filterConditionsDeep(state.trading, (c) => !conditionReferencesIndicator(c, identifier)) : state.trading,
+      algorithm: {
+        ...state.algorithm,
+        graph: {
+          ...state.algorithm.graph,
+          nodes: state.algorithm.graph.nodes.filter((n) => !dropNodes.has(n.id)),
+          edges: state.algorithm.graph.edges.filter((e) => !dropNodes.has(e.source) && !dropNodes.has(e.target)),
+        },
+      },
+    });
+  }
+
+  if (kind === "param") {
+    const paramRe = new RegExp(`\\$(?:params\\.)?${escapeRegExp(identifier)}([^A-Za-z0-9_]|$)`);
+    const dropNodes = new Set(
+      state.algorithm.graph.nodes
+        .filter((node) => {
+          if (!isOverlayNode(node)) return false;
+          const expr = `${typeof node.data?.expression === "string" ? node.data.expression : ""} ${typeof node.data?.write_expression === "string" ? node.data.write_expression : ""}`.trim();
+          return Boolean(expr && paramRe.test(expr));
+        })
+        .flatMap((node) =>
+          node.id.startsWith("else_cond_")
+            ? [node.id, `else_act_${node.id.slice("else_cond_".length)}`]
+            : [node.id],
+        ),
+    );
+    const paramObj = state.algorithm.runtimeParams.find((p) => p.name === identifier);
+    const fallbackVal = paramObj?.defaultValue;
+    return syncBuilderModeAndGraph({
+      ...state,
+      indicators: state.indicators.map((ind) => {
+        const def = getIndicatorById(ind.indicatorId);
+        const nextParams: Record<string, ParamValue> = {};
+        for (const [k, v] of Object.entries(ind.params)) {
+          if (valueReferencesParam(v, identifier)) {
+            nextParams[k] = fallbackVal ?? def?.params.find((p) => p.name === k)?.default ?? 14;
+          } else {
+            nextParams[k] = v;
+          }
+        }
+        return { ...ind, params: nextParams };
+      }),
+      entry: filterConditionsDeep(state.entry, (c) => !conditionReferencesParam(c, identifier)),
+      exit: filterConditionsDeep(state.exit, (c) => !conditionReferencesParam(c, identifier)),
+      trading: state.trading ? filterConditionsDeep(state.trading, (c) => !conditionReferencesParam(c, identifier)) : state.trading,
+      algorithm: {
+        ...state.algorithm,
+        runtimeParams: state.algorithm.runtimeParams.filter((p) => p.name !== identifier),
+        graph: {
+          ...state.algorithm.graph,
+          nodes: state.algorithm.graph.nodes.filter((n) => !dropNodes.has(n.id)),
+          edges: state.algorithm.graph.edges.filter((e) => !dropNodes.has(e.source) && !dropNodes.has(e.target)),
+        },
+      },
+    });
+  }
+
+  const stateRe = new RegExp(`state\\.${escapeRegExp(identifier)}([^A-Za-z0-9_]|$)`);
+  const dropNodes = new Set(
+    state.algorithm.graph.nodes
+      .filter((node) => {
+        if (!isOverlayNode(node)) return false;
+        const isWrite = node.data?.variable === identifier && node.id.startsWith("state_write_");
+        const expr = `${typeof node.data?.expression === "string" ? node.data.expression : ""} ${typeof node.data?.write_expression === "string" ? node.data.write_expression : ""}`.trim();
+        return isWrite || Boolean(expr && stateRe.test(expr));
+      })
+      .flatMap((node) =>
+        node.id.startsWith("else_cond_")
+          ? [node.id, `else_act_${node.id.slice("else_cond_".length)}`]
+          : [node.id],
+      ),
+  );
+  return syncBuilderModeAndGraph({
+    ...state,
+    algorithm: {
+      ...state.algorithm,
+      stateVariables: state.algorithm.stateVariables.filter((v) => v.name !== identifier && v.id !== identifier),
+      graph: {
+        ...state.algorithm.graph,
+        nodes: state.algorithm.graph.nodes.filter((n) => !dropNodes.has(n.id)),
+        edges: state.algorithm.graph.edges.filter((e) => !dropNodes.has(e.source) && !dropNodes.has(e.target)),
+      },
+    },
+  });
 }
 
 export function createIndicatorInstance(

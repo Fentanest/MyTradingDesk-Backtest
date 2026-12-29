@@ -20,19 +20,23 @@ import type {
   BuilderRuntimeParam,
   BuilderState,
   BuilderStateVariable,
+  PositionSizingBasis,
 } from "../strategy/builder-types";
+import { buildYamlStrategy } from "../strategy/yamlSerializer";
+import { strategyOrderBacktestOnlyNotice, strategyOrderErrors } from "../strategy/riskValidation";
 import {
   normalizeStrategyTimeframe,
   type CanonicalStrategyTimeframe,
 } from "../strategy/strategy-timeframes";
 import { hasAnyCondition } from "../strategy/condition-group";
 import {
+  POSITION_EXPRESSION_TOKENS,
   TRIGGER_OPTIONS,
   detectLiveOnlyFeatures,
   formatConditionSummary,
   validateExpressionSyntax,
 } from "./token-composer";
-import { filterConditionsDeep, formatBooleanFormulaTokens } from "./boolean-brackets";
+import { formatBooleanFormulaTokens } from "./boolean-brackets";
 import {
   STARTER_CARDS,
   addExpressionConditionNode,
@@ -42,11 +46,15 @@ import {
   createStarterState,
   detectFlowFeatures,
   editFlowDocument,
+  findIngredientUsages,
   generateStrategySlug,
+  hasUnmergeableForeignGraph,
   parseYamlToBuilderState,
   removeElseIfBranch,
   removeGraphNode,
+  removeIngredientWithUsages,
   removeStateVariableWrite,
+  sanitizeStateVariableName,
   setTriggerSelection,
   summarizeFlowIntent,
   syncBuilderModeAndGraph,
@@ -54,6 +62,19 @@ import {
   upsertStateVariableWrite,
   type StarterKind,
 } from "./flow-model";
+import {
+  POSITION_SIZING_BASIS_OPTIONS,
+  atrRiskSizingErrors,
+  formatPositionSizingSummary,
+  setStrategyOrderOffset,
+  setStrategyOrderTimeInForce,
+  setStrategyOrderType,
+  sizingBasisChange,
+  strategyOrderOffsetModeOf,
+  strategyOrderTypeOf,
+  type StrategyOrderOffsetMode,
+  type StrategyOrderTypeChoice,
+} from "./risk-sizing-helpers";
 import { IngredientsTray } from "./IngredientsTray";
 import { BooleanBracketGroup } from "./BooleanBracketGroup";
 import { StandingProtectionBar } from "./StandingProtectionBar";
@@ -84,6 +105,8 @@ export function StrategyFlowEditor({
   api,
   renderSignalPreview,
   selectedStrategyId,
+  selectionRequestKey,
+  deletedStrategyEvent,
   newStrategyRequestKey,
   onActiveStrategyChange,
   onStrategiesMutated,
@@ -100,9 +123,11 @@ export function StrategyFlowEditor({
   const [dockLayout, setDockLayout] = useState<SignalPreviewDockLayout>("top");
   const [hoveredGroupKey, setHoveredGroupKey] = useState<string | null>(null);
   const [showTradingBlock, setShowTradingBlock] = useState<boolean>(false);
+  const [sizingOpen, setSizingOpen] = useState<boolean>(false);
 
   const [strategies, setStrategies] = useState<StrategyListItem[]>([]);
   const [templates, setTemplates] = useState<StrategyTemplateItem[]>([]);
+  const [listError, setListError] = useState("");
   const [validation, setValidation] = useState<StrategyValidationSummary | null>(null);
   const [validating, setValidating] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -115,7 +140,15 @@ export function StrategyFlowEditor({
   const [yamlDialogOpen, setYamlDialogOpen] = useState(false);
   const [yamlDraft, setYamlDraft] = useState("");
   const [versions, setVersions] = useState<StrategyVersionMeta[]>([]);
+  const [historyTargetId, setHistoryTargetId] = useState<string | null>(null);
+  const [lastDeleted, setLastDeleted] = useState<{ id: string; name: string } | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [unsavedDialogOpen, setUnsavedDialogOpen] = useState(false);
+  const [usageConfirm, setUsageConfirm] = useState<{
+    kind: "indicator" | "param" | "state";
+    identifier: string;
+    usages: string[];
+  } | null>(null);
 
   // Else-If & State Write inline composer drafts
   const [elseDraftOpen, setElseDraftOpen] = useState<"entry" | "exit" | null>(null);
@@ -131,7 +164,15 @@ export function StrategyFlowEditor({
   const templateDialogRef = useRef<HTMLDialogElement>(null);
   const yamlDialogRef = useRef<HTMLDialogElement>(null);
   const deleteDialogRef = useRef<HTMLDialogElement>(null);
-  const lastSelectedRef = useRef<string | null | undefined>(undefined);
+  const unsavedDialogRef = useRef<HTMLDialogElement>(null);
+  const usageDialogRef = useRef<HTMLDialogElement>(null);
+
+  const pendingActionRef = useRef<(() => void) | null>(null);
+  const bypassUnloadRef = useRef(false);
+  const openSeqRef = useRef(0);
+  const lastSelectionKeyRef = useRef<number | undefined>(undefined);
+  const lastSelectedIdRef = useRef<string | null | undefined>(undefined);
+  const lastDeletedKeyRef = useRef<number | undefined>(undefined);
   const lastExternalKeyRef = useRef<number | undefined>(undefined);
   const lastNewKeyRef = useRef<number | undefined>(undefined);
 
@@ -139,6 +180,7 @@ export function StrategyFlowEditor({
     () => (baseDoc ? editFlowDocument(baseDoc.source, baseDoc.state, state) : buildYamlString(state)),
     [baseDoc, state],
   );
+  const outputRisk = useMemo(() => buildYamlStrategy(state).risk, [state]);
   const dirty = yaml !== savedSource;
   const effectiveTimeframe = normalizeStrategyTimeframe(
     state.watchBot?.signal_timeframe ?? state.signalTimeframe ?? "1d",
@@ -146,10 +188,20 @@ export function StrategyFlowEditor({
   const intentSummary = useMemo(() => summarizeFlowIntent(state), [state]);
   const liveReport = useMemo(() => detectLiveOnlyFeatures(state), [state]);
   const flowFeatures = useMemo(() => detectFlowFeatures(state), [state]);
+  const isForeignGraph = useMemo(() => hasUnmergeableForeignGraph(state), [state]);
   const isTemplate = Boolean(artifact?.template || artifact?.readonly);
   const existingIds = useMemo(
     () => [...new Set([...strategies.map((s) => s.id), ...templates.map((t) => t.id)])],
     [strategies, templates],
+  );
+  const orderErrors = useMemo(() => strategyOrderErrors(state.strategyOrder), [state.strategyOrder]);
+  const orderBacktestNotice = useMemo(
+    () => strategyOrderBacktestOnlyNotice(state.strategyOrder),
+    [state.strategyOrder],
+  );
+  const sizingErrors = useMemo(
+    () => (state.positionSizing ? atrRiskSizingErrors(state.positionSizing) : []),
+    [state.positionSizing],
   );
 
   // Sync modal dialogs
@@ -174,16 +226,70 @@ export function StrategyFlowEditor({
     else if (!deleteDialogOpen && dlg.open) dlg.close();
   }, [deleteDialogOpen]);
 
+  useEffect(() => {
+    const dlg = unsavedDialogRef.current;
+    if (!dlg) return;
+    if (unsavedDialogOpen && !dlg.open) dlg.showModal();
+    else if (!unsavedDialogOpen && dlg.open) dlg.close();
+  }, [unsavedDialogOpen]);
+
+  useEffect(() => {
+    const dlg = usageDialogRef.current;
+    if (!dlg) return;
+    if (usageConfirm && !dlg.open) dlg.showModal();
+    else if (!usageConfirm && dlg.open) dlg.close();
+  }, [usageConfirm]);
+
+  const confirmIfDirty = useCallback(
+    (action: () => void) => {
+      bypassUnloadRef.current = false;
+      if (!dirty) {
+        action();
+        return;
+      }
+      pendingActionRef.current = action;
+      setUnsavedDialogOpen(true);
+    },
+    [dirty],
+  );
+
+  // Protect against accidental tab close / navigation when dirty
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (bypassUnloadRef.current) return;
+      if (dirty) e.preventDefault();
+    };
+    const onCaptureClick = (e: MouseEvent) => {
+      if (!dirty || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+      const anchor = (e.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
+      if (!anchor || anchor.target === "_blank") return;
+      const href = anchor.getAttribute("href") ?? "";
+      if (!href || href.startsWith("#")) return;
+      if (anchor.origin === window.location.origin && anchor.pathname === window.location.pathname) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      confirmIfDirty(() => {
+        bypassUnloadRef.current = true;
+        window.location.href = anchor.href;
+      });
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    document.addEventListener("click", onCaptureClick, true);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      document.removeEventListener("click", onCaptureClick, true);
+    };
+  }, [confirmIfDirty, dirty]);
+
   const refreshLists = useCallback(async () => {
-    try {
-      const [sList, tList] = await Promise.all([
-        api.listStrategies().catch(() => []),
-        api.listTemplates().catch(() => []),
-      ]);
-      setStrategies(sList);
-      setTemplates(tList);
-    } catch {
-      // Keep current lists on transient read error
+    setListError("");
+    const [sRes, tRes] = await Promise.allSettled([api.listStrategies(), api.listTemplates()]);
+    if (sRes.status === "fulfilled") setStrategies(sRes.value);
+    if (tRes.status === "fulfilled") setTemplates(tRes.value);
+    if (sRes.status === "rejected" || tRes.status === "rejected") {
+      setListError("전략 목록을 불러오지 못했습니다. 작성 중인 내용은 유지됩니다.");
     }
   }, [api]);
 
@@ -258,43 +364,106 @@ export function StrategyFlowEditor({
         return false;
       }
       const nextState = parsed.state;
+      const detectedLive = detectLiveOnlyFeatures(nextState);
       setState(nextState);
       setBaseDoc({ source, state: nextState });
       setArtifact(loadedArtifact);
       setSavedSource(loadedArtifact ? source : "");
       setShowTradingBlock(hasAnyCondition(nextState.trading));
-      setError("");
-      setNotice(successNotice ?? "");
-      if (detectLiveOnlyFeatures(nextState).hasLiveOnly && !defaultShowLiveOptions) {
-        // Reveal warning banner; do not silently hide or mutate fields.
+      setSizingOpen(Boolean(nextState.positionSizing?.enabled));
+      if (detectedLive.hasLiveOnly) {
+        setShowLiveOptions(true);
       }
+      setError("");
+      setNotice(
+        detectedLive.hasLiveOnly && productMode === "backtest"
+          ? `${successNotice ? `${successNotice} ` : ""}실전 전용 항목(${detectedLive.summary.join(", ")})을 감지해 자동으로 표시했습니다.`
+          : (successNotice ?? ""),
+      );
       return true;
     },
-    [defaultShowLiveOptions],
+    [productMode],
   );
 
   const openStrategyById = useCallback(
     async (id: string) => {
+      const seq = ++openSeqRef.current;
       setBusy(true);
       setError("");
       try {
         const loaded = await api.getStrategyYaml(id);
+        if (seq !== openSeqRef.current) return;
         applyOpenedYaml(loaded.yaml, loaded, `'${loaded.name}' 전략을 불러왔습니다.`);
       } catch (err) {
+        if (seq !== openSeqRef.current) return;
         setError(err instanceof Error ? err.message : "전략을 불러오지 못했습니다.");
       } finally {
-        setBusy(false);
+        if (seq === openSeqRef.current) setBusy(false);
       }
     },
     [api, applyOpenedYaml],
   );
 
-  // Sync controlled sidebar selection from host (BacktesterShell)
+  const handleOpenTemplate = useCallback(
+    async (id: string) => {
+      const seq = ++openSeqRef.current;
+      setBusy(true);
+      setError("");
+      try {
+        const tpl = await api.getTemplateYaml(id);
+        if (seq !== openSeqRef.current) return;
+        const ok = applyOpenedYaml(
+          tpl.yaml,
+          {
+            id: tpl.id,
+            name: tpl.name,
+            yaml: tpl.yaml,
+            source_sha256: "",
+            readonly: true,
+            template: true,
+          },
+          `'${tpl.name}' 템플릿을 불러왔습니다. 수정 후 [저장]하면 새 전략으로 복제됩니다.`,
+        );
+        if (ok) setTemplateDialogOpen(false);
+      } catch (err) {
+        if (seq !== openSeqRef.current) return;
+        setError(err instanceof Error ? err.message : "템플릿을 불러오지 못했습니다.");
+      } finally {
+        if (seq === openSeqRef.current) setBusy(false);
+      }
+    },
+    [api, applyOpenedYaml],
+  );
+
+  // Sync controlled sidebar selection from host (BacktesterShell), supporting re-click of same ID
   useEffect(() => {
-    if (!selectedStrategyId || selectedStrategyId === lastSelectedRef.current) return;
-    lastSelectedRef.current = selectedStrategyId;
-    void openStrategyById(selectedStrategyId);
-  }, [openStrategyById, selectedStrategyId]);
+    if (!selectedStrategyId) return;
+    const keyChanged = selectionRequestKey !== undefined && selectionRequestKey !== lastSelectionKeyRef.current;
+    const idChanged = selectedStrategyId !== lastSelectedIdRef.current;
+    if (!keyChanged && !idChanged) return;
+    lastSelectionKeyRef.current = selectionRequestKey;
+    lastSelectedIdRef.current = selectedStrategyId;
+    confirmIfDirty(() => {
+      void openStrategyById(selectedStrategyId);
+    });
+  }, [confirmIfDirty, openStrategyById, selectedStrategyId, selectionRequestKey]);
+
+  // Handle strategy deleted from host tree
+  useEffect(() => {
+    if (!deletedStrategyEvent || deletedStrategyEvent.key === lastDeletedKeyRef.current) return;
+    lastDeletedKeyRef.current = deletedStrategyEvent.key;
+    setLastDeleted({ id: deletedStrategyEvent.id, name: deletedStrategyEvent.id });
+    if (artifact?.id === deletedStrategyEvent.id) {
+      const fresh = createStarterState("blank", existingIds.filter((id) => id !== deletedStrategyEvent.id));
+      const freshYaml = buildYamlString(fresh);
+      setState(fresh);
+      setArtifact(null);
+      setBaseDoc(null);
+      setSavedSource(freshYaml);
+      setNotice("삭제된 전략을 편집기에서 닫았습니다.");
+    }
+    void refreshLists();
+  }, [artifact?.id, deletedStrategyEvent, existingIds, refreshLists]);
 
   useEffect(() => {
     if (!newStrategyRequestKey || newStrategyRequestKey === lastNewKeyRef.current) return;
@@ -305,26 +474,27 @@ export function StrategyFlowEditor({
   useEffect(() => {
     if (!externalOpenRequest || externalOpenRequest.key === lastExternalKeyRef.current) return;
     lastExternalKeyRef.current = externalOpenRequest.key;
-    applyOpenedYaml(
-      externalOpenRequest.yaml,
-      externalOpenRequest.asNewCopy ? null : artifact,
-      externalOpenRequest.notice,
-    );
-  }, [applyOpenedYaml, artifact, externalOpenRequest]);
+    confirmIfDirty(() => {
+      applyOpenedYaml(
+        externalOpenRequest.yaml,
+        externalOpenRequest.asNewCopy ? null : artifact,
+        externalOpenRequest.notice,
+      );
+    });
+  }, [applyOpenedYaml, artifact, confirmIfDirty, externalOpenRequest]);
 
   const mutateState = useCallback((updater: (prev: BuilderState) => BuilderState) => {
     setState((prev) => syncBuilderModeAndGraph(updater(prev)));
     setNotice("");
   }, []);
 
-  const handleSave = async () => {
+  const handleSave = async (): Promise<boolean> => {
     setBusy(true);
     setError("");
     setNotice("");
     try {
       let targetState = state;
       let expectedHash: string | null = artifact && !artifact.readonly ? artifact.source_sha256 : null;
-      // Saving a built-in template forks automatically into a new user strategy.
       if (isTemplate) {
         targetState = cloneStrategyWithNewId(state, existingIds);
         expectedHash = null;
@@ -340,10 +510,13 @@ export function StrategyFlowEditor({
       setBaseDoc({ source: saved.yaml, state: targetState });
       setSavedSource(saved.yaml);
       setNotice(isTemplate ? `'${saved.name}' 새 전략으로 복제 저장했습니다.` : `'${saved.name}' 전략을 저장했습니다.`);
+      if (lastDeleted?.id === saved.id) setLastDeleted(null);
       await refreshLists();
       onStrategiesMutated?.({ kind: isTemplate ? "duplicated" : "saved", id: saved.id });
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "전략을 저장하지 못했습니다.");
+      return false;
     } finally {
       setBusy(false);
     }
@@ -364,13 +537,8 @@ export function StrategyFlowEditor({
       await refreshLists();
       onStrategiesMutated?.({ kind: "duplicated", id: saved.id });
     } catch (err) {
-      // Fall back to opening the copy unsaved if server rejects immediately (e.g. validation error).
-      const cloned = cloneStrategyWithNewId(state, existingIds);
-      setState(cloned);
-      setArtifact(null);
-      setBaseDoc(null);
-      setSavedSource("");
-      setError(err instanceof Error ? `복제본을 편집기에 열었습니다(저장 필요): ${err.message}` : "복제본 저장에 실패했습니다.");
+      // Never replace the currently open strategy on failed duplicate save.
+      setError(err instanceof Error ? `복제에 실패했습니다: ${err.message}` : "복제에 실패했습니다.");
     } finally {
       setBusy(false);
     }
@@ -383,14 +551,16 @@ export function StrategyFlowEditor({
     try {
       await api.deleteStrategyYaml(artifact.id, artifact.source_sha256);
       const deletedId = artifact.id;
+      const deletedName = artifact.name;
       const fresh = createStarterState("blank", existingIds.filter((id) => id !== deletedId));
       const freshYaml = buildYamlString(fresh);
       setDeleteDialogOpen(false);
+      setLastDeleted({ id: deletedId, name: deletedName });
       setState(fresh);
       setArtifact(null);
       setBaseDoc(null);
       setSavedSource(freshYaml);
-      setNotice(`'${artifact.name}' 전략을 삭제했습니다.`);
+      setNotice(`'${deletedName}' 전략을 삭제했습니다. YAML · 이력 창에서 복원할 수 있습니다.`);
       await refreshLists();
       onStrategiesMutated?.({ kind: "deleted", id: deletedId });
     } catch (err) {
@@ -401,54 +571,42 @@ export function StrategyFlowEditor({
   };
 
   const handleOpenStarter = (kind: StarterKind) => {
-    const starter = createStarterState(kind, existingIds);
-    const starterYaml = buildYamlString(starter);
-    setState(starter);
-    setBaseDoc(null);
-    setArtifact(null);
-    setSavedSource(starterYaml);
-    setShowTradingBlock(false);
-    setTemplateDialogOpen(false);
-    setNotice(`'${starter.metadata.name}' 초안을 열었습니다.`);
+    confirmIfDirty(() => {
+      const starter = createStarterState(kind, existingIds);
+      const starterYaml = buildYamlString(starter);
+      setState(starter);
+      setBaseDoc(null);
+      setArtifact(null);
+      setSavedSource(starterYaml);
+      setShowTradingBlock(false);
+      setSizingOpen(false);
+      setTemplateDialogOpen(false);
+      setNotice(`'${starter.metadata.name}' 초안을 열었습니다.`);
+    });
   };
 
-  const handleOpenTemplate = async (id: string) => {
-    setBusy(true);
-    setError("");
-    try {
-      const tpl = await api.getTemplateYaml(id);
-      const ok = applyOpenedYaml(
-        tpl.yaml,
-        {
-          id: tpl.id,
-          name: tpl.name,
-          yaml: tpl.yaml,
-          source_sha256: "",
-          readonly: true,
-          template: true,
-        },
-        `'${tpl.name}' 템플릿을 불러왔습니다. 수정 후 [저장]하면 새 전략으로 복제됩니다.`,
-      );
-      if (ok) setTemplateDialogOpen(false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "템플릿을 불러오지 못했습니다.");
-    } finally {
-      setBusy(false);
-    }
-  };
+  const loadHistoryForId = useCallback(
+    async (targetId: string | null) => {
+      setHistoryTargetId(targetId);
+      if (targetId && api.listVersions) {
+        try {
+          setVersions(await api.listVersions(targetId));
+        } catch (err) {
+          setVersions([]);
+          setError(err instanceof Error ? err.message : "버전 이력을 불러오지 못했습니다.");
+        }
+      } else {
+        setVersions([]);
+      }
+    },
+    [api],
+  );
 
   const handleOpenYamlDialog = async () => {
     setYamlDraft(yaml);
     setYamlDialogOpen(true);
-    if (artifact && !artifact.readonly && api.listVersions) {
-      try {
-        setVersions(await api.listVersions(artifact.id));
-      } catch {
-        setVersions([]);
-      }
-    } else {
-      setVersions([]);
-    }
+    const targetId = artifact && !artifact.readonly ? artifact.id : lastDeleted?.id ?? null;
+    await loadHistoryForId(targetId);
   };
 
   const handleExportFile = () => {
@@ -471,8 +629,10 @@ export function StrategyFlowEditor({
       return;
     }
     const text = await file.text();
-    const ok = applyOpenedYaml(text, null, `'${file.name}' 파일을 가져왔습니다. [저장]을 눌러 보관하세요.`);
-    if (ok) setYamlDialogOpen(false);
+    confirmIfDirty(() => {
+      const ok = applyOpenedYaml(text, null, `'${file.name}' 파일을 가져왔습니다. [저장]을 눌러 보관하세요.`);
+      if (ok) setYamlDialogOpen(false);
+    });
   };
 
   const handleCopyYaml = async () => {
@@ -485,23 +645,38 @@ export function StrategyFlowEditor({
   };
 
   const handleApplyYamlDraft = () => {
-    const ok = applyOpenedYaml(yamlDraft, artifact && !artifact.readonly ? artifact : null, "YAML 변경 내용을 흐름도에 반영했습니다.");
+    const ok = applyOpenedYaml(
+      yamlDraft,
+      artifact && !artifact.readonly ? artifact : null,
+      "YAML 변경 내용을 흐름도에 반영했습니다.",
+    );
     if (ok) setYamlDialogOpen(false);
   };
 
   const handleRestoreVersion = async (versionId: string) => {
-    if (!artifact || !api.restoreVersion) return;
-    setBusy(true);
-    setError("");
-    try {
-      const restored = await api.restoreVersion(artifact.id, versionId, artifact.source_sha256);
-      applyOpenedYaml(restored.yaml, restored, "선택한 버전을 복원했습니다.");
-      if (api.listVersions) setVersions(await api.listVersions(artifact.id));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "버전 복원에 실패했습니다.");
-    } finally {
-      setBusy(false);
-    }
+    if (!historyTargetId || !api.restoreVersion) return;
+    const isRestoringDeleted = !artifact || artifact.id !== historyTargetId || isTemplate;
+    const expectedHash = isRestoringDeleted ? null : artifact.source_sha256;
+    const run = async () => {
+      setBusy(true);
+      setError("");
+      try {
+        const restored = await api.restoreVersion!(historyTargetId, versionId, expectedHash);
+        applyOpenedYaml(restored.yaml, restored, `'${restored.name}' 전략을 선택한 버전으로 복원했습니다.`);
+        if (lastDeleted?.id === restored.id) setLastDeleted(null);
+        await refreshLists();
+        onStrategiesMutated?.({ kind: "saved", id: restored.id });
+        if (api.listVersions) setVersions(await api.listVersions(restored.id));
+        setYamlDialogOpen(false);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "버전 복원에 실패했습니다.");
+      } finally {
+        setBusy(false);
+      }
+    };
+    confirmIfDirty(() => {
+      void run();
+    });
   };
 
   const handleAddIndicator = (ind: BuilderIndicator) => {
@@ -515,21 +690,13 @@ export function StrategyFlowEditor({
     }));
   };
 
-  const handleRemoveIndicator = (alias: string) => {
-    mutateState((prev) => {
-      const keep = (c: { left: { type: string; indicatorAlias?: string }; right: { type: string; indicatorAlias?: string } }) =>
-        !(
-          (c.left.type === "indicator" && c.left.indicatorAlias === alias) ||
-          (c.right.type === "indicator" && c.right.indicatorAlias === alias)
-        );
-      return {
-        ...prev,
-        indicators: prev.indicators.filter((i) => i.alias !== alias),
-        entry: filterConditionsDeep(prev.entry, keep),
-        exit: filterConditionsDeep(prev.exit, keep),
-        trading: prev.trading ? filterConditionsDeep(prev.trading, keep) : prev.trading,
-      };
-    });
+  const requestRemoveIngredient = (kind: "indicator" | "param" | "state", identifier: string) => {
+    const usages = findIngredientUsages(state, kind, identifier);
+    if (usages.length === 0) {
+      mutateState((prev) => removeIngredientWithUsages(prev, kind, identifier));
+      return;
+    }
+    setUsageConfirm({ kind, identifier, usages });
   };
 
   const handleUpsertParam = (param: BuilderRuntimeParam) => {
@@ -547,28 +714,8 @@ export function StrategyFlowEditor({
     });
   };
 
-  const handleRemoveParam = (name: string) => {
-    mutateState((prev) => ({
-      ...prev,
-      algorithm: {
-        ...prev.algorithm,
-        runtimeParams: prev.algorithm.runtimeParams.filter((p) => p.name !== name),
-      },
-    }));
-  };
-
   const handleAddStateVar = (name: string, valueType: BuilderStateVariable["valueType"], initialValue: ParamValue) => {
     setState((prev) => addStateVariable(prev, name, valueType, initialValue));
-  };
-
-  const handleRemoveStateVar = (id: string) => {
-    mutateState((prev) => ({
-      ...prev,
-      algorithm: {
-        ...prev.algorithm,
-        stateVariables: prev.algorithm.stateVariables.filter((v) => v.id !== id),
-      },
-    }));
   };
 
   const updateGroup = (stage: "entry" | "trading" | "exit", next: BuilderConditionGroup) => {
@@ -594,12 +741,7 @@ export function StrategyFlowEditor({
           tok.isBracket
             ? {
                 fontWeight: 800,
-                color:
-                  tok.depth === 1
-                    ? "#4f46e5"
-                    : tok.depth === 2
-                      ? "#0d9488"
-                      : "#d97706",
+                color: tok.depth === 1 ? "#4f46e5" : tok.depth === 2 ? "#0d9488" : "#d97706",
                 background: tok.groupKey && hoveredGroupKey === tok.groupKey ? "rgba(99,102,241,0.16)" : undefined,
                 borderRadius: 3,
                 padding: "0 1px",
@@ -616,6 +758,11 @@ export function StrategyFlowEditor({
     ));
   };
 
+  const appendPositionToken = (token: string, target: "expr" | "else") => {
+    if (target === "expr") setExprDraftText((prev) => (prev ? `${prev} ${token}` : token));
+    else setElseExpr((prev) => (prev ? `${prev} ${token}` : token));
+  };
+
   const currentTrigger = state.algorithm.graph.entryTrigger ?? "bar_close";
   const visibleTriggers = TRIGGER_OPTIONS.filter((t) => showLiveOptions || !t.liveOnly || t.id === currentTrigger);
   const canPreviewSignals = !error && !liveReport.hasLiveOnly && hasAnyCondition(state.entry);
@@ -628,6 +775,11 @@ export function StrategyFlowEditor({
   const exitExprs = flowFeatures.expressionNodes.filter((n) => n.id.startsWith("expr_exit_"));
   const templateIds = new Set(templates.map((t) => t.id));
   const userStrategies = strategies.filter((s) => !templateIds.has(s.id));
+
+  const orderType = strategyOrderTypeOf(state.strategyOrder);
+  const orderOffsetMode = strategyOrderOffsetModeOf(state.strategyOrder);
+  const orderTif = state.strategyOrder?.time_in_force === "DAY" ? "DAY" : "BAR";
+  const orderOffsetVal = orderOffsetMode === "ticks" ? state.strategyOrder?.offset_ticks : state.strategyOrder?.offset_pct;
 
   const previewNode = renderSignalPreview ? (
     <aside className="sfe-preview-dock" aria-label="예상 매수·매도 타점 미리보기">
@@ -682,11 +834,13 @@ export function StrategyFlowEditor({
             onChange={(e) => {
               const id = e.target.value;
               if (!id) return;
-              if (templateIds.has(id) && !userStrategies.some((s) => s.id === id)) {
-                void handleOpenTemplate(id);
-              } else {
-                void openStrategyById(id);
-              }
+              confirmIfDirty(() => {
+                if (templateIds.has(id) && !userStrategies.some((s) => s.id === id)) {
+                  void handleOpenTemplate(id);
+                } else {
+                  void openStrategyById(id);
+                }
+              });
             }}
             style={{ maxWidth: 220 }}
           >
@@ -819,20 +973,39 @@ export function StrategyFlowEditor({
         </span>
       </div>
 
-      {/* Live-only feature alert when hidden */}
-      {liveReport.hasLiveOnly && !showLiveOptions && (
+      {listError && (
+        <div className="sfe-banner sfe-banner--error" role="alert">
+          <span>{listError}</span>
+          <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => void refreshLists()}>
+            다시 시도
+          </button>
+        </div>
+      )}
+
+      {isForeignGraph && (
+        <div className="sfe-banner" role="alert" data-testid="foreign-graph-warning">
+          <span>
+            이 전략은 편집기 외부에서 작성된 사용자 정의 그래프 노드를 포함합니다. 그래프 손상을 막기 위해 시각 블록 편집이
+            잠겼으며, [YAML · 이력] 창에서 원본을 수정할 수 있습니다.
+          </span>
+        </div>
+      )}
+
+      {liveReport.hasLiveOnly && productMode === "backtest" && (
         <div className="sfe-banner" role="alert" data-testid="live-only-warning">
           <span>
             이 전략에는 실전 전용 항목({liveReport.summary.join(", ")})이 포함되어 있습니다. 백테스트 과거 시세로는
             정확히 재현되지 않을 수 있습니다.
           </span>
-          <button
-            type="button"
-            className="ds-btn ds-btn--secondary ds-btn--sm"
-            onClick={() => setShowLiveOptions(true)}
-          >
-            실전 전용 옵션 켜서 보기
-          </button>
+          {!showLiveOptions && (
+            <button
+              type="button"
+              className="ds-btn ds-btn--secondary ds-btn--sm"
+              onClick={() => setShowLiveOptions(true)}
+            >
+              실전 전용 옵션 켜서 보기
+            </button>
+          )}
         </div>
       )}
 
@@ -857,7 +1030,7 @@ export function StrategyFlowEditor({
       <div className={`sfe-body ${renderSignalPreview && dockLayout === "right" ? "sfe-body--right" : ""}`}>
         {renderSignalPreview && dockLayout !== "right" && previewNode}
 
-        <div className="sfe-flow-column">
+        <div className="sfe-flow-column" style={isForeignGraph ? { opacity: 0.72, pointerEvents: "none" } : undefined}>
           {/* Top Ingredients Tray (사용 재료) */}
           <IngredientsTray
             indicators={state.indicators}
@@ -865,11 +1038,11 @@ export function StrategyFlowEditor({
             stateVariables={state.algorithm.stateVariables}
             onAddIndicator={handleAddIndicator}
             onUpdateIndicator={handleUpdateIndicator}
-            onRemoveIndicator={handleRemoveIndicator}
+            onRemoveIndicator={(alias) => requestRemoveIngredient("indicator", alias)}
             onUpsertParam={handleUpsertParam}
-            onRemoveParam={handleRemoveParam}
+            onRemoveParam={(name) => requestRemoveIngredient("param", name)}
             onAddStateVar={handleAddStateVar}
-            onRemoveStateVar={handleRemoveStateVar}
+            onRemoveStateVar={(name) => requestRemoveIngredient("state", name)}
           />
 
           {/* Step 1: 평가 시점 (Trigger) */}
@@ -952,7 +1125,7 @@ export function StrategyFlowEditor({
 
             {entryExprs.map((node) => (
               <div key={node.id} className="sfe-cond-chip-bar">
-                <span className="sfe-cond-label" style={{ fontFamily: "var(--font-geist-mono, monospace)" }}>
+                <span className="sfe-cond-label" style={{ fontFamily: "var(--ds-font-mono)" }}>
                   수식: {String(node.data?.expression ?? node.title)}
                 </span>
                 <button
@@ -999,26 +1172,19 @@ export function StrategyFlowEditor({
             {/* FinTrack Tree Branches: YES / NO */}
             <div className="sfe-tree-branches">
               <div className="sfe-tree-branch sfe-tree-branch--yes">
-                <div className="sfe-branch-head">
+                <div className="sfe-branch-head" style={{ flexWrap: "wrap" }}>
                   <span className="sfe-branch-pill sfe-branch-pill--yes">참 (YES)</span>
                   <span>매수 진입</span>
                   <select
                     className="ds-select"
                     aria-label="진입 주문 유형"
                     style={{ fontSize: 12, padding: "2px 6px" }}
-                    value={state.strategyOrder?.type ?? "market"}
+                    value={orderType}
                     onChange={(e) => {
-                      const type = e.target.value as "market" | "limit" | "stop";
+                      const nextType = e.target.value as StrategyOrderTypeChoice;
                       mutateState((prev) => ({
                         ...prev,
-                        strategyOrder:
-                          type === "market"
-                            ? undefined
-                            : {
-                                type,
-                                offset_pct: prev.strategyOrder?.offset_pct ?? 0,
-                                time_in_force: prev.strategyOrder?.time_in_force ?? "DAY",
-                              },
+                        strategyOrder: setStrategyOrderType(prev.strategyOrder, nextType),
                       }));
                     }}
                   >
@@ -1026,22 +1192,75 @@ export function StrategyFlowEditor({
                     <option value="limit">지정가</option>
                     <option value="stop">역지정가 (스톱)</option>
                   </select>
-                  {state.strategyOrder?.type && state.strategyOrder.type !== "market" && (
-                    <input
-                      type="number"
-                      step="0.1"
-                      className="ds-input"
-                      style={{ width: 72, padding: "2px 6px", fontSize: 12 }}
-                      title="가격 오프셋 (%)"
-                      value={state.strategyOrder.offset_pct ?? 0}
-                      onChange={(e) =>
-                        mutateState((prev) => ({
-                          ...prev,
-                          strategyOrder: { ...prev.strategyOrder, offset_pct: Number(e.target.value) || 0 },
-                        }))
-                      }
-                    />
+                  {orderType !== "market" && (
+                    <>
+                      <select
+                        className="ds-select"
+                        aria-label="가격 오프셋 단위"
+                        style={{ fontSize: 12, padding: "2px 6px" }}
+                        value={orderOffsetMode}
+                        onChange={(e) => {
+                          const mode = e.target.value as StrategyOrderOffsetMode;
+                          mutateState((prev) => ({
+                            ...prev,
+                            strategyOrder: setStrategyOrderOffset(
+                              prev.strategyOrder,
+                              mode,
+                              orderOffsetVal ?? (orderType === "stop" ? 1 : 0),
+                            ),
+                          }));
+                        }}
+                      >
+                        <option value="pct">%</option>
+                        <option value="ticks">틱</option>
+                      </select>
+                      <input
+                        type="number"
+                        step={orderOffsetMode === "ticks" ? "1" : "0.1"}
+                        className="ds-input"
+                        style={{ width: 72, padding: "2px 6px", fontSize: 12 }}
+                        title="가격 오프셋"
+                        value={orderOffsetVal ?? ""}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          mutateState((prev) => ({
+                            ...prev,
+                            strategyOrder: setStrategyOrderOffset(
+                              prev.strategyOrder,
+                              orderOffsetMode,
+                              raw === "" ? null : Number(raw),
+                            ),
+                          }));
+                        }}
+                      />
+                      <select
+                        className="ds-select"
+                        aria-label="주문 유효기간"
+                        style={{ fontSize: 12, padding: "2px 6px" }}
+                        value={orderTif}
+                        onChange={(e) =>
+                          mutateState((prev) => ({
+                            ...prev,
+                            strategyOrder: setStrategyOrderTimeInForce(
+                              prev.strategyOrder,
+                              e.target.value as "BAR" | "DAY",
+                            ),
+                          }))
+                        }
+                      >
+                        <option value="BAR">다음 1봉 (BAR)</option>
+                        <option value="DAY">당일 (DAY)</option>
+                      </select>
+                    </>
                   )}
+                  <button
+                    type="button"
+                    className={`sfe-mini-btn ${state.positionSizing?.enabled ? "sfe-prot-pill--on" : ""}`}
+                    aria-expanded={sizingOpen}
+                    onClick={() => setSizingOpen((prev) => !prev)}
+                  >
+                    진입 비중 · 수량: {formatPositionSizingSummary(state.positionSizing)}
+                  </button>
                   <button
                     type="button"
                     className="sfe-mini-btn"
@@ -1054,6 +1273,133 @@ export function StrategyFlowEditor({
                     + 변수 저장
                   </button>
                 </div>
+
+                {(orderErrors.length > 0 || orderBacktestNotice) && (
+                  <div role="alert" style={{ fontSize: 11, color: "var(--ds-danger-ink, #dc2626)", marginTop: 4 }}>
+                    {orderErrors.map((msg, i) => (
+                      <div key={i}>{msg}</div>
+                    ))}
+                    {orderBacktestNotice && <div style={{ color: "var(--ds-ink-secondary)" }}>{orderBacktestNotice}</div>}
+                  </div>
+                )}
+
+                {sizingOpen && (
+                  <div className="sfe-inline-popover" data-testid="position-sizing-editor">
+                    <label className="sfe-live-switch">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(state.positionSizing?.enabled)}
+                        onChange={(e) =>
+                          mutateState((prev) => ({
+                            ...prev,
+                            positionSizing: {
+                              enabled: e.target.checked,
+                              basis: prev.positionSizing?.basis ?? "equity_pct",
+                              value: prev.positionSizing?.value ?? 100,
+                              fixedCash: prev.positionSizing?.fixedCash ?? null,
+                              ...(prev.positionSizing?.atrPeriod !== undefined ? { atrPeriod: prev.positionSizing.atrPeriod } : {}),
+                              ...(prev.positionSizing?.atrMultiplier !== undefined ? { atrMultiplier: prev.positionSizing.atrMultiplier } : {}),
+                            },
+                          }))
+                        }
+                      />
+                      비중 · 수량 제한 사용
+                    </label>
+                    {state.positionSizing?.enabled && (
+                      <>
+                        <label className="sfe-field">
+                          계산 기준
+                          <select
+                            className="ds-select"
+                            value={state.positionSizing.basis}
+                            onChange={(e) => {
+                              const basis = e.target.value as PositionSizingBasis;
+                              mutateState((prev) => {
+                                const current = prev.positionSizing!;
+                                return {
+                                  ...prev,
+                                  positionSizing: { ...current, ...sizingBasisChange(current, basis) },
+                                };
+                              });
+                            }}
+                          >
+                            {POSITION_SIZING_BASIS_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="sfe-field">
+                          값 ({POSITION_SIZING_BASIS_OPTIONS.find((o) => o.value === state.positionSizing!.basis)?.unit ?? ""})
+                          <input
+                            type="number"
+                            step="any"
+                            min={0.01}
+                            className="ds-input"
+                            style={{ width: 96 }}
+                            value={state.positionSizing.value}
+                            onChange={(e) => {
+                              const num = Number(e.target.value);
+                              if (!Number.isFinite(num)) return;
+                              mutateState((prev) => ({
+                                ...prev,
+                                positionSizing: { ...prev.positionSizing!, value: num },
+                              }));
+                            }}
+                          />
+                        </label>
+                        {state.positionSizing.basis === "atr_risk" && (
+                          <>
+                            <label className="sfe-field">
+                              ATR 기간
+                              <input
+                                type="number"
+                                min={1}
+                                className="ds-input"
+                                style={{ width: 76 }}
+                                value={state.positionSizing.atrPeriod ?? 14}
+                                onChange={(e) => {
+                                  const num = Math.trunc(Number(e.target.value));
+                                  if (!Number.isFinite(num)) return;
+                                  mutateState((prev) => ({
+                                    ...prev,
+                                    positionSizing: { ...prev.positionSizing!, atrPeriod: num },
+                                  }));
+                                }}
+                              />
+                            </label>
+                            <label className="sfe-field">
+                              ATR 배수
+                              <input
+                                type="number"
+                                step="0.1"
+                                min={0.1}
+                                className="ds-input"
+                                style={{ width: 76 }}
+                                value={state.positionSizing.atrMultiplier ?? 2}
+                                onChange={(e) => {
+                                  const num = Number(e.target.value);
+                                  if (!Number.isFinite(num)) return;
+                                  mutateState((prev) => ({
+                                    ...prev,
+                                    positionSizing: { ...prev.positionSizing!, atrMultiplier: num },
+                                  }));
+                                }}
+                              />
+                            </label>
+                          </>
+                        )}
+                        {sizingErrors.length > 0 && (
+                          <div role="alert" style={{ fontSize: 11, color: "var(--ds-danger-ink, #dc2626)", flexBasis: "100%" }}>
+                            {sizingErrors.join(" / ")}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+
                 {entryWrites.map((w) => (
                   <div key={w.id} className="sfe-cond-chip-bar" style={{ padding: "4px 8px" }}>
                     <span className="sfe-cond-label">
@@ -1092,9 +1438,10 @@ export function StrategyFlowEditor({
                       type="button"
                       className="ds-btn ds-btn--primary ds-btn--sm"
                       onClick={() => {
+                        const cleanName = sanitizeStateVariableName(stateWriteVar);
                         setState((prev) => {
-                          const withVar = addStateVariable(prev, stateWriteVar, "number", 0);
-                          return upsertStateVariableWrite(withVar, "entry", stateWriteVar.trim() || "flag", stateWriteExpr.trim() || "1");
+                          const withVar = addStateVariable(prev, cleanName, "number", 0);
+                          return upsertStateVariableWrite(withVar, "entry", cleanName, stateWriteExpr.trim() || "1");
                         });
                         setStateWriteOpen(null);
                       }}
@@ -1109,6 +1456,18 @@ export function StrategyFlowEditor({
                 <div className="sfe-tree-branch sfe-tree-branch--no">
                   <div className="sfe-branch-head">
                     <span className="sfe-branch-pill sfe-branch-pill--no">거짓 (NO / ELSE IF)</span>
+                    {elseDraftOpen !== "entry" && (
+                      <button
+                        type="button"
+                        className="sfe-mini-btn"
+                        onClick={() => {
+                          setElseDraftOpen("entry");
+                          setElseAction("buy");
+                        }}
+                      >
+                        + 다음 분기
+                      </button>
+                    )}
                   </div>
                   {entryElseIfs.map((node) => (
                     <div key={node.id} className="sfe-cond-chip-bar" style={{ padding: "4px 8px" }}>
@@ -1198,13 +1557,23 @@ export function StrategyFlowEditor({
                 <span>보유 중 청산 · 분할매매 판정</span>
                 <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ds-ink-muted)" }}>보유 시 평가</span>
               </div>
-              <div style={{ display: "flex", gap: 6 }}>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 <button
                   type="button"
                   className="sfe-mini-btn"
                   onClick={() => setShowTradingBlock((prev) => !prev)}
                 >
                   {showTradingBlock ? "분할매매 접기" : "+ 추가매수 · 분할매도"}
+                </button>
+                <button
+                  type="button"
+                  className="sfe-mini-btn"
+                  onClick={() => {
+                    setExprDraftStage("exit");
+                    setExprDraftText("position.pnl_pct >= 10");
+                  }}
+                >
+                  + 보유 상태 조건
                 </button>
                 <button
                   type="button"
@@ -1239,7 +1608,7 @@ export function StrategyFlowEditor({
 
             {exitExprs.map((node) => (
               <div key={node.id} className="sfe-cond-chip-bar">
-                <span className="sfe-cond-label" style={{ fontFamily: "var(--font-geist-mono, monospace)" }}>
+                <span className="sfe-cond-label" style={{ fontFamily: "var(--ds-font-mono)" }}>
                   수식: {String(node.data?.expression ?? node.title)}
                 </span>
                 <button
@@ -1254,6 +1623,19 @@ export function StrategyFlowEditor({
 
             {exprDraftStage === "exit" && (
               <div className="sfe-inline-popover">
+                <div className="sfe-token-palette" style={{ flexBasis: "100%" }}>
+                  {POSITION_EXPRESSION_TOKENS.map((tok) => (
+                    <button
+                      key={tok.token}
+                      type="button"
+                      className="sfe-token-chip"
+                      title={tok.hint}
+                      onClick={() => appendPositionToken(tok.token, "expr")}
+                    >
+                      {tok.label} ({tok.token})
+                    </button>
+                  ))}
+                </div>
                 <label className="sfe-field" style={{ flex: "1 1 280px" }}>
                   청산 수식 조건 (추가 시 자동 확장 모드 전환)
                   <input
@@ -1338,9 +1720,10 @@ export function StrategyFlowEditor({
                       type="button"
                       className="ds-btn ds-btn--primary ds-btn--sm"
                       onClick={() => {
+                        const cleanName = sanitizeStateVariableName(stateWriteVar);
                         setState((prev) => {
-                          const withVar = addStateVariable(prev, stateWriteVar, "number", 0);
-                          return upsertStateVariableWrite(withVar, "exit", stateWriteVar.trim() || "flag", stateWriteExpr.trim() || "0");
+                          const withVar = addStateVariable(prev, cleanName, "number", 0);
+                          return upsertStateVariableWrite(withVar, "exit", cleanName, stateWriteExpr.trim() || "0");
                         });
                         setStateWriteOpen(null);
                       }}
@@ -1355,6 +1738,18 @@ export function StrategyFlowEditor({
                 <div className="sfe-tree-branch sfe-tree-branch--no">
                   <div className="sfe-branch-head">
                     <span className="sfe-branch-pill sfe-branch-pill--no">거짓 (NO / ELSE IF)</span>
+                    {elseDraftOpen !== "exit" && (
+                      <button
+                        type="button"
+                        className="sfe-mini-btn"
+                        onClick={() => {
+                          setElseDraftOpen("exit");
+                          setElseAction("sell");
+                        }}
+                      >
+                        + 다음 분기
+                      </button>
+                    )}
                   </div>
                   {exitElseIfs.map((node) => (
                     <div key={node.id} className="sfe-cond-chip-bar" style={{ padding: "4px 8px" }}>
@@ -1370,11 +1765,24 @@ export function StrategyFlowEditor({
                   ))}
                   {elseDraftOpen === "exit" && (
                     <div className="sfe-inline-popover">
+                      <div className="sfe-token-palette" style={{ flexBasis: "100%" }}>
+                        {POSITION_EXPRESSION_TOKENS.map((tok) => (
+                          <button
+                            key={tok.token}
+                            type="button"
+                            className="sfe-token-chip"
+                            title={tok.hint}
+                            onClick={() => appendPositionToken(tok.token, "else")}
+                          >
+                            {tok.label} ({tok.token})
+                          </button>
+                        ))}
+                      </div>
                       <label className="sfe-field">
                         보조 청산 조건
                         <input
                           className="ds-input"
-                          style={{ width: 180 }}
+                          style={{ width: 200 }}
                           placeholder="예: position.bars_held >= 20"
                           value={elseExpr}
                           onChange={(e) => setElseExpr(e.target.value)}
@@ -1461,6 +1869,7 @@ export function StrategyFlowEditor({
           {/* Step 4: 상시 보호 규칙 */}
           <StandingProtectionBar
             risk={state.risk}
+            outputRisk={outputRisk}
             onChangeRisk={(risk) => mutateState((prev) => ({ ...prev, risk }))}
           />
 
@@ -1527,7 +1936,11 @@ export function StrategyFlowEditor({
                 key={tpl.id}
                 type="button"
                 className="sfe-template-card"
-                onClick={() => void handleOpenTemplate(tpl.id)}
+                onClick={() =>
+                  confirmIfDirty(() => {
+                    void handleOpenTemplate(tpl.id);
+                  })
+                }
               >
                 <strong style={{ fontSize: 13 }}>{tpl.name}</strong>
                 {tpl.description && (
@@ -1565,6 +1978,15 @@ export function StrategyFlowEditor({
             <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => void handleCopyYaml()}>
               <Copy className="ds-icon ds-icon--sm" size={14} /> 복사
             </button>
+            {lastDeleted && (
+              <button
+                type="button"
+                className="ds-btn ds-btn--secondary ds-btn--sm"
+                onClick={() => void loadHistoryForId(lastDeleted.id)}
+              >
+                삭제된 전략({lastDeleted.name}) 이력 보기
+              </button>
+            )}
           </div>
           <textarea
             className="sfe-yaml-textarea"
@@ -1582,7 +2004,7 @@ export function StrategyFlowEditor({
           {versions.length > 0 && (
             <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 10, borderTop: "1px solid var(--ds-hairline)" }}>
               <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ds-ink-muted)" }}>
-                저장된 버전 이력 ({versions.length})
+                저장된 버전 이력 {historyTargetId ? `(${historyTargetId})` : ""} ({versions.length})
               </div>
               <div className="sfe-history-list">
                 {versions.map((v) => (
@@ -1609,7 +2031,7 @@ export function StrategyFlowEditor({
         <div className="sfe-dialog-body">
           <h2 style={{ margin: 0, fontSize: 16 }}>전략 삭제 확인</h2>
           <p style={{ margin: 0, fontSize: 13, color: "var(--ds-ink-secondary)" }}>
-            <strong>{artifact?.name}</strong> 전략을 삭제할까요? 삭제 직전 버전은 서버 이력에 보관됩니다.
+            <strong>{artifact?.name}</strong> 전략을 삭제할까요? 삭제 직전 버전은 서버 이력에 보관되며, [YAML · 이력]에서 복원할 수 있습니다.
           </p>
           <div className="sfe-composer-row" style={{ justifyContent: "flex-end" }}>
             <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setDeleteDialogOpen(false)}>
@@ -1617,6 +2039,104 @@ export function StrategyFlowEditor({
             </button>
             <button type="button" className="ds-btn ds-btn--danger ds-btn--sm" disabled={busy} onClick={() => void handleConfirmDelete()}>
               {busy ? "삭제 중…" : "삭제"}
+            </button>
+          </div>
+        </div>
+      </dialog>
+
+      {/* Unsaved Changes Confirmation Dialog (MAJOR-1) */}
+      <dialog
+        ref={unsavedDialogRef}
+        className="sfe-dialog"
+        data-testid="unsaved-changes-dialog"
+        style={{ width: "min(460px, calc(100vw - 32px))" }}
+        onClose={() => {
+          pendingActionRef.current = null;
+          setUnsavedDialogOpen(false);
+        }}
+      >
+        <div className="sfe-dialog-body">
+          <h2 style={{ margin: 0, fontSize: 16 }}>저장하지 않은 변경 사항</h2>
+          <p style={{ margin: 0, fontSize: 13, color: "var(--ds-ink-secondary)" }}>
+            편집 중인 전략에 저장하지 않은 수정 내용이 있습니다. 이동하기 전에 저장할까요?
+          </p>
+          <div className="sfe-composer-row" style={{ justifyContent: "flex-end" }}>
+            <button
+              type="button"
+              className="ds-btn ds-btn--secondary ds-btn--sm"
+              onClick={() => {
+                pendingActionRef.current = null;
+                setUnsavedDialogOpen(false);
+              }}
+            >
+              계속 편집
+            </button>
+            <button
+              type="button"
+              className="ds-btn ds-btn--danger ds-btn--sm"
+              onClick={() => {
+                const action = pendingActionRef.current;
+                pendingActionRef.current = null;
+                setUnsavedDialogOpen(false);
+                action?.();
+              }}
+            >
+              저장하지 않고 이동
+            </button>
+            <button
+              type="button"
+              className="ds-btn ds-btn--primary ds-btn--sm"
+              disabled={busy}
+              onClick={() => {
+                const action = pendingActionRef.current;
+                void handleSave().then((ok) => {
+                  if (ok) {
+                    pendingActionRef.current = null;
+                    setUnsavedDialogOpen(false);
+                    action?.();
+                  }
+                });
+              }}
+            >
+              저장 후 이동
+            </button>
+          </div>
+        </div>
+      </dialog>
+
+      {/* Ingredient Reference Confirmation Dialog (MAJOR-8) */}
+      <dialog
+        ref={usageDialogRef}
+        className="sfe-dialog"
+        data-testid="ingredient-usage-dialog"
+        style={{ width: "min(480px, calc(100vw - 32px))" }}
+        onClose={() => setUsageConfirm(null)}
+      >
+        <div className="sfe-dialog-body">
+          <h2 style={{ margin: 0, fontSize: 16 }}>사용 중인 재료 삭제 확인</h2>
+          <p style={{ margin: 0, fontSize: 13, color: "var(--ds-ink-secondary)" }}>
+            <strong>{usageConfirm?.identifier}</strong> 항목이 아래 위치에서 사용 중입니다. 삭제하면 참조하는 조건·노드도 함께 제거되거나 기본값으로 복원됩니다.
+          </p>
+          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, display: "grid", gap: 4 }}>
+            {usageConfirm?.usages.map((u, i) => (
+              <li key={i}>{u}</li>
+            ))}
+          </ul>
+          <div className="sfe-composer-row" style={{ justifyContent: "flex-end" }}>
+            <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setUsageConfirm(null)}>
+              취소
+            </button>
+            <button
+              type="button"
+              className="ds-btn ds-btn--danger ds-btn--sm"
+              onClick={() => {
+                if (usageConfirm) {
+                  mutateState((prev) => removeIngredientWithUsages(prev, usageConfirm.kind, usageConfirm.identifier));
+                }
+                setUsageConfirm(null);
+              }}
+            >
+              참조 조건·노드와 함께 삭제
             </button>
           </div>
         </div>

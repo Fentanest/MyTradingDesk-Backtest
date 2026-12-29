@@ -9,13 +9,20 @@ import {
   createStarterState,
   detectFlowFeatures,
   editFlowDocument,
+  findIngredientUsages,
+  hasUnmergeableForeignGraph,
   parseYamlToBuilderState,
   removeElseIfBranch,
   removeGraphNode,
+  removeIngredientWithUsages,
   removeStateVariableWrite,
+  sanitizeStateVariableName,
+  setTriggerSelection,
   summarizeFlowIntent,
+  syncBuilderModeAndGraph,
   upsertElseIfBranch,
   upsertStateVariableWrite,
+  validateGraphIntegrity,
 } from "./flow-model";
 
 test("auto serialization upgrades to algorithm_graph and downgrades cleanly when graph-only features are removed", () => {
@@ -89,4 +96,159 @@ test("starter YAML round-trips and editFlowDocument preserves ui.canvas metadata
   assert.ok(copy.metadata.name.includes("복사본"));
   assert.ok(buildYamlString(copy).includes(copy.metadata.id));
   assert.ok(summarizeFlowIntent(trend).includes("매수"));
+});
+
+test("BLOCKING-1/2/3/4: graph sync wires risks, sequential ELSE IF, post-action state writes, all 6 triggers, and delete-then-edit", () => {
+  let state = createStarterState("trend", []);
+  state.risk = {
+    ...state.risk,
+    stopLoss: { enabled: true, percent: 5, basis: "entry_pct" },
+    takeProfit: { enabled: true, percent: 12, basis: "entry_pct" },
+    trailingStop: { enabled: true, percent: 4 },
+    breakEven: { enabled: true, percent: 3 },
+    timeStop: { enabled: true, maxBars: 10 },
+  };
+  state = addStateVariable(state, "my flag", "number", 0);
+  state = upsertStateVariableWrite(state, "entry", "my flag", "1");
+  state = upsertElseIfBranch(state, "entry", "b1", "close > 10", "wait");
+  state = upsertElseIfBranch(state, "entry", "b2", "close > 50", "buy");
+  state = syncBuilderModeAndGraph(state);
+
+  assert.equal(state.algorithm.builderMode, "algorithm_graph");
+  assert.deepEqual(validateGraphIntegrity(state.algorithm.graph), []);
+
+  const edges = state.algorithm.graph.edges;
+  // No indicator -> condition bypass edges
+  assert.equal(
+    edges.some((e) => e.source.startsWith("indicator_") && e.target.includes("condition")),
+    false,
+  );
+  // Active protection rules wired trading_window --(true)--> risk_* --(true)--> action_sell
+  for (const riskId of ["risk_stop_loss", "risk_take_profit", "risk_trailing_stop", "risk_break_even", "risk_time_stop"]) {
+    assert.ok(edges.some((e) => e.source === "trading_window" && e.target === riskId && e.branch === "true"), `missing window->${riskId}`);
+    assert.ok(edges.some((e) => e.source === riskId && e.target === "action_sell" && e.branch === "true"), `missing ${riskId}->sell`);
+  }
+  // Trailing stop with activationProfitPct omits risk_trailing_stop so it won't bypass activation threshold
+  const activated = syncBuilderModeAndGraph({
+    ...state,
+    risk: { ...state.risk, trailingStop: { enabled: true, percent: 4, activationProfitPct: 5 } },
+  });
+  assert.equal(activated.algorithm.graph.nodes.some((n) => n.id === "risk_trailing_stop"), false);
+  // Trailing stop with basis: "atr" also omits risk_trailing_stop (executed via protection.trail)
+  const atrTrailing = syncBuilderModeAndGraph({
+    ...state,
+    risk: {
+      ...state.risk,
+      trailingStop: { enabled: true, percent: 0, basis: "atr", atrPeriod: 14, atrMultiplier: 2 },
+    },
+  });
+  assert.equal(atrTrailing.algorithm.graph.nodes.some((n) => n.id === "risk_trailing_stop"), false);
+  // Indicator series_target / series_timeframe metadata propagates onto indicator_<alias>.data
+  const indAlias = state.indicators[0].alias;
+  const scoped = syncBuilderModeAndGraph({
+    ...state,
+    entry: {
+      logic: "AND",
+      conditions: [
+        {
+          id: "c_scoped",
+          left: {
+            type: "indicator",
+            indicatorAlias: indAlias,
+            indicatorOutput: "value",
+            seriesTarget: "kospi",
+            seriesTimeframe: "1w",
+          },
+          operator: "greater_than",
+          right: { type: "value", value: 10 },
+        },
+      ],
+    },
+  });
+  const scopedIndNode = scoped.algorithm.graph.nodes.find((n) => n.id === `indicator_${indAlias}`);
+  assert.equal(scopedIndNode?.data?.series_target, "kospi");
+  assert.equal(scopedIndNode?.data?.series_timeframe, "1w");
+  // Sequential ELSE IF: wait branch does NOT fall through to action_buy; chains false -> b2
+  assert.ok(edges.some((e) => e.source === "else_cond_entry_b1" && e.target === "else_cond_entry_b2" && e.branch === "false"));
+  assert.equal(edges.some((e) => e.source === "else_cond_entry_b1" && e.target === "else_act_entry_b1"), false);
+  assert.ok(edges.some((e) => e.source === "else_cond_entry_b2" && e.target === "else_act_entry_b2" && e.branch === "true"));
+  // Post-action state write wired after action_buy
+  assert.ok(edges.some((e) => e.source === "action_buy" && e.target.startsWith("state_write_")));
+  assert.equal(sanitizeStateVariableName("my flag"), "my_flag");
+
+  // BLOCKING-3: deleting a condition in graph mode and then editing value keeps graph in sync
+  const condA = {
+    id: "c_a",
+    left: { type: "price" as const, priceField: "close" as const },
+    operator: "greater_than" as const,
+    right: { type: "value" as const, value: 30 },
+  };
+  const condB = {
+    id: "c_b",
+    left: { type: "price" as const, priceField: "open" as const },
+    operator: "greater_than" as const,
+    right: { type: "value" as const, value: 10 },
+  };
+  let edited = syncBuilderModeAndGraph({
+    ...state,
+    entry: { logic: "AND", conditions: [condA, condB] },
+  });
+  edited = syncBuilderModeAndGraph({
+    ...edited,
+    entry: {
+      logic: "AND",
+      conditions: [{ ...condA, right: { type: "value", value: 88 } }],
+    },
+  });
+  const condNodes = edited.algorithm.graph.nodes.filter((n) => n.id.startsWith("entry_condition_"));
+  assert.equal(condNodes.length, 1);
+  assert.equal(condNodes[0].data?.right_value, 88);
+  assert.deepEqual(validateGraphIntegrity(edited.algorithm.graph), []);
+
+  // BLOCKING-4: all 6 triggers emit matching trigger node & zero dangling edges
+  for (const trigger of ["bar_close", "session_open", "session_close", "quote_tick", "order_fill", "position_closed"] as const) {
+    const trigState = setTriggerSelection(createStarterState("trend", []), trigger);
+    assert.equal(trigState.algorithm.graph.entryTrigger, trigger);
+    assert.ok(trigState.algorithm.graph.nodes.some((n) => n.id === `trigger_${trigger}`));
+    assert.deepEqual(validateGraphIntegrity(trigState.algorithm.graph), []);
+  }
+});
+
+test("MAJOR-8: foreign graph detection and deep ingredient usage cleanup", () => {
+  const base = createStarterState("trend", []);
+  const foreign = {
+    ...base,
+    algorithm: {
+      ...base.algorithm,
+      builderMode: "algorithm_graph" as const,
+      graph: {
+        ...base.algorithm.graph,
+        nodes: [
+          ...base.algorithm.graph.nodes,
+          { id: "custom_foreign_node", kind: "condition" as const, title: "외부", position: { x: 0, y: 0 }, data: { mode: "expression", expression: "close > 1" } },
+        ],
+      },
+    },
+  };
+  assert.equal(hasUnmergeableForeignGraph(foreign), true);
+
+  let withDerived = addStateVariable(base, "my flag", "number", 0);
+  withDerived = upsertStateVariableWrite(withDerived, "entry", "my flag", "1");
+  const indAlias = withDerived.indicators[0].alias;
+  withDerived = {
+    ...withDerived,
+    indicators: [
+      ...withDerived.indicators,
+      { id: "ema_derived", alias: "ema_d", indicatorId: "ema", params: { period: 5, source: indAlias }, output: "value" },
+    ],
+  };
+  const usages = findIngredientUsages(withDerived, "indicator", indAlias);
+  assert.ok(usages.some((u) => u.includes("파생 지표")));
+  const cleaned = removeIngredientWithUsages(withDerived, "indicator", indAlias);
+  assert.equal(cleaned.indicators.find((i) => i.alias === "ema_d")?.params.source, "close");
+
+  const stateUsages = findIngredientUsages(withDerived, "state", "my_flag");
+  assert.ok(stateUsages.length > 0);
+  const cleanedState = removeIngredientWithUsages(withDerived, "state", "my_flag");
+  assert.equal(cleanedState.algorithm.state?.variables?.length ?? 0, 0);
 });

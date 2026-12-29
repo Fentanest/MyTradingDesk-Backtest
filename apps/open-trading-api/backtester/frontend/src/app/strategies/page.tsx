@@ -8,7 +8,8 @@ export default function StrategiesPage() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     params.set("tab", "design");
-    router.replace(`/backtest?${params.toString()}`);
+    const hash = window.location.hash || "";
+    router.replace(`/backtest?${params.toString()}${hash}`);
   }, [router]);
   return (
     <div style={{ padding: 24, fontSize: 13, color: "var(--ds-ink-muted)" }}>

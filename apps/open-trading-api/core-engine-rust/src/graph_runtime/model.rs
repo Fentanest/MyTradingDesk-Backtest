@@ -2193,6 +2193,15 @@ fn validate_watch_bot_nodes(
 ) -> Result<(), String> {
     validate_graph_trigger(entry_trigger)?;
     validate_indicator_node_sources(effective_params, nodes)?;
+    let node_ids = nodes.iter().map(|node| node.id.as_str()).collect::<HashSet<_>>();
+    for edge in edges {
+        if !node_ids.contains(edge.source.as_str()) || !node_ids.contains(edge.target.as_str()) {
+            return Err(format!(
+                "GRAPH_EDGE_ENDPOINT_MISSING: {} -> {}",
+                edge.source, edge.target
+            ));
+        }
+    }
     let edge_sources = edges.iter().map(|edge| edge.source.as_str()).collect::<HashSet<_>>();
     let trigger_nodes = nodes
         .iter()
@@ -2675,8 +2684,7 @@ fn apply_stage_entrypoints(
             Value::String(entrypoint.trigger.clone()),
         )]),
     }));
-    let plan_edges = plan.incoming.values().flatten().cloned().collect::<Vec<_>>();
-    validate_watch_bot_nodes(&plan.params, &entrypoints[0].trigger, &entrypoints, &nodes, &plan_edges, &plan.risk)?;
+    validate_watch_bot_nodes(&plan.params, &entrypoints[0].trigger, &entrypoints, &nodes, &edges, &plan.risk)?;
     let position_sizing = plan.position_sizing;
     let order = plan.order;
     let rebuilt = build_plan_with_entrypoints(

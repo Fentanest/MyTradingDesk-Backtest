@@ -53,3 +53,30 @@ test("promoteLiteralToRuntimeParam creates clean $param reference and validates 
   assert.ok(validateExpressionSyntax("close > (high[1] + 1"));
   assert.ok(validateExpressionSyntax(""));
 });
+
+test("MAJOR-6: detectLiveOnlyFeatures scans state write_expression as well as condition expression", () => {
+  const base = createStarterState("trend", []);
+  const withWriteEvent = {
+    ...base,
+    algorithm: {
+      ...base.algorithm,
+      builderMode: "algorithm_graph" as const,
+      graph: {
+        ...base.algorithm.graph,
+        nodes: [
+          ...base.algorithm.graph.nodes,
+          {
+            id: "state_write_entry_test",
+            kind: "state" as const,
+            title: "write",
+            position: { x: 0, y: 0 },
+            data: { state_action: "write", variable: "flag", write_expression: "event.fill_price" },
+          },
+        ],
+      },
+    },
+  };
+  const report = detectLiveOnlyFeatures(withWriteEvent);
+  assert.equal(report.hasLiveOnly, true);
+  assert.equal(report.hasEvent, true);
+});
