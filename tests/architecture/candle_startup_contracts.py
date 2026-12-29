@@ -146,7 +146,7 @@ def test_strategy_editor_nginx_routes_preserve_method_and_fallback_boundaries():
         ("/api/backtest/check", "POST"),
         ("/api/strategies/build", "POST"),
         ("/api/files/import", "POST"),
-        ("/api/strategies/saved-strategy/yaml", "GET PUT"),
+        ("/api/strategies/saved-strategy/yaml", "GET PUT DELETE"),
         ("/api/strategies/saved-strategy", "GET"),
         ("/api/strategies/categories", "GET"),
         ("/api/strategies/saved-strategy/versions", "GET"),
@@ -169,6 +169,7 @@ def test_strategy_editor_nginx_routes_preserve_method_and_fallback_boundaries():
                  "/api/strategies/a/versions/v/restore"):
         assert "DELETE" not in matching_blocks(path)[0].split("limit_except", 1)[1].split("{", 1)[0]
     history = source("api-gateway-go/handlers/strategy_history.go")
+    assert 'g.Delete("/:id/yaml"' in source("api-gateway-go/handlers/strategies.go")
     assert 'g.Get("/:id/versions"' in history and 'g.Get("/:id/versions/:version_id"' in history
     assert 'g.Post("/:id/versions/:version_id/restore"' in history and "g.Delete" not in history
     assert not matching_blocks("/api/strategies/a/versions/v/restore/x")

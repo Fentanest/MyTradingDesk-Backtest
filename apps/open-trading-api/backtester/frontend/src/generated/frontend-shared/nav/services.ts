@@ -19,7 +19,7 @@
  * 메뉴에서 빠졌던 원인이므로 전역 레일에서는 기각한다.
  */
 
-import { resolvePeerServiceUrl } from "../utils/service-links";
+import type { ThemeName } from "../design/tokens";
 
 export type ServiceId =
   | "builder"
@@ -48,7 +48,6 @@ export type GlobalNavigationId =
   | "portfolio"
   | "settings"
   | "builder"
-  | "backtest"
   | "agents"
   | "watch-dry"
   | "watch-live";
@@ -69,32 +68,6 @@ export type GlobalNavigationIcon =
   | "radar"
   | "shield";
 
-/**
- * 백테스트는 별도 프로젝트라 게이트웨이 밖 주소다. `NEXT_PUBLIC_BACKTEST_URL` 이
- * 있으면 그 값(죽은 :8443 은 무시), 없으면 지금 접속한 호스트명 + 8081 + `/backtest/` 로 유도한다.
- * 서버 렌더·hydration 첫 렌더는 `derive=false` 로 호출해 `/backtest/` 상대 경로를 쓰고,
- * 마운트 뒤 `derive=true`(기본: 브라우저면 true)로 호스트 유도 주소를 반영한다.
- */
-export interface BacktestUrlOptions {
-  path?: string;
-  query?: Record<string, string | undefined>;
-  hash?: string;
-}
-
-export function backtestUrl(
-  derive: boolean = typeof window !== "undefined",
-  options: BacktestUrlOptions = {},
-): string {
-  return resolvePeerServiceUrl({
-    target: "backtest",
-    path: options.path,
-    query: options.query,
-    hash: options.hash,
-    envOverride: process.env.NEXT_PUBLIC_BACKTEST_URL,
-    currentLocation: derive && typeof window !== "undefined" ? window.location : null,
-  });
-}
-
 export type GlobalNavigationEntry = {
   id: GlobalNavigationId;
   /** web-gateway 기준 공개 경로. 레일은 basePath 경계를 넘어가므로 이 값을 쓴다. */
@@ -113,8 +86,8 @@ export const SERVICES: ServiceEntry[] = [
   {
     id: "builder",
     path: "/trading/builder",
-    label: "전략 가져오기",
-    description: "백테스트에서 만든 전략 YAML 가져오기",
+    label: "전략 편집기",
+    description: "알고리즘 흐름도 기반 전략 설계 · YAML 가져오기/내보내기",
   },
   {
     id: "trading",
@@ -239,22 +212,10 @@ export const GLOBAL_NAVIGATION: GlobalNavigationEntry[] = [
     path: "/trading/builder",
     appPath: "/builder",
     service: "builder",
-    label: "전략 가져오기",
-    shortLabel: "가져오기",
-    description: "전략 YAML 가져오기와 실행",
+    label: "전략 편집기",
+    shortLabel: "전략",
+    description: "전략 설계 · YAML 가져오기/내보내기",
     icon: "sparkles",
-  },
-  {
-    id: "backtest",
-    get path() {
-      return backtestUrl();
-    },
-    appPath: "/backtest",
-    service: "trading",
-    label: "백테스트",
-    shortLabel: "백테스트",
-    description: "과거 시세로 전략 성과 검증",
-    icon: "chart",
   },
   {
     id: "agents",

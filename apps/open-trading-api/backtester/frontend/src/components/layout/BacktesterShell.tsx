@@ -1,40 +1,44 @@
 "use client";
 
-/** SPLIT-P5G: 캔들 프로젝트의 거래 화면을 탐색한다.
- * 기존 ds 셸·공용 테마·단일 main 스크롤 소유권을 보존한다.
- * WTS 전역 레일과 브로커 인증 설정은 이 프로젝트 화면에서 제외한다.
- * Wave 3: 2그룹 사이드바·고유 아이콘·모바일 4탭·자동 운영 세션 연동.
- * Fable Track 2: 사이드바 2그룹 + 실매매 화면 링크, 상단 제목 1회, ③ 확인 필요 건수만 중립 배지.
+/**
+ * Unified Backtester shell:
+ * - Zero cross-product links to WTS (complete product separation).
+ * - Collapsible left sidebar (« / ») with FinTrack vertical strategy tree
+ *   (select, duplicate, delete with confirm modal, + 새 전략 / 템플릿).
+ * - Preserves tokenless HttpOnly ops session modal and neutral bad-row badge.
  */
 
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   BarChart3,
-  ExternalLink,
+  Copy,
   LayoutGrid,
   ListPlus,
   Moon,
   Play,
+  Plus,
   Sparkles,
   Sun,
+  Trash2,
 } from "@/generated/frontend-shared/ui/icons";
 import { getBadRowSummary } from "@/lib/api/provider-bad-rows";
 import { ensureOpsSession, registerOpsPasswordPrompt, submitOpsPassword } from "@/lib/api/ops-session";
+import { deleteStrategyYaml, getStrategyYaml, listStrategies, saveStrategyYaml } from "@/lib/api/strategies";
+import { listTemplates } from "@/lib/api/files";
 import { formatMobileBadgeCount } from "@/lib/mobile-nav-badge";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
 import { useFocusTrap } from "@/generated/frontend-shared/hooks/use-focus-trap";
-import { useMounted } from "@/generated/frontend-shared/hooks/use-mounted";
-import { resolvePeerServiceUrl, type PeerLocationLike } from "@/generated/frontend-shared/utils/service-links";
+import { buildYamlString, cloneStrategyWithNewId, parseYamlToBuilderState } from "@/generated/frontend-shared/strategy-editor/flow-model";
+import { useWorkbenchSync, workbenchStore } from "@/lib/strategy-editor/workbench-store";
 import "./shell-redesign.css";
 
 const SIDEBAR_GROUPS = [
   {
     label: "만들고 검증하기",
     items: [
-      { href: "/strategies", label: "전략 만들기", icon: Sparkles },
-      { href: "/backtest", label: "백테스트", icon: Play },
+      { href: "/backtest", label: "백테스트 · 전략", icon: Play },
     ],
   },
   {
@@ -46,65 +50,74 @@ const SIDEBAR_GROUPS = [
   },
 ] as const;
 
-const AUX_LINK = { label: "실매매 화면으로 ↗", icon: ExternalLink } as const;
-
 const MOBILE_NAV_ITEMS = [
-  { href: "/strategies", label: "전략", icon: Sparkles },
-  { href: "/backtest", label: "백테스트", icon: Play },
-  { href: "/collection-targets", label: "종목", icon: ListPlus },
-  { href: "/markets/candle-store", label: "데이터", icon: BarChart3 },
+  { href: "/backtest?tab=design", match: "/backtest:design", label: "전략", icon: Sparkles },
+  { href: "/backtest?tab=results", match: "/backtest:results", label: "백테스트", icon: Play },
+  { href: "/collection-targets", match: "/collection-targets", label: "종목", icon: ListPlus },
+  { href: "/markets/candle-store", match: "/markets/candle-store", label: "데이터", icon: BarChart3 },
 ] as const;
-
-/** 현재 문서 호스트 기준으로 WTS 실매매 화면 URL을 해석한다(SSR은 env만 사용). */
-export function resolveBacktesterWtsUrl(
-  theme: "dark" | "light",
-  currentLocation?: PeerLocationLike | null,
-  envOverride: string | undefined = process.env.NEXT_PUBLIC_WTS_URL,
-): string {
-  return resolvePeerServiceUrl({
-    target: "wts",
-    envOverride,
-    currentLocation,
-    query: { theme },
-  });
-}
-
-let cachedClientLocation: PeerLocationLike | null = null;
-let cachedClientLocationKey = "";
-function getClientLocationSnapshot(): PeerLocationLike | null {
-  if (typeof window === "undefined") return null;
-  const location = window.location;
-  const key = `${location.protocol}//${location.hostname}:${location.port}`;
-  if (cachedClientLocationKey !== key) {
-    cachedClientLocationKey = key;
-    cachedClientLocation = { protocol: location.protocol, hostname: location.hostname, port: location.port };
-  }
-  return cachedClientLocation;
-}
-const getServerLocationSnapshot = () => null;
 
 export function BacktesterShell({ children }: { children: ReactNode }) {
   const [theme, toggleTheme] = useDsTheme();
   const pathname = usePathname() ?? "";
-  const strategiesPage = pathname.endsWith("/strategies");
+  const router = useRouter();
+  const sync = useWorkbenchSync();
+
   const reimportPage = pathname.endsWith("/markets/candle-reimport");
   const candlePage = pathname.endsWith("/markets/candle-store");
   const targetsPage = pathname.endsWith("/collection-targets");
   const badRowsPage = pathname.endsWith("/provider-bad-rows");
-  // 빌드 값(NEXT_PUBLIC_WTS_URL)이 없거나 죽은 :8443 이어도 현재 접속 호스트의 WTS 게이트웨이(8080)로 유도한다.
-  const mounted = useMounted();
-  const clientLocation = mounted ? getClientLocationSnapshot() : getServerLocationSnapshot();
-  const wtsUrl = resolveBacktesterWtsUrl(theme, clientLocation);
+  const onBacktestPage = !targetsPage && !candlePage && !badRowsPage && !reimportPage;
+
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [userStrategies, setUserStrategies] = useState<{ id: string; name: string }[]>([]);
+  const [templateItems, setTemplateItems] = useState<{ id: string; name: string }[]>([]);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
+  const [treeBusyId, setTreeBusyId] = useState<string | null>(null);
+
   const [unhandled, setUnhandled] = useState<number | undefined>();
   const activeItemRef = useRef<HTMLAnchorElement | null>(null);
+  const deleteDialogRef = useRef<HTMLDialogElement>(null);
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [password, setPassword] = useState("");
   const [passwordError, setPasswordError] = useState("");
   const [passwordBusy, setPasswordBusy] = useState(false);
   const passwordResolve = useRef<((ok: boolean) => void) | null>(null);
 
+  const loadStrategyTree = useCallback(async () => {
+    try {
+      const [sRes, tRes] = await Promise.all([
+        listStrategies().catch(() => ({ data: [] })),
+        listTemplates().catch(() => ({ data: [] })),
+      ]);
+      const templates = (tRes.data ?? []).map((t) => ({ id: t.id, name: t.name }));
+      const tplIds = new Set(templates.map((t) => t.id));
+      const mine = (sRes.data ?? [])
+        .filter((s) => !tplIds.has(s.id))
+        .map((s) => ({ id: s.id, name: s.name }))
+        .sort((a, b) => a.name.localeCompare(b.name, "ko"));
+      setTemplateItems(templates);
+      setUserStrategies(mine);
+    } catch {
+      // Keep previous tree snapshot on transient failure
+    }
+  }, []);
+
   useEffect(() => {
-    let active = true; let timer: ReturnType<typeof setTimeout>;
+    void loadStrategyTree();
+  }, [loadStrategyTree, sync.strategiesRefreshKey]);
+
+  useEffect(() => {
+    const dlg = deleteDialogRef.current;
+    if (!dlg) return;
+    if (deleteTarget && !dlg.open) dlg.showModal();
+    else if (!deleteTarget && dlg.open) dlg.close();
+  }, [deleteTarget]);
+
+  useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
     const load = async () => {
       if (document.visibilityState === "visible") {
         try {
@@ -125,7 +138,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void ensureOpsSession().catch(() => undefined);
-    const unregister = registerOpsPasswordPrompt(() => new Promise<boolean>(resolve => {
+    const unregister = registerOpsPasswordPrompt(() => new Promise<boolean>((resolve) => {
       passwordResolve.current = resolve;
       setPassword("");
       setPasswordError("");
@@ -138,19 +151,57 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // 다시 받기·오류 봉 화면도 사이드바에서는 '데이터 상태' 한 항목으로 묶는다.
-  const activeHref = strategiesPage ? "/strategies"
-    : targetsPage ? "/collection-targets"
+  const activeHref = targetsPage ? "/collection-targets"
     : (candlePage || badRowsPage || reimportPage) ? "/markets/candle-store"
     : "/backtest";
-  const title = strategiesPage ? "전략 만들기"
-    : targetsPage ? "내 수집 종목"
+  const title = targetsPage ? "내 수집 종목"
     : (candlePage || badRowsPage || reimportPage) ? "데이터 상태"
-    : "백테스트";
+    : "백테스트 · 전략";
+
   useEffect(() => {
-    // 360px 미만 좁은 화면에서도 활성 탭이 보이도록 안전하게 맞춘다.
     activeItemRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
   }, [activeHref]);
+
+  const handleSelectStrategy = (id: string) => {
+    workbenchStore.selectStrategy(id);
+    if (!onBacktestPage) router.push(`/backtest?tab=design&id=${encodeURIComponent(id)}`);
+  };
+
+  const handleNewStrategy = () => {
+    workbenchStore.requestNewStrategy();
+    if (!onBacktestPage) router.push("/backtest?tab=design");
+  };
+
+  const handleDuplicateFromTree = async (id: string) => {
+    setTreeBusyId(id);
+    try {
+      const loaded = await getStrategyYaml(id);
+      const parsed = parseYamlToBuilderState(loaded.data.yaml);
+      if (parsed.validationErrors.length > 0) return;
+      const allIds = [...userStrategies.map((s) => s.id), ...templateItems.map((t) => t.id)];
+      const cloned = cloneStrategyWithNewId(parsed.state, allIds);
+      const saved = await saveStrategyYaml(cloned.metadata.id, buildYamlString(cloned), null);
+      await loadStrategyTree();
+      workbenchStore.notifyStrategiesChanged();
+      handleSelectStrategy(saved.data.id);
+    } finally {
+      setTreeBusyId(null);
+    }
+  };
+
+  const handleConfirmDeleteFromTree = async () => {
+    if (!deleteTarget) return;
+    setTreeBusyId(deleteTarget.id);
+    try {
+      const loaded = await getStrategyYaml(deleteTarget.id);
+      await deleteStrategyYaml(deleteTarget.id, loaded.data.source_sha256);
+      setDeleteTarget(null);
+      await loadStrategyTree();
+      workbenchStore.notifyStrategiesChanged();
+    } finally {
+      setTreeBusyId(null);
+    }
+  };
 
   async function submitPassword(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -194,107 +245,200 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   return (
     <div className="ds-root ds-global-frame" data-theme={theme} data-market="kr">
       <div className="ds-global-content">
-      <div className="ds-root ds-shell ds-backtester-shell mr-shell-frame">
-        <aside
-          className="ds-sidebar ds-backtester-sidebar"
-          aria-label="백테스터 탐색"
-        >
-        <Link href="/backtest" className="ds-sidebar-brand">
-          <LayoutGrid className="ds-icon ds-icon--md ds-primary-icon" />
-          <span>MTD Backtest</span>
-        </Link>
-        {SIDEBAR_GROUPS.map(group => (
-          <div key={group.label} className="mr-shell-nav-group">
-            <div className="ds-sidebar-group">{group.label}</div>
-            {group.items.map(item => {
-              const active = item.href === activeHref;
+        <div className={`ds-root ds-shell ds-backtester-shell mr-shell-frame${sidebarCollapsed ? " is-sidebar-collapsed" : ""}`}>
+          <aside
+            className={`ds-sidebar ds-backtester-sidebar${sidebarCollapsed ? " is-collapsed" : ""}`}
+            aria-label="백테스터 탐색"
+          >
+            <div className="mr-shell-brand-row">
+              <Link href="/backtest" className="ds-sidebar-brand">
+                <LayoutGrid className="ds-icon ds-icon--md ds-primary-icon" />
+                {!sidebarCollapsed && <span>MTD Backtest</span>}
+              </Link>
+              <button
+                type="button"
+                className="ds-icon-btn mr-shell-collapse-btn"
+                aria-label={sidebarCollapsed ? "사이드바 펼치기" : "사이드바 접기"}
+                title={sidebarCollapsed ? "사이드바 펼치기" : "사이드바 접기"}
+                onClick={() => setSidebarCollapsed((v) => !v)}
+              >
+                {sidebarCollapsed ? "»" : "«"}
+              </button>
+            </div>
+
+            {SIDEBAR_GROUPS.map((group) => (
+              <div key={group.label} className="mr-shell-nav-group">
+                {!sidebarCollapsed && <div className="ds-sidebar-group">{group.label}</div>}
+                {group.items.map((item) => {
+                  const active = item.href === activeHref;
+                  return (
+                    <div key={item.href}>
+                      <Link
+                        href={item.href}
+                        className={`ds-nav-row ${active ? "ds-nav-row--active" : ""}`}
+                        aria-current={active ? "page" : undefined}
+                        title={sidebarCollapsed ? item.label : undefined}
+                      >
+                        <item.icon className="ds-icon ds-icon--md" />
+                        {!sidebarCollapsed && <span className="mr-shell-nav-label">{item.label}</span>}
+                        {!sidebarCollapsed && item.href === "/markets/candle-store" ? mutedCountBadge("mr-shell-nav-badge") : null}
+                      </Link>
+
+                      {!sidebarCollapsed && item.href === "/backtest" && (
+                        <div className="mr-strategy-tree" aria-label="내 전략 트리">
+                          <div className="mr-tree-section-label">내 전략 ({userStrategies.length})</div>
+                          {userStrategies.map((st, idx) => {
+                            const isLast = idx === userStrategies.length - 1;
+                            const isSelected = sync.activeStrategyId === st.id;
+                            return (
+                              <div
+                                key={st.id}
+                                className={`mr-tree-row${isSelected ? " is-selected" : ""}`}
+                              >
+                                <span className="mr-tree-branch" aria-hidden="true">{isLast ? "└─" : "├─"}</span>
+                                <button
+                                  type="button"
+                                  className="mr-tree-select"
+                                  onClick={() => handleSelectStrategy(st.id)}
+                                  title={st.name}
+                                >
+                                  {st.name}
+                                </button>
+                                <span className="mr-tree-actions">
+                                  <button
+                                    type="button"
+                                    className="mr-tree-icon-btn"
+                                    aria-label={`${st.name} 복제`}
+                                    disabled={treeBusyId === st.id}
+                                    onClick={() => void handleDuplicateFromTree(st.id)}
+                                  >
+                                    <Copy className="ds-icon ds-icon--sm" size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="mr-tree-icon-btn mr-tree-icon-btn--danger"
+                                    aria-label={`${st.name} 삭제`}
+                                    disabled={treeBusyId === st.id}
+                                    onClick={() => setDeleteTarget(st)}
+                                  >
+                                    <Trash2 className="ds-icon ds-icon--sm" size={12} />
+                                  </button>
+                                </span>
+                              </div>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            className="mr-tree-new-btn"
+                            onClick={handleNewStrategy}
+                          >
+                            <Plus className="ds-icon ds-icon--sm" size={12} /> 새 전략 / 템플릿
+                          </button>
+
+                          {templateItems.length > 0 && (
+                            <div className="mr-tree-templates">
+                              <button
+                                type="button"
+                                className="mr-tree-section-toggle"
+                                aria-expanded={templatesOpen}
+                                onClick={() => setTemplatesOpen((v) => !v)}
+                              >
+                                <span>{templatesOpen ? "▾" : "▸"} 기본 템플릿 ({templateItems.length})</span>
+                              </button>
+                              {templatesOpen && templateItems.map((tpl, idx) => (
+                                <div key={tpl.id} className="mr-tree-row">
+                                  <span className="mr-tree-branch" aria-hidden="true">
+                                    {idx === templateItems.length - 1 ? "└─" : "├─"}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="mr-tree-select"
+                                    onClick={() => handleSelectStrategy(tpl.id)}
+                                    title={tpl.name}
+                                  >
+                                    {tpl.name}
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+          </aside>
+
+          <div className="ds-main">
+            <header className="ds-topbar ds-backtester-topbar">
+              <div className="ds-backtester-mobile-brand">
+                <LayoutGrid className="ds-icon ds-icon--md ds-primary-icon" />
+                <strong>MTD Backtest</strong>
+              </div>
+              <span className="ds-topbar-title">{title}</span>
+              <div className="ds-topbar-spacer" />
+              <button
+                className="ds-icon-btn"
+                onClick={toggleTheme}
+                aria-label="테마 전환"
+              >
+                {theme === "light" ? (
+                  <Moon className="ds-icon ds-icon--sm" />
+                ) : (
+                  <Sun className="ds-icon ds-icon--sm" />
+                )}
+              </button>
+            </header>
+
+            <main className="ds-backtester-main">
+              {children}
+              <footer className="mr-shell-disclaimer ds-backtester-footer--inline">
+                투자에는 원금 손실 위험이 있으며 과거 성과는 미래 성과를 보장하지
+                않습니다.
+              </footer>
+            </main>
+          </div>
+
+          <nav className="ds-backtester-mobile-nav ds-m-nav" aria-label="모바일 주요 탐색">
+            {MOBILE_NAV_ITEMS.map((item) => {
+              const active = item.href === activeHref || (item.match === "/backtest:results" && activeHref === "/backtest");
               return (
                 <Link
                   key={item.href}
                   href={item.href}
-                  className={`ds-nav-row ${active ? "ds-nav-row--active" : ""}`}
+                  ref={active ? activeItemRef : undefined}
+                  className={`ds-backtester-mobile-nav-item ds-m-nav-item${active ? " is-active" : ""}`}
                   aria-current={active ? "page" : undefined}
                 >
-                  <item.icon className="ds-icon ds-icon--md" />
-                  <span className="mr-shell-nav-label">{item.label}</span>
-                  {item.href === "/markets/candle-store" ? mutedCountBadge("mr-shell-nav-badge") : null}
+                  <span className="ds-backtester-mobile-nav-icon">
+                    <item.icon className="ds-icon ds-icon--md" />
+                    {item.href === "/markets/candle-store" && (unhandled ?? 0) > 0
+                      ? <span className="ds-badge ds-badge--muted ds-backtester-mobile-nav-badge" aria-label={`미처리 ${unhandled}건`}>{formatMobileBadgeCount(unhandled ?? 0)}</span>
+                      : null}
+                  </span>
+                  <span>{item.label}</span>
                 </Link>
               );
             })}
-          </div>
-        ))}
-        <div className="mr-shell-sidebar-aux">
-          <div className="mr-shell-sidebar-divider" role="separator" />
-          <a
-            href={wtsUrl}
-            className="ds-nav-row mr-shell-aux-link"
-            target="_blank"
-            rel="noreferrer"
-          >
-            <AUX_LINK.icon className="ds-icon ds-icon--md" />
-            <span className="mr-shell-nav-label">{AUX_LINK.label}</span>
-          </a>
+          </nav>
         </div>
-      </aside>
+      </div>
 
-      <div className="ds-main">
-        <header className="ds-topbar ds-backtester-topbar">
-          <div className="ds-backtester-mobile-brand">
-            <LayoutGrid className="ds-icon ds-icon--md ds-primary-icon" />
-            <strong>MTD Backtest</strong>
+      <dialog ref={deleteDialogRef} className="sfe-dialog" style={{ width: "min(420px, calc(100vw - 32px))" }} onClose={() => setDeleteTarget(null)}>
+        <div className="sfe-dialog-body">
+          <h2 style={{ margin: 0, fontSize: 16 }}>전략 삭제 확인</h2>
+          <p style={{ margin: 0, fontSize: 13, color: "var(--ds-ink-secondary)" }}>
+            <strong>{deleteTarget?.name}</strong> 전략을 삭제할까요? 삭제 직전 버전은 서버 이력에 보관됩니다.
+          </p>
+          <div className="sfe-composer-row" style={{ justifyContent: "flex-end" }}>
+            <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setDeleteTarget(null)}>취소</button>
+            <button type="button" className="ds-btn ds-btn--danger ds-btn--sm" disabled={Boolean(treeBusyId)} onClick={() => void handleConfirmDeleteFromTree()}>삭제</button>
           </div>
-          <span className="ds-topbar-title">{title}</span>
-          <div className="ds-topbar-spacer" />
-          <a
-            href={wtsUrl}
-            className="ds-icon-btn ds-backtester-mobile-wts"
-            aria-label="실매매 화면으로 이동"
-            title="실매매 화면으로 ↗"
-            target="_blank"
-            rel="noreferrer"
-          >
-            <ExternalLink className="ds-icon ds-icon--sm" />
-          </a>
-          <button
-            className="ds-icon-btn"
-            onClick={toggleTheme}
-            aria-label="테마 전환"
-          >
-            {theme === "light" ? (
-              <Moon className="ds-icon ds-icon--sm" />
-            ) : (
-              <Sun className="ds-icon ds-icon--sm" />
-            )}
-          </button>
-        </header>
+        </div>
+      </dialog>
 
-        <main className="ds-backtester-main">
-          {children}
-          <footer className="mr-shell-disclaimer ds-backtester-footer--inline">
-            투자에는 원금 손실 위험이 있으며 과거 성과는 미래 성과를 보장하지
-            않습니다.
-          </footer>
-        </main>
-      </div>
-
-      <nav className="ds-backtester-mobile-nav ds-m-nav" aria-label="모바일 주요 탐색">
-        {MOBILE_NAV_ITEMS.map(item => {
-          const active = item.href === activeHref;
-          return <Link key={item.href} href={item.href} ref={active ? activeItemRef : undefined}
-            className={`ds-backtester-mobile-nav-item ds-m-nav-item${active ? " is-active" : ""}`}
-            aria-current={active ? "page" : undefined}>
-            <span className="ds-backtester-mobile-nav-icon">
-              <item.icon className="ds-icon ds-icon--md" />
-              {item.href === "/markets/candle-store" && (unhandled ?? 0) > 0
-                ? <span className="ds-badge ds-badge--muted ds-backtester-mobile-nav-badge" aria-label={`미처리 ${unhandled}건`}>{formatMobileBadgeCount(unhandled ?? 0)}</span>
-                : null}
-            </span>
-            <span>{item.label}</span>
-          </Link>;
-        })}
-      </nav>
-      </div>
-      </div>
       {passwordOpen ? (
         <div className="mr-session-modal-layer">
           <form
@@ -315,7 +459,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
                 type="password"
                 autoComplete="current-password"
                 value={password}
-                onChange={event => setPassword(event.target.value)}
+                onChange={(event) => setPassword(event.target.value)}
                 autoFocus
                 disabled={passwordBusy}
               />

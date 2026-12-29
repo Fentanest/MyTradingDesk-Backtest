@@ -113,6 +113,5 @@ test("SignalPreviewPanel 과 StrategyEditor 가 previewable 가드와 빈 상태
   assert.match(panel, /seq\.current \+= 1;[\s\S]*setData\(null\);[\s\S]*setError\(""\);[\s\S]*setBusy\(false\);/);
 
   // 전략 편집기가 판별 결과를 그대로 전달한다
-  assert.match(editor, /canPreviewStrategySignals\(state, check\)/);
-  assert.match(editor, /<SignalPreviewPanel[\s\S]*?previewable=\{canPreviewSignals\}/);
+  assert.match(editor, /<SignalPreviewPanel[\s\S]*?previewable=\{canPreview\}/);
 });

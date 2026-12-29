@@ -22,8 +22,10 @@ import { normalizeStrategyTimeframe } from "@/generated/frontend-shared/strategy
 import { formatKstIsoDate } from "@/generated/frontend-shared/utils/desk-format";
 import { formatSessionLabel } from "@/generated/frontend-shared/utils/market-sessions";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
-import { buildWtsStrategyHandoffUrl } from "@/lib/strategy-editor/wts-handoff";
 import { StrategyCheckDetails, strategyCheckErrorSummary } from "@/components/backtest/StrategyCheckDetails";
+import { StrategyEditor } from "@/components/strategy-editor/StrategyEditor";
+import { useWorkbenchSync, workbenchStore, type WorkbenchTab } from "@/lib/strategy-editor/workbench-store";
+import type { ActiveStrategyContext } from "@/generated/frontend-shared/strategy-editor/types";
 import { RuntimeParamInputs, runtimeParamLabel } from "@/components/strategy-editor/RuntimeParamInputs";
 import { getStrategyYaml } from "@/lib/api/strategies";
 import { checkBacktest } from "@/lib/api/backtest";
@@ -791,6 +793,58 @@ export default function BacktestPage() {
   const [result, setResult] = useState<BacktestResult | null>(null);
   const [resultCollapsed, setResultCollapsed] = useState(false);
   const [resultTab, setResultTab] = useState<"equity" | "signals" | "monthly">("equity");
+  const workbenchSync = useWorkbenchSync();
+  const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>("design");
+  const [editorSelectedId, setEditorSelectedId] = useState<string | null>(null);
+  const lastTabReqKeyRef = useRef<number>(workbenchSync.tabRequestKey);
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const qpTab = url.searchParams.get("tab");
+    const qpId = url.searchParams.get("id")?.trim();
+    if (qpId) setEditorSelectedId(qpId);
+    if (qpTab === "design" || qpTab === "results" || qpTab === "trades") {
+      setWorkbenchTab(qpTab);
+    } else if (url.hash === "#backtest-trades") {
+      setWorkbenchTab("trades");
+      setTradesOpen(true);
+    } else if (url.searchParams.has("run") || url.hash === "#backtest-results") {
+      setWorkbenchTab("results");
+    }
+  }, []);
+  useEffect(() => {
+    if (workbenchSync.tabRequestKey === lastTabReqKeyRef.current) return;
+    lastTabReqKeyRef.current = workbenchSync.tabRequestKey;
+    if (workbenchSync.requestedTab) {
+      setWorkbenchTab(workbenchSync.requestedTab);
+      if (workbenchSync.requestedTab === "trades") setTradesOpen(true);
+    }
+  }, [workbenchSync.requestedTab, workbenchSync.tabRequestKey]);
+  useEffect(() => {
+    if (workbenchSync.selectedStrategyId) {
+      setEditorSelectedId(workbenchSync.selectedStrategyId);
+    }
+  }, [workbenchSync.selectedStrategyId]);
+  const handleEditorStrategyChange = useCallback((ctx: ActiveStrategyContext) => {
+    workbenchStore.setActiveStrategyId(ctx.id);
+    if (ctx.dirty || !ctx.id || ctx.template) {
+      setImportedYaml(ctx.yaml);
+      setHandoffName(ctx.name);
+      setSelectedId(null);
+    } else {
+      setImportedYaml(null);
+      setSelectedId(ctx.id);
+      setSavedYaml(ctx.yaml);
+    }
+  }, []);
+  const switchWorkbenchTab = useCallback((next: WorkbenchTab) => {
+    setWorkbenchTab(next);
+    if (next === "trades") setTradesOpen(true);
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.set("tab", next);
+      window.history.replaceState(null, "", url);
+    }
+  }, []);
   const [focusedTrade, setFocusedTrade] = useState<{ from: string; to: string; symbol?: string; label: string } | null>(null);
   const [recentJobs, setRecentJobs] = useState<BacktestJobStatus[]>([]);
   useEffect(() => {
@@ -811,6 +865,7 @@ export default function BacktestPage() {
     if (!result) return;
     setFocusedTrade(null);
     setResultTab((result.trades_count ?? 0) === 0 ? "signals" : "equity");
+    setWorkbenchTab("results");
   }, [result]);
   const previousResult = useRef<BacktestResult | null>(null);
   useEffect(() => {
@@ -1604,12 +1659,12 @@ export default function BacktestPage() {
 
       <div className="ds-backtest-page-head se-bt-page-head">
         <div>
-          <h1 className="ds-prose-h2">백테스트 실행</h1>
+          <h1 className="ds-prose-h2">백테스트 · 전략 워크벤치</h1>
         </div>
         <div className="ds-backtest-page-meta">
           <span className={`ds-badge ${backendDown ? "ds-badge--muted" : "ds-backtest-status-success"}`}>
             <span className={`ds-dot ${backendDown ? "ds-dot--danger" : "ds-dot--live"}`} />
-            {backendDown ? "서버 연결 필요" : "백테스트 설정"}
+            {backendDown ? "서버 연결 필요" : "통합 워크벤치"}
           </span>
         </div>
       </div>
@@ -2018,7 +2073,67 @@ export default function BacktestPage() {
         </div>
       </div>
 
-      <div className="ds-backtest-grid se-bt-main-grid">
+      <div className="sfe-workbench-tabs" role="tablist" aria-label="워크벤치 영역">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workbenchTab === "design"}
+          className={`sfe-workbench-tab${workbenchTab === "design" ? " is-active" : ""}`}
+          onClick={() => switchWorkbenchTab("design")}
+          data-testid="workbench-tab-design"
+        >
+          전략 설계 + 실시간 타점
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workbenchTab === "results"}
+          className={`sfe-workbench-tab${workbenchTab === "results" ? " is-active" : ""}`}
+          onClick={() => switchWorkbenchTab("results")}
+          data-testid="workbench-tab-results"
+        >
+          성과 요약 · 수익률 곡선{result ? ` (${formatPercent(result.net_profit_percent)})` : ""}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workbenchTab === "trades"}
+          className={`sfe-workbench-tab${workbenchTab === "trades" ? " is-active" : ""}`}
+          onClick={() => switchWorkbenchTab("trades")}
+          data-testid="workbench-tab-trades"
+        >
+          전체 거래 내역{result ? ` (${result.trades_count}건)` : ""}
+        </button>
+      </div>
+
+      <section hidden={workbenchTab !== "design"} aria-label="전략 설계">
+        <StrategyEditor
+          selectedStrategyId={editorSelectedId}
+          newStrategyRequestKey={workbenchSync.newStrategyRequestKey}
+          previewContext={{
+            market: market === "us" ? "us" : "kr",
+            symbol: selectedStocks[0] || (market === "us" ? "AAPL" : "005930"),
+            startDate,
+            endDate,
+          }}
+          onActiveStrategyChange={handleEditorStrategyChange}
+          extraToolbarActions={
+            <button
+              type="button"
+              className="ds-btn ds-btn--primary ds-btn--sm"
+              disabled={!canRun || isRunning}
+              onClick={() => {
+                setWorkbenchTab("results");
+                void handleRun();
+              }}
+            >
+              <Play className="ds-icon ds-icon--sm" size={14} /> 백테스트 실행
+            </button>
+          }
+        />
+      </section>
+
+      <div className="ds-backtest-grid se-bt-main-grid" hidden={workbenchTab === "design"}>
         <div
           ref={resultSectionRef}
           id="backtest-results"
@@ -2030,6 +2145,7 @@ export default function BacktestPage() {
             highlightedAnchor === "backtest-results" && !result && "ds-backtest-anchor-highlight",
           )}
         >
+          <div hidden={workbenchTab !== "results"} className="ds-stack">
           {error && (
             <div role="alert" data-testid="backtest-error-card" className="ds-backtest-alert ds-backtest-alert--danger">
               <div className="ds-row ds-backtest-align-start">
@@ -2222,19 +2338,6 @@ export default function BacktestPage() {
                   <button type="button" className="ds-btn ds-btn--sm ds-btn--secondary" onClick={() => void handleFactsheetDownload()}>
                     <Download className="ds-icon ds-icon--sm" /> PDF
                   </button>
-                  {activeYaml ? (
-                    <button
-                      type="button"
-                      data-testid="backtest-send-to-wts"
-                      className="ds-btn ds-btn--sm ds-btn--secondary"
-                      onClick={() => {
-                        const url = buildWtsStrategyHandoffUrl(activeYaml, theme, window.location);
-                        window.open(url, "_blank", "noopener,noreferrer");
-                      }}
-                    >
-                      실매매로 ↗
-                    </button>
-                  ) : null}
                   <button
                     type="button"
                     className="ds-btn ds-btn--sm ds-btn--secondary se-bt-more-btn"
@@ -2675,12 +2778,13 @@ export default function BacktestPage() {
               )}
             </div>
           )}
+          </div>
 
           {/* 항상 존재하는 W5 거래 anchor: 결과 전에는 준비 상태, 거래 0건은
               명시적 empty state, 거래가 있으면 기존 접이식 표를 유지한다. */}
           <div
             ref={tradesSectionRef}
-            hidden={Boolean(result && resultCollapsed)}
+            hidden={workbenchTab !== "trades" && Boolean(result && resultCollapsed)}
             id="backtest-trades"
             tabIndex={-1}
             data-testid="backtest-trades-section"

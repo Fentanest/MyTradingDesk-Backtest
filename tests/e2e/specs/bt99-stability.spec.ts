@@ -35,11 +35,11 @@ test('전략을 열면 "전략을 열었습니다." 메시지가 유지된다', 
     return route.fallback();
   });
   await page.goto(`${base}/backtest/strategies`);
-  await page.getByRole('complementary', { name: '전략 목록' }).getByRole('button', { name: /BT99 전략/ }).click();
-  await page.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
-  await expect(page.locator('.se-status')).toContainText('전략을 열었습니다.');
+  await expect(page).toHaveURL(/\/backtest\/backtest\?tab=design/);
+  await page.getByRole('complementary', { name: '백테스터 탐색' }).getByRole('button', { name: 'BT99 전략', exact: true }).click();
+  await expect(page.getByTestId('strategy-flow-editor')).toContainText('불러왔습니다.');
   await page.waitForTimeout(500);
-  await expect(page.locator('.se-status')).toContainText('전략을 열었습니다.');
+  await expect(page.getByTestId('strategy-flow-editor')).toContainText('불러왔습니다.');
 });
 
 test('없는 경로는 한국어 404 화면과 복구 링크를 보여준다', async ({ page }) => {

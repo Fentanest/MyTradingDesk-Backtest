@@ -18,14 +18,10 @@ test("BT-UI-02: initial default strategy and unmodified readonly preset are not 
   assert.equal(strategyEditorStatusText({ readonly: true }, false), "프리셋 · 새 저장 이름으로 저장하세요");
   assert.equal(strategyEditorStatusText({ readonly: true }, true), "프리셋 · 수정 중 · 새 저장 이름으로 저장하세요");
 
-  const source = fs.readFileSync(new URL("../../components/strategy-editor/StrategyEditor.tsx", import.meta.url), "utf8");
-  assert.match(source, /useState\(initialSource\)/, "initial clean baseline uses buildYamlString(INITIAL_STATE)");
-  assert.match(source, /setSavedSource\(loaded \? source : savedSource\)/, "opening any loaded preset/strategy resets baseline to its source");
-  assert.match(source, /setSavedSource\(initialSource\)/, "new strategy resets baseline to the default strategy source");
-  for (const label of ["계속 편집", "저장하지 않고 이동", "저장 후 이동"]) {
-    const button = source.match(new RegExp(`<button(?:(?!</button>)[\\s\\S])*?className="ds-btn[^"]*"(?:(?!</button>)[\\s\\S])*?>${label}</button>`));
-    assert.ok(button, `dialog button ${label} has ds-btn styling`);
-  }
+  const source = fs.readFileSync(new URL("../../generated/frontend-shared/strategy-editor/StrategyFlowEditor.tsx", import.meta.url), "utf8");
+  assert.match(source, /savedSource/);
+  assert.match(source, /const dirty = yaml !== savedSource;/);
+  assert.match(source, /전략 삭제 확인/);
 });
 
 test("BT-UI-11: WTS compatibility warning uses Korean explanation and keeps code as technical detail", () => {

@@ -208,6 +208,92 @@ func putStrategyYAML(d *Deps) fiber.Handler {
 	}
 }
 
+func evictStrategyMetaCache(path string) {
+	strategyMetaCacheMu.Lock()
+	delete(strategyMetaCache, path)
+	strategyMetaCacheMu.Unlock()
+}
+
+func deleteStrategy(d *Deps, id string, expected *string) error {
+	strategyStoreMu.Lock()
+	defer strategyStoreMu.Unlock()
+	if !safeStrategyID.MatchString(id) {
+		return storeError(400, "STRATEGY_ID_INVALID", "전략 이름은 영문·숫자로 시작하는 64자 이내 영문·숫자·밑줄·하이픈으로 입력해 주세요.")
+	}
+	if expected != nil && *expected != "" && !strategyHash.MatchString(*expected) {
+		return storeError(400, "STRATEGY_HASH_INVALID", "전략을 다시 불러온 뒤 삭제해 주세요.")
+	}
+	protected, err := protectedStrategyID(d, id)
+	if err != nil {
+		return err
+	}
+	if protected {
+		return storeError(403, "STRATEGY_TEMPLATE_READONLY", "기본 제공 전략 예시는 삭제할 수 없습니다.")
+	}
+	dir, err := strategyWriteDir(d)
+	if err != nil {
+		return err
+	}
+	var path string
+	for _, candidate := range []string{filepath.Join(dir, id+".kis.yaml"), filepath.Join(dir, id+".yaml")} {
+		info, lerr := os.Lstat(candidate)
+		if os.IsNotExist(lerr) {
+			continue
+		}
+		if lerr != nil {
+			return lerr
+		}
+		if !info.Mode().IsRegular() || fsutil.RejectSymlink(candidate) != nil {
+			return storeError(400, "STRATEGY_PATH_UNSAFE", "전략 저장 경로를 확인해 주세요.")
+		}
+		path = candidate
+		break
+	}
+	if path == "" {
+		return storeError(404, "STRATEGY_NOT_FOUND", "삭제할 전략 파일을 찾을 수 없습니다.")
+	}
+	previous, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if expected != nil && *expected != "" && strategySHA(string(previous)) != *expected {
+		return storeError(409, "STRATEGY_CONFLICT", "다른 곳에서 바뀐 전략입니다. 새로고침한 뒤 다시 확인해 주세요.")
+	}
+	if err = snapshotStrategyLocked(d, id, previous); err != nil {
+		return err
+	}
+	if err = os.Remove(path); err != nil {
+		return err
+	}
+	if err = fsutil.SyncDir(dir); err != nil {
+		return err
+	}
+	evictStrategyMetaCache(path)
+	return nil
+}
+
+func deleteStrategyYAML(d *Deps) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		var expected *string
+		if raw := strings.TrimSpace(string(c.Body())); raw != "" {
+			var body struct {
+				ExpectedSHA256 *string `json:"expected_sha256"`
+			}
+			if err := c.BodyParser(&body); err != nil {
+				return errJSON(c, 400, "삭제 요청을 확인해 주세요.")
+			}
+			expected = body.ExpectedSHA256
+		} else if q := strings.TrimSpace(c.Query("expected_sha256")); q != "" {
+			expected = &q
+		}
+		id := c.Params("id")
+		if err := deleteStrategy(d, id, expected); err != nil {
+			return sendStrategyStoreError(c, err)
+		}
+		return c.JSON(fiber.Map{"success": true, "data": fiber.Map{"id": id, "deleted": true}})
+	}
+}
+
 func strategyYAMLReadonly(d *Deps, path string) bool {
 	absPath, err := filepath.Abs(path)
 	if err != nil {

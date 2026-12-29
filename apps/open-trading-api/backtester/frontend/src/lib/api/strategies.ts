@@ -116,3 +116,14 @@ export async function saveStrategyYaml(id: string, yaml: string, expectedSha256:
   }
   return response;
 }
+
+export async function deleteStrategyYaml(id: string, expectedSha256?: string | null): Promise<void> {
+  const response = await apiMutate<{ success: boolean; data?: { id: string; deleted: boolean } }>(
+    `/api/strategies/${encodeURIComponent(id)}/yaml`,
+    "DELETE",
+    expectedSha256 ? { expected_sha256: expectedSha256 } : undefined,
+  );
+  if (!response.success) {
+    throw new Error("전략을 삭제하지 못했습니다. 새로고침한 뒤 다시 확인해 주세요.");
+  }
+}

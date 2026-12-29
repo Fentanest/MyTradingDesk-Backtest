@@ -34,11 +34,8 @@ import {
   Users,
 } from "../ui/icons";
 import type { MarketId, ThemeName } from "../design/tokens";
-import { getDsThemeSnapshot } from "../hooks/use-ds-theme";
-import { useMounted } from "../hooks/use-mounted";
 import {
   GLOBAL_NAVIGATION,
-  backtestUrl,
   type GlobalNavigationIcon,
   type GlobalNavigationId,
 } from "./services";
@@ -62,19 +59,19 @@ const ICONS = {
 
 export const GlobalNavRail = memo(function GlobalNavRail({
   current,
-  theme,
+  theme: _theme,
   onNavigate,
   footer,
 }: {
   current: GlobalNavigationId;
-  /** 현재 테마가 바뀌면 백테스트 교차 링크의 ?theme= 쿼리도 즉시 갱신한다. */
+  /** 선택적 테마 힌트 (호환용 유지). */
   theme?: ThemeName;
   /** 열린 상세 시트의 history 표식을 목적지로 교체한 뒤 이동한다. */
   onNavigate?: (navigate: () => void) => void;
   /** 레일 끝 고정 영역. 셸이 모듈 상수로 넘긴다. */
   footer?: ReactNode;
 }) {
-  const mounted = useMounted();
+  void _theme;
   const observeOverflow = (items: HTMLDivElement | null) => {
     if (!items) return;
     const rail = items.parentElement;
@@ -138,28 +135,12 @@ export const GlobalNavRail = memo(function GlobalNavRail({
         {GLOBAL_NAVIGATION.map((item) => {
           const Icon = ICONS[item.icon];
           const active = item.id === current;
-          // 백테스트 주소는 브라우저 호스트에서 유도하므로 hydration 전엔 서버와 같은 값을 쓴다.
-          // 마운트 후에는 현재 테마를 ?theme= 로 전달해 BT 첫 화면 테마를 맞춘다.
-          const resolvedTheme = theme ?? getDsThemeSnapshot();
-          const href =
-            item.id === "backtest"
-              ? backtestUrl(
-                  mounted,
-                  mounted ? { query: { theme: resolvedTheme } } : undefined,
-                )
-              : item.path;
           return (
             <a
               key={item.id}
-              href={href}
+              href={item.path}
               ref={active ? revealActiveOnMobile : undefined}
-              onClick={(event) => {
-                const targetHref =
-                  item.id === "backtest"
-                    ? backtestUrl(true, { query: { theme: getDsThemeSnapshot() } })
-                    : href;
-                handleNavigation(event, targetHref);
-              }}
+              onClick={(event) => handleNavigation(event, item.path)}
               className={`ds-global-rail-link${active ? " is-active" : ""}${item.danger ? " is-danger" : ""}`}
               aria-label={item.label}
               aria-current={active ? "page" : undefined}

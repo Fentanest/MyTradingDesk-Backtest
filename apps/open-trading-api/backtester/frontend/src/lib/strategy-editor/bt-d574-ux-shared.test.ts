@@ -141,65 +141,40 @@ test("B1: safe-crypto·조사 헬퍼·공통 표시 라벨이 frontend-shared �
     assert.ok(source.includes("compactIndicatorNameKo"), `${rel} must reuse compactIndicatorNameKo`);
   }
 
-  const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
   const riskManager = read("../../components/strategy-editor/editors/RiskManager.tsx");
-  assert.match(editor, /const quickStopLoss = \(\) => builder\.setRisk\(\{ stopLoss: applyDefaultStopLoss\(state\.risk\)\.stopLoss \}\);/);
   assert.match(riskManager, /const quickStopLoss = \(\) => onChange\(\{ stopLoss: applyDefaultStopLoss\(risk\)\.stopLoss \}\);/);
-  assert.ok(!editor.includes('stopLoss: { ...state.risk.stopLoss, enabled: true, basis: "entry_pct", percent: 5 }'));
+  const flowEditor = read("../../generated/frontend-shared/strategy-editor/StrategyFlowEditor.tsx");
+  assert.match(flowEditor, /StandingProtectionBar/);
 });
 
 // ============================================================
 // B2. WTS↔BT 상호작용
 // ============================================================
 
-test("B2-P0-1: resolveBacktesterWtsUrl 은 죽은 :8443 을 무력화하고 현재 호스트 :8080 으로 theme 를 넘긴다", async () => {
-  const shellModule = await import("../../components/layout/BacktesterShell");
-  assert.equal(
-    shellModule.resolveBacktesterWtsUrl("dark", EXAMPLE_LOCATION, `https://${EXAMPLE_HOST}:8443`),
-    `http://${EXAMPLE_HOST}:8080/trading/markets?theme=dark`,
-  );
-  assert.equal(
-    shellModule.resolveBacktesterWtsUrl("light", EXAMPLE_LOCATION, `https://${EXAMPLE_HOST}:8443`),
-    `http://${EXAMPLE_HOST}:8080/trading/markets?theme=light`,
-  );
-
+test("B2-P0-1: BacktesterShell 은 WTS 교차 링크를 제거하고 통합 전략 트리를 제공한다", () => {
   const shellSource = read("../../components/layout/BacktesterShell.tsx");
-  assert.ok(shellSource.includes("resolvePeerServiceUrl"));
-  assert.ok(shellSource.includes('target: "wts"'));
-  assert.ok(shellSource.includes("query: { theme }"));
-  assert.ok(shellSource.includes("useMounted"));
-  assert.ok(shellSource.includes("resolveBacktesterWtsUrl(theme, clientLocation)"));
-  assert.ok(shellSource.includes("href={wtsUrl}"));
+  assert.doesNotMatch(shellSource, /resolveBacktesterWtsUrl/);
+  assert.doesNotMatch(shellSource, /실매매 화면으로/);
+  assert.doesNotMatch(shellSource, /href=\{wtsUrl\}/);
+  assert.match(shellSource, /mr-strategy-tree/);
+  assert.match(shellSource, /mr-shell-collapse-btn/);
 });
 
-test("B2-P1-2: BT→WTS 원클릭 핸드오프 URL 이 theme·path·YAML 해시를 왕복 보존한다", () => {
+test("B2-P1-2: StrategyEditor 와 backtest 페이지는 실매매 핸드오프 버튼을 렌더링하지 않는다", () => {
   const yaml = "version: '1.2'\nstrategy:\n  name: 테스트\n";
   const url = buildWtsStrategyHandoffUrl(yaml, "dark", EXAMPLE_LOCATION, `https://${EXAMPLE_HOST}:8443`);
-  assert.ok(url.startsWith(`http://${EXAMPLE_HOST}:8080/trading/builder?theme=dark#bt_yaml=`), url);
-  assert.ok(!url.includes("8443"));
   const hash = url.slice(url.indexOf("#"));
-  const decoded = decodeStrategyHandoffHash(hash);
-  assert.deepEqual(decoded, { ok: true, yaml });
+  assert.deepEqual(decodeStrategyHandoffHash(hash), { ok: true, yaml });
 
   const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
-  const editorButton = editor.match(/<button\s+type="button"\s+data-testid="strategy-send-to-wts"[\s\S]*?<\/button>/)?.[0] ?? "";
-  assert.ok(editorButton, "StrategyEditor must render strategy-send-to-wts button");
-  assert.ok(editorButton.includes('className="ds-btn ds-btn--secondary ds-btn--sm"'));
-  assert.ok(!editorButton.includes("ds-btn--primary"));
-  assert.ok(editorButton.includes("buildWtsStrategyHandoffUrl(yaml, theme, window.location)"));
-  assert.ok(editorButton.includes('window.open(url, "_blank", "noopener,noreferrer")'));
-  assert.ok(editorButton.includes("실매매로 ↗"));
-  assert.ok(editor.includes("useDsTheme"));
+  assert.doesNotMatch(editor, /strategy-send-to-wts/);
+  assert.doesNotMatch(editor, /실매매로 ↗/);
+  assert.match(editor, /StrategyFlowEditor/);
 
   const page = read("../../app/backtest/page.tsx");
-  const pageButton = page.match(/<button\s+type="button"\s+data-testid="backtest-send-to-wts"[\s\S]*?<\/button>/)?.[0] ?? "";
-  assert.ok(pageButton, "Backtest page must render backtest-send-to-wts button");
-  assert.ok(pageButton.includes("ds-btn--secondary"));
-  assert.ok(!pageButton.includes("ds-btn--primary"));
-  assert.ok(pageButton.includes("buildWtsStrategyHandoffUrl(activeYaml, theme, window.location)"));
-  assert.ok(pageButton.includes("실매매로 ↗"));
-  assert.ok(page.includes("useDsTheme"));
-  assert.match(page, /\{activeYaml \? \(/);
+  assert.doesNotMatch(page, /backtest-send-to-wts/);
+  assert.doesNotMatch(page, /실매매로 ↗/);
+  assert.match(page, /useDsTheme/);
 });
 
 test("B2-P2-1: applyThemeFromUrlQuery 는 ?theme= 를 적용하고 다른 쿼리와 해시를 보존한다", () => {
@@ -351,30 +326,12 @@ test("B3-P0-2: $param 바인딩 UI 는 runtimeParams 가 있을 때만 나타나
   assert.ok(linkedSelector.includes('value="$buy_level"'));
 });
 
-test("B3-P0-3: StrategyEditor 핵심 리스크 카드가 ATR·트레일링 선택 입력과 단위를 복원한다", () => {
-  const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
-  assert.match(editor, /aria-label="진입 비중 값"/);
-  assert.match(editor, /\{sizingBasis === "fixed_qty" \? "주" : "%"\}/);
-  assert.match(editor, /aria-label="진입 비중 ATR 기간"/);
-  assert.match(editor, /aria-label="진입 비중 ATR 배수"/);
-  assert.ok(editor.includes("ATR 기간"));
-  assert.ok(editor.includes("ATR 배수"));
-  assert.ok(editor.includes(">봉<"));
-  assert.ok(editor.includes(">배<"));
-  assert.match(editor, /sizingBasis === "atr_risk" \?\s*\(/);
-  assert.ok(editor.includes("setSizing(basis === \"atr_risk\" ? { basis, fixedCash: null } : { basis })"));
-  assert.match(editor, /aria-label="고정 금액\(선택\)"[\s\S]*?<span className="ds-caption">원<\/span>/);
-
-  assert.match(editor, /aria-label="손절 ATR 기간"[\s\S]*?<span className="ds-caption">봉<\/span>/);
-  assert.match(editor, /aria-label="손절 ATR 배수"[\s\S]*?<span className="ds-caption">배<\/span>/);
-  assert.match(editor, /aria-label="익절 ATR 기간"[\s\S]*?<span className="ds-caption">봉<\/span>/);
-  assert.match(editor, /aria-label="익절 ATR 배수"[\s\S]*?<span className="ds-caption">배<\/span>/);
-  assert.match(editor, /aria-label="트레일링 ATR 기간"[\s\S]*?<span className="ds-caption">봉<\/span>/);
-  assert.match(editor, /aria-label="트레일링 ATR 배수"[\s\S]*?<span className="ds-caption">배<\/span>/);
-  assert.match(editor, /aria-label="트레일링 강세장 폭"[\s\S]*?value=\{risk\.trailingStop\.bullPercent \?\? ""\}/);
-  assert.match(editor, /aria-label="트레일링 작동 수익률"[\s\S]*?value=\{risk\.trailingStop\.activationProfitPct \?\? ""\}/);
-  assert.ok(editor.includes("강세장 폭 (선택, %)"));
-  assert.ok(editor.includes("작동 수익률 (선택, %)"));
+test("B3-P0-3: 공유 StrategyFlowEditor 와 StandingProtectionBar 가 ATR·트레일링 입력을 제공한다", () => {
+  const prot = read("../../generated/frontend-shared/strategy-editor/StandingProtectionBar.tsx");
+  assert.ok(prot.includes("ATR 기간"));
+  assert.ok(prot.includes("배수"));
+  assert.ok(prot.includes("작동 수익률"));
+  assert.ok(prot.includes("고점 대비 하락"));
 });
 
 test("B3-P0-4: generateAutoConditions 는 112종 전체에서 유효한 출력과 비가격 지표 close 미비교를 지킨다", () => {
@@ -490,7 +447,7 @@ test("B3-P1/P2: 파라미터 한글 라벨·178종 표기·일봉 장중 지표 
   assert.ok(!normalHtml.includes('data-testid="intraday-only-indicator-hint"'));
 
   const editorSource = read("../../components/strategy-editor/StrategyEditor.tsx");
-  assert.ok((editorSource.match(/signalTimeframe=\{effectiveTimeframe\}/g) ?? []).length >= 4);
+  assert.ok(editorSource.includes("timeframe: effectiveTimeframe"));
   assert.ok(!editorSource.includes("signalTimeframe={state.signalTimeframe}"));
 
   const page = read("../../app/backtest/page.tsx");

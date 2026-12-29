@@ -100,9 +100,8 @@ test("손절 −5% 원클릭 추가는 기존 위험 관리·YAML 키 구조를 
   assert.deepEqual(Object.keys(reopened.strategy).sort(), Object.keys(beforeYaml.strategy).sort());
   assert.deepEqual(Object.keys(reopened.risk.stop_loss).sort(), ["enabled", "percent"]);
 
-  const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
-  assert.match(editor, /const quickStopLoss = \(\) => builder\.setRisk\(\{ stopLoss: applyDefaultStopLoss\(state\.risk\)\.stopLoss \}\);/);
-  assert.match(editor, /손절 −5% 추가/);
+  const prot = read("../../generated/frontend-shared/strategy-editor/StandingProtectionBar.tsx");
+  assert.match(prot, /손절 사용/);
 });
 
 test("구조도 노드 제목은 타입명 대신 실제 조건 요약을 쓰고 범례는 3색이다", () => {
@@ -166,17 +165,13 @@ test("구조도 노드 제목은 타입명 대신 실제 조건 요약을 쓰고
   assert.equal(group, "종가가 10을 위로 돌파 그리고 시가가 5를 아래로 돌파");
 
   assert.deepEqual(GRAPH_LEGEND_GROUPS.map((groupItem) => groupItem.label), ["언제", "조건", "행동"]);
-  const canvas = read("../../components/strategy-editor/GraphCanvas.tsx");
-  assert.match(canvas, /GRAPH_LEGEND_GROUPS\.map/);
-  assert.match(canvas, /summarizeGraphNodeTitle\(n, \{ nodes, edges, indicators, runtimeParams \}\)/);
+  assert.equal(fs.existsSync(new URL("../../components/strategy-editor/GraphCanvas.tsx", import.meta.url)), false);
 });
 
-test("전략·백테스트 화면에는 금지어가 없고 전략 화면의 Primary CTA 는 상태에 따라 하나다", () => {
+test("전략·백테스트 화면에는 금지어가 없고 StrategyFlowEditor 는 SignalPreviewPanel 을 연결한다", () => {
   const files = [
     "../../components/strategy-editor/StrategyEditor.tsx",
     "../../components/strategy-editor/StrategyIntentSummaryCard.tsx",
-    "../../components/strategy-editor/GraphCanvas.tsx",
-    "../../components/strategy-editor/GraphEditor.tsx",
     "../../components/strategy-editor/RuntimeParamInputs.tsx",
     "../../app/backtest/page.tsx",
     "../../components/backtest/RecentBacktests.tsx",
@@ -189,13 +184,9 @@ test("전략·백테스트 화면에는 금지어가 없고 전략 화면의 Pri
   }
   const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
   assert.ok(!editor.includes("<h1"));
-  assert.ok(!editor.includes("전략 작성"));
-  assert.match(editor, /dirty \? "ds-btn--primary" : "ds-btn--secondary"/);
-  assert.match(editor, /!dirty \? "ds-btn--primary" : "ds-btn--secondary"/);
-  assert.match(editor, /<fieldset[^>]*className="se-fields"><legend className="sr-only">/);
   assert.match(editor, /showQuickPicks/);
   assert.match(editor, /showPeriodPresets/);
-  assert.match(editor, /<SignalPreviewPanel[\s\S]*?previewable=\{canPreviewSignals\}/);
+  assert.match(editor, /<SignalPreviewPanel[\s\S]*?previewable=\{canPreview\}/);
 
   const backtest = read("../../app/backtest/page.tsx");
   assert.match(backtest, /data-testid="backtest-desktop-run-feedback"/);
