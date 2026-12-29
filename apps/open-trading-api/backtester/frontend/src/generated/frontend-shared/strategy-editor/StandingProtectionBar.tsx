@@ -84,11 +84,13 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
   const regimeLabel = risk.regimeGuard.enabled
     ? `강세장 판정 (RSI≥${risk.regimeGuard.bullFloor})`
     : "강세장 판정";
+  const timeStopActive =
+    risk.timeStop.enabled || (risk.timeStop.maxBars ?? 0) >= 1 || (risk.timeStop.maxDays ?? 0) >= 1;
   const timeParts: string[] = [];
-  if (risk.timeStop.maxBars) timeParts.push(`${risk.timeStop.maxBars}봉`);
-  if (risk.timeStop.maxDays) timeParts.push(`${risk.timeStop.maxDays}일`);
-  if (risk.timeStop.forceExitAtHhmm) timeParts.push(risk.timeStop.forceExitAtHhmm);
-  const timeLabel = risk.timeStop.enabled && timeParts.length > 0 ? `시간 청산 (${timeParts.join("·")})` : "시간 청산";
+  if ((risk.timeStop.maxBars ?? 0) >= 1) timeParts.push(`${risk.timeStop.maxBars}봉`);
+  if ((risk.timeStop.maxDays ?? 0) >= 1) timeParts.push(`${risk.timeStop.maxDays}일`);
+  if (risk.timeStop.enabled && risk.timeStop.forceExitAtHhmm) timeParts.push(risk.timeStop.forceExitAtHhmm);
+  const timeLabel = timeStopActive && timeParts.length > 0 ? `시간 청산 (${timeParts.join("·")})` : "시간 청산";
   const cooldownLabel = risk.reentryCooldown?.enabled
     ? `쿨다운 ${risk.reentryCooldown.bars ?? 3}봉`
     : "재진입 대기";
@@ -135,7 +137,7 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
         <button type="button" className={`sfe-prot-pill ${risk.regimeGuard.enabled ? "sfe-prot-pill--on" : ""}`} onClick={() => toggleOpen("regimeGuard")}>
           {regimeLabel}
         </button>
-        <button type="button" className={`sfe-prot-pill ${risk.timeStop.enabled ? "sfe-prot-pill--on" : ""}`} onClick={() => toggleOpen("timeStop")}>
+        <button type="button" className={`sfe-prot-pill ${timeStopActive ? "sfe-prot-pill--on" : ""}`} onClick={() => toggleOpen("timeStop")}>
           {timeLabel}
         </button>
         <button type="button" className={`sfe-prot-pill ${risk.reentryCooldown?.enabled ? "sfe-prot-pill--on" : ""}`} onClick={() => toggleOpen("reentryCooldown")}>

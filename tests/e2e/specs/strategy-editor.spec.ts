@@ -274,3 +274,355 @@ watch_bot:
   await page.getByRole('button', { name: /기간/ }).click();
   await expect(page.locator('#backtest-interval')).toHaveValue('5m');
 });
+
+test('R4: 미저장 수정 후 실행·시작 전략 2회 연속 실행 시 보이지 않는 모달 차단 없음 및 ?run= 복원 시 설정·결과 유지', async ({ page }) => {
+  const strategy5m = `version: "1.2"
+metadata:
+  name: 분봉 저장 전략
+  description: R4 회귀 테스트
+  tags: []
+strategy:
+  id: strat_5m
+  category: trend
+  builder_mode: stage_builder
+  params:
+    fast_period:
+      type: int
+      default: 5
+      min: 2
+      max: 20
+      step: 1
+      runtime_input: true
+  indicators:
+    - id: sma
+      alias: sma_fast
+      params: { period: "$fast_period", source: close }
+      output: value
+  entry:
+    logic: AND
+    conditions:
+      - indicator: sma_fast
+        operator: greater_than
+        value: 100
+  exit:
+    logic: OR
+    conditions: []
+watch_bot:
+  signal_timeframe: 5m
+`;
+  const inlineStrategy5m = strategy5m
+    .replace('분봉 저장 전략', '인라인 분봉 전략')
+    .replace('strat_5m', 'inline_5m');
+
+  const docs = new Map<string, string>([['strat_5m', strategy5m]]);
+  let runSeq = 0;
+  const runPayloads: Array<{ yaml_content?: string; strategy_id?: string; interval?: string }> = [];
+  const checkPayloads: Array<{ interval?: string; param_overrides?: Record<string, unknown>; parameter_grid?: Record<string, unknown> }> = [];
+
+  const makeResult = (
+    runId: string,
+    opts: {
+      strategyId: string;
+      strategyName: string;
+      interval: string;
+      yamlContent?: string;
+      paramOverrides?: Record<string, unknown>;
+      parameterGrid?: Record<string, Array<number | string | boolean>>;
+    },
+  ) => ({
+    run_id: runId,
+    strategy_id: opts.strategyId,
+    strategy_name: opts.strategyName,
+    start_date: '2026-01-02',
+    end_date: '2026-06-30',
+    interval: opts.interval,
+    initial_capital: 10_000_000,
+    final_equity: 10_500_000,
+    net_profit: 500_000,
+    net_profit_percent: 5.0,
+    trades_count: 1,
+    win_rate: 100,
+    metrics: {
+      basic: {
+        total_return: 5.0,
+        annual_return: 10.0,
+        max_drawdown: -2.0,
+        start_equity: 10_000_000,
+        end_equity: 10_500_000,
+      },
+      risk: {
+        sharpe_ratio: 1.5,
+        sortino_ratio: 2.0,
+        calmar_ratio: 2.5,
+        probabilistic_sharpe: 0.9,
+      },
+      greeks: { alpha: null, beta: null },
+      volatility: { annual_std_dev: 0.12, annual_variance: 0.0144 },
+      benchmark: { information_ratio: null, tracking_error: null, treynor_ratio: null },
+      trading: {
+        total_orders: 2,
+        win_rate: 100,
+        loss_rate: 0,
+        avg_win: 5.0,
+        avg_loss: 0,
+        profit_loss_ratio: 2.0,
+        profit_factor: 2.0,
+        expectancy: 5.0,
+        avg_holding_bars: 10,
+        avg_holding_days: 14,
+      },
+      other: {
+        total_fees: 1500,
+        portfolio_turnover: 0.5,
+        estimated_capacity: 1_000_000_000,
+        drawdown_recovery: 0,
+      },
+    },
+    equity_curve: { '2026-01-02': 10_000_000, '2026-06-30': 10_500_000 },
+    trades: [
+      {
+        symbol: '005930',
+        direction: 'Buy',
+        quantity: 10,
+        price: 70000,
+        time: '2026-02-02',
+        fee: 105,
+        profit: 35000,
+        profit_percent: 5.0,
+      },
+    ],
+    assumptions: {
+      market: 'kr',
+      venue: 'krx',
+      broker: 'kis_bankis',
+      symbols: ['005930'],
+      commission_rate: 0.00015,
+      tax_rate: 0.0018,
+      slippage: 0.0005,
+      fill_model: 'candle_close',
+    },
+    input_settings: {
+      strategy_id: opts.strategyId,
+      ...(opts.yamlContent ? { yaml_content: opts.yamlContent } : {}),
+      symbols: ['005930'],
+      broker: 'kis_bankis',
+      commission_rate: 0.00015,
+      tax_rate: 0.0018,
+      slippage: 0.0005,
+      fill_model: 'candle_close',
+      param_overrides: opts.paramOverrides ?? {},
+      ...(opts.parameterGrid ? { parameter_grid: opts.parameterGrid } : {}),
+    },
+  });
+
+  const storedResults = new Map<string, ReturnType<typeof makeResult>>([
+    [
+      'job_saved_restore',
+      makeResult('job_saved_restore', {
+        strategyId: 'strat_5m',
+        strategyName: '분봉 저장 전략',
+        interval: '1d',
+        paramOverrides: { fast_period: 9 },
+        parameterGrid: { fast_period: [5, 9, 13] },
+      }),
+    ],
+    [
+      'job_inline_restore',
+      makeResult('job_inline_restore', {
+        strategyId: 'custom_yaml',
+        strategyName: '인라인 분봉 전략',
+        interval: '1d',
+        yamlContent: inlineStrategy5m,
+        paramOverrides: { fast_period: 9 },
+        parameterGrid: { fast_period: [5, 9] },
+      }),
+    ],
+  ]);
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const api = new URL(req.url()).pathname.replace(/^\/backtest(?=\/api\/)/, '');
+    if (!api.startsWith('/api/')) return route.fallback();
+    const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+    if (api === '/api/system/ops-session') return reply({ authenticated: true, required: false });
+    if (api === '/api/strategy/signal-preview') {
+      return reply({
+        status: 'success',
+        candles: [],
+        indicators: [],
+        signals: [],
+        meta: { market: 'kr', symbol: '005930', timeframe: '1d', timezone: 'Asia/Seoul', bar_count: 0, truncated: false, warnings: [] },
+      });
+    }
+    if (api === '/api/backtest/confirmed-end-date') return reply({ data: { end_date: '2026-06-30' } });
+    if (api === '/api/candles/provider-bad-rows/summary') {
+      return reply({ schema_version: 2, unhandled_gap_count: 0, approved_excluded_gap_count: 0 });
+    }
+    if (api === '/api/strategies') {
+      return reply({
+        strategies: [
+          {
+            id: 'strat_5m',
+            name: '분봉 저장 전략',
+            params: { fast_period: { type: 'int', default: 5, min: 2, max: 20, step: 1, label: '단기 이동평균 기간' } },
+          },
+        ],
+      });
+    }
+    if (api === '/api/files/templates') return reply({ success: true, data: [] });
+    if (api === '/api/backtest/jobs') return reply({ success: true, data: [] });
+    if (api === '/api/files/validate') {
+      const body = req.postDataBuffer()?.toString('utf8') ?? '';
+      const yaml = extractMultipartField(body, 'file');
+      const ctx = extractMultipartField(body, 'context') || '{}';
+      return reply({
+        success: true,
+        data: {
+          valid: true,
+          source_hash: sha(yaml),
+          context_hash: sha(ctx),
+          document: { valid: true },
+          execution: { target: 'rust', status: 'supported' },
+        },
+      });
+    }
+    if (api === '/api/backtest/check') {
+      const rawBody = req.postData() ?? '{}';
+      const payload = req.postDataJSON() as {
+        yaml_content?: string;
+        strategy_id?: string;
+        interval?: string;
+        param_overrides?: Record<string, unknown>;
+        parameter_grid?: Record<string, unknown>;
+      };
+      checkPayloads.push(payload);
+      const yamlForHash = payload.yaml_content ?? (payload.strategy_id ? docs.get(payload.strategy_id) ?? '' : '');
+      return reply({
+        data: {
+          source_hash: sha(yamlForHash),
+          context_hash: sha(rawBody),
+          document: { valid: true },
+          execution: { target: 'rust', status: 'supported' },
+        },
+      });
+    }
+    if (api === '/api/backtest/run') {
+      const payload = req.postDataJSON() as { yaml_content?: string; strategy_id?: string; interval?: string };
+      runPayloads.push(payload);
+      const jobId = `job_run_${++runSeq}`;
+      storedResults.set(
+        jobId,
+        makeResult(jobId, {
+          strategyId: payload.strategy_id ?? 'custom_yaml',
+          strategyName: payload.strategy_id === 'strat_5m' ? '분봉 저장 전략' : '골든크로스 전략',
+          interval: payload.interval ?? '1d',
+          yamlContent: payload.yaml_content,
+        }),
+      );
+      return reply({ success: true, job_id: jobId });
+    }
+    if (/^\/api\/backtest\/[^/]+\/status$/.test(api)) {
+      const jobId = api.split('/')[3];
+      return reply({ success: true, data: { job_id: jobId, state: 'completed', progress: 100 } });
+    }
+    if (/^\/api\/backtest\/[^/]+\/result$/.test(api)) {
+      const jobId = api.split('/')[3];
+      return reply({ success: true, data: storedResults.get(jobId) });
+    }
+    if (/\/api\/strategies\/[^/]+\/yaml$/.test(api)) {
+      const id = api.split('/').at(-2)!;
+      const yaml = docs.get(id) ?? '';
+      return reply({
+        success: true,
+        data: { id, storage_id: id, name: '분봉 저장 전략', yaml, source_sha256: sha(yaml), readonly: false, template: false },
+      });
+    }
+    return route.fallback();
+  });
+
+  // Scenario 1: Modify saved strategy (dirty === true) -> run -> complete on Results tab -> switch to Design & Trades without Escape
+  await page.goto(`${base}/backtest/backtest?tab=design&id=strat_5m&market=kr&symbol=005930`);
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  const nameInput = page.getByLabel('전략 이름');
+  await expect(nameInput).toHaveValue('분봉 저장 전략');
+  await nameInput.fill('분봉 저장 전략 미저장 수정본');
+  await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
+
+  await page.getByTestId('backtest-run-button').click();
+  await expect(page.getByTestId('workbench-tab-results')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+
+  // Tabs must be immediately clickable without pressing Escape
+  await page.getByTestId('workbench-tab-trades').click();
+  await expect(page.getByTestId('workbench-tab-trades')).toHaveAttribute('aria-selected', 'true');
+  await page.getByTestId('workbench-tab-design').click();
+  await expect(page.getByTestId('workbench-tab-design')).toHaveAttribute('aria-selected', 'true');
+  await expect(nameInput).toHaveValue('분봉 저장 전략 미저장 수정본');
+  await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
+
+  // Scenario 2: Run starter strategy twice consecutively without editing -> no unsaved-changes-dialog, tabs remain clickable
+  await page.evaluate(() => sessionStorage.clear());
+  await page.goto(`${base}/backtest/backtest?tab=design&market=kr&symbol=005930`);
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  await page.getByTestId('backtest-run-button').click();
+  await expect(page.getByTestId('workbench-tab-results')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  await page.getByTestId('backtest-run-button').click();
+  await expect.poll(() => runPayloads.length).toBe(3);
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  await page.getByTestId('workbench-tab-design').click();
+  await expect(page.getByTestId('workbench-tab-design')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByText('저장 필요', { exact: true })).toHaveCount(0);
+
+  // Scenario 3a: ?run=job_saved_restore (1d, param_overrides={fast_period:9}, parameter_grid on 5m saved strategy)
+  checkPayloads.length = 0;
+  await page.evaluate(() => sessionStorage.clear());
+  await page.goto(`${base}/backtest/backtest?run=job_saved_restore`);
+  await expect(page.getByTestId('workbench-tab-results')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  await expect
+    .poll(() =>
+      checkPayloads.some(
+        (r) =>
+          r.interval === '1d' &&
+          r.param_overrides?.fast_period === 9 &&
+          Boolean(r.parameter_grid),
+      ),
+    )
+    .toBe(true);
+  // Wait briefly for editor async load & ensure interval/params/grid/expanded result are NOT clobbered
+  await page.waitForTimeout(400);
+  await expect(page.getByText(/이전 실행 결과 보기/)).toHaveCount(0);
+  await page.getByRole('button', { name: /^기간/ }).click();
+  await expect(page.locator('#backtest-interval')).toHaveValue('1d');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: /매개변수·비용/ }).click();
+  await expect(page.getByLabel('단기 이동평균 기간')).toHaveValue('9');
+  const latestSavedCheck = checkPayloads.at(-1);
+  expect(latestSavedCheck?.interval).toBe('1d');
+  expect(latestSavedCheck?.param_overrides?.fast_period).toBe(9);
+  expect(latestSavedCheck?.parameter_grid).toEqual({ fast_period: [5, 9, 13] });
+
+  // Scenario 3b: ?run=job_inline_restore (1d, param_overrides={fast_period:9}, parameter_grid on 5m inline strategy)
+  checkPayloads.length = 0;
+  await page.evaluate(() => sessionStorage.clear());
+  await page.goto(`${base}/backtest/backtest?run=job_inline_restore`);
+  await expect(page.getByTestId('workbench-tab-results')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  await expect
+    .poll(() =>
+      checkPayloads.some(
+        (r) =>
+          r.interval === '1d' &&
+          r.param_overrides?.fast_period === 9 &&
+          Boolean(r.parameter_grid),
+      ),
+    )
+    .toBe(true);
+  await page.waitForTimeout(400);
+  await expect(page.getByText(/이전 실행 결과 보기/)).toHaveCount(0);
+  const latestInlineCheck = checkPayloads.at(-1);
+  expect(latestInlineCheck?.interval).toBe('1d');
+  expect(latestInlineCheck?.param_overrides?.fast_period).toBe(9);
+  expect(latestInlineCheck?.parameter_grid).toEqual({ fast_period: [5, 9] });
+});

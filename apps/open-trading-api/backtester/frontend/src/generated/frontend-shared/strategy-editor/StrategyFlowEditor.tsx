@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -124,6 +125,10 @@ export function StrategyFlowEditor({
   const [hoveredGroupKey, setHoveredGroupKey] = useState<string | null>(null);
   const [showTradingBlock, setShowTradingBlock] = useState<boolean>(false);
   const [sizingOpen, setSizingOpen] = useState<boolean>(false);
+  const [mounted, setMounted] = useState<boolean>(false);
+  useEffect(() => {
+    setMounted(true);
+  }, []);
 
   const [strategies, setStrategies] = useState<StrategyListItem[]>([]);
   const [templates, setTemplates] = useState<StrategyTemplateItem[]>([]);
@@ -208,37 +213,52 @@ export function StrategyFlowEditor({
   useEffect(() => {
     const dlg = templateDialogRef.current;
     if (!dlg) return;
-    if (templateDialogOpen && !dlg.open) dlg.showModal();
-    else if (!templateDialogOpen && dlg.open) dlg.close();
-  }, [templateDialogOpen]);
+    if (templateDialogOpen) {
+      if (!dlg.open && !dlg.closest("[hidden]")) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [mounted, templateDialogOpen]);
 
   useEffect(() => {
     const dlg = yamlDialogRef.current;
     if (!dlg) return;
-    if (yamlDialogOpen && !dlg.open) dlg.showModal();
-    else if (!yamlDialogOpen && dlg.open) dlg.close();
-  }, [yamlDialogOpen]);
+    if (yamlDialogOpen) {
+      if (!dlg.open && !dlg.closest("[hidden]")) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [mounted, yamlDialogOpen]);
 
   useEffect(() => {
     const dlg = deleteDialogRef.current;
     if (!dlg) return;
-    if (deleteDialogOpen && !dlg.open) dlg.showModal();
-    else if (!deleteDialogOpen && dlg.open) dlg.close();
-  }, [deleteDialogOpen]);
+    if (deleteDialogOpen) {
+      if (!dlg.open && !dlg.closest("[hidden]")) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [mounted, deleteDialogOpen]);
 
   useEffect(() => {
     const dlg = unsavedDialogRef.current;
     if (!dlg) return;
-    if (unsavedDialogOpen && !dlg.open) dlg.showModal();
-    else if (!unsavedDialogOpen && dlg.open) dlg.close();
-  }, [unsavedDialogOpen]);
+    if (unsavedDialogOpen) {
+      if (!dlg.open && !dlg.closest("[hidden]")) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [mounted, unsavedDialogOpen]);
 
   useEffect(() => {
     const dlg = usageDialogRef.current;
     if (!dlg) return;
-    if (usageConfirm && !dlg.open) dlg.showModal();
-    else if (!usageConfirm && dlg.open) dlg.close();
-  }, [usageConfirm]);
+    if (usageConfirm) {
+      if (!dlg.open && !dlg.closest("[hidden]")) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [mounted, usageConfirm]);
 
   const confirmIfDirty = useCallback(
     (action: () => void) => {
@@ -357,7 +377,12 @@ export function StrategyFlowEditor({
   }, [api, yaml]);
 
   const applyOpenedYaml = useCallback(
-    (source: string, loadedArtifact: StrategyYamlArtifact | null, successNotice?: string) => {
+    (
+      source: string,
+      loadedArtifact: StrategyYamlArtifact | null,
+      successNotice?: string,
+      options?: { preserveClean?: boolean },
+    ) => {
       const parsed = parseYamlToBuilderState(source);
       if (parsed.validationErrors.length > 0) {
         setError(parsed.validationErrors.join("\n"));
@@ -368,7 +393,7 @@ export function StrategyFlowEditor({
       setState(nextState);
       setBaseDoc({ source, state: nextState });
       setArtifact(loadedArtifact);
-      setSavedSource(loadedArtifact ? source : "");
+      setSavedSource(loadedArtifact || options?.preserveClean ? source : "");
       setShowTradingBlock(hasAnyCondition(nextState.trading));
       setSizingOpen(Boolean(nextState.positionSizing?.enabled));
       if (detectedLive.hasLiveOnly) {
@@ -479,6 +504,7 @@ export function StrategyFlowEditor({
         externalOpenRequest.yaml,
         externalOpenRequest.asNewCopy ? null : artifact,
         externalOpenRequest.notice,
+        { preserveClean: externalOpenRequest.preserveClean },
       );
     });
   }, [applyOpenedYaml, artifact, confirmIfDirty, externalOpenRequest]);
@@ -1896,8 +1922,11 @@ export function StrategyFlowEditor({
         {renderSignalPreview && dockLayout === "right" && previewNode}
       </div>
 
-      {/* Starter & Template Picker Dialog */}
-      <dialog ref={templateDialogRef} className="sfe-dialog" onClose={() => setTemplateDialogOpen(false)}>
+      {(() => {
+        const dialogs = (
+          <>
+            {/* Starter & Template Picker Dialog */}
+            <dialog ref={templateDialogRef} className="sfe-dialog" onClose={() => setTemplateDialogOpen(false)}>
         <div className="sfe-dialog-body">
           <div className="sfe-block-header">
             <h2 style={{ margin: 0, fontSize: 16 }}>새 전략 / 템플릿 선택</h2>
@@ -2158,6 +2187,10 @@ export function StrategyFlowEditor({
           </div>
         </div>
       </dialog>
+          </>
+        );
+        return mounted && typeof document !== "undefined" ? createPortal(dialogs, document.body) : dialogs;
+      })()}
     </div>
   );
 }

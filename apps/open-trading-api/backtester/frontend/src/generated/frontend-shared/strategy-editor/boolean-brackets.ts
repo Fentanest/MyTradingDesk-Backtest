@@ -299,6 +299,7 @@ export function applyOperatorChange(
     const cleaned = omitKeys(next, ["compareScalar", "compareOperation", "lookbackBars"]);
     return {
       ...cleaned,
+      right: { type: "value", value: 0 },
       low: next.low ?? ({ type: "value", value: isCalendar ? 1 : 0 } as ConditionOperand),
       high: next.high ?? ({ type: "value", value: isCalendar ? 5 : 100 } as ConditionOperand),
     };
@@ -306,6 +307,7 @@ export function applyOperatorChange(
   if (operator === "rising" || operator === "falling") {
     return {
       ...omitKeys(next, ["low", "high", "compareScalar", "compareOperation", "slopeBars"]),
+      right: { type: "value", value: 0 },
       lookbackBars: next.lookbackBars ?? DEFAULT_TREND_LOOKBACK,
     };
   }

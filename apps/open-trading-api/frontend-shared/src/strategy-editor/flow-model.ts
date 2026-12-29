@@ -40,6 +40,8 @@ import { CANDLESTICK_IDS, getIndicatorById } from "../strategy/constants";
 import { groupHasContent, hasAnyCondition, walkConditionGroup } from "../strategy/condition-group";
 import { buildYamlStrategy, buildYamlString } from "../strategy/yamlSerializer";
 import { parseYamlToBuilderState } from "../strategy/yamlImporter";
+import { operator_normalization } from "../strategy/yamlNormalization";
+import { resolveParamRef } from "../strategy/resolveParamRef";
 import { isPlainObject } from "../utils/runtime-guards";
 import { formatBooleanFormulaPreview, countConditionsDeep, filterConditionsDeep } from "./boolean-brackets";
 import { formatConditionSummary, formatIndicatorChipLabel } from "./token-composer";
@@ -350,7 +352,141 @@ function conditionNodePrefix(node: BuilderAlgorithmNode): string | null {
   return match ? `${match[1]}_condition` : null;
 }
 
-function normalizeGraphForEquivalence(graph: BuilderAlgorithmGraph): string {
+function canonicalizeOperandDataForEquivalence(
+  prefix: "left" | "right" | "low" | "high",
+  raw: Record<string, unknown>,
+  indicatorOutputsByAlias: ReadonlyMap<string, string>,
+): Record<string, unknown> {
+  const type = raw[`${prefix}_type`];
+  if (typeof type !== "string") return {};
+  const out: Record<string, unknown> = { [`${prefix}_type`]: type };
+  if (type === "price") {
+    out[`${prefix}_price_field`] = raw[`${prefix}_price_field`] || "close";
+    const target = raw[`${prefix}_series_target`];
+    if (target !== undefined && target !== "self") out[`${prefix}_series_target`] = target;
+    const tf = raw[`${prefix}_series_timeframe`];
+    if (tf !== undefined && tf !== "context") out[`${prefix}_series_timeframe`] = tf;
+  } else if (type === "indicator") {
+    const alias = raw[`${prefix}_indicator_alias`];
+    if (alias !== undefined) out[`${prefix}_indicator_alias`] = alias;
+    const defaultOutput = typeof alias === "string" ? indicatorOutputsByAlias.get(alias) : undefined;
+    out[`${prefix}_output`] = raw[`${prefix}_output`] || defaultOutput || "value";
+    const target = raw[`${prefix}_series_target`];
+    if (target !== undefined && target !== "self") out[`${prefix}_series_target`] = target;
+    const tf = raw[`${prefix}_series_timeframe`];
+    if (tf !== undefined && tf !== "context") out[`${prefix}_series_timeframe`] = tf;
+  } else if (type === "value") {
+    out[`${prefix}_value`] = raw[`${prefix}_value`] ?? 0;
+  } else if (type === "fundamental") {
+    out[`${prefix}_fundamental_field`] = raw[`${prefix}_fundamental_field`] || "per";
+  } else if (type === "session") {
+    out[`${prefix}_session_field`] = raw[`${prefix}_session_field`] || "high";
+  } else if (type === "event") {
+    out[`${prefix}_event_field`] = raw[`${prefix}_event_field`] || "side";
+  } else if (type === "calendar") {
+    out[`${prefix}_calendar_field`] = raw[`${prefix}_calendar_field`] || "weekday";
+  } else {
+    const prefixWithUnderscore = `${prefix}_`;
+    for (const [k, v] of Object.entries(raw)) {
+      if (k.startsWith(prefixWithUnderscore) && v !== undefined) out[k] = v;
+    }
+  }
+  return out;
+}
+
+function canonicalIndicatorId(rawId: string): string {
+  if (CANDLESTICK_IDS.has(rawId)) return `candle_${rawId}`;
+  if (rawId.startsWith("candle_")) return rawId;
+  return String(resolveParamRef("strategy.indicators[].id", rawId, []).value ?? rawId);
+}
+
+function canonicalizeNodeDataForEquivalence(
+  kind: BuilderAlgorithmNode["kind"],
+  data: BuilderAlgorithmNode["data"] | undefined,
+  indicatorOutputsByAlias: ReadonlyMap<string, string>,
+  risk: BuilderState["risk"],
+): unknown {
+  const raw: Record<string, unknown> = isPlainObject(data) ? data : {};
+  if (kind === "indicator") {
+    const indId = typeof raw.indicator_id === "string" ? canonicalIndicatorId(raw.indicator_id) : "";
+    const out: Record<string, unknown> = {
+      ...raw,
+      mode: "indicator",
+      ...(indId ? { indicator_id: indId } : {}),
+      output: raw.output || "value",
+    };
+    if (indId === "beta" || indId === "alpha") {
+      out.benchmark_target = raw.benchmark_target ?? "auto";
+    }
+    if (out.series_target === "self") delete out.series_target;
+    if (out.series_timeframe === "context") delete out.series_timeframe;
+    return stripUndefined(out);
+  }
+  if (kind === "condition") {
+    if (raw.mode === "logic_group" || raw.mode === "expression") {
+      const out: Record<string, unknown> = { ...raw };
+      if (out.negate === true) out.negate = true;
+      else delete out.negate;
+      return stripUndefined(out);
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (/^(left|right|low|high)_/.test(k)) continue;
+      out[k] = v;
+    }
+    out.mode = "condition";
+    let operator = raw.operator;
+    if (typeof operator === "string") {
+      try {
+        operator = operator_normalization(operator, "condition.operator");
+      } catch {
+        // preserve raw invalid operator
+      }
+    }
+    if (operator !== undefined) out.operator = operator;
+    Object.assign(out, canonicalizeOperandDataForEquivalence("left", raw, indicatorOutputsByAlias));
+    if (operator === "between") {
+      out.right_type = "value";
+      out.right_value = 0;
+      delete out.compare_scalar;
+      delete out.compare_operation;
+      delete out.lookback_bars;
+      Object.assign(out, canonicalizeOperandDataForEquivalence("low", raw, indicatorOutputsByAlias));
+      Object.assign(out, canonicalizeOperandDataForEquivalence("high", raw, indicatorOutputsByAlias));
+    } else if (operator === "rising" || operator === "falling") {
+      out.right_type = "value";
+      out.right_value = 0;
+      delete out.compare_scalar;
+      delete out.compare_operation;
+    } else {
+      delete out.lookback_bars;
+      Object.assign(out, canonicalizeOperandDataForEquivalence("right", raw, indicatorOutputsByAlias));
+    }
+    if (out.negate === true) out.negate = true;
+    else delete out.negate;
+    if (out.series_target === "self") delete out.series_target;
+    if (out.series_timeframe === "context") delete out.series_timeframe;
+    if (out.candle_reference === "last_closed" && out.candle_offset_bars === undefined) {
+      delete out.candle_reference;
+    }
+    return stripUndefined(out);
+  }
+  if (kind === "risk") {
+    const out: Record<string, unknown> = { ...raw };
+    if (out.rule === "time_stop" && out.max_bars === undefined && (risk.timeStop.maxBars ?? 0) >= 1) {
+      out.max_bars = risk.timeStop.maxBars;
+    }
+    return stripUndefined(out);
+  }
+  return stripUndefined(raw);
+}
+
+function normalizeGraphForEquivalence(graph: BuilderAlgorithmGraph, state: BuilderState): string {
+  const indicatorOutputsByAlias = new Map<string, string>();
+  for (const ind of state.indicators) {
+    indicatorOutputsByAlias.set(ind.alias, ind.output || "value");
+  }
+
   const incomingByNode = new Map<string, string[]>();
   const outgoingByNode = new Map<string, string[]>();
   for (const edge of graph.edges) {
@@ -378,7 +514,7 @@ function normalizeGraphForEquivalence(graph: BuilderAlgorithmGraph): string {
     const out = [...(outgoingByNode.get(node.id) ?? [])].sort();
     const sig = canonicalJson({
       prefix,
-      data: stripUndefined(node.data ?? {}),
+      data: canonicalizeNodeDataForEquivalence(node.kind, node.data, indicatorOutputsByAlias, state.risk),
       inc,
       out,
     });
@@ -398,7 +534,9 @@ function normalizeGraphForEquivalence(graph: BuilderAlgorithmGraph): string {
     .map((node) => ({
       id: idMap.get(node.id) ?? node.id,
       kind: node.kind,
-      data: canonicalJson(stripUndefined(node.data ?? {})),
+      data: canonicalJson(
+        canonicalizeNodeDataForEquivalence(node.kind, node.data, indicatorOutputsByAlias, state.risk),
+      ),
     }))
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
@@ -488,7 +626,7 @@ export function hasUnmergeableForeignGraph(state: BuilderState): boolean {
   const currentTrigger: BuilderGraphTrigger = graph.entryTrigger ?? "bar_close";
   const overlayNodes = graph.nodes.filter(isOverlayNode);
   const rebuilt = buildExecutableFlowGraph(state, currentTrigger, overlayNodes);
-  if (normalizeGraphForEquivalence(graph) === normalizeGraphForEquivalence(rebuilt)) {
+  if (normalizeGraphForEquivalence(graph, state) === normalizeGraphForEquivalence(rebuilt, state)) {
     return false;
   }
 
@@ -576,10 +714,7 @@ function activeNativeRiskRules(risk: BuilderState["risk"]): Array<"stop_loss" | 
     rules.push("trailing_stop");
   }
   if (risk.breakEven.enabled) rules.push("break_even");
-  if (
-    risk.timeStop.enabled &&
-    ((risk.timeStop.maxBars ?? 0) >= 1 || (risk.timeStop.maxDays ?? 0) >= 1)
-  ) {
+  if ((risk.timeStop.maxBars ?? 0) >= 1 || (risk.timeStop.maxDays ?? 0) >= 1) {
     rules.push("time_stop");
   }
   return rules;
@@ -646,12 +781,12 @@ function buildExecutableFlowGraph(
       data: {
         mode: "indicator",
         alias: indicator.alias,
-        indicator_id: CANDLESTICK_IDS.has(indicator.indicatorId)
-          ? `candle_${indicator.indicatorId}`
-          : indicator.indicatorId,
+        indicator_id: canonicalIndicatorId(indicator.indicatorId),
         params: indicator.params,
         output: indicator.output,
-        ...(indicator.benchmarkTarget !== undefined ? { benchmark_target: indicator.benchmarkTarget } : {}),
+        ...(indicator.benchmarkTarget !== undefined || ["beta", "alpha"].includes(indicator.indicatorId)
+          ? { benchmark_target: indicator.benchmarkTarget ?? "auto" }
+          : {}),
         ...(meta?.series_target ? { series_target: meta.series_target } : {}),
         ...(meta?.series_timeframe ? { series_timeframe: meta.series_timeframe } : {}),
       },
@@ -1046,7 +1181,10 @@ function buildExecutableFlowGraph(
         kind: "risk",
         title: `${rule} risk`,
         position: { x: 760, y: 600 + idx * 70 },
-        data: { rule },
+        data:
+          rule === "time_stop" && (state.risk.timeStop.maxBars ?? 0) >= 1
+            ? { rule, max_bars: state.risk.timeStop.maxBars }
+            : { rule },
       });
       edges.push({
         id: `edge_trading_window_${riskId}`,
@@ -1618,6 +1756,7 @@ export function createIndicatorInstance(
     alias,
     params,
     output: def.defaultOutput,
+    ...(["beta", "alpha"].includes(def.id) ? { benchmarkTarget: "auto" as const } : {}),
   };
 }
 

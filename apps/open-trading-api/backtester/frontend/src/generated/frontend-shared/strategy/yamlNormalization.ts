@@ -294,7 +294,13 @@ export function graphRiskNodeError(doc: KisStrategyFile): string | null {
     const rule = nonEmpty(data.rule) ? (data.rule as string).trim() : null;
     let paired = false;
     if (rule === "stop_loss" || rule === "take_profit" || rule === "trailing_stop" || rule === "break_even") paired = enabled(r[rule]);
-    else if (rule === "time_stop") paired = finiteNumber(data.max_bars) && data.max_bars >= 1;
+    else if (rule === "time_stop") {
+      const ts = record(r.time_stop) ? r.time_stop : {};
+      paired =
+        (finiteNumber(data.max_bars) && data.max_bars >= 1) ||
+        (finiteNumber(ts.max_bars) && ts.max_bars >= 1) ||
+        (finiteNumber(ts.max_days) && ts.max_days >= 1);
+    }
     else if (rule === "time_window_guard") paired = nonEmpty(data.after) || nonEmpty(data.before);
     if (!paired) return `RISK_NODE_CONFIG_MISSING: strategy.graph.nodes.${String(node.id)}: rule=${rule ?? "<missing>"}`;
   }

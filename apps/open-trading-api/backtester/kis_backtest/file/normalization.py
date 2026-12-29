@@ -302,7 +302,12 @@ def validate_graph_risk_nodes(doc):
         if rule in ('stop_loss', 'take_profit', 'trailing_stop', 'break_even'):
             paired = enabled(risk.get(rule))
         elif rule == 'time_stop':
-            paired = _number(data.get('max_bars')) and data['max_bars'] >= 1
+            ts = risk.get('time_stop') if isinstance(risk.get('time_stop'), dict) else {}
+            paired = (
+                (_number(data.get('max_bars')) and data['max_bars'] >= 1)
+                or (_number(ts.get('max_bars')) and ts['max_bars'] >= 1)
+                or (_number(ts.get('max_days')) and ts['max_days'] >= 1)
+            )
         elif rule == 'time_window_guard':
             paired = non_empty(data.get('after')) or non_empty(data.get('before'))
         if not paired:

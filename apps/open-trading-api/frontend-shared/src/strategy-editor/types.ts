@@ -105,7 +105,7 @@ export interface StrategyFlowEditorProps {
   /** Optional legacy WTS workspace custom-strategies section rendered beneath the flow. */
   legacyCustomStrategiesSlot?: ReactNode;
   /** External initial YAML to open (e.g. from legacy migration or handoff). */
-  externalOpenRequest?: { key: number; yaml: string; notice?: string; asNewCopy?: boolean } | null;
+  externalOpenRequest?: { key: number; yaml: string; notice?: string; asNewCopy?: boolean; preserveClean?: boolean } | null;
   /** Optional extra action buttons rendered at the right of the editor toolbar (e.g. Run Backtest). */
   extraToolbarActions?: ReactNode;
 }

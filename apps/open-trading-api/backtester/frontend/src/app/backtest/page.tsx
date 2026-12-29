@@ -574,6 +574,15 @@ export default function BacktestPage() {
 
   const [savedYaml, setSavedYaml] = useState<string | null>(null);
   const editorProvidedIdYamlRef = useRef<{ id: string; yaml: string } | null>(null);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+  const restoringJobSyncRef = useRef<{
+    runId: string;
+    targetStrategyId: string | null;
+    isInline: boolean;
+    pageYamlDone: boolean;
+    editorSyncDone: boolean;
+  } | null>(null);
   const [handoffName, setHandoffName] = useState("");
   const handoffRequested = useRef(false);
   const [support, setSupport] = useState<StrategyCheckResult | null>(null);
@@ -604,11 +613,20 @@ export default function BacktestPage() {
       .then((r) => {
         if (active) {
           setSavedYaml(r.data.yaml);
-          applyStrategyTimeframe(r.data.yaml);
+          if (restoringJobSyncRef.current?.targetStrategyId === selectedId) {
+            restoringJobSyncRef.current.pageYamlDone = true;
+          } else {
+            applyStrategyTimeframe(r.data.yaml);
+          }
         }
       })
       .catch(() => {
-        if (active) setError("전략 내용을 불러오지 못했습니다. 다시 선택해 주세요.");
+        if (active) {
+          if (restoringJobSyncRef.current?.targetStrategyId === selectedId) {
+            restoringJobSyncRef.current.pageYamlDone = true;
+          }
+          setError("전략 내용을 불러오지 못했습니다. 다시 선택해 주세요.");
+        }
       });
     return () => { active = false; };
   }, [selectedId, applyStrategyTimeframe]);
@@ -816,11 +834,14 @@ export default function BacktestPage() {
   const workbenchSync = useWorkbenchSync();
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>("design");
   const [editorSelectedId, setEditorSelectedId] = useState<string | null>(null);
+  const editorSelectedIdRef = useRef<string | null>(editorSelectedId);
+  editorSelectedIdRef.current = editorSelectedId;
   const [editorExternalOpen, setEditorExternalOpen] = useState<{
     key: number;
     yaml: string;
     notice?: string;
     asNewCopy?: boolean;
+    preserveClean?: boolean;
   } | null>(null);
   const lastEditorIdentityRef = useRef<{ id: string | null; tf: string } | null>(null);
   const lastTabReqKeyRef = useRef<number>(workbenchSync.tabRequestKey);
@@ -858,20 +879,41 @@ export default function BacktestPage() {
     workbenchStore.setActiveStrategyId(ctx.id);
     workbenchStore.setEditorDirty(ctx.dirty);
     const prev = lastEditorIdentityRef.current;
-    if (prev && prev.id !== ctx.id) {
-      setParamOverrides({});
-      setParameterGridText("");
-    }
-    const hasRunParam = typeof window !== "undefined" && new URL(window.location.href).searchParams.has("run");
-    const shouldSyncTimeframe = prev
-      ? prev.id !== ctx.id || prev.tf !== ctx.effectiveTimeframe
-      : Boolean(ctx.id && !hasRunParam);
+    const sync = restoringJobSyncRef.current;
+    const matchesRestoring = Boolean(
+      sync &&
+        ((sync.targetStrategyId && ctx.id === sync.targetStrategyId) ||
+          (sync.isInline && ctx.id === null)),
+    );
     if (
-      shouldSyncTimeframe &&
-      ctx.effectiveTimeframe &&
-      intervalSupportOptionsRef.current.some((option) => option.value === ctx.effectiveTimeframe)
+      sync &&
+      !sync.editorSyncDone &&
+      !matchesRestoring &&
+      prev &&
+      prev.id === ctx.id &&
+      prev.tf === ctx.effectiveTimeframe &&
+      !ctx.dirty
     ) {
-      setSelectedInterval((curr) => (curr === ctx.effectiveTimeframe ? curr : ctx.effectiveTimeframe));
+      return;
+    }
+    if (matchesRestoring && sync) {
+      sync.editorSyncDone = true;
+    } else {
+      if (prev && prev.id !== ctx.id) {
+        setParamOverrides({});
+        setParameterGridText("");
+      }
+      const hasRunParam = typeof window !== "undefined" && new URL(window.location.href).searchParams.has("run");
+      const shouldSyncTimeframe = prev
+        ? prev.id !== ctx.id || prev.tf !== ctx.effectiveTimeframe
+        : Boolean(ctx.id && !hasRunParam);
+      if (
+        shouldSyncTimeframe &&
+        ctx.effectiveTimeframe &&
+        intervalSupportOptionsRef.current.some((option) => option.value === ctx.effectiveTimeframe)
+      ) {
+        setSelectedInterval((curr) => (curr === ctx.effectiveTimeframe ? curr : ctx.effectiveTimeframe));
+      }
     }
     lastEditorIdentityRef.current = { id: ctx.id, tf: ctx.effectiveTimeframe };
     if (!ctx.persisted || ctx.dirty || !ctx.id || ctx.template) {
@@ -920,6 +962,13 @@ export default function BacktestPage() {
   const previousResult = useRef<BacktestResult | null>(null);
   useEffect(() => {
     // Keep completed results available, but separate them from edited settings.
+    if (restoringJobSyncRef.current && result?.run_id === restoringJobSyncRef.current.runId) {
+      previousResult.current = result;
+      if (restoringJobSyncRef.current.pageYamlDone && restoringJobSyncRef.current.editorSyncDone) {
+        restoringJobSyncRef.current = null;
+      }
+      return;
+    }
     if (result && result === previousResult.current) setResultCollapsed(true);
     previousResult.current = result;
   }, [settingsKey, result]);
@@ -956,29 +1005,42 @@ export default function BacktestPage() {
     loadData();
   }, []);
 
-  const restoreResult = useCallback((saved: BacktestResult) => {
+  const restoreResult = useCallback((saved: BacktestResult, options?: { syncEditor?: boolean }) => {
+    const syncEditor = options?.syncEditor ?? false;
     const input = saved.input_settings;
     const a = saved.assumptions;
     restoredEndDatePending.current = true;
     endDateEdited.current = true;
+    if (!syncEditor) {
+      restoringJobSyncRef.current = null;
+      setRestoredWithoutInputs(!input);
+      previousResult.current = saved;
+      setResultCollapsed(false);
+      setResult(saved);
+      writeActiveBacktestJob(saved.run_id);
+      return;
+    }
     setEndDateHint("저장 결과의 종료일입니다. 현재 선택 종목의 확정 여부를 뜻하지 않습니다.");
     const inputStrategyId = typeof input?.strategy_id === "string" && input.strategy_id && input.strategy_id !== "custom_yaml" ? input.strategy_id : null;
     const resultStrategyId = typeof saved.strategy_id === "string" && saved.strategy_id && saved.strategy_id !== "custom_yaml" && !saved.strategy_id.startsWith("inline:") ? saved.strategy_id : null;
     const strategyId = inputStrategyId ?? resultStrategyId;
     const knownStrategyId = strategyId && strategiesRef.current.some(strategy => strategy.id === strategyId) ? strategyId : null;
     const inlineYaml = input?.yaml_content ?? null;
-    if (knownStrategyId) {
+    const targetStrategyId = knownStrategyId ?? (strategyId && !inlineYaml ? strategyId : null);
+    const isInline = Boolean(!targetStrategyId && inlineYaml);
+    restoringJobSyncRef.current = {
+      runId: saved.run_id,
+      targetStrategyId,
+      isInline,
+      pageYamlDone: !targetStrategyId || selectedIdRef.current === targetStrategyId,
+      editorSyncDone: (!targetStrategyId && !isInline) || (Boolean(targetStrategyId) && editorSelectedIdRef.current === targetStrategyId),
+    };
+    if (targetStrategyId) {
       editorProvidedIdYamlRef.current = null;
-      setSelectedId(knownStrategyId);
+      setSelectedId(targetStrategyId);
       setImportedYaml(null);
       setHandoffName("");
-      setEditorSelectedId(knownStrategyId);
-    } else if (strategyId && !inlineYaml) {
-      editorProvidedIdYamlRef.current = null;
-      setSelectedId(strategyId);
-      setImportedYaml(null);
-      setHandoffName("");
-      setEditorSelectedId(strategyId);
+      setEditorSelectedId(targetStrategyId);
     } else if (inlineYaml) {
       // 최근 실행에서 되살린 인라인 YAML 을 파일 업로드로 오인시키지 않는다.
       editorProvidedIdYamlRef.current = null;
@@ -990,6 +1052,7 @@ export default function BacktestPage() {
         yaml: inlineYaml,
         notice: `최근 실행 전략('${strategyText(saved.strategy_name) || "복원 전략"}')을 편집기에 불러왔습니다.`,
         asNewCopy: true,
+        preserveClean: true,
       });
     } else {
       editorProvidedIdYamlRef.current = null;
@@ -1029,6 +1092,7 @@ export default function BacktestPage() {
         : { mode: "off", folds: 3, oosRatioPct: 20 });
     }
     setRestoredWithoutInputs(!input);
+    previousResult.current = saved;
     setResultCollapsed(false);
     setResult(saved);
     writeActiveBacktestJob(saved.run_id);
@@ -1090,7 +1154,7 @@ export default function BacktestPage() {
           if (stale()) return;
           if (finalResponse.success && finalResponse.data) {
             // Keep the completed job id: returning to this page reopens its result.
-            restoreResult(finalResponse.data);
+            restoreResult(finalResponse.data, { syncEditor: restoring });
             setError(null);
             return;
           }
@@ -1120,7 +1184,7 @@ export default function BacktestPage() {
         });
         if (stale()) return;
         if (finalResponse.success && finalResponse.data) {
-          restoreResult(finalResponse.data);
+          restoreResult(finalResponse.data, { syncEditor: restoring });
           setError(null);
           return;
         }
@@ -1345,7 +1409,7 @@ export default function BacktestPage() {
         await resolveBacktestJob(response.job_id);
       } else if (response.success && response.data) {
         clearActiveBacktestJob();
-        restoreResult(response.data);
+        restoreResult(response.data, { syncEditor: false });
       } else if (response.success) {
         clearActiveBacktestJob();
         setError("백테스트 작업 ID가 비어 있습니다");

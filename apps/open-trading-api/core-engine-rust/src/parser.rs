@@ -699,9 +699,6 @@ pub fn validate(s: &KisStrategy) -> ValidationReport {
                 node.logic
             ));
         }
-        if !node.has_any_condition() {
-            errs.push(format!("{label} has no conditions"));
-        }
         for c in node.all_conditions() {
             let rhs_free = matches!(c.operator.as_str(), "between" | "rising" | "falling");
             let has_candlestick =
@@ -921,11 +918,16 @@ fn validate_graph_risk_node_pairing(s: &KisStrategy, graph: &StrategyGraph, erro
             Some("take_profit") => enabled(risk.and_then(|r| r.take_profit.as_ref())),
             Some("trailing_stop") => enabled(risk.and_then(|r| r.trailing_stop.as_ref())),
             Some("break_even") => enabled(risk.and_then(|r| r.break_even.as_ref())),
-            Some("time_stop") => node
-                .data
-                .get("max_bars")
-                .and_then(YamlValue::as_f64)
-                .is_some_and(|v| v.is_finite() && v >= 1.0),
+            Some("time_stop") => {
+                node.data
+                    .get("max_bars")
+                    .and_then(YamlValue::as_f64)
+                    .is_some_and(|v| v.is_finite() && v >= 1.0)
+                    || risk.and_then(|r| r.time_stop.as_ref()).is_some_and(|ts| {
+                        ts.max_bars.is_some_and(|v| v >= 1)
+                            || ts.max_days.is_some_and(|v| v >= 1)
+                    })
+            }
             Some("time_window_guard") => ["after", "before"]
                 .iter()
                 .any(|k| yaml_string(node.data.get(*k)).is_some()),
@@ -1660,10 +1662,21 @@ strategy:
         assert!(paired.valid, "paired: {:?}", paired.errors);
         let timed = report("", &graph("rule: time_stop", ", max_bars: 3"));
         assert!(timed.valid, "time_stop with max_bars: {:?}", timed.errors);
+        let timed_risk_bars = report(
+            "risk:\n  time_stop:\n    enabled: false\n    max_bars: 5\n",
+            &graph("rule: time_stop", ""),
+        );
+        assert!(timed_risk_bars.valid, "time_stop paired via risk.time_stop.max_bars: {:?}", timed_risk_bars.errors);
+        let timed_risk_days = report(
+            "risk:\n  time_stop:\n    enabled: false\n    max_days: 3\n",
+            &graph("rule: time_stop", ""),
+        );
+        assert!(timed_risk_days.valid, "time_stop paired via risk.time_stop.max_days: {:?}", timed_risk_days.errors);
         for (risk, g, label) in [
             ("", graph("rule: stop_loss", ""), "stop_loss unpaired"),
             ("risk:\n  break_even:\n    enabled: false\n", graph("rule: break_even", ""), "break_even disabled"),
             ("", graph("rule: time_stop", ", max_bars: 0"), "time_stop max_bars 0"),
+            ("risk:\n  time_stop:\n    enabled: true\n    force_exit_at_hhmm: \"1515\"\n", graph("rule: time_stop", ""), "time_stop without bars or days"),
             ("", graph("rule: time_window_guard", ""), "guard without bounds"),
             ("", graph("rule: bogus", ""), "unknown rule"),
             ("", graph("max_bars: 3", ""), "missing rule"),

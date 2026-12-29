@@ -4,13 +4,21 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import assert from "node:assert/strict";
 import yaml from "js-yaml";
-import { DEFAULT_RISK_MANAGEMENT, type BuilderCondition } from "../strategy/builder-types";
+import {
+  DEFAULT_RISK_MANAGEMENT,
+  type BuilderCondition,
+  type ConditionOperand,
+  type ConditionOperator,
+} from "../strategy/builder-types";
+import { CANDLESTICK_IDS, INDICATORS } from "../strategy/constants";
+import { applyOperatorChange } from "./boolean-brackets";
 import { setTakeProfitBasis } from "./risk-sizing-helpers";
 import {
   addExpressionConditionNode,
   addStateVariable,
   buildYamlString,
   cloneStrategyWithNewId,
+  createIndicatorInstance,
   createStarterState,
   detectFlowFeatures,
   editFlowDocument,
@@ -548,4 +556,241 @@ test("R2-MINOR-1 & R2-MINOR-3: state writes survive empty conditions and R-multi
   const rMult = setTakeProfitBasis(DEFAULT_RISK_MANAGEMENT.takeProfit, "r_multiple");
   assert.equal(rMult.basis, "r_multiple");
   assert.equal(rMult.rMultiple, 2);
+});
+
+test("R3-BLOCKING-2: exhaustive operator × indicator × operand × graph mode matrix never falsely locks as foreign", () => {
+  const ALL_OPERATORS: readonly ConditionOperator[] = [
+    "greater_than",
+    "less_than",
+    "greater_equal",
+    "less_equal",
+    "cross_above",
+    "cross_below",
+    "equals",
+    "not_equal",
+    "breaks",
+    "between",
+    "rising",
+    "falling",
+  ];
+
+  const applyGraphMode = (
+    base: ReturnType<typeof createStarterState>,
+    mode: "else_if" | "state_write" | "expr" | "session_open",
+  ) => {
+    if (mode === "else_if") return upsertElseIfBranch(base, "entry", "b1", "close > 100", "buy");
+    if (mode === "state_write") {
+      const withVar = addStateVariable(base, "flag", "number", 0);
+      return upsertStateVariableWrite(withVar, "entry", "flag", "1");
+    }
+    if (mode === "expr") return addExpressionConditionNode(base, "entry", "close > open");
+    return setTriggerSelection(base, "session_open");
+  };
+
+  const assertRoundTripNotForeign = (
+    state: ReturnType<typeof createStarterState>,
+    label: string,
+    baseline?: { yaml: string; state: ReturnType<typeof createStarterState> },
+  ) => {
+    const builtYaml = buildYamlString(state);
+    const reloaded = parseYamlToBuilderState(builtYaml);
+    assert.deepEqual(reloaded.validationErrors, [], `${label} (buildYamlString): validation errors`);
+    assert.equal(hasUnmergeableForeignGraph(reloaded.state), false, `${label} (buildYamlString): falsely locked as foreign`);
+
+    if (baseline) {
+      const editedYaml = editFlowDocument(baseline.yaml, baseline.state, state);
+      const reloadedEdited = parseYamlToBuilderState(editedYaml);
+      assert.deepEqual(reloadedEdited.validationErrors, [], `${label} (editFlowDocument): validation errors`);
+      assert.equal(hasUnmergeableForeignGraph(reloadedEdited.state), false, `${label} (editFlowDocument): falsely locked as foreign`);
+    }
+  };
+
+  // 1) All 12 ConditionOperators (including mutating an indicator-RHS condition to equals/between/rising/falling) × all 4 graph modes
+  const modes = ["else_if", "state_write", "expr", "session_open"] as const;
+  for (const mode of modes) {
+    const starter = createStarterState("trend", []);
+    const baselineYaml = buildYamlString(starter);
+    const baselineParsed = parseYamlToBuilderState(baselineYaml).state;
+
+    for (const op of ALL_OPERATORS) {
+      const mutatedCond = applyOperatorChange(starter.entry.conditions[0], op);
+      const next = applyGraphMode(
+        {
+          ...starter,
+          entry: { logic: "AND", conditions: [mutatedCond] },
+        },
+        mode,
+      );
+      assertRoundTripNotForeign(next, `op=${op}, mode=${mode}`, { yaml: baselineYaml, state: baselineParsed });
+    }
+  }
+
+  // 2) All 112+ indicators in INDICATORS (including beta, alpha, multi-output, and candlesticks) in graph mode
+  assert.ok(INDICATORS.length >= 112, `expected >= 112 indicators, got ${INDICATORS.length}`);
+  const blankBase = createStarterState("blank", []);
+  const blankYaml = buildYamlString(blankBase);
+  const blankParsed = parseYamlToBuilderState(blankYaml).state;
+
+  for (const def of INDICATORS) {
+    const inst = createIndicatorInstance(def.id, []);
+    assert.ok(inst, `createIndicatorInstance(${def.id}) returned null`);
+    const isCandle = CANDLESTICK_IDS.has(def.id);
+    const cond: BuilderCondition = isCandle
+      ? {
+          id: "c_ind",
+          left: { type: "indicator", indicatorAlias: inst.alias, indicatorOutput: "value" },
+          operator: "equals",
+          right: { type: "value", value: 1 },
+          isCandlestick: true,
+          candlestickAlias: inst.alias,
+          candlestickSignal: "bullish",
+        }
+      : {
+          id: "c_ind",
+          left: { type: "indicator", indicatorAlias: inst.alias, indicatorOutput: inst.output },
+          operator: "equals",
+          right: { type: "value", value: 1 },
+        };
+    const next = applyGraphMode(
+      {
+        ...blankBase,
+        indicators: [inst],
+        entry: { logic: "AND", conditions: [cond] },
+      },
+      "else_if",
+    );
+    assertRoundTripNotForeign(next, `indicator=${def.id}`, { yaml: blankYaml, state: blankParsed });
+
+    // Also test every secondary output for multi-output indicators
+    if (!isCandle && def.outputs.length > 1) {
+      for (const out of def.outputs) {
+        if (out.name === inst.output) continue;
+        const multiCond: BuilderCondition = {
+          id: `c_ind_${out.name}`,
+          left: { type: "indicator", indicatorAlias: inst.alias, indicatorOutput: out.name },
+          operator: "greater_than",
+          right: { type: "value", value: 0 },
+        };
+        const multiNext = applyGraphMode(
+          {
+            ...blankBase,
+            indicators: [inst],
+            entry: { logic: "AND", conditions: [multiCond] },
+          },
+          "else_if",
+        );
+        assertRoundTripNotForeign(multiNext, `indicator=${def.id}.${out.name}`);
+      }
+    }
+  }
+
+  // 3) All 7 operand types (indicator, price, value, fundamental, session, event, calendar) in graph mode
+  const starterWithInd = createStarterState("trend", []);
+  const indAlias = starterWithInd.indicators[0].alias;
+  const operandPairs: Array<{ label: string; left: ConditionOperand; right: ConditionOperand; op: ConditionOperator }> = [
+    { label: "indicator vs value", left: { type: "indicator", indicatorAlias: indAlias, indicatorOutput: "value" }, right: { type: "value", value: 42 }, op: "equals" },
+    { label: "price vs indicator", left: { type: "price", priceField: "close" }, right: { type: "indicator", indicatorAlias: indAlias, indicatorOutput: "value" }, op: "greater_than" },
+    { label: "price vs price", left: { type: "price", priceField: "high" }, right: { type: "price", priceField: "low" }, op: "greater_equal" },
+    { label: "fundamental vs value", left: { type: "fundamental", fundamentalField: "per" }, right: { type: "value", value: 15 }, op: "less_than" },
+    { label: "session vs price", left: { type: "session", sessionField: "high" }, right: { type: "price", priceField: "close" }, op: "less_equal" },
+    { label: "event vs value", left: { type: "event", eventField: "side" }, right: { type: "value", value: "buy" }, op: "equals" },
+    { label: "calendar vs value", left: { type: "calendar", calendarField: "weekday" }, right: { type: "value", value: 1 }, op: "equals" },
+    { label: "price vs session", left: { type: "price", priceField: "close" }, right: { type: "session", sessionField: "open" }, op: "greater_than" },
+    { label: "price vs fundamental", left: { type: "fundamental", fundamentalField: "pbr" }, right: { type: "fundamental", fundamentalField: "per" }, op: "less_than" },
+    { label: "calendar between", left: { type: "calendar", calendarField: "weekday" }, right: { type: "value", value: 0 }, op: "between" },
+  ];
+  for (const pair of operandPairs) {
+    const cond: BuilderCondition =
+      pair.op === "between"
+        ? {
+            id: "c_op",
+            left: pair.left,
+            operator: "between",
+            right: { type: "value", value: 0 },
+            low: { type: "value", value: 1 },
+            high: { type: "value", value: 5 },
+          }
+        : {
+            id: "c_op",
+            left: pair.left,
+            operator: pair.op,
+            right: pair.right,
+          };
+    const next = applyGraphMode(
+      {
+        ...starterWithInd,
+        entry: { logic: "AND", conditions: [cond] },
+      },
+      "else_if",
+    );
+    assertRoundTripNotForeign(next, `operand=${pair.label}`);
+  }
+
+  // 4) All starter cards (including volatility_trailing which uses indicator alias highest -> maximum) in graph mode
+  for (const kind of ["trend", "pullback", "volatility_trailing", "mean_reversion"] as const) {
+    let s = createStarterState(kind, []);
+    s = upsertElseIfBranch(s, "entry", "b1", "close > open", "buy");
+    const c0 = applyOperatorChange(s.entry.conditions[0], "equals");
+    s = syncBuilderModeAndGraph({ ...s, entry: { ...s.entry, conditions: [c0] } });
+    assertRoundTripNotForeign(s, `starter=${kind}`);
+  }
+});
+
+test("R3-BLOCKING-2 & R3-BLOCKING-3: time_stop (maxBars/maxDays/forceExit) + ELSE IF round-trips and true foreign graphs stay locked", () => {
+  const cases: Array<{ label: string; timeStop: ReturnType<typeof createStarterState>["risk"]["timeStop"]; expectRiskNode: boolean }> = [
+    { label: "maxBars=5 enabled=true", timeStop: { enabled: true, forceExitAtHhmm: "", maxBars: 5, maxDays: null }, expectRiskNode: true },
+    { label: "maxBars=5 enabled=false", timeStop: { enabled: false, forceExitAtHhmm: "", maxBars: 5, maxDays: null }, expectRiskNode: true },
+    { label: "maxDays=3 enabled=true", timeStop: { enabled: true, forceExitAtHhmm: "", maxBars: null, maxDays: 3 }, expectRiskNode: true },
+    { label: "maxDays=3 enabled=false", timeStop: { enabled: false, forceExitAtHhmm: "", maxBars: null, maxDays: 3 }, expectRiskNode: true },
+    { label: "forceExitAtHhmm only", timeStop: { enabled: true, forceExitAtHhmm: "1515", maxBars: null, maxDays: null }, expectRiskNode: false },
+  ];
+
+  for (const tc of cases) {
+    let state = createStarterState("trend", []);
+    state = {
+      ...state,
+      risk: {
+        ...state.risk,
+        timeStop: tc.timeStop,
+      },
+    };
+    state = upsertElseIfBranch(state, "entry", "b1", "close > 100", "buy");
+    const riskNode = state.algorithm.graph.nodes.find((n) => n.id === "risk_time_stop");
+    assert.equal(Boolean(riskNode), tc.expectRiskNode, `${tc.label}: risk_time_stop presence`);
+    if (riskNode) {
+      assert.equal("max_days" in (riskNode.data ?? {}), false, `${tc.label}: max_days must NEVER appear in risk node.data`);
+      if (tc.timeStop.maxBars) {
+        assert.equal(riskNode.data?.max_bars, tc.timeStop.maxBars, `${tc.label}: max_bars in node.data`);
+      }
+    }
+
+    const dumped = buildYamlString(state);
+    const reloaded = parseYamlToBuilderState(dumped);
+    assert.deepEqual(reloaded.validationErrors, [], `${tc.label}: validation errors on reload`);
+    assert.equal(hasUnmergeableForeignGraph(reloaded.state), false, `${tc.label}: must not be locked as foreign`);
+  }
+
+  // True foreign graph check: hand-edited risk_time_stop.data.max_bars = 99 vs risk.time_stop.max_bars = 5
+  let foreignRisk = createStarterState("trend", []);
+  foreignRisk = {
+    ...foreignRisk,
+    risk: {
+      ...foreignRisk.risk,
+      timeStop: { enabled: true, forceExitAtHhmm: "", maxBars: 5, maxDays: null },
+    },
+  };
+  foreignRisk = upsertElseIfBranch(foreignRisk, "entry", "b1", "close > 100", "buy");
+  const tamperedRisk = {
+    ...foreignRisk,
+    algorithm: {
+      ...foreignRisk.algorithm,
+      graph: {
+        ...foreignRisk.algorithm.graph,
+        nodes: foreignRisk.algorithm.graph.nodes.map((n) =>
+          n.id === "risk_time_stop" ? { ...n, data: { rule: "time_stop", max_bars: 99 } } : n,
+        ),
+      },
+    },
+  };
+  assert.equal(hasUnmergeableForeignGraph(tamperedRisk), true, "hand-edited risk_time_stop max_bars mismatch must remain locked as foreign");
 });
