@@ -140,6 +140,8 @@ export function StrategyFlowEditor({
   selectionRequestKey,
   deletedStrategyEvent,
   newStrategyRequestKey,
+  onNewStrategyRequestHandled,
+  onDeletedStrategyEventHandled,
   onActiveStrategyChange,
   onStrategiesMutated,
   legacyCustomStrategiesSlot,
@@ -267,7 +269,7 @@ export function StrategyFlowEditor({
   >(new Map());
   const lastExternalKeyRef = useRef<number | undefined>(undefined);
   const lastStrategyOpenReqKeyRef = useRef<number | undefined>(undefined);
-  const lastNewKeyRef = useRef<number | undefined>(newStrategyRequestKey);
+  const lastNewKeyRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     const ord = state.strategyOrder;
@@ -878,7 +880,13 @@ export function StrategyFlowEditor({
 
   // Handle strategy deleted from host tree
   useEffect(() => {
-    if (!deletedStrategyEvent || deletedStrategyEvent.key === lastDeletedKeyRef.current) return;
+    if (!deletedStrategyEvent) return;
+    if (deletedStrategyEvent.key === lastDeletedKeyRef.current) {
+      if (deletedStrategyEvent.phase !== "started") {
+        onDeletedStrategyEventHandled?.(deletedStrategyEvent.key);
+      }
+      return;
+    }
     lastDeletedKeyRef.current = deletedStrategyEvent.key;
     if (deletedStrategyEvent.phase === "started") {
       pendingExternalDeleteRef.current.set(deletedStrategyEvent.id, {
@@ -890,6 +898,7 @@ export function StrategyFlowEditor({
     }
     if (deletedStrategyEvent.phase === "failed") {
       pendingExternalDeleteRef.current.delete(deletedStrategyEvent.id);
+      onDeletedStrategyEventHandled?.(deletedStrategyEvent.key);
       return;
     }
     const snap = pendingExternalDeleteRef.current.get(deletedStrategyEvent.id);
@@ -908,15 +917,17 @@ export function StrategyFlowEditor({
       isDeletedStrategyOpen,
       hasUnsavedEdits,
     });
+    onDeletedStrategyEventHandled?.(deletedStrategyEvent.key);
     void refreshLists();
-  }, [deletedStrategyEvent, finalizeDeletedStrategy, refreshLists]);
+  }, [deletedStrategyEvent, finalizeDeletedStrategy, onDeletedStrategyEventHandled, refreshLists]);
 
   useEffect(() => {
     if (!newStrategyRequestKey || newStrategyRequestKey === lastNewKeyRef.current) return;
     lastNewKeyRef.current = newStrategyRequestKey;
     cancelInFlightFetch();
     setTemplateDialogOpen(true);
-  }, [cancelInFlightFetch, newStrategyRequestKey]);
+    onNewStrategyRequestHandled?.(newStrategyRequestKey);
+  }, [cancelInFlightFetch, newStrategyRequestKey, onNewStrategyRequestHandled]);
 
   useEffect(() => {
     if (!externalOpenRequest || externalOpenRequest.key === lastExternalKeyRef.current) return;
@@ -1009,19 +1020,21 @@ export function StrategyFlowEditor({
       onStrategiesMutated?.({ kind: wasTemplate ? "duplicated" : "saved", id: saved.id });
       if (sessionKeyRef.current !== sessionAtSave) {
         if (artifactRef.current?.id === saved.id) {
-          const fetchingOther =
-            fetchingTargetIdRef.current !== null && fetchingTargetIdRef.current !== saved.id;
           artifactRef.current = saved;
           setArtifact(saved);
           setSavedSource(saved.yaml);
           setBaseDoc({ source: saved.yaml, state: targetState });
-          if (!dirtyRef.current && !unsavedDialogOpenRef.current && !fetchingOther) {
+          if (!dirtyRef.current && !unsavedDialogOpenRef.current) {
             setState(targetState);
             setOrderOffsetUnit(strategyOrderOffsetModeOf(targetState.strategyOrder));
             lastOpenedYamlRef.current = saved.yaml;
             lastValidYamlRef.current = saved.yaml;
             setNotice(
               wasTemplate ? `'${saved.name}' 새 전략으로 복제 저장했습니다.` : `'${saved.name}' 전략을 저장했습니다.`,
+            );
+          } else {
+            setNotice(
+              `'${saved.name}' 전략의 앞서 요청한 저장이 서버에 반영되었습니다. 현재 화면은 이전 버전에서 수정 중이므로 그대로 [저장]하면 현재 화면 내용으로 덮어쓰며, 둘 다 남기려면 [복제]를 사용하세요.`,
             );
           }
         }
@@ -1291,8 +1304,6 @@ export function StrategyFlowEditor({
         await refreshLists();
         onStrategiesMutated?.({ kind: "saved", id: restored.id });
         const isRestoredStrategyOpen = artifactRef.current?.id === restored.id;
-        const fetchingOther =
-          fetchingTargetIdRef.current !== null && fetchingTargetIdRef.current !== restored.id;
         const hasUnsavedEditsOnRestored =
           isRestoredStrategyOpen &&
           (sessionKeyRef.current === sessionAtStart ? stateRef.current !== stateAtStart : dirtyRef.current);
@@ -1303,8 +1314,7 @@ export function StrategyFlowEditor({
             !unsavedDialogOpenRef.current) ||
           (isRestoredStrategyOpen &&
             !hasUnsavedEditsOnRestored &&
-            !unsavedDialogOpenRef.current &&
-            !fetchingOther)
+            !unsavedDialogOpenRef.current)
         ) {
           applyOpenedYaml(restored.yaml, restored, `'${restored.name}' 전략을 선택한 버전으로 복원했습니다.`);
           if (yamlDialogOpenRef.current) {

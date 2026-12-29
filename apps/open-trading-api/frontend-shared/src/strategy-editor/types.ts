@@ -106,6 +106,10 @@ export interface StrategyFlowEditorProps {
   } | null;
   /** Counter bumped when host requests opening "+ 새 전략 / 템플릿". */
   newStrategyRequestKey?: number;
+  /** Called after a newStrategyRequestKey has been consumed so remounts do not replay it. */
+  onNewStrategyRequestHandled?: (key: number) => void;
+  /** Called after a non-"started" deletedStrategyEvent has been handled or skipped on mount. */
+  onDeletedStrategyEventHandled?: (key: number) => void;
   /** Optional callback fired whenever active YAML/state/dirty changes. */
   onActiveStrategyChange?: (ctx: ActiveStrategyContext) => void;
   /** Optional callback fired after save / duplicate / delete mutations so host tree refreshes. */

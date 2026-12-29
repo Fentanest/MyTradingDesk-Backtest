@@ -2405,6 +2405,8 @@ export default function BacktestPage() {
           selectionRequestKey={hostSelection.key}
           deletedStrategyEvent={workbenchSync.deletedStrategyEvent}
           newStrategyRequestKey={workbenchSync.newStrategyRequestKey}
+          onDeletedStrategyEventHandled={workbenchStore.consumeDeletedStrategyEvent}
+          onNewStrategyRequestHandled={workbenchStore.consumeNewStrategyRequest}
           externalOpenRequest={editorExternalOpen}
           strategyOpenRequest={editorStrategyOpenRequest}
           previewContext={{

@@ -41,6 +41,8 @@ const initialState: WorkbenchSyncState = {
 };
 
 let currentState: WorkbenchSyncState = initialState;
+let nextNewSeq = 0;
+let nextDeleteSeq = 0;
 const listeners = new Set<(state: WorkbenchSyncState) => void>();
 
 function emit(next: Partial<WorkbenchSyncState>) {
@@ -76,7 +78,7 @@ export const workbenchStore = {
         id,
         name,
         phase: "started",
-        key: (currentState.deletedStrategyEvent?.key ?? 0) + 1,
+        key: ++nextDeleteSeq,
       },
     });
   },
@@ -86,7 +88,7 @@ export const workbenchStore = {
         id,
         name,
         phase: "failed",
-        key: (currentState.deletedStrategyEvent?.key ?? 0) + 1,
+        key: ++nextDeleteSeq,
       },
     });
   },
@@ -96,17 +98,31 @@ export const workbenchStore = {
         id,
         name,
         phase: "completed",
-        key: (currentState.deletedStrategyEvent?.key ?? 0) + 1,
+        key: ++nextDeleteSeq,
       },
       strategiesRefreshKey: currentState.strategiesRefreshKey + 1,
     });
   },
   requestNewStrategy() {
     emit({
-      newStrategyRequestKey: currentState.newStrategyRequestKey + 1,
+      newStrategyRequestKey: ++nextNewSeq,
       requestedTab: "design",
       tabRequestKey: currentState.tabRequestKey + 1,
     });
+  },
+  consumeNewStrategyRequest(key: number) {
+    if (currentState.newStrategyRequestKey !== key) return;
+    emit({ newStrategyRequestKey: 0 });
+  },
+  consumeDeletedStrategyEvent(key: number) {
+    if (
+      !currentState.deletedStrategyEvent ||
+      currentState.deletedStrategyEvent.key !== key ||
+      currentState.deletedStrategyEvent.phase === "started"
+    ) {
+      return;
+    }
+    emit({ deletedStrategyEvent: null });
   },
   notifyStrategiesChanged() {
     emit({ strategiesRefreshKey: currentState.strategiesRefreshKey + 1 });

@@ -40,6 +40,8 @@ interface StrategyEditorProps {
   selectionRequestKey?: number;
   deletedStrategyEvent?: StrategyFlowEditorProps["deletedStrategyEvent"];
   newStrategyRequestKey?: number;
+  onNewStrategyRequestHandled?: StrategyFlowEditorProps["onNewStrategyRequestHandled"];
+  onDeletedStrategyEventHandled?: StrategyFlowEditorProps["onDeletedStrategyEventHandled"];
   externalOpenRequest?: StrategyFlowEditorProps["externalOpenRequest"];
   strategyOpenRequest?: StrategyFlowEditorProps["strategyOpenRequest"];
   previewContext?: {
@@ -59,6 +61,8 @@ export function StrategyEditor({
   selectionRequestKey,
   deletedStrategyEvent,
   newStrategyRequestKey,
+  onNewStrategyRequestHandled,
+  onDeletedStrategyEventHandled,
   externalOpenRequest,
   strategyOpenRequest,
   previewContext,
@@ -209,6 +213,8 @@ export function StrategyEditor({
       selectionRequestKey={selectionRequestKey}
       deletedStrategyEvent={deletedStrategyEvent}
       newStrategyRequestKey={newStrategyRequestKey}
+      onNewStrategyRequestHandled={onNewStrategyRequestHandled}
+      onDeletedStrategyEventHandled={onDeletedStrategyEventHandled}
       externalOpenRequest={externalOpenRequest}
       strategyOpenRequest={strategyOpenRequest}
       onActiveStrategyChange={onActiveStrategyChange}
