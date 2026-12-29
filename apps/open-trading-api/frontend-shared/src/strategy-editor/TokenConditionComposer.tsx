@@ -332,11 +332,12 @@ export function TokenConditionComposer({
   const [slopeBarsDraft, setSlopeBarsDraft] = useState<string>(() =>
     condition.slopeBars !== undefined ? String(condition.slopeBars) : "",
   );
-  const [stageActionValueDraft, setStageActionValueDraft] = useState<string>(() =>
-    condition.stageAction && condition.stageAction.type !== "none"
-      ? String(condition.stageAction.value ?? "")
-      : "",
-  );
+  const [stageActionValueDraft, setStageActionValueDraft] = useState<string>(() => {
+    if (!condition.stageAction || condition.stageAction.type === "none") return "";
+    const v = condition.stageAction.value;
+    if (typeof v === "number" && Number.isNaN(v)) return "";
+    return String(v ?? "");
+  });
 
   useEffect(() => {
     const idChanged = prevCondIdRef.current !== condition.id;
@@ -384,10 +385,14 @@ export function TokenConditionComposer({
     });
     setStageActionValueDraft((prev) => {
       if (!condition.stageAction || condition.stageAction.type === "none") return "";
-      if (idChanged) return String(condition.stageAction.value ?? "");
-      return draftMatchesOperandValue(prev, condition.stageAction.value)
-        ? prev
-        : String(condition.stageAction.value ?? "");
+      const v = condition.stageAction.value;
+      if (typeof v === "number" && Number.isNaN(v)) {
+        if (idChanged) return "";
+        const trimmed = prev.trim();
+        return trimmed === "" || !Number.isFinite(Number(trimmed)) ? prev : "";
+      }
+      if (idChanged) return String(v ?? "");
+      return draftMatchesOperandValue(prev, v) ? prev : String(v ?? "");
     });
   }, [
     condition.id,
@@ -848,6 +853,7 @@ export function TokenConditionComposer({
                 값
                 <input
                   type="text"
+                  inputMode="decimal"
                   className="ds-input"
                   style={{ width: 80 }}
                   value={stageActionValueDraft}
@@ -855,14 +861,8 @@ export function TokenConditionComposer({
                     const raw = e.target.value;
                     setStageActionValueDraft(raw);
                     const trimmed = raw.trim();
-                    const nextVal: number | string =
-                      trimmed === ""
-                        ? ""
-                        : trimmed.startsWith("$")
-                          ? trimmed
-                          : Number.isFinite(Number(trimmed))
-                            ? Number(trimmed)
-                            : trimmed;
+                    const nextVal =
+                      trimmed !== "" && Number.isFinite(Number(trimmed)) ? Number(trimmed) : Number.NaN;
                     onUpdate({
                       stageAction: {
                         ...condition.stageAction!,
@@ -872,6 +872,20 @@ export function TokenConditionComposer({
                   }}
                 />
               </label>
+              {condition.stageAction.sizingBasis !== "strategy_default" &&
+                !(
+                  typeof condition.stageAction.value === "number" &&
+                  Number.isFinite(condition.stageAction.value) &&
+                  condition.stageAction.value > 0
+                ) && (
+                  <span
+                    role="alert"
+                    data-testid="stage-action-value-error"
+                    style={{ fontSize: 12, color: "var(--ds-danger)", flexBasis: "100%" }}
+                  >
+                    분할매매 비중·수량 값을 0보다 큰 숫자로 입력해 주세요.
+                  </span>
+                )}
             </>
           )}
         </div>

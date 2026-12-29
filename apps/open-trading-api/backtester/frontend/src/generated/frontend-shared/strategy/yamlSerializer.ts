@@ -408,7 +408,18 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
   for (const [name, keys] of Object.entries(state.riskDeclaredKeys || {})) {
     const rule = rules[name as keyof typeof rules];
     // 가져온 문서가 적은 키(꺼진 블록 포함)를 다시 적되, 켜진 블록이 쓰는 키(예: 켠 뒤의 필수 값)는 잃지 않는다.
-    const declared = rule && Object.fromEntries(Object.entries(rule).filter(([key, value]) => (keys.includes(key) || key === "enabled") && value !== null && value !== undefined));
+    // 꺼진 규칙의 빈 입력(NaN)은 YAML에 .nan으로 적지 않도록 제외한다.
+    const declared =
+      rule &&
+      Object.fromEntries(
+        Object.entries(rule).filter(
+          ([key, value]) =>
+            (keys.includes(key) || key === "enabled") &&
+            value !== null &&
+            value !== undefined &&
+            (rule.enabled || !(typeof value === "number" && Number.isNaN(value))),
+        ),
+      );
     if (rule) Object.assign(result.risk, { [name]: { ...result.risk[name as keyof typeof rules], ...declared } });
   }
   return normalizeDocument(result as KisStrategyFile) as YamlStrategy;

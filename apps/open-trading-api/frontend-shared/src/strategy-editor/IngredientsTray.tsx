@@ -10,7 +10,7 @@ import type {
 } from "../strategy/builder-types";
 import { INDICATORS, PARAM_REF, getIndicatorById } from "../strategy/constants";
 import { formatIndicatorChipLabel, sanitizeParamName } from "./token-composer";
-import { createIndicatorInstance } from "./flow-model";
+import { createIndicatorInstance, isIntegerIndicatorParam } from "./flow-model";
 
 function draftMatchesNumericOrParam(draft: string, val: ParamValue | undefined): boolean {
   const trimmed = draft.trim();
@@ -120,6 +120,7 @@ export function IngredientsTray({
     runtimeInput: true,
   });
   const [paramError, setParamError] = useState("");
+  const [stateError, setStateError] = useState("");
   const [stateDraft, setStateDraft] = useState<{
     name: string;
     valueType: BuilderStateVariable["valueType"];
@@ -252,16 +253,26 @@ export function IngredientsTray({
   };
 
   const handleAddState = () => {
+    setStateError("");
     const clean = stateDraft.name.trim();
-    if (!clean) return;
-    const initial: ParamValue =
-      stateDraft.valueType === "number"
-        ? Number.isFinite(Number(stateDraft.initialValue))
-          ? Number(stateDraft.initialValue)
-          : 0
-        : stateDraft.valueType === "boolean"
-          ? stateDraft.initialValue === "true"
-          : stateDraft.initialValue;
+    if (!clean) {
+      setStateError("상태 변수 이름을 입력해 주세요.");
+      return;
+    }
+    let initial: ParamValue;
+    if (stateDraft.valueType === "number") {
+      const trimmed = stateDraft.initialValue.trim();
+      const num = Number(trimmed);
+      if (trimmed === "" || !Number.isFinite(num)) {
+        setStateError("숫자 초기값을 올바르게 입력해 주세요.");
+        return;
+      }
+      initial = num;
+    } else if (stateDraft.valueType === "boolean") {
+      initial = stateDraft.initialValue === "true";
+    } else {
+      initial = stateDraft.initialValue;
+    }
     onAddStateVar(clean, stateDraft.valueType, initial);
     setStateDraft({ name: "", valueType: "number", initialValue: "0" });
     setPopover("none");
@@ -384,7 +395,10 @@ export function IngredientsTray({
         <button
           type="button"
           className="sfe-chip-add"
-          onClick={() => setPopover(popover === "add_state" ? "none" : "add_state")}
+          onClick={() => {
+            setStateError("");
+            setPopover(popover === "add_state" ? "none" : "add_state");
+          }}
         >
           <Plus className="ds-icon ds-icon--sm" size={12} /> 변수 추가
         </button>
@@ -483,6 +497,17 @@ export function IngredientsTray({
                   style={{ fontSize: 12, color: "var(--ds-danger)", flexBasis: "100%" }}
                 >
                   {paramLabel}: 숫자 또는 $매개변수를 입력해 주세요.
+                </span>
+              );
+            }
+            if (typeof val === "number" && isIntegerIndicatorParam(p) && !Number.isInteger(val)) {
+              return (
+                <span
+                  key={`err-int:${p.name}`}
+                  role="alert"
+                  style={{ fontSize: 12, color: "var(--ds-danger)", flexBasis: "100%" }}
+                >
+                  {paramLabel}: 1 이상의 정수로 입력해 주세요.
                 </span>
               );
             }
@@ -692,7 +717,10 @@ export function IngredientsTray({
               style={{ width: 140 }}
               placeholder="streak_count"
               value={stateDraft.name}
-              onChange={(e) => setStateDraft((prev) => ({ ...prev, name: e.target.value }))}
+              onChange={(e) => {
+                setStateError("");
+                setStateDraft((prev) => ({ ...prev, name: e.target.value }));
+              }}
             />
           </label>
           <label className="sfe-field">
@@ -700,13 +728,14 @@ export function IngredientsTray({
             <select
               className="ds-select"
               value={stateDraft.valueType}
-              onChange={(e) =>
+              onChange={(e) => {
+                setStateError("");
                 setStateDraft((prev) => ({
                   ...prev,
                   valueType: e.target.value as BuilderStateVariable["valueType"],
                   initialValue: e.target.value === "boolean" ? "false" : e.target.value === "number" ? "0" : "",
-                }))
-              }
+                }));
+              }}
             >
               <option value="number">숫자</option>
               <option value="boolean">참/거짓</option>
@@ -715,18 +744,47 @@ export function IngredientsTray({
           </label>
           <label className="sfe-field">
             초기값
-            <input
-              type="text"
-              className="ds-input"
-              style={{ width: 96 }}
-              value={stateDraft.initialValue}
-              onChange={(e) => setStateDraft((prev) => ({ ...prev, initialValue: e.target.value }))}
-            />
+            {stateDraft.valueType === "boolean" ? (
+              <select
+                className="ds-select"
+                value={stateDraft.initialValue === "true" ? "true" : "false"}
+                onChange={(e) => {
+                  setStateError("");
+                  setStateDraft((prev) => ({ ...prev, initialValue: e.target.value }));
+                }}
+              >
+                <option value="false">거짓 (false)</option>
+                <option value="true">참 (true)</option>
+              </select>
+            ) : (
+              <input
+                type="text"
+                className="ds-input"
+                style={{ width: 96 }}
+                value={stateDraft.initialValue}
+                onChange={(e) => {
+                  setStateError("");
+                  setStateDraft((prev) => ({ ...prev, initialValue: e.target.value }));
+                }}
+              />
+            )}
           </label>
+          {stateError && (
+            <span role="alert" data-testid="state-var-error" style={{ fontSize: 12, color: "var(--ds-danger)", flexBasis: "100%" }}>
+              {stateError}
+            </span>
+          )}
           <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" onClick={handleAddState}>
             변수 추가
           </button>
-          <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setPopover("none")}>
+          <button
+            type="button"
+            className="ds-btn ds-btn--secondary ds-btn--sm"
+            onClick={() => {
+              setStateError("");
+              setPopover("none");
+            }}
+          >
             닫기
           </button>
         </div>

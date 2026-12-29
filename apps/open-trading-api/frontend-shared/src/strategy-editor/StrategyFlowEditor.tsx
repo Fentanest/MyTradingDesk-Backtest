@@ -24,9 +24,13 @@ import type {
   PositionSizingBasis,
 } from "../strategy/builder-types";
 import { buildYamlStrategy, serializeYamlStrategy } from "../strategy/yamlSerializer";
-import { humanizeYamlBuildError } from "../strategy/yamlNormalization";
+import { humanizeYamlBuildError, isValidOrEmptyHhmm } from "../strategy/yamlNormalization";
 import { PARAM_REF, getIndicatorById } from "../strategy/constants";
-import { strategyOrderBacktestOnlyNotice, strategyOrderErrors } from "../strategy/riskValidation";
+import {
+  riskManagementErrors,
+  strategyOrderBacktestOnlyNotice,
+  strategyOrderErrors,
+} from "../strategy/riskValidation";
 import {
   normalizeStrategyTimeframe,
   type CanonicalStrategyTimeframe,
@@ -52,6 +56,7 @@ import {
   findIngredientUsages,
   generateStrategySlug,
   hasUnmergeableForeignGraph,
+  isIntegerIndicatorParam,
   parseYamlToBuilderState,
   removeElseIfBranch,
   removeGraphNode,
@@ -67,6 +72,7 @@ import {
 } from "./flow-model";
 import {
   POSITION_SIZING_BASIS_OPTIONS,
+  TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE,
   atrRiskSizingErrors,
   formatPositionSizingSummary,
   setStrategyOrderOffset,
@@ -75,12 +81,13 @@ import {
   sizingBasisChange,
   strategyOrderOffsetModeOf,
   strategyOrderTypeOf,
+  takeProfitNeedsStopLoss,
   type StrategyOrderOffsetMode,
   type StrategyOrderTypeChoice,
 } from "./risk-sizing-helpers";
 import { IngredientsTray } from "./IngredientsTray";
 import { BooleanBracketGroup } from "./BooleanBracketGroup";
-import { StandingProtectionBar } from "./StandingProtectionBar";
+import { NumericDraftInput, StandingProtectionBar } from "./StandingProtectionBar";
 import type {
   SignalPreviewDockLayout,
   StrategyFlowEditorProps,
@@ -101,6 +108,28 @@ const QUICK_TIMEFRAMES: readonly { value: CanonicalStrategyTimeframe; label: str
   { value: "60m", label: "60분" },
   { value: "1w", label: "1주" },
 ];
+
+const RAW_CODE_SUFFIX_RE = /\s*\([A-Z_]+: [^)]+\)$/;
+
+function hasInvalidStageAction(group: BuilderConditionGroup | undefined): boolean {
+  if (!group) return false;
+  for (const c of group.conditions) {
+    if (
+      c.stageAction &&
+      c.stageAction.type !== "none" &&
+      c.stageAction.sizingBasis !== "strategy_default" &&
+      !(typeof c.stageAction.value === "number" && Number.isFinite(c.stageAction.value) && c.stageAction.value > 0)
+    ) {
+      return true;
+    }
+  }
+  if (group.groups) {
+    for (const child of group.groups) {
+      if (hasInvalidStageAction(child)) return true;
+    }
+  }
+  return false;
+}
 
 export function StrategyFlowEditor({
   productMode,
@@ -139,7 +168,21 @@ export function StrategyFlowEditor({
   const [listError, setListError] = useState("");
   const [validation, setValidation] = useState<StrategyValidationSummary | null>(null);
   const [validating, setValidating] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [fetchBusy, setFetchBusy] = useState(false);
+  const mutateCountRef = useRef(0);
+  const [mutateBusy, setMutateBusy] = useState(false);
+  const beginMutate = useCallback(() => {
+    mutateCountRef.current += 1;
+    setMutateBusy(true);
+  }, []);
+  const endMutate = useCallback(() => {
+    mutateCountRef.current = Math.max(0, mutateCountRef.current - 1);
+    setMutateBusy(mutateCountRef.current > 0);
+  }, []);
+  const busy = fetchBusy || mutateBusy;
+  const [orderOffsetUnit, setOrderOffsetUnit] = useState<StrategyOrderOffsetMode>(() =>
+    strategyOrderOffsetModeOf(initialState.strategyOrder),
+  );
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
 
@@ -181,6 +224,14 @@ export function StrategyFlowEditor({
   const pendingCancelRef = useRef<(() => void) | null>(null);
   const bypassUnloadRef = useRef(false);
   const openSeqRef = useRef(0);
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+  const bumpSessionKey = useCallback(() => {
+    const next = sessionKeyRef.current + 1;
+    sessionKeyRef.current = next;
+    setSessionKey(next);
+  }, []);
+  const historySeqRef = useRef(0);
   const unsavedDialogOpenRef = useRef(unsavedDialogOpen);
   unsavedDialogOpenRef.current = unsavedDialogOpen;
   const artifactRef = useRef(artifact);
@@ -195,12 +246,24 @@ export function StrategyFlowEditor({
   const lastStrategyOpenReqKeyRef = useRef<number | undefined>(undefined);
   const lastNewKeyRef = useRef<number | undefined>(undefined);
 
+  useEffect(() => {
+    const ord = state.strategyOrder;
+    if (!ord || strategyOrderTypeOf(ord) === "market") {
+      setOrderOffsetUnit("pct");
+    } else if (ord.offset_ticks !== undefined) {
+      setOrderOffsetUnit("ticks");
+    } else if (ord.offset_pct !== undefined) {
+      setOrderOffsetUnit("pct");
+    }
+  }, [state.strategyOrder]);
+
   const lastValidYamlRef = useRef<string>("");
   const yamlBuild = useMemo((): {
     yaml: string;
     outputRisk: ReturnType<typeof buildYamlStrategy>["risk"] | undefined;
     buildError: string | null;
   } => {
+    const fallbackYaml = lastValidYamlRef.current || baseDoc?.source || "";
     for (const ind of state.indicators) {
       const indDef = getIndicatorById(ind.indicatorId);
       if (!indDef) continue;
@@ -215,15 +278,88 @@ export function StrategyFlowEditor({
         if (invalidString || invalidNumber) {
           const indLabel = indDef.nameKo || ind.alias;
           return {
-            yaml: lastValidYamlRef.current || baseDoc?.source || "",
+            yaml: fallbackYaml,
             outputRisk: undefined,
             buildError: `${indLabel}의 ${p.description || p.name} 값을 올바른 숫자 또는 $매개변수로 입력해 주세요.`,
+          };
+        }
+        if (typeof val === "number" && Number.isFinite(val) && isIntegerIndicatorParam(p) && !Number.isInteger(val)) {
+          const indLabel = indDef.nameKo || ind.alias;
+          return {
+            yaml: fallbackYaml,
+            outputRisk: undefined,
+            buildError: `${indLabel}의 ${p.description || p.name} 값은 1 이상의 정수로 입력해 주세요.`,
           };
         }
       }
     }
     try {
       const built = buildYamlStrategy(state);
+      if (takeProfitNeedsStopLoss(state.risk)) {
+        return {
+          yaml: fallbackYaml,
+          outputRisk: built.risk,
+          buildError: TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE,
+        };
+      }
+      if (
+        !isValidOrEmptyHhmm(state.risk.timeStop.forceExitAtHhmm) ||
+        !isValidOrEmptyHhmm(state.risk.entryWindow.allowEntryAfterHhmm) ||
+        !isValidOrEmptyHhmm(state.risk.entryWindow.allowEntryBeforeHhmm)
+      ) {
+        return {
+          yaml: fallbackYaml,
+          outputRisk: built.risk,
+          buildError: "시각은 00:00~23:59 범위의 HH:MM(예: 15:15) 형식으로 입력해 주세요.",
+        };
+      }
+      const rErrs = riskManagementErrors(state.risk, built.risk);
+      if (rErrs.length > 0) {
+        return {
+          yaml: fallbackYaml,
+          outputRisk: built.risk,
+          buildError: rErrs[0].replace(RAW_CODE_SUFFIX_RE, ""),
+        };
+      }
+      const oErrs = strategyOrderErrors(state.strategyOrder);
+      if (oErrs.length > 0) {
+        return {
+          yaml: fallbackYaml,
+          outputRisk: built.risk,
+          buildError: oErrs[0].replace(RAW_CODE_SUFFIX_RE, ""),
+        };
+      }
+      if (state.positionSizing?.enabled) {
+        if (
+          !(typeof state.positionSizing.fixedCash === "number" && state.positionSizing.fixedCash > 0) &&
+          !(Number.isFinite(state.positionSizing.value) && state.positionSizing.value > 0)
+        ) {
+          return {
+            yaml: fallbackYaml,
+            outputRisk: built.risk,
+            buildError: "진입 비중·수량 값을 0보다 큰 숫자로 입력해 주세요.",
+          };
+        }
+        const sErrs = atrRiskSizingErrors(state.positionSizing);
+        if (sErrs.length > 0) {
+          return {
+            yaml: fallbackYaml,
+            outputRisk: built.risk,
+            buildError: sErrs[0],
+          };
+        }
+      }
+      if (
+        hasInvalidStageAction(state.entry) ||
+        hasInvalidStageAction(state.trading) ||
+        hasInvalidStageAction(state.exit)
+      ) {
+        return {
+          yaml: fallbackYaml,
+          outputRisk: built.risk,
+          buildError: "분할매매 비중·수량 값을 0보다 큰 숫자로 입력해 주세요.",
+        };
+      }
       const nextYaml = baseDoc
         ? editFlowDocument(baseDoc.source, baseDoc.state, state)
         : serializeYamlStrategy(built);
@@ -231,7 +367,7 @@ export function StrategyFlowEditor({
       return { yaml: nextYaml, outputRisk: built.risk, buildError: null };
     } catch (err) {
       return {
-        yaml: lastValidYamlRef.current || baseDoc?.source || "",
+        yaml: fallbackYaml,
         outputRisk: undefined,
         buildError: humanizeYamlBuildError(err),
       };
@@ -265,10 +401,18 @@ export function StrategyFlowEditor({
     () => strategyOrderBacktestOnlyNotice(state.strategyOrder),
     [state.strategyOrder],
   );
-  const sizingErrors = useMemo(
-    () => (state.positionSizing ? atrRiskSizingErrors(state.positionSizing) : []),
-    [state.positionSizing],
-  );
+  const sizingErrors = useMemo(() => {
+    if (!state.positionSizing?.enabled) return [];
+    const errs = atrRiskSizingErrors(state.positionSizing);
+    if (
+      errs.length === 0 &&
+      !(typeof state.positionSizing.fixedCash === "number" && state.positionSizing.fixedCash > 0) &&
+      !(Number.isFinite(state.positionSizing.value) && state.positionSizing.value > 0)
+    ) {
+      return ["진입 비중·수량 값을 0보다 큰 숫자로 입력해 주세요."];
+    }
+    return errs;
+  }, [state.positionSizing]);
 
   // Sync modal dialogs
   useEffect(() => {
@@ -490,12 +634,15 @@ export function StrategyFlowEditor({
         lastSelectedIdRef.current =
           loadedArtifact && !loadedArtifact.template && !loadedArtifact.readonly ? loadedArtifact.id : null;
         artifactRef.current = loadedArtifact;
+        ++historySeqRef.current;
+        setVersions([]);
       }
       setState(nextState);
+      setOrderOffsetUnit(strategyOrderOffsetModeOf(nextState.strategyOrder));
       setBaseDoc({ source, state: nextState });
       if (!options?.asDraftEdit) {
         setArtifact(loadedArtifact);
-        setSessionKey((k) => k + 1);
+        bumpSessionKey();
         setSavedSource(loadedArtifact || options?.preserveClean ? normalizedSource : "");
       }
       setShowTradingBlock(hasAnyCondition(nextState.trading));
@@ -511,7 +658,7 @@ export function StrategyFlowEditor({
       );
       return true;
     },
-    [productMode],
+    [bumpSessionKey, productMode],
   );
 
   const confirmIfDirtyRef = useRef(confirmIfDirty);
@@ -528,12 +675,12 @@ export function StrategyFlowEditor({
     }> => {
       const seq = ++openSeqRef.current;
       const yamlBeforeFetch = yamlRef.current;
-      setBusy(true);
+      setFetchBusy(true);
       setError("");
       try {
         const loaded = await api.getStrategyYaml(id);
         if (seq !== openSeqRef.current) return { outcome: "cancelled" };
-        setBusy(false);
+        setFetchBusy(false);
         const editedDuringFetch =
           dirtyRef.current &&
           (!options?.alreadyConfirmedDirty || yamlRef.current !== yamlBeforeFetch);
@@ -585,7 +732,7 @@ export function StrategyFlowEditor({
         setError(msg);
         return { outcome: "failed", error: msg };
       } finally {
-        if (seq === openSeqRef.current) setBusy(false);
+        if (seq === openSeqRef.current) setFetchBusy(false);
       }
     },
     [api, applyOpenedYaml],
@@ -594,7 +741,7 @@ export function StrategyFlowEditor({
   const handleOpenTemplate = useCallback(
     async (id: string) => {
       const seq = ++openSeqRef.current;
-      setBusy(true);
+      setFetchBusy(true);
       setError("");
       try {
         const tpl = await api.getTemplateYaml(id);
@@ -616,7 +763,7 @@ export function StrategyFlowEditor({
         if (seq !== openSeqRef.current) return;
         setError(err instanceof Error ? err.message : "템플릿을 불러오지 못했습니다.");
       } finally {
-        if (seq === openSeqRef.current) setBusy(false);
+        if (seq === openSeqRef.current) setFetchBusy(false);
       }
     },
     [api, applyOpenedYaml],
@@ -633,7 +780,7 @@ export function StrategyFlowEditor({
     if (!keyChanged && !idChanged) return;
     lastSelectionKeyRef.current = selectionRequestKey;
     ++openSeqRef.current;
-    setBusy(false);
+    setFetchBusy(false);
     const wasDirty = dirtyRef.current;
     confirmIfDirtyRef.current(() => {
       void openStrategyByIdRef.current(selectedStrategyId, { alreadyConfirmedDirty: wasDirty });
@@ -647,27 +794,30 @@ export function StrategyFlowEditor({
     setLastDeleted({ id: deletedStrategyEvent.id, name: deletedStrategyEvent.id });
     if (artifact?.id === deletedStrategyEvent.id) {
       ++openSeqRef.current;
-      setBusy(false);
+      ++historySeqRef.current;
+      setVersions([]);
+      setFetchBusy(false);
       const fresh = createStarterState("blank", existingIds.filter((id) => id !== deletedStrategyEvent.id));
       const freshYaml = buildYamlString(fresh);
       lastSelectedIdRef.current = null;
       lastValidYamlRef.current = freshYaml;
       artifactRef.current = null;
       setState(fresh);
+      setOrderOffsetUnit(strategyOrderOffsetModeOf(fresh.strategyOrder));
       setArtifact(null);
       setBaseDoc(null);
-      setSessionKey((k) => k + 1);
+      bumpSessionKey();
       setSavedSource(freshYaml);
       setNotice("삭제된 전략을 편집기에서 닫았습니다.");
     }
     void refreshLists();
-  }, [artifact?.id, deletedStrategyEvent, existingIds, refreshLists]);
+  }, [artifact?.id, bumpSessionKey, deletedStrategyEvent, existingIds, refreshLists]);
 
   useEffect(() => {
     if (!newStrategyRequestKey || newStrategyRequestKey === lastNewKeyRef.current) return;
     lastNewKeyRef.current = newStrategyRequestKey;
     ++openSeqRef.current;
-    setBusy(false);
+    setFetchBusy(false);
     setTemplateDialogOpen(true);
   }, [newStrategyRequestKey]);
 
@@ -675,7 +825,7 @@ export function StrategyFlowEditor({
     if (!externalOpenRequest || externalOpenRequest.key === lastExternalKeyRef.current) return;
     lastExternalKeyRef.current = externalOpenRequest.key;
     ++openSeqRef.current;
-    setBusy(false);
+    setFetchBusy(false);
     confirmIfDirty(() => {
       applyOpenedYaml(
         externalOpenRequest.yaml,
@@ -690,7 +840,7 @@ export function StrategyFlowEditor({
     if (!strategyOpenRequest || strategyOpenRequest.key === lastStrategyOpenReqKeyRef.current) return;
     lastStrategyOpenReqKeyRef.current = strategyOpenRequest.key;
     ++openSeqRef.current;
-    setBusy(false);
+    setFetchBusy(false);
     const wasDirty = dirtyRef.current;
     confirmIfDirtyRef.current(
       () => {
@@ -737,40 +887,58 @@ export function StrategyFlowEditor({
       setError(buildError);
       return false;
     }
-    setBusy(true);
+    const sessionAtSave = sessionKeyRef.current;
+    const wasTemplate = isTemplate;
+    const targetState = wasTemplate ? cloneStrategyWithNewId(state, existingIds) : state;
+    const expectedHash: string | null =
+      wasTemplate ? null : artifact && !artifact.readonly ? artifact.source_sha256 : null;
+    const stateYamlAtSave = yamlRef.current;
+    const id = targetState.metadata.id || generateStrategySlug(targetState.metadata.name, existingIds);
+    const nextYaml =
+      !wasTemplate && baseDoc
+        ? editFlowDocument(baseDoc.source, baseDoc.state, targetState)
+        : buildYamlString({ ...targetState, metadata: { ...targetState.metadata, id } });
+    beginMutate();
     setError("");
     setNotice("");
     try {
-      let targetState = state;
-      let expectedHash: string | null = artifact && !artifact.readonly ? artifact.source_sha256 : null;
-      if (isTemplate) {
-        targetState = cloneStrategyWithNewId(state, existingIds);
-        expectedHash = null;
-        setState(targetState);
-      }
-      const id = targetState.metadata.id || generateStrategySlug(targetState.metadata.name, existingIds);
-      const nextYaml =
-        !isTemplate && baseDoc
-          ? editFlowDocument(baseDoc.source, baseDoc.state, targetState)
-          : buildYamlString({ ...targetState, metadata: { ...targetState.metadata, id } });
       const saved = await api.saveStrategyYaml(id, nextYaml, expectedHash);
+      setLastDeleted((prev) => (prev?.id === saved.id ? null : prev));
+      await refreshLists();
+      onStrategiesMutated?.({ kind: wasTemplate ? "duplicated" : "saved", id: saved.id });
+      if (sessionKeyRef.current !== sessionAtSave) {
+        return true;
+      }
+      const editedDuringSave = yamlRef.current !== stateYamlAtSave;
       lastSelectedIdRef.current = saved.id;
-      lastOpenedYamlRef.current = saved.yaml;
-      lastValidYamlRef.current = saved.yaml;
       artifactRef.current = saved;
       setArtifact(saved);
-      setBaseDoc({ source: saved.yaml, state: targetState });
       setSavedSource(saved.yaml);
-      setNotice(isTemplate ? `'${saved.name}' 새 전략으로 복제 저장했습니다.` : `'${saved.name}' 전략을 저장했습니다.`);
-      if (lastDeleted?.id === saved.id) setLastDeleted(null);
-      await refreshLists();
-      onStrategiesMutated?.({ kind: isTemplate ? "duplicated" : "saved", id: saved.id });
+      if (!editedDuringSave) {
+        if (wasTemplate) setState(targetState);
+        lastOpenedYamlRef.current = saved.yaml;
+        lastValidYamlRef.current = saved.yaml;
+        setBaseDoc({ source: saved.yaml, state: targetState });
+      } else {
+        if (wasTemplate) {
+          setState((prev) => ({
+            ...prev,
+            metadata: { ...prev.metadata, id: saved.id, name: targetState.metadata.name },
+          }));
+        }
+        setBaseDoc({ source: saved.yaml, state: targetState });
+      }
+      setNotice(
+        wasTemplate ? `'${saved.name}' 새 전략으로 복제 저장했습니다.` : `'${saved.name}' 전략을 저장했습니다.`,
+      );
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "전략을 저장하지 못했습니다.");
+      if (sessionKeyRef.current === sessionAtSave || unsavedDialogOpenRef.current) {
+        setError(err instanceof Error ? err.message : "전략을 저장하지 못했습니다.");
+      }
       return false;
     } finally {
-      setBusy(false);
+      endMutate();
     }
   };
 
@@ -779,52 +947,73 @@ export function StrategyFlowEditor({
       setError(buildError);
       return;
     }
-    ++openSeqRef.current;
-    setBusy(true);
+    const seqAtStart = ++openSeqRef.current;
+    setFetchBusy(false);
+    const sessionAtStart = sessionKeyRef.current;
+    const yamlAtStart = yamlRef.current;
+    const cloned = cloneStrategyWithNewId(state, existingIds);
+    const nextYaml = buildYamlString(cloned);
+    beginMutate();
     setError("");
     try {
-      const cloned = cloneStrategyWithNewId(state, existingIds);
-      const nextYaml = buildYamlString(cloned);
       const saved = await api.saveStrategyYaml(cloned.metadata.id, nextYaml, null);
-      lastSelectedIdRef.current = saved.id;
-      lastOpenedYamlRef.current = saved.yaml;
-      lastValidYamlRef.current = saved.yaml;
-      artifactRef.current = saved;
-      setState(cloned);
-      setArtifact(saved);
-      setBaseDoc({ source: saved.yaml, state: cloned });
-      setSavedSource(saved.yaml);
-      setNotice(`'${saved.name}' 전략으로 복제했습니다.`);
       await refreshLists();
       onStrategiesMutated?.({ kind: "duplicated", id: saved.id });
+      if (
+        seqAtStart === openSeqRef.current &&
+        sessionKeyRef.current === sessionAtStart &&
+        yamlRef.current === yamlAtStart &&
+        !unsavedDialogOpenRef.current
+      ) {
+        lastSelectedIdRef.current = saved.id;
+        lastOpenedYamlRef.current = saved.yaml;
+        lastValidYamlRef.current = saved.yaml;
+        artifactRef.current = saved;
+        setState(cloned);
+        setOrderOffsetUnit(strategyOrderOffsetModeOf(cloned.strategyOrder));
+        setArtifact(saved);
+        setBaseDoc({ source: saved.yaml, state: cloned });
+        setSavedSource(saved.yaml);
+        bumpSessionKey();
+        setNotice(`'${saved.name}' 전략으로 복제했습니다.`);
+      } else {
+        setNotice(`'${saved.name}' 전략을 목록에 복제 저장했습니다. 현재 편집 중인 내용은 유지됩니다.`);
+      }
     } catch (err) {
       // Never replace the currently open strategy on failed duplicate save.
-      setError(err instanceof Error ? `복제에 실패했습니다: ${err.message}` : "복제에 실패했습니다.");
+      if (sessionKeyRef.current === sessionAtStart) {
+        setError(err instanceof Error ? `복제에 실패했습니다: ${err.message}` : "복제에 실패했습니다.");
+      }
     } finally {
-      setBusy(false);
+      endMutate();
     }
   };
 
   const handleConfirmDelete = async () => {
     if (!artifact || isTemplate) return;
     ++openSeqRef.current;
-    setBusy(true);
+    setFetchBusy(false);
+    const deletedId = artifact.id;
+    const deletedName = artifact.name;
+    const deletedSha = artifact.source_sha256;
+    beginMutate();
     setError("");
     try {
-      await api.deleteStrategyYaml(artifact.id, artifact.source_sha256);
-      const deletedId = artifact.id;
-      const deletedName = artifact.name;
+      await api.deleteStrategyYaml(deletedId, deletedSha);
       const fresh = createStarterState("blank", existingIds.filter((id) => id !== deletedId));
       const freshYaml = buildYamlString(fresh);
+      ++historySeqRef.current;
+      setVersions([]);
       setDeleteDialogOpen(false);
       setLastDeleted({ id: deletedId, name: deletedName });
       lastSelectedIdRef.current = null;
       lastValidYamlRef.current = freshYaml;
       artifactRef.current = null;
       setState(fresh);
+      setOrderOffsetUnit(strategyOrderOffsetModeOf(fresh.strategyOrder));
       setArtifact(null);
       setBaseDoc(null);
-      setSessionKey((k) => k + 1);
+      bumpSessionKey();
       setSavedSource(freshYaml);
       setNotice(`'${deletedName}' 전략을 삭제했습니다. YAML · 이력 창에서 복원할 수 있습니다.`);
       await refreshLists();
@@ -832,23 +1021,26 @@ export function StrategyFlowEditor({
     } catch (err) {
       setError(err instanceof Error ? err.message : "전략을 삭제하지 못했습니다.");
     } finally {
-      setBusy(false);
+      endMutate();
     }
   };
 
   const handleOpenStarter = (kind: StarterKind) => {
     ++openSeqRef.current;
-    setBusy(false);
+    setFetchBusy(false);
     confirmIfDirty(() => {
       const starter = createStarterState(kind, existingIds);
       const starterYaml = buildYamlString(starter);
+      ++historySeqRef.current;
+      setVersions([]);
       lastSelectedIdRef.current = null;
       lastValidYamlRef.current = starterYaml;
       artifactRef.current = null;
       setState(starter);
+      setOrderOffsetUnit(strategyOrderOffsetModeOf(starter.strategyOrder));
       setBaseDoc(null);
       setArtifact(null);
-      setSessionKey((k) => k + 1);
+      bumpSessionKey();
       setSavedSource(starterYaml);
       setShowTradingBlock(false);
       setSizingOpen(false);
@@ -859,16 +1051,19 @@ export function StrategyFlowEditor({
 
   const loadHistoryForId = useCallback(
     async (targetId: string | null) => {
+      const hSeq = ++historySeqRef.current;
       setHistoryTargetId(targetId);
+      setVersions([]);
       if (targetId && api.listVersions) {
         try {
-          setVersions(await api.listVersions(targetId));
+          const list = await api.listVersions(targetId);
+          if (hSeq !== historySeqRef.current) return;
+          setVersions(list);
         } catch (err) {
+          if (hSeq !== historySeqRef.current) return;
           setVersions([]);
           setError(err instanceof Error ? err.message : "버전 이력을 불러오지 못했습니다.");
         }
-      } else {
-        setVersions([]);
       }
     },
     [api],
@@ -902,7 +1097,7 @@ export function StrategyFlowEditor({
       return;
     }
     ++openSeqRef.current;
-    setBusy(false);
+    setFetchBusy(false);
     const text = await file.text();
     confirmIfDirty(() => {
       const ok = applyOpenedYaml(text, null, `'${file.name}' 파일을 가져왔습니다. [저장]을 눌러 보관하세요.`);
@@ -926,7 +1121,7 @@ export function StrategyFlowEditor({
 
   const handleApplyYamlDraft = () => {
     ++openSeqRef.current;
-    setBusy(false);
+    setFetchBusy(false);
     const ok = applyOpenedYaml(
       yamlDraft,
       artifact && !artifact.readonly ? artifact : null,
@@ -943,25 +1138,41 @@ export function StrategyFlowEditor({
 
   const handleRestoreVersion = async (versionId: string) => {
     if (!historyTargetId || !api.restoreVersion) return;
+    const targetIdAtCall = historyTargetId;
     ++openSeqRef.current;
-    setBusy(false);
-    const isRestoringDeleted = !artifact || artifact.id !== historyTargetId || isTemplate;
+    setFetchBusy(false);
+    const isRestoringDeleted = !artifact || artifact.id !== targetIdAtCall || isTemplate;
     const expectedHash = isRestoringDeleted ? null : artifact.source_sha256;
     const run = async () => {
-      setBusy(true);
+      const seqAtStart = ++openSeqRef.current;
+      setFetchBusy(false);
+      const sessionAtStart = sessionKeyRef.current;
+      const yamlAtStart = yamlRef.current;
+      beginMutate();
       setError("");
       try {
-        const restored = await api.restoreVersion!(historyTargetId, versionId, expectedHash);
-        applyOpenedYaml(restored.yaml, restored, `'${restored.name}' 전략을 선택한 버전으로 복원했습니다.`);
-        if (lastDeleted?.id === restored.id) setLastDeleted(null);
+        const restored = await api.restoreVersion!(targetIdAtCall, versionId, expectedHash);
+        setLastDeleted((prev) => (prev?.id === restored.id ? null : prev));
         await refreshLists();
         onStrategiesMutated?.({ kind: "saved", id: restored.id });
-        if (api.listVersions) setVersions(await api.listVersions(restored.id));
-        setYamlDialogOpen(false);
+        if (
+          seqAtStart === openSeqRef.current &&
+          sessionKeyRef.current === sessionAtStart &&
+          yamlRef.current === yamlAtStart &&
+          !unsavedDialogOpenRef.current
+        ) {
+          applyOpenedYaml(restored.yaml, restored, `'${restored.name}' 전략을 선택한 버전으로 복원했습니다.`);
+          await loadHistoryForId(restored.id);
+          setYamlDialogOpen(false);
+        } else {
+          setNotice(`'${restored.name}' 전략을 선택한 버전으로 복원했습니다. 현재 편집 중인 내용은 유지됩니다.`);
+        }
       } catch (err) {
-        setError(err instanceof Error ? err.message : "버전 복원에 실패했습니다.");
+        if (sessionKeyRef.current === sessionAtStart) {
+          setError(err instanceof Error ? err.message : "버전 복원에 실패했습니다.");
+        }
       } finally {
-        setBusy(false);
+        endMutate();
       }
     };
     confirmIfDirty(() => {
@@ -1067,9 +1278,8 @@ export function StrategyFlowEditor({
   const userStrategies = strategies.filter((s) => !templateIds.has(s.id));
 
   const orderType = strategyOrderTypeOf(state.strategyOrder);
-  const orderOffsetMode = strategyOrderOffsetModeOf(state.strategyOrder);
   const orderTif = state.strategyOrder?.time_in_force === "DAY" ? "DAY" : "BAR";
-  const orderOffsetVal = orderOffsetMode === "ticks" ? state.strategyOrder?.offset_ticks : state.strategyOrder?.offset_pct;
+  const orderOffsetVal = orderOffsetUnit === "ticks" ? state.strategyOrder?.offset_ticks : state.strategyOrder?.offset_pct;
 
   const previewNode = renderSignalPreview ? (
     <aside className="sfe-preview-dock" aria-label="예상 매수·매도 타점 미리보기">
@@ -1125,7 +1335,7 @@ export function StrategyFlowEditor({
               const id = e.target.value;
               if (!id) return;
               ++openSeqRef.current;
-              setBusy(false);
+              setFetchBusy(false);
               const wasDirty = dirtyRef.current;
               confirmIfDirty(() => {
                 if (templateIds.has(id) && !userStrategies.some((s) => s.id === id)) {
@@ -1199,7 +1409,7 @@ export function StrategyFlowEditor({
             className="ds-btn ds-btn--secondary ds-btn--sm"
             onClick={() => {
               ++openSeqRef.current;
-              setBusy(false);
+              setFetchBusy(false);
               setTemplateDialogOpen(true);
             }}
           >
@@ -1513,39 +1723,53 @@ export function StrategyFlowEditor({
                         className="ds-select"
                         aria-label="가격 오프셋 단위"
                         style={{ fontSize: 12, padding: "2px 6px" }}
-                        value={orderOffsetMode}
+                        value={orderOffsetUnit}
                         onChange={(e) => {
                           const mode = e.target.value as StrategyOrderOffsetMode;
+                          setOrderOffsetUnit(mode);
+                          const nextVal =
+                            orderOffsetVal === undefined || Number.isNaN(orderOffsetVal)
+                              ? orderType === "stop"
+                                ? 1
+                                : null
+                              : mode === "ticks"
+                                ? Math.trunc(orderOffsetVal)
+                                : orderOffsetVal;
                           mutateState((prev) => ({
                             ...prev,
-                            strategyOrder: setStrategyOrderOffset(
-                              prev.strategyOrder,
-                              mode,
-                              orderOffsetVal ?? (orderType === "stop" ? 1 : 0),
-                            ),
+                            strategyOrder: setStrategyOrderOffset(prev.strategyOrder, mode, nextVal),
                           }));
                         }}
                       >
                         <option value="pct">%</option>
                         <option value="ticks">틱</option>
                       </select>
-                      <input
-                        type="number"
-                        step={orderOffsetMode === "ticks" ? "1" : "0.1"}
+                      <NumericDraftInput
+                        ariaLabel="가격 오프셋"
+                        title="가격 오프셋"
                         className="ds-input"
                         style={{ width: 72, padding: "2px 6px", fontSize: 12 }}
-                        title="가격 오프셋"
-                        value={orderOffsetVal ?? ""}
-                        onChange={(e) => {
-                          const raw = e.target.value.trim();
-                          mutateState((prev) => ({
-                            ...prev,
-                            strategyOrder: setStrategyOrderOffset(
-                              prev.strategyOrder,
-                              orderOffsetMode,
-                              raw === "" ? null : Number(raw),
-                            ),
-                          }));
+                        integer={orderOffsetUnit === "ticks"}
+                        value={orderOffsetVal}
+                        emptyValue={null}
+                        onChange={(v) => {
+                          mutateState((prev) => {
+                            if (!prev.strategyOrder || strategyOrderTypeOf(prev.strategyOrder) === "market") {
+                              return prev;
+                            }
+                            if (v !== null && Number.isNaN(v)) {
+                              const nextOrder = { ...prev.strategyOrder };
+                              delete nextOrder.offset_pct;
+                              delete nextOrder.offset_ticks;
+                              if (orderOffsetUnit === "ticks") nextOrder.offset_ticks = Number.NaN;
+                              else nextOrder.offset_pct = Number.NaN;
+                              return { ...prev, strategyOrder: nextOrder };
+                            }
+                            return {
+                              ...prev,
+                              strategyOrder: setStrategyOrderOffset(prev.strategyOrder, orderOffsetUnit, v),
+                            };
+                          });
                         }}
                       />
                       <select
@@ -1647,19 +1871,16 @@ export function StrategyFlowEditor({
                         </label>
                         <label className="sfe-field">
                           값 ({POSITION_SIZING_BASIS_OPTIONS.find((o) => o.value === state.positionSizing!.basis)?.unit ?? ""})
-                          <input
-                            type="number"
-                            step="any"
-                            min={0.01}
+                          <NumericDraftInput
                             className="ds-input"
                             style={{ width: 96 }}
                             value={state.positionSizing.value}
-                            onChange={(e) => {
-                              const num = Number(e.target.value);
-                              if (!Number.isFinite(num)) return;
+                            emptyValue={Number.NaN}
+                            integer={false}
+                            onChange={(v) => {
                               mutateState((prev) => ({
                                 ...prev,
-                                positionSizing: { ...prev.positionSizing!, value: num },
+                                positionSizing: { ...prev.positionSizing!, value: v ?? Number.NaN },
                               }));
                             }}
                           />
@@ -1668,38 +1889,36 @@ export function StrategyFlowEditor({
                           <>
                             <label className="sfe-field">
                               ATR 기간
-                              <input
-                                type="number"
-                                min={1}
+                              <NumericDraftInput
+                                integer
                                 className="ds-input"
                                 style={{ width: 76 }}
-                                value={state.positionSizing.atrPeriod ?? 14}
-                                onChange={(e) => {
-                                  const num = Math.trunc(Number(e.target.value));
-                                  if (!Number.isFinite(num)) return;
-                                  mutateState((prev) => ({
-                                    ...prev,
-                                    positionSizing: { ...prev.positionSizing!, atrPeriod: num },
-                                  }));
+                                value={state.positionSizing.atrPeriod}
+                                emptyValue={null}
+                                onChange={(v) => {
+                                  mutateState((prev) => {
+                                    const next = { ...prev.positionSizing! };
+                                    if (v === null) delete next.atrPeriod;
+                                    else next.atrPeriod = v;
+                                    return { ...prev, positionSizing: next };
+                                  });
                                 }}
                               />
                             </label>
                             <label className="sfe-field">
                               ATR 배수
-                              <input
-                                type="number"
-                                step="0.1"
-                                min={0.1}
+                              <NumericDraftInput
                                 className="ds-input"
                                 style={{ width: 76 }}
-                                value={state.positionSizing.atrMultiplier ?? 2}
-                                onChange={(e) => {
-                                  const num = Number(e.target.value);
-                                  if (!Number.isFinite(num)) return;
-                                  mutateState((prev) => ({
-                                    ...prev,
-                                    positionSizing: { ...prev.positionSizing!, atrMultiplier: num },
-                                  }));
+                                value={state.positionSizing.atrMultiplier}
+                                emptyValue={null}
+                                onChange={(v) => {
+                                  mutateState((prev) => {
+                                    const next = { ...prev.positionSizing! };
+                                    if (v === null) delete next.atrMultiplier;
+                                    else next.atrMultiplier = v;
+                                    return { ...prev, positionSizing: next };
+                                  });
                                 }}
                               />
                             </label>
@@ -2264,7 +2483,7 @@ export function StrategyFlowEditor({
                 className="sfe-template-card"
                 onClick={() => {
                   ++openSeqRef.current;
-                  setBusy(false);
+                  setFetchBusy(false);
                   confirmIfDirty(() => {
                     void handleOpenTemplate(tpl.id);
                   });
@@ -2285,6 +2504,8 @@ export function StrategyFlowEditor({
         ref={yamlDialogRef}
         className="sfe-dialog"
         onClose={() => {
+          ++historySeqRef.current;
+          setVersions([]);
           setYamlDialogOpen(false);
           setYamlDialogError("");
         }}
@@ -2292,7 +2513,15 @@ export function StrategyFlowEditor({
         <div className="sfe-dialog-body">
           <div className="sfe-block-header">
             <h2 style={{ margin: 0, fontSize: 16 }}>YAML 가져오기 · 내보내기 · 버전 이력</h2>
-            <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setYamlDialogOpen(false)}>
+            <button
+              type="button"
+              className="ds-btn ds-btn--secondary ds-btn--sm"
+              onClick={() => {
+                ++historySeqRef.current;
+                setVersions([]);
+                setYamlDialogOpen(false);
+              }}
+            >
               닫기
             </button>
           </div>
@@ -2381,6 +2610,11 @@ export function StrategyFlowEditor({
           <p style={{ margin: 0, fontSize: 13, color: "var(--ds-ink-secondary)" }}>
             <strong>{artifact?.name}</strong> 전략을 삭제할까요? 삭제 직전 버전은 서버 이력에 보관되며, [YAML · 이력]에서 복원할 수 있습니다.
           </p>
+          {error && (
+            <div className="sfe-banner sfe-banner--error" role="alert" data-testid="dialog-save-error">
+              <span style={{ whiteSpace: "pre-wrap" }}>{error}</span>
+            </div>
+          )}
           <div className="sfe-composer-row" style={{ justifyContent: "flex-end" }}>
             <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setDeleteDialogOpen(false)}>
               취소
@@ -2412,6 +2646,11 @@ export function StrategyFlowEditor({
           <p style={{ margin: 0, fontSize: 13, color: "var(--ds-ink-secondary)" }}>
             편집 중인 전략에 저장하지 않은 수정 내용이 있습니다. 이동하기 전에 저장할까요?
           </p>
+          {error && (
+            <div className="sfe-banner sfe-banner--error" role="alert" data-testid="dialog-save-error">
+              <span style={{ whiteSpace: "pre-wrap" }}>{error}</span>
+            </div>
+          )}
           <div className="sfe-composer-row" style={{ justifyContent: "flex-end" }}>
             <button
               type="button"

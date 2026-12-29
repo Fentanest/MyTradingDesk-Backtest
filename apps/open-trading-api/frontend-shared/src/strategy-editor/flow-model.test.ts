@@ -12,8 +12,10 @@ import {
 } from "../strategy/builder-types";
 import { CANDLESTICK_IDS, INDICATORS } from "../strategy/constants";
 import { canonicalizeHhmm, humanizeYamlBuildError, isValidOrEmptyHhmm } from "../strategy/yamlNormalization";
+import { buildYamlStrategy } from "../strategy/yamlSerializer";
+import { riskManagementErrors } from "../strategy/riskValidation";
 import { applyOperatorChange } from "./boolean-brackets";
-import { setTakeProfitBasis } from "./risk-sizing-helpers";
+import { setTakeProfitBasis, toggleVolatilityTarget } from "./risk-sizing-helpers";
 import {
   addExpressionConditionNode,
   addStateVariable,
@@ -25,6 +27,7 @@ import {
   editFlowDocument,
   findIngredientUsages,
   hasUnmergeableForeignGraph,
+  isIntegerIndicatorParam,
   parseYamlToBuilderState,
   removeElseIfBranch,
   removeGraphNode,
@@ -1155,4 +1158,87 @@ test("R6-MINOR-3: humanizeYamlBuildError translates YAML syntax, missing strateg
     assert.ok(out.includes(expectedSubstring), `${raw} -> got "${out}", expected to include "${expectedSubstring}"`);
     assert.equal(/[A-Z]{2,}_[A-Z]{2,}/.test(out), false, `${raw} -> raw code leaked in "${out}"`);
   }
+});
+
+test("R8: isIntegerIndicatorParam, toggleVolatilityTarget disable sanitization, disabled NaN omission, and summarizeFlowIntent missing/NaN formatting", () => {
+  // 1) isIntegerIndicatorParam distinguishes integer bar-count params from float/option params
+  assert.equal(isIntegerIndicatorParam({ name: "period", type: "number", default: 14, min: 1 }), true);
+  assert.equal(isIntegerIndicatorParam({ name: "fast", type: "number", default: 12, min: 1 }), true);
+  assert.equal(isIntegerIndicatorParam({ name: "slow", type: "number", default: 26, min: 1 }), true);
+  assert.equal(isIntegerIndicatorParam({ name: "signal", type: "number", default: 9, min: 1 }), true);
+  assert.equal(isIntegerIndicatorParam({ name: "tenkan", type: "number", default: 9, min: 1 }), true);
+  assert.equal(isIntegerIndicatorParam({ name: "lookback_bars", type: "number", default: 20, min: 1 }), true);
+  assert.equal(isIntegerIndicatorParam({ name: "std", type: "number", default: 2, min: 0.1, step: 0.1 }), false);
+  assert.equal(isIntegerIndicatorParam({ name: "multiplier", type: "number", default: 2, min: 0.1 }), false);
+  assert.equal(isIntegerIndicatorParam({ name: "period", type: "number", default: 14, step: 0.5 }), false);
+  assert.equal(
+    isIntegerIndicatorParam({
+      name: "source",
+      type: "string",
+      default: "close",
+      options: [{ value: "close", label: "종가" }],
+    }),
+    false,
+  );
+
+  // 2) toggleVolatilityTarget sanitizes NaN/invalid values when disabling while preserving valid custom values
+  const invalidEnabled = { enabled: true, targetAnnualPct: Number.NaN, lookbackBars: Number.NaN, maxScale: 0 };
+  assert.deepEqual(toggleVolatilityTarget(invalidEnabled), {
+    enabled: false,
+    targetAnnualPct: DEFAULT_RISK_MANAGEMENT.volatilityTarget.targetAnnualPct,
+    lookbackBars: DEFAULT_RISK_MANAGEMENT.volatilityTarget.lookbackBars,
+    maxScale: DEFAULT_RISK_MANAGEMENT.volatilityTarget.maxScale,
+  });
+  const validCustomEnabled = { enabled: true, targetAnnualPct: 8, lookbackBars: 30, maxScale: 0.5 };
+  assert.deepEqual(toggleVolatilityTarget(validCustomEnabled), {
+    enabled: false,
+    targetAnnualPct: 8,
+    lookbackBars: 30,
+    maxScale: 0.5,
+  });
+
+  // 3) yamlSerializer omits NaN from disabled rules even when riskDeclaredKeys listed them, but flags enabled rules with NaN
+  const base = createStarterState("trend", []);
+  const disabledWithDeclared = {
+    ...base,
+    riskDeclaredKeys: { stop_loss: ["enabled", "percent"], regime_guard: ["enabled", "rsi_period"] },
+    risk: {
+      ...base.risk,
+      stopLoss: { ...base.risk.stopLoss, enabled: false, percent: Number.NaN },
+      regimeGuard: { ...base.risk.regimeGuard, enabled: false, rsiPeriod: Number.NaN },
+    },
+  };
+  const disabledBuilt = buildYamlStrategy(disabledWithDeclared);
+  const disabledYaml = buildYamlString(disabledWithDeclared);
+  assert.equal(disabledYaml.includes(".nan"), false);
+  assert.equal(disabledYaml.includes("NaN"), false);
+  assert.deepEqual(riskManagementErrors(disabledWithDeclared.risk, disabledBuilt.risk), []);
+
+  const enabledWithNaN = {
+    ...base,
+    risk: {
+      ...base.risk,
+      stopLoss: { ...base.risk.stopLoss, enabled: true, percent: Number.NaN },
+    },
+  };
+  const enabledBuilt = buildYamlStrategy(enabledWithNaN);
+  assert.ok(riskManagementErrors(enabledWithNaN.risk, enabledBuilt.risk).length > 0);
+
+  // 4) summarizeFlowIntent formats missing/NaN risk numbers as "?" (never "NaN" or fake defaults)
+  const missingAtr = {
+    ...base,
+    risk: {
+      ...base.risk,
+      stopLoss: { enabled: true, basis: "atr" as const, percent: 5, atrPeriod: undefined, atrMultiplier: undefined },
+      trailingStop: { enabled: true, percent: Number.NaN },
+      takeProfit: { enabled: true, basis: "r_multiple" as const, percent: 10, rMultiple: undefined },
+      timeStop: { enabled: true, forceExitAtHhmm: "", maxBars: Number.NaN, maxDays: null },
+    },
+  };
+  const summary = summarizeFlowIntent(missingAtr);
+  assert.equal(summary.includes("NaN"), false, `summary must not include NaN: ${summary}`);
+  assert.ok(summary.includes("손절 ATR×?"), `expected 손절 ATR×?, got: ${summary}`);
+  assert.ok(summary.includes("추적 ?%"), `expected 추적 ?%, got: ${summary}`);
+  assert.ok(summary.includes("익절 ?R"), `expected 익절 ?R, got: ${summary}`);
+  assert.equal(summary.includes("ATR×2"), false, `must not fabricate default ATR×2: ${summary}`);
 });

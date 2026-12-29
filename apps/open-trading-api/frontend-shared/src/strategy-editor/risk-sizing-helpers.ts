@@ -87,14 +87,13 @@ export function portfolioRiskValue(integer: boolean | undefined, value: number |
 }
 
 export function toggleVolatilityTarget(current: VolatilityTarget): VolatilityTarget {
-  if (current.enabled) return { ...current, enabled: false };
   const d = DEFAULT_RISK_MANAGEMENT.volatilityTarget;
-  return {
-    enabled: true,
-    targetAnnualPct: current.targetAnnualPct > 0 ? current.targetAnnualPct : d.targetAnnualPct,
+  const sanitized = {
+    targetAnnualPct: Number.isFinite(current.targetAnnualPct) && current.targetAnnualPct > 0 ? current.targetAnnualPct : d.targetAnnualPct,
     lookbackBars: Number.isInteger(current.lookbackBars) && current.lookbackBars >= 3 ? current.lookbackBars : d.lookbackBars,
-    maxScale: current.maxScale > 0 ? current.maxScale : d.maxScale,
+    maxScale: Number.isFinite(current.maxScale) && current.maxScale > 0 ? current.maxScale : d.maxScale,
   };
+  return { enabled: !current.enabled, ...sanitized };
 }
 
 export function sizingBasisChange(current: PositionSizing, basis: PositionSizingBasis): Partial<PositionSizing> {
@@ -257,20 +256,21 @@ export const POSITION_SIZING_BASIS_OPTIONS: ReadonlyArray<{ value: PositionSizin
 
 export function formatPositionSizingSummary(sizing: PositionSizing | undefined): string {
   if (!sizing || !sizing.enabled) return "전액(기본)";
-  if (sizing.fixedCash !== null && sizing.fixedCash > 0) {
+  if (sizing.fixedCash !== null && Number.isFinite(sizing.fixedCash) && sizing.fixedCash > 0) {
     return `고정 금액 ${sizing.fixedCash}`;
   }
+  const val = Number.isFinite(sizing.value) ? String(sizing.value) : "?";
   switch (sizing.basis) {
     case "equity_pct":
-      return `총자산 ${sizing.value}%`;
+      return `총자산 ${val}%`;
     case "cash_pct":
-      return `현금 ${sizing.value}%`;
+      return `현금 ${val}%`;
     case "fixed_qty":
-      return `고정 ${sizing.value}주`;
+      return `고정 ${val}주`;
     case "risk_pct":
-      return `손절위험 ${sizing.value}%`;
+      return `손절위험 ${val}%`;
     case "atr_risk":
-      return `ATR위험 ${sizing.value}%`;
+      return `ATR위험 ${val}%`;
     default:
       return "전액(기본)";
   }

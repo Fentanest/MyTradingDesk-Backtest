@@ -1878,7 +1878,30 @@ export function editFlowDocument(
   return yaml.dump(patched, { noRefs: true, lineWidth: -1 });
 }
 
+export function isIntegerIndicatorParam(p: {
+  name: string;
+  type: string;
+  default: ParamValue;
+  min?: number;
+  step?: number;
+  options?: unknown;
+}): boolean {
+  return (
+    p.type === "number" &&
+    !p.options &&
+    typeof p.default === "number" &&
+    Number.isInteger(p.default) &&
+    Number.isInteger(p.min ?? 1) &&
+    (p.step === undefined || Number.isInteger(p.step)) &&
+    /(?:^|_)(?:period|bars|span|tenkan|kijun|senkou_b|cycle|wma|roc\d*|fast|slow|signal|smooth_k|allow_overnight)$/.test(
+      p.name,
+    )
+  );
+}
+
 export function summarizeFlowIntent(state: BuilderState): string {
+  const fmtNum = (v: number | null | undefined): string =>
+    typeof v === "number" && Number.isFinite(v) ? String(v) : "?";
   const parts: string[] = [];
   const tf = state.watchBot?.signal_timeframe ?? state.signalTimeframe ?? "1d";
   parts.push(`${tf} 기준`);
@@ -1908,13 +1931,32 @@ export function summarizeFlowIntent(state: BuilderState): string {
   if (state.risk.stopLoss.enabled) {
     riskBits.push(
       state.risk.stopLoss.basis === "atr"
-        ? `손절 ATR×${state.risk.stopLoss.atrMultiplier ?? 2}`
-        : `손절 ${state.risk.stopLoss.percent}%`,
+        ? `손절 ATR×${fmtNum(state.risk.stopLoss.atrMultiplier)}`
+        : `손절 ${fmtNum(state.risk.stopLoss.percent)}%`,
     );
   }
-  if (state.risk.trailingStop.enabled) riskBits.push(`추적 ${state.risk.trailingStop.percent}%`);
-  if (state.risk.takeProfit.enabled) riskBits.push(`익절 ${state.risk.takeProfit.percent}%`);
-  if (state.risk.timeStop.enabled && state.risk.timeStop.maxBars) {
+  if (state.risk.trailingStop.enabled) {
+    riskBits.push(
+      state.risk.trailingStop.basis === "atr"
+        ? `추적 ATR×${fmtNum(state.risk.trailingStop.atrMultiplier)}`
+        : `추적 ${fmtNum(state.risk.trailingStop.percent)}%`,
+    );
+  }
+  if (state.risk.takeProfit.enabled) {
+    riskBits.push(
+      state.risk.takeProfit.basis === "atr"
+        ? `익절 ATR×${fmtNum(state.risk.takeProfit.atrMultiplier)}`
+        : state.risk.takeProfit.basis === "r_multiple"
+          ? `익절 ${fmtNum(state.risk.takeProfit.rMultiple)}R`
+          : `익절 ${fmtNum(state.risk.takeProfit.percent)}%`,
+    );
+  }
+  if (
+    state.risk.timeStop.enabled &&
+    typeof state.risk.timeStop.maxBars === "number" &&
+    Number.isFinite(state.risk.timeStop.maxBars) &&
+    state.risk.timeStop.maxBars >= 1
+  ) {
     riskBits.push(`${state.risk.timeStop.maxBars}봉 청산`);
   }
   if (riskBits.length > 0) parts.push(`보호(${riskBits.join(", ")})`);

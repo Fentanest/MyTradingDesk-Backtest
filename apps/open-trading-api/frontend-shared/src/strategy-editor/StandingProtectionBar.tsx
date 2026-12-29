@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { Shield } from "../ui/icons";
 import type { RiskManagement } from "../strategy/builder-types";
 import { riskManagementErrors } from "../strategy/riskValidation";
@@ -8,7 +8,6 @@ import { canonicalizeHhmm, isValidOrEmptyHhmm } from "../strategy/yamlNormalizat
 import {
   PORTFOLIO_RISK_FIELDS,
   TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE,
-  portfolioRiskValue,
   setAtrField,
   setStopLossBasis,
   setTakeProfitBasis,
@@ -23,6 +22,95 @@ import {
   type TakeProfitBasisChoice,
   type TrailingBasisChoice,
 } from "./risk-sizing-helpers";
+
+export function isValidNumericDraft(trimmed: string, integer?: boolean): boolean {
+  if (trimmed === "") return false;
+  if (integer) {
+    return /^[+-]?\d+$/.test(trimmed) && Number.isSafeInteger(Number(trimmed));
+  }
+  return Number.isFinite(Number(trimmed));
+}
+
+export interface NumericDraftInputProps {
+  value: number | null | undefined;
+  emptyValue?: null | number;
+  integer?: boolean;
+  onChange: (next: number | null) => void;
+  className?: string;
+  style?: CSSProperties;
+  disabled?: boolean;
+  placeholder?: string;
+  title?: string;
+  ariaLabel?: string;
+}
+
+export function NumericDraftInput({
+  value,
+  emptyValue = null,
+  integer,
+  onChange,
+  className,
+  style,
+  disabled,
+  placeholder,
+  title,
+  ariaLabel,
+}: NumericDraftInputProps) {
+  const [draft, setDraft] = useState<string>(() =>
+    value === null || value === undefined || Number.isNaN(value) ? "" : String(value),
+  );
+
+  useEffect(() => {
+    setDraft((prev) => {
+      const trimmed = prev.trim();
+      if (value === null || value === undefined) {
+        return trimmed === "" ? prev : "";
+      }
+      if (Number.isNaN(value)) {
+        return trimmed === "" || !isValidNumericDraft(trimmed, integer) ? prev : "";
+      }
+      if (Number.isFinite(value)) {
+        if (isValidNumericDraft(trimmed, integer) && Number(trimmed) === value) {
+          return prev;
+        }
+        return String(value);
+      }
+      return "";
+    });
+  }, [value, integer]);
+
+  return (
+    <input
+      type="text"
+      inputMode={integer ? "numeric" : "decimal"}
+      className={className}
+      style={style}
+      disabled={disabled}
+      placeholder={placeholder}
+      title={title}
+      aria-label={ariaLabel}
+      value={draft}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        const trimmed = raw.trim();
+        if (trimmed === "") {
+          onChange(emptyValue ?? null);
+          return;
+        }
+        if (!isValidNumericDraft(trimmed, integer)) {
+          onChange(Number.NaN);
+          return;
+        }
+        onChange(Number(trimmed));
+      }}
+    />
+  );
+}
+
+function fmtNum(v: number | null | undefined): string {
+  return typeof v === "number" && Number.isFinite(v) ? String(v) : "?";
+}
 
 type RuleKey =
   | "stopLoss"
@@ -42,13 +130,6 @@ interface StandingProtectionBarProps {
   onChangeRisk: (next: RiskManagement) => void;
 }
 
-function parseOptionalNumber(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (trimmed === "") return null;
-  const num = Number(trimmed);
-  return Number.isFinite(num) ? num : null;
-}
-
 export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: StandingProtectionBarProps) {
   const [openKey, setOpenKey] = useState<RuleKey | null>(null);
 
@@ -61,39 +142,45 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
 
   const stopLabel = risk.stopLoss.enabled
     ? risk.stopLoss.basis === "atr"
-      ? `손절 ATR(${risk.stopLoss.atrPeriod ?? 14})×${risk.stopLoss.atrMultiplier ?? 2}`
+      ? `손절 ATR(${fmtNum(risk.stopLoss.atrPeriod)})×${fmtNum(risk.stopLoss.atrMultiplier)}`
       : risk.stopLoss.basis === "equity_pct"
-        ? `손절 총자본 ${risk.stopLoss.percent}%`
-        : `손절 ${risk.stopLoss.percent}%`
+        ? `손절 총자본 ${fmtNum(risk.stopLoss.percent)}%`
+        : `손절 ${fmtNum(risk.stopLoss.percent)}%`
     : "손절";
   const trailingLabel = risk.trailingStop.enabled
     ? trBasis === "atr"
-      ? `고점 추적 ATR×${risk.trailingStop.atrMultiplier ?? 2}`
-      : `고점 추적 ${risk.trailingStop.percent}%`
+      ? `고점 추적 ATR×${fmtNum(risk.trailingStop.atrMultiplier)}`
+      : `고점 추적 ${fmtNum(risk.trailingStop.percent)}%`
     : "고점 추적";
   const takeLabel = risk.takeProfit.enabled
     ? tpBasis === "atr"
-      ? `익절 ATR×${risk.takeProfit.atrMultiplier ?? 2}`
+      ? `익절 ATR×${fmtNum(risk.takeProfit.atrMultiplier)}`
       : tpBasis === "r_multiple"
-        ? `익절 ${risk.takeProfit.rMultiple ?? 2}R`
-        : `익절 ${risk.takeProfit.percent}%`
+        ? `익절 ${fmtNum(risk.takeProfit.rMultiple)}R`
+        : `익절 ${fmtNum(risk.takeProfit.percent)}%`
     : "익절";
-  const breakLabel = risk.breakEven.enabled ? `본전 이동 ${risk.breakEven.percent}%` : "본전 이동";
+  const breakLabel = risk.breakEven.enabled ? `본전 이동 ${fmtNum(risk.breakEven.percent)}%` : "본전 이동";
   const profitProtectLabel = risk.profitProtect.enabled
-    ? `이익 보호 ${risk.profitProtect.activationProfitPct}%→${risk.profitProtect.protectProfitPct}%`
+    ? `이익 보호 ${fmtNum(risk.profitProtect.activationProfitPct)}%→${fmtNum(risk.profitProtect.protectProfitPct)}%`
     : "이익 보호";
   const regimeLabel = risk.regimeGuard.enabled
-    ? `강세장 판정 (RSI≥${risk.regimeGuard.bullFloor})`
+    ? `강세장 판정 (RSI≥${fmtNum(risk.regimeGuard.bullFloor)})`
     : "강세장 판정";
   const timeStopActive =
-    risk.timeStop.enabled || (risk.timeStop.maxBars ?? 0) >= 1 || (risk.timeStop.maxDays ?? 0) >= 1;
+    risk.timeStop.enabled ||
+    (typeof risk.timeStop.maxBars === "number" && Number.isFinite(risk.timeStop.maxBars) && risk.timeStop.maxBars >= 1) ||
+    (typeof risk.timeStop.maxDays === "number" && Number.isFinite(risk.timeStop.maxDays) && risk.timeStop.maxDays >= 1);
   const timeParts: string[] = [];
-  if ((risk.timeStop.maxBars ?? 0) >= 1) timeParts.push(`${risk.timeStop.maxBars}봉`);
-  if ((risk.timeStop.maxDays ?? 0) >= 1) timeParts.push(`${risk.timeStop.maxDays}일`);
+  if (typeof risk.timeStop.maxBars === "number" && Number.isFinite(risk.timeStop.maxBars) && risk.timeStop.maxBars >= 1) {
+    timeParts.push(`${risk.timeStop.maxBars}봉`);
+  }
+  if (typeof risk.timeStop.maxDays === "number" && Number.isFinite(risk.timeStop.maxDays) && risk.timeStop.maxDays >= 1) {
+    timeParts.push(`${risk.timeStop.maxDays}일`);
+  }
   if (risk.timeStop.enabled && risk.timeStop.forceExitAtHhmm) timeParts.push(risk.timeStop.forceExitAtHhmm);
   const timeLabel = timeStopActive && timeParts.length > 0 ? `시간 청산 (${timeParts.join("·")})` : "시간 청산";
   const cooldownLabel = risk.reentryCooldown?.enabled
-    ? `쿨다운 ${risk.reentryCooldown.bars ?? 3}봉`
+    ? `쿨다운 ${fmtNum(risk.reentryCooldown.bars)}봉`
     : "재진입 대기";
   const hasPortfolioLimits =
     risk.maxDailyBuysPerSymbol != null ||
@@ -196,28 +283,38 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
             <>
               <label className="sfe-field">
                 ATR 기간
-                <input
-                  type="number"
-                  min={1}
+                <NumericDraftInput
+                  integer
                   className="ds-input"
                   style={{ width: 80 }}
-                  value={risk.stopLoss.atrPeriod ?? 14}
-                  onChange={(e) =>
-                    onChangeRisk({ ...risk, stopLoss: setAtrField(risk.stopLoss, "atrPeriod", parseOptionalNumber(e.target.value)) })
+                  value={risk.stopLoss.atrPeriod}
+                  emptyValue={null}
+                  onChange={(v) =>
+                    onChangeRisk({
+                      ...risk,
+                      stopLoss:
+                        v === null
+                          ? setAtrField(risk.stopLoss, "atrPeriod", null)
+                          : { ...risk.stopLoss, atrPeriod: v },
+                    })
                   }
                 />
               </label>
               <label className="sfe-field">
                 배수
-                <input
-                  type="number"
-                  step="0.1"
-                  min={0.1}
+                <NumericDraftInput
                   className="ds-input"
                   style={{ width: 80 }}
-                  value={risk.stopLoss.atrMultiplier ?? 2}
-                  onChange={(e) =>
-                    onChangeRisk({ ...risk, stopLoss: setAtrField(risk.stopLoss, "atrMultiplier", parseOptionalNumber(e.target.value)) })
+                  value={risk.stopLoss.atrMultiplier}
+                  emptyValue={null}
+                  onChange={(v) =>
+                    onChangeRisk({
+                      ...risk,
+                      stopLoss:
+                        v === null
+                          ? setAtrField(risk.stopLoss, "atrMultiplier", null)
+                          : { ...risk.stopLoss, atrMultiplier: v },
+                    })
                   }
                 />
               </label>
@@ -225,15 +322,13 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
           ) : (
             <label className="sfe-field">
               손절 폭 (%)
-              <input
-                type="number"
-                step="0.5"
-                min={0.1}
+              <NumericDraftInput
                 className="ds-input"
                 style={{ width: 88 }}
                 value={risk.stopLoss.percent}
-                onChange={(e) =>
-                  onChangeRisk({ ...risk, stopLoss: { ...risk.stopLoss, percent: parseOptionalNumber(e.target.value) ?? 0 } })
+                emptyValue={Number.NaN}
+                onChange={(v) =>
+                  onChangeRisk({ ...risk, stopLoss: { ...risk.stopLoss, percent: v ?? Number.NaN } })
                 }
               />
             </label>
@@ -270,28 +365,38 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
             <>
               <label className="sfe-field">
                 ATR 기간
-                <input
-                  type="number"
-                  min={1}
+                <NumericDraftInput
+                  integer
                   className="ds-input"
                   style={{ width: 80 }}
-                  value={risk.trailingStop.atrPeriod ?? 14}
-                  onChange={(e) =>
-                    onChangeRisk({ ...risk, trailingStop: setAtrField(risk.trailingStop, "atrPeriod", parseOptionalNumber(e.target.value)) })
+                  value={risk.trailingStop.atrPeriod}
+                  emptyValue={null}
+                  onChange={(v) =>
+                    onChangeRisk({
+                      ...risk,
+                      trailingStop:
+                        v === null
+                          ? setAtrField(risk.trailingStop, "atrPeriod", null)
+                          : { ...risk.trailingStop, atrPeriod: v },
+                    })
                   }
                 />
               </label>
               <label className="sfe-field">
                 ATR 배수
-                <input
-                  type="number"
-                  step="0.1"
-                  min={0.1}
+                <NumericDraftInput
                   className="ds-input"
                   style={{ width: 80 }}
-                  value={risk.trailingStop.atrMultiplier ?? 2}
-                  onChange={(e) =>
-                    onChangeRisk({ ...risk, trailingStop: setAtrField(risk.trailingStop, "atrMultiplier", parseOptionalNumber(e.target.value)) })
+                  value={risk.trailingStop.atrMultiplier}
+                  emptyValue={null}
+                  onChange={(v) =>
+                    onChangeRisk({
+                      ...risk,
+                      trailingStop:
+                        v === null
+                          ? setAtrField(risk.trailingStop, "atrMultiplier", null)
+                          : { ...risk.trailingStop, atrMultiplier: v },
+                    })
                   }
                 />
               </label>
@@ -299,33 +404,30 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
           ) : (
             <label className="sfe-field">
               고점 대비 하락 (%)
-              <input
-                type="number"
-                step="0.5"
-                min={0.1}
+              <NumericDraftInput
                 className="ds-input"
                 style={{ width: 92 }}
                 value={risk.trailingStop.percent}
-                onChange={(e) =>
-                  onChangeRisk({ ...risk, trailingStop: { ...risk.trailingStop, percent: parseOptionalNumber(e.target.value) ?? 0 } })
+                emptyValue={Number.NaN}
+                onChange={(v) =>
+                  onChangeRisk({ ...risk, trailingStop: { ...risk.trailingStop, percent: v ?? Number.NaN } })
                 }
               />
             </label>
           )}
           <label className="sfe-field">
             작동 수익률 (%, 선택)
-            <input
-              type="number"
-              step="0.5"
+            <NumericDraftInput
               className="ds-input"
               style={{ width: 96 }}
-              value={risk.trailingStop.activationProfitPct ?? ""}
-              onChange={(e) =>
+              value={risk.trailingStop.activationProfitPct}
+              emptyValue={null}
+              onChange={(v) =>
                 onChangeRisk({
                   ...risk,
                   trailingStop: {
                     ...risk.trailingStop,
-                    activationProfitPct: parseOptionalNumber(e.target.value),
+                    activationProfitPct: v,
                   },
                 })
               }
@@ -333,20 +435,18 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
           </label>
           <label className="sfe-field" title="강세장 판정 활성화 시 사용 가능">
             강세장 추적 폭 (%, 선택)
-            <input
-              type="number"
-              step="0.5"
-              min={0}
+            <NumericDraftInput
               className="ds-input"
               style={{ width: 96 }}
               disabled={!risk.regimeGuard.enabled}
-              value={risk.trailingStop.bullPercent ?? ""}
-              onChange={(e) =>
+              value={risk.trailingStop.bullPercent}
+              emptyValue={null}
+              onChange={(v) =>
                 onChangeRisk({
                   ...risk,
                   trailingStop: {
                     ...risk.trailingStop,
-                    bullPercent: parseOptionalNumber(e.target.value),
+                    bullPercent: v,
                   },
                 })
               }
@@ -385,28 +485,38 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
             <>
               <label className="sfe-field">
                 ATR 기간
-                <input
-                  type="number"
-                  min={1}
+                <NumericDraftInput
+                  integer
                   className="ds-input"
                   style={{ width: 80 }}
-                  value={risk.takeProfit.atrPeriod ?? 14}
-                  onChange={(e) =>
-                    onChangeRisk({ ...risk, takeProfit: setAtrField(risk.takeProfit, "atrPeriod", parseOptionalNumber(e.target.value)) })
+                  value={risk.takeProfit.atrPeriod}
+                  emptyValue={null}
+                  onChange={(v) =>
+                    onChangeRisk({
+                      ...risk,
+                      takeProfit:
+                        v === null
+                          ? setAtrField(risk.takeProfit, "atrPeriod", null)
+                          : { ...risk.takeProfit, atrPeriod: v },
+                    })
                   }
                 />
               </label>
               <label className="sfe-field">
                 ATR 배수
-                <input
-                  type="number"
-                  step="0.1"
-                  min={0.1}
+                <NumericDraftInput
                   className="ds-input"
                   style={{ width: 80 }}
-                  value={risk.takeProfit.atrMultiplier ?? 2}
-                  onChange={(e) =>
-                    onChangeRisk({ ...risk, takeProfit: setAtrField(risk.takeProfit, "atrMultiplier", parseOptionalNumber(e.target.value)) })
+                  value={risk.takeProfit.atrMultiplier}
+                  emptyValue={null}
+                  onChange={(v) =>
+                    onChangeRisk({
+                      ...risk,
+                      takeProfit:
+                        v === null
+                          ? setAtrField(risk.takeProfit, "atrMultiplier", null)
+                          : { ...risk.takeProfit, atrMultiplier: v },
+                    })
                   }
                 />
               </label>
@@ -414,30 +524,32 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
           ) : tpBasis === "r_multiple" ? (
             <label className="sfe-field">
               목표 R배수
-              <input
-                type="number"
-                step="0.1"
-                min={0.1}
+              <NumericDraftInput
                 className="ds-input"
                 style={{ width: 88 }}
-                value={risk.takeProfit.rMultiple ?? 2}
-                onChange={(e) =>
-                  onChangeRisk({ ...risk, takeProfit: setAtrField(risk.takeProfit, "rMultiple", parseOptionalNumber(e.target.value)) })
+                value={risk.takeProfit.rMultiple}
+                emptyValue={null}
+                onChange={(v) =>
+                  onChangeRisk({
+                    ...risk,
+                    takeProfit:
+                      v === null
+                        ? setAtrField(risk.takeProfit, "rMultiple", null)
+                        : { ...risk.takeProfit, rMultiple: v },
+                  })
                 }
               />
             </label>
           ) : (
             <label className="sfe-field">
               목표 수익률 (%)
-              <input
-                type="number"
-                step="0.5"
-                min={0.1}
+              <NumericDraftInput
                 className="ds-input"
                 style={{ width: 92 }}
                 value={risk.takeProfit.percent}
-                onChange={(e) =>
-                  onChangeRisk({ ...risk, takeProfit: { ...risk.takeProfit, percent: parseOptionalNumber(e.target.value) ?? 0 } })
+                emptyValue={Number.NaN}
+                onChange={(v) =>
+                  onChangeRisk({ ...risk, takeProfit: { ...risk.takeProfit, percent: v ?? Number.NaN } })
                 }
               />
             </label>
@@ -459,15 +571,13 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
           </label>
           <label className="sfe-field">
             활성 수익률 (%)
-            <input
-              type="number"
-              step="0.5"
-              min={0.1}
+            <NumericDraftInput
               className="ds-input"
               style={{ width: 92 }}
               value={risk.breakEven.percent}
-              onChange={(e) =>
-                onChangeRisk({ ...risk, breakEven: { ...risk.breakEven, percent: parseOptionalNumber(e.target.value) ?? 0 } })
+              emptyValue={Number.NaN}
+              onChange={(v) =>
+                onChangeRisk({ ...risk, breakEven: { ...risk.breakEven, percent: v ?? Number.NaN } })
               }
             />
           </label>
@@ -488,34 +598,30 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
           </label>
           <label className="sfe-field">
             활성 수익률 (%)
-            <input
-              type="number"
-              step="0.5"
-              min={0.1}
+            <NumericDraftInput
               className="ds-input"
               style={{ width: 92 }}
               value={risk.profitProtect.activationProfitPct}
-              onChange={(e) =>
+              emptyValue={Number.NaN}
+              onChange={(v) =>
                 onChangeRisk({
                   ...risk,
-                  profitProtect: { ...risk.profitProtect, activationProfitPct: parseOptionalNumber(e.target.value) ?? 0 },
+                  profitProtect: { ...risk.profitProtect, activationProfitPct: v ?? Number.NaN },
                 })
               }
             />
           </label>
           <label className="sfe-field">
             보호 수익률 (%)
-            <input
-              type="number"
-              step="0.5"
-              min={0}
+            <NumericDraftInput
               className="ds-input"
               style={{ width: 92 }}
               value={risk.profitProtect.protectProfitPct}
-              onChange={(e) =>
+              emptyValue={Number.NaN}
+              onChange={(v) =>
                 onChangeRisk({
                   ...risk,
-                  profitProtect: { ...risk.profitProtect, protectProfitPct: parseOptionalNumber(e.target.value) ?? 0 },
+                  profitProtect: { ...risk.profitProtect, protectProfitPct: v ?? Number.NaN },
                 })
               }
             />
@@ -544,80 +650,75 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
           </label>
           <label className="sfe-field">
             RSI 하한
-            <input
-              type="number"
-              min={0}
-              max={100}
+            <NumericDraftInput
               className="ds-input"
               style={{ width: 76 }}
               value={risk.regimeGuard.bullFloor}
-              onChange={(e) =>
-                onChangeRisk({ ...risk, regimeGuard: { ...risk.regimeGuard, bullFloor: parseOptionalNumber(e.target.value) ?? 0 } })
+              emptyValue={Number.NaN}
+              onChange={(v) =>
+                onChangeRisk({ ...risk, regimeGuard: { ...risk.regimeGuard, bullFloor: v ?? Number.NaN } })
               }
             />
           </label>
           <label className="sfe-field">
             확인 봉 수
-            <input
-              type="number"
-              min={1}
+            <NumericDraftInput
+              integer
               className="ds-input"
               style={{ width: 76 }}
               value={risk.regimeGuard.regimeLookback}
-              onChange={(e) =>
+              emptyValue={Number.NaN}
+              onChange={(v) =>
                 onChangeRisk({
                   ...risk,
-                  regimeGuard: { ...risk.regimeGuard, regimeLookback: Math.trunc(parseOptionalNumber(e.target.value) ?? 1) },
+                  regimeGuard: { ...risk.regimeGuard, regimeLookback: v ?? Number.NaN },
                 })
               }
             />
           </label>
           <label className="sfe-field">
             RSI 기간
-            <input
-              type="number"
-              min={1}
+            <NumericDraftInput
+              integer
               className="ds-input"
               style={{ width: 76 }}
               value={risk.regimeGuard.rsiPeriod}
-              onChange={(e) =>
+              emptyValue={Number.NaN}
+              onChange={(v) =>
                 onChangeRisk({
                   ...risk,
-                  regimeGuard: { ...risk.regimeGuard, rsiPeriod: Math.trunc(parseOptionalNumber(e.target.value) ?? 1) },
+                  regimeGuard: { ...risk.regimeGuard, rsiPeriod: v ?? Number.NaN },
                 })
               }
             />
           </label>
           <label className="sfe-field">
             추세 EMA 기간
-            <input
-              type="number"
-              min={1}
+            <NumericDraftInput
+              integer
               className="ds-input"
               style={{ width: 76 }}
               value={risk.regimeGuard.trendPeriod}
-              onChange={(e) =>
+              emptyValue={Number.NaN}
+              onChange={(v) =>
                 onChangeRisk({
                   ...risk,
-                  regimeGuard: { ...risk.regimeGuard, trendPeriod: Math.trunc(parseOptionalNumber(e.target.value) ?? 1) },
+                  regimeGuard: { ...risk.regimeGuard, trendPeriod: v ?? Number.NaN },
                 })
               }
             />
           </label>
           <label className="sfe-field">
             강세장 매도 비율 (0~1, 선택)
-            <input
-              type="number"
-              step="0.1"
-              min={0.1}
-              max={1}
+            <NumericDraftInput
               className="ds-input"
               style={{ width: 88 }}
-              value={risk.regimeGuard.bullSellFraction ?? ""}
-              onChange={(e) =>
+              value={risk.regimeGuard.bullSellFraction}
+              emptyValue={null}
+              onChange={(v) =>
                 onChangeRisk({
                   ...risk,
-                  regimeGuard: { ...risk.regimeGuard, bullSellFraction: parseOptionalNumber(e.target.value) },
+                  regimeGuard: { ...risk.regimeGuard, bullSellFraction: v },
                 })
               }
             />
@@ -639,27 +740,39 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
           </label>
           <label className="sfe-field">
             최대 보유 봉 수
-            <input
-              type="number"
-              min={1}
+            <NumericDraftInput
+              integer
               className="ds-input"
               style={{ width: 92 }}
-              value={risk.timeStop.maxBars ?? ""}
-              onChange={(e) =>
-                onChangeRisk({ ...risk, timeStop: setTimeStopLimit(risk.timeStop, "maxBars", parseOptionalNumber(e.target.value)) })
+              value={risk.timeStop.maxBars}
+              emptyValue={null}
+              onChange={(v) =>
+                onChangeRisk({
+                  ...risk,
+                  timeStop:
+                    v === null
+                      ? setTimeStopLimit(risk.timeStop, "maxBars", null)
+                      : { ...risk.timeStop, maxBars: v },
+                })
               }
             />
           </label>
           <label className="sfe-field">
             최대 보유 거래일 수
-            <input
-              type="number"
-              min={1}
+            <NumericDraftInput
+              integer
               className="ds-input"
               style={{ width: 92 }}
-              value={risk.timeStop.maxDays ?? ""}
-              onChange={(e) =>
-                onChangeRisk({ ...risk, timeStop: setTimeStopLimit(risk.timeStop, "maxDays", parseOptionalNumber(e.target.value)) })
+              value={risk.timeStop.maxDays}
+              emptyValue={null}
+              onChange={(v) =>
+                onChangeRisk({
+                  ...risk,
+                  timeStop:
+                    v === null
+                      ? setTimeStopLimit(risk.timeStop, "maxDays", null)
+                      : { ...risk.timeStop, maxDays: v },
+                })
               }
             />
           </label>
@@ -689,19 +802,19 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
         <div className="sfe-prot-editor">
           <label className="sfe-field">
             대기 봉 수 (비우면 꺼짐)
-            <input
-              type="number"
-              min={1}
+            <NumericDraftInput
+              integer
               className="ds-input"
               style={{ width: 92 }}
-              value={risk.reentryCooldown?.bars ?? ""}
-              onChange={(e) => {
-                const raw = parseOptionalNumber(e.target.value);
+              value={risk.reentryCooldown?.bars}
+              emptyValue={null}
+              onChange={(v) => {
                 onChangeRisk({
                   ...risk,
-                  reentryCooldown: updateReentryCooldown(risk.reentryCooldown, {
-                    bars: raw === null ? null : Math.trunc(raw),
-                  }),
+                  reentryCooldown:
+                    v === null
+                      ? updateReentryCooldown(risk.reentryCooldown, { bars: null })
+                      : { enabled: true, bars: v, after: risk.reentryCooldown?.after ?? null },
                 });
               }}
             />
@@ -731,32 +844,32 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
         <div className="sfe-prot-editor">
           <label className="sfe-field">
             종목당 일일 최대 매수
-            <input
-              type="number"
-              min={1}
+            <NumericDraftInput
+              integer
               className="ds-input"
               style={{ width: 88 }}
-              value={risk.maxDailyBuysPerSymbol ?? ""}
-              onChange={(e) =>
+              value={risk.maxDailyBuysPerSymbol}
+              emptyValue={null}
+              onChange={(v) =>
                 onChangeRisk({
                   ...risk,
-                  maxDailyBuysPerSymbol: portfolioRiskValue(true, parseOptionalNumber(e.target.value)),
+                  maxDailyBuysPerSymbol: v,
                 })
               }
             />
           </label>
           <label className="sfe-field">
             최대 추가 매수 횟수
-            <input
-              type="number"
-              min={1}
+            <NumericDraftInput
+              integer
               className="ds-input"
               style={{ width: 88 }}
-              value={risk.maxScaleInCount ?? ""}
-              onChange={(e) =>
+              value={risk.maxScaleInCount}
+              emptyValue={null}
+              onChange={(v) =>
                 onChangeRisk({
                   ...risk,
-                  maxScaleInCount: portfolioRiskValue(true, parseOptionalNumber(e.target.value)),
+                  maxScaleInCount: v,
                 })
               }
             />
@@ -764,18 +877,16 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
           {PORTFOLIO_RISK_FIELDS.map((field) => (
             <label key={field.key} className="sfe-field" title={field.hint}>
               {field.label} ({field.suffix})
-              <input
-                type="number"
-                min={field.min}
-                max={field.max}
-                step={field.step}
+              <NumericDraftInput
+                integer={field.integer}
                 className="ds-input"
                 style={{ width: 92 }}
-                value={risk[field.key] ?? ""}
-                onChange={(e) =>
+                value={risk[field.key]}
+                emptyValue={null}
+                onChange={(v) =>
                   onChangeRisk({
                     ...risk,
-                    [field.key]: portfolioRiskValue(field.integer, parseOptionalNumber(e.target.value)),
+                    [field.key]: v,
                   })
                 }
               />
@@ -794,19 +905,17 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
               <>
                 <label className="sfe-field">
                   목표 연율 변동성 (%)
-                  <input
-                    type="number"
-                    min={0.1}
-                    step="0.5"
+                  <NumericDraftInput
                     className="ds-input"
                     style={{ width: 88 }}
                     value={risk.volatilityTarget.targetAnnualPct}
-                    onChange={(e) =>
+                    emptyValue={Number.NaN}
+                    onChange={(v) =>
                       onChangeRisk({
                         ...risk,
                         volatilityTarget: {
                           ...risk.volatilityTarget,
-                          targetAnnualPct: parseOptionalNumber(e.target.value) ?? 0,
+                          targetAnnualPct: v ?? Number.NaN,
                         },
                       })
                     }
@@ -814,18 +923,18 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
                 </label>
                 <label className="sfe-field">
                   측정 봉 수
-                  <input
-                    type="number"
-                    min={3}
+                  <NumericDraftInput
+                    integer
                     className="ds-input"
                     style={{ width: 80 }}
                     value={risk.volatilityTarget.lookbackBars}
-                    onChange={(e) =>
+                    emptyValue={Number.NaN}
+                    onChange={(v) =>
                       onChangeRisk({
                         ...risk,
                         volatilityTarget: {
                           ...risk.volatilityTarget,
-                          lookbackBars: Math.trunc(parseOptionalNumber(e.target.value) ?? 3),
+                          lookbackBars: v ?? Number.NaN,
                         },
                       })
                     }
@@ -833,19 +942,17 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
                 </label>
                 <label className="sfe-field">
                   최대 배율
-                  <input
-                    type="number"
-                    min={0.1}
-                    step="0.1"
+                  <NumericDraftInput
                     className="ds-input"
                     style={{ width: 80 }}
                     value={risk.volatilityTarget.maxScale}
-                    onChange={(e) =>
+                    emptyValue={Number.NaN}
+                    onChange={(v) =>
                       onChangeRisk({
                         ...risk,
                         volatilityTarget: {
                           ...risk.volatilityTarget,
-                          maxScale: parseOptionalNumber(e.target.value) ?? 0,
+                          maxScale: v ?? Number.NaN,
                         },
                       })
                     }
