@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Plus } from "../ui/icons";
 import type {
   BuilderCandleReference,
@@ -65,6 +65,25 @@ interface TokenConditionComposerProps {
   onClose: () => void;
 }
 
+function draftMatchesOperandValue(draft: string, val: ConditionOperand["value"]): boolean {
+  if (val === undefined) return draft.trim() === "";
+  if (typeof val === "number") {
+    const trimmed = draft.trim();
+    return trimmed !== "" && Number.isFinite(Number(trimmed)) && Number(trimmed) === val;
+  }
+  return draft.trim() === String(val);
+}
+
+function draftMatchesBars(draft: string, val: number | string | null | undefined, emptyAsZero = false): boolean {
+  const trimmed = draft.trim();
+  if (val === undefined || val === null) return trimmed === "";
+  if (emptyAsZero && val === 0 && trimmed === "") return true;
+  if (typeof val === "number") {
+    return trimmed !== "" && /^\d+$/.test(trimmed) && Number(trimmed) === val;
+  }
+  return trimmed === val;
+}
+
 function OperandPicker({
   label,
   operand,
@@ -86,6 +105,19 @@ function OperandPicker({
   onQuickCreateIndicator: (indicatorId: string) => void;
   onPromoteNumberToParam: (num: number) => string;
 }) {
+  const [valueDraft, setValueDraft] = useState<string>(() =>
+    operand.type === "value" ? String(operand.value ?? "") : "",
+  );
+  useEffect(() => {
+    if (operand.type !== "value") {
+      setValueDraft("");
+      return;
+    }
+    setValueDraft((prev) =>
+      draftMatchesOperandValue(prev, operand.value) ? prev : String(operand.value ?? ""),
+    );
+  }, [operand.type, operand.value]);
+
   const numericVal =
     operand.type === "value" && typeof operand.value === "number"
       ? operand.value
@@ -193,15 +225,21 @@ function OperandPicker({
               className="ds-input"
               style={{ width: 78, padding: "2px 6px", fontSize: 12 }}
               placeholder="숫자 / $값"
-              value={operand.type === "value" ? String(operand.value ?? "") : ""}
+              value={valueDraft}
               onChange={(e) => {
                 const raw = e.target.value;
+                setValueDraft(raw);
+                const trimmed = raw.trim();
+                if (trimmed === "") {
+                  onChange({ type: "value", value: "" });
+                  return;
+                }
                 const parsed =
-                  raw.trim().startsWith("$")
-                    ? raw.trim()
-                    : raw.trim() !== "" && Number.isFinite(Number(raw))
-                      ? Number(raw)
-                      : raw;
+                  trimmed.startsWith("$")
+                    ? trimmed
+                    : Number.isFinite(Number(trimmed))
+                      ? Number(trimmed)
+                      : trimmed;
                 onChange({ type: "value", value: parsed });
               }}
             />
@@ -274,9 +312,82 @@ export function TokenConditionComposer({
   onAddRuntimeParam,
   onClose,
 }: TokenConditionComposerProps) {
-  const [scalarDraft, setScalarDraft] = useState(
-    condition.compareScalar !== undefined ? String(condition.compareScalar) : "",
+  const prevCondIdRef = useRef<string>(condition.id);
+  const [scalarDraft, setScalarDraft] = useState<string>(() =>
+    condition.compareScalar !== undefined && Number.isFinite(condition.compareScalar)
+      ? String(condition.compareScalar)
+      : "",
   );
+  const [lookbackDraft, setLookbackDraft] = useState<string>(() =>
+    condition.lookbackBars !== undefined ? String(condition.lookbackBars) : "3",
+  );
+  const [temporalBarsDraft, setTemporalBarsDraft] = useState<string>(() =>
+    condition.temporal ? String(condition.temporal.bars) : "",
+  );
+  const [offsetBarsDraft, setOffsetBarsDraft] = useState<string>(() =>
+    condition.candleScope?.reference === "closed_offset"
+      ? String(condition.candleScope.offsetBars ?? 1)
+      : "",
+  );
+  const [slopeBarsDraft, setSlopeBarsDraft] = useState<string>(() =>
+    condition.slopeBars !== undefined ? String(condition.slopeBars) : "",
+  );
+
+  useEffect(() => {
+    const idChanged = prevCondIdRef.current !== condition.id;
+    prevCondIdRef.current = condition.id;
+
+    setLookbackDraft((prev) => {
+      if (idChanged) return condition.lookbackBars !== undefined ? String(condition.lookbackBars) : "3";
+      return draftMatchesBars(prev, condition.lookbackBars)
+        ? prev
+        : condition.lookbackBars !== undefined
+          ? String(condition.lookbackBars)
+          : "";
+    });
+    setTemporalBarsDraft((prev) => {
+      if (!condition.temporal) return "";
+      if (idChanged) return String(condition.temporal.bars);
+      return draftMatchesBars(prev, condition.temporal.bars, true)
+        ? prev
+        : String(condition.temporal.bars);
+    });
+    setOffsetBarsDraft((prev) => {
+      if (condition.candleScope?.reference !== "closed_offset") return "";
+      if (idChanged) return String(condition.candleScope.offsetBars ?? 1);
+      return draftMatchesBars(prev, condition.candleScope.offsetBars, true)
+        ? prev
+        : String(condition.candleScope.offsetBars ?? 1);
+    });
+    setSlopeBarsDraft((prev) => {
+      if (idChanged) return condition.slopeBars !== undefined ? String(condition.slopeBars) : "";
+      return draftMatchesBars(prev, condition.slopeBars)
+        ? prev
+        : condition.slopeBars !== undefined
+          ? String(condition.slopeBars)
+          : "";
+    });
+    setScalarDraft((prev) => {
+      if (!condition.compareOperation || condition.compareScalar === undefined) return "";
+      if (Number.isNaN(condition.compareScalar)) return idChanged ? "" : prev;
+      if (idChanged) return String(condition.compareScalar);
+      const trimmed = prev.trim();
+      if (trimmed !== "" && Number.isFinite(Number(trimmed)) && Number(trimmed) === condition.compareScalar) {
+        return prev;
+      }
+      return String(condition.compareScalar);
+    });
+  }, [
+    condition.id,
+    condition.lookbackBars,
+    condition.temporal?.kind,
+    condition.temporal?.bars,
+    condition.candleScope?.reference,
+    condition.candleScope?.offsetBars,
+    condition.slopeBars,
+    condition.compareOperation,
+    condition.compareScalar,
+  ]);
   const hasAdvancedScope = Boolean(
     (condition.candleScope?.seriesTarget && condition.candleScope.seriesTarget !== "self") ||
       (condition.candleScope?.timeframe && condition.candleScope.timeframe !== "context") ||
@@ -370,8 +481,12 @@ export function TokenConditionComposer({
               type="text"
               className="ds-input"
               style={{ width: 120 }}
-              value={String(condition.lookbackBars ?? 3)}
-              onChange={(e) => onUpdate({ lookbackBars: parseBarsInput(e.target.value) })}
+              value={lookbackDraft}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setLookbackDraft(raw);
+                onUpdate({ lookbackBars: parseBarsInput(raw) });
+              }}
             />
           </label>
         </div>
@@ -448,15 +563,17 @@ export function TokenConditionComposer({
               type="text"
               className="ds-input"
               style={{ width: 68 }}
-              value={String(condition.temporal.bars)}
-              onChange={(e) =>
+              value={temporalBarsDraft}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setTemporalBarsDraft(raw);
                 onUpdate({
                   temporal: {
                     kind: condition.temporal!.kind,
-                    bars: parseBarsInput(e.target.value) ?? 3,
+                    bars: parseBarsInput(raw) ?? 0,
                   },
-                })
-              }
+                });
+              }}
             />
           </label>
         )}
@@ -492,15 +609,21 @@ export function TokenConditionComposer({
               <label className="sfe-field">
                 보정값
                 <input
-                  type="number"
-                  step="any"
+                  type="text"
+                  inputMode="decimal"
                   className="ds-input"
                   style={{ width: 76 }}
                   value={scalarDraft}
                   onChange={(e) => {
-                    setScalarDraft(e.target.value);
-                    const n = Number(e.target.value);
-                    if (Number.isFinite(n)) onUpdate({ compareScalar: n });
+                    const raw = e.target.value;
+                    setScalarDraft(raw);
+                    const trimmed = raw.trim();
+                    if (trimmed === "") {
+                      onUpdate({ compareScalar: Number.NaN });
+                      return;
+                    }
+                    const n = Number(trimmed);
+                    onUpdate({ compareScalar: Number.isFinite(n) ? n : Number.NaN });
                   }}
                 />
               </label>
@@ -623,15 +746,17 @@ export function TokenConditionComposer({
                 type="text"
                 className="ds-input"
                 style={{ width: 80 }}
-                value={String(condition.candleScope.offsetBars ?? 1)}
-                onChange={(e) =>
+                value={offsetBarsDraft}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setOffsetBarsDraft(raw);
                   onUpdate({
                     candleScope: {
                       ...condition.candleScope!,
-                      offsetBars: parseBarsInput(e.target.value) ?? 1,
+                      offsetBars: parseBarsInput(raw) ?? 0,
                     },
-                  })
-                }
+                  });
+                }}
               />
             </label>
           )}
@@ -643,9 +768,11 @@ export function TokenConditionComposer({
                 className="ds-input"
                 style={{ width: 88 }}
                 placeholder="미사용"
-                value={condition.slopeBars !== undefined ? String(condition.slopeBars) : ""}
+                value={slopeBarsDraft}
                 onChange={(e) => {
-                  const t = e.target.value.trim();
+                  const raw = e.target.value;
+                  setSlopeBarsDraft(raw);
+                  const t = raw.trim();
                   onUpdate({ slopeBars: t === "" ? undefined : parseBarsInput(t) });
                 }}
               />

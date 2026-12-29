@@ -47,6 +47,7 @@ export interface StrategyValidationSummary {
 
 export interface ActiveStrategyContext {
   id: string | null;
+  artifactId: string | null;
   persisted: boolean;
   sessionKey: number;
   name: string;
@@ -59,6 +60,7 @@ export interface ActiveStrategyContext {
   effectiveTimeframe: CanonicalStrategyTimeframe;
   intentSummary: string;
   validation: StrategyValidationSummary | null;
+  buildError?: string | null;
 }
 
 export interface StrategyEditorApiAdapter {
@@ -116,7 +118,12 @@ export interface StrategyFlowEditorProps {
     notice?: string;
     asNewCopy?: boolean;
     preserveClean?: boolean;
-    onSettled?: (applied: boolean, loadedYaml?: string) => void;
+    onSettled?: (
+      outcome: "applied" | "cancelled" | "failed",
+      loadedYaml?: string,
+      errorMessage?: string,
+      loadedArtifact?: { id: string; name: string; template: boolean; readonly: boolean } | null,
+    ) => void;
   } | null;
   /** Optional extra action buttons rendered at the right of the editor toolbar (e.g. Run Backtest). */
   extraToolbarActions?: ReactNode;

@@ -121,6 +121,9 @@ function convertConditionToYaml(
   };
 
   const operator = operator_normalization(condition.operator, "condition.operator");
+  const isEmptyRightValue =
+    right.type === "value" &&
+    (right.value === undefined || (typeof right.value === "string" && right.value.trim() === ""));
   const rhs: Partial<YamlCondition> =
     operator === "rising" || operator === "falling"
       ? { lookback_bars: condition.lookbackBars }
@@ -130,7 +133,7 @@ function convertConditionToYaml(
             ...operandBound("compare_high", condition.high),
           }
         : {
-            ...(condition.rhsKey === "value" ? { value: compareTo } : { compare_to: compareTo }),
+            ...(isEmptyRightValue ? {} : condition.rhsKey === "value" ? { value: compareTo } : { compare_to: compareTo }),
             compare_scalar: condition.compareScalar,
             compare_operation: condition.compareOperation,
           };
@@ -149,6 +152,9 @@ function convertConditionToYaml(
 /** between 양끝 피연산자 → compare_low/compare_high(+_output). 우변과 같은 토큰 규칙. */
 function operandBound(key: "compare_low" | "compare_high", operand: BuilderCondition["right"] | undefined): Partial<YamlCondition> {
   if (!operand) return {};
+  if (operand.type === "value" && (operand.value === undefined || (typeof operand.value === "string" && operand.value.trim() === ""))) {
+    return {};
+  }
   let token: string | number | boolean = 0;
   if (operand.type === "indicator") token = operand.indicatorAlias || "";
   else if (operand.type === "value") token = operand.value ?? 0;

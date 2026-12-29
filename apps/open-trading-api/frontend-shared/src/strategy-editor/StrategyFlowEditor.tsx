@@ -23,7 +23,8 @@ import type {
   BuilderStateVariable,
   PositionSizingBasis,
 } from "../strategy/builder-types";
-import { buildYamlStrategy } from "../strategy/yamlSerializer";
+import { buildYamlStrategy, serializeYamlStrategy } from "../strategy/yamlSerializer";
+import { humanizeYamlBuildError } from "../strategy/yamlNormalization";
 import { strategyOrderBacktestOnlyNotice, strategyOrderErrors } from "../strategy/riskValidation";
 import {
   normalizeStrategyTimeframe,
@@ -181,17 +182,44 @@ export function StrategyFlowEditor({
   const lastSelectionKeyRef = useRef<number | undefined>(selectionRequestKey);
   const lastSelectedIdRef = useRef<string | null | undefined>(undefined);
   const lastOpenedYamlRef = useRef<string | undefined>(undefined);
+  const lastApplyErrorRef = useRef<string>("");
   const lastDeletedKeyRef = useRef<number | undefined>(undefined);
   const lastExternalKeyRef = useRef<number | undefined>(undefined);
   const lastStrategyOpenReqKeyRef = useRef<number | undefined>(undefined);
   const lastNewKeyRef = useRef<number | undefined>(undefined);
 
-  const yaml = useMemo(
-    () => (baseDoc ? editFlowDocument(baseDoc.source, baseDoc.state, state) : buildYamlString(state)),
-    [baseDoc, state],
-  );
-  const outputRisk = useMemo(() => buildYamlStrategy(state).risk, [state]);
-  const dirty = yaml !== savedSource;
+  const lastValidYamlRef = useRef<string>("");
+  const yamlBuild = useMemo((): {
+    yaml: string;
+    outputRisk: ReturnType<typeof buildYamlStrategy>["risk"] | undefined;
+    buildError: string | null;
+  } => {
+    try {
+      const built = buildYamlStrategy(state);
+      const nextYaml = baseDoc
+        ? editFlowDocument(baseDoc.source, baseDoc.state, state)
+        : serializeYamlStrategy(built);
+      lastValidYamlRef.current = nextYaml;
+      return { yaml: nextYaml, outputRisk: built.risk, buildError: null };
+    } catch (err) {
+      return {
+        yaml: lastValidYamlRef.current,
+        outputRisk: undefined,
+        buildError: humanizeYamlBuildError(err),
+      };
+    }
+  }, [baseDoc, state]);
+  const yaml = yamlBuild.yaml;
+  const outputRisk = yamlBuild.outputRisk;
+  const buildError = yamlBuild.buildError;
+  const dirty = buildError !== null || yaml !== savedSource;
+  const effectiveValidation: StrategyValidationSummary | null = buildError
+    ? { valid: false, message: buildError, errors: [buildError], warnings: [] }
+    : validation;
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const yamlRef = useRef(yaml);
+  yamlRef.current = yaml;
   const effectiveTimeframe = normalizeStrategyTimeframe(
     state.watchBot?.signal_timeframe ?? state.signalTimeframe ?? "1d",
   );
@@ -328,6 +356,7 @@ export function StrategyFlowEditor({
     const persisted = Boolean(artifact && !artifact.template && !artifact.readonly);
     onActiveStrategyChange?.({
       id: persisted ? artifact!.id : null,
+      artifactId: artifact?.id ?? null,
       persisted,
       sessionKey,
       name: state.metadata.name,
@@ -339,23 +368,29 @@ export function StrategyFlowEditor({
       sourceSha256: artifact?.source_sha256 ?? null,
       effectiveTimeframe,
       intentSummary,
-      validation,
+      validation: effectiveValidation,
+      buildError,
     });
   }, [
     artifact,
+    buildError,
     dirty,
     effectiveTimeframe,
+    effectiveValidation,
     intentSummary,
     isTemplate,
     onActiveStrategyChange,
     sessionKey,
     state,
-    validation,
     yaml,
   ]);
 
   // Debounced server validation (500ms)
   useEffect(() => {
+    if (buildError) {
+      setValidating(false);
+      return;
+    }
     const controller = new AbortController();
     setValidating(true);
     const timer = setTimeout(() => {
@@ -382,7 +417,7 @@ export function StrategyFlowEditor({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [api, yaml]);
+  }, [api, buildError, yaml]);
 
   const applyOpenedYaml = useCallback(
     (
@@ -393,12 +428,23 @@ export function StrategyFlowEditor({
     ) => {
       const parsed = parseYamlToBuilderState(source);
       if (parsed.validationErrors.length > 0) {
-        setError(parsed.validationErrors.join("\n"));
+        const errMsg = parsed.validationErrors.join("\n");
+        lastApplyErrorRef.current = errMsg;
+        setError(errMsg);
         return false;
       }
+      lastApplyErrorRef.current = "";
       const nextState = parsed.state;
       const detectedLive = detectLiveOnlyFeatures(nextState);
-      const normalizedSource = editFlowDocument(source, nextState, nextState);
+      let normalizedSource: string;
+      try {
+        normalizedSource = editFlowDocument(source, nextState, nextState);
+      } catch (err) {
+        const errMsg = humanizeYamlBuildError(err);
+        lastApplyErrorRef.current = errMsg;
+        setError(errMsg);
+        return false;
+      }
       lastOpenedYamlRef.current = normalizedSource;
       lastSelectedIdRef.current =
         loadedArtifact && !loadedArtifact.template && !loadedArtifact.readonly ? loadedArtifact.id : null;
@@ -423,19 +469,61 @@ export function StrategyFlowEditor({
     [productMode],
   );
 
+  const confirmIfDirtyRef = useRef(confirmIfDirty);
+  confirmIfDirtyRef.current = confirmIfDirty;
+
   const openStrategyById = useCallback(
-    async (id: string): Promise<boolean> => {
+    async (
+      id: string,
+      options?: { alreadyConfirmedDirty?: boolean },
+    ): Promise<{
+      outcome: "applied" | "cancelled" | "failed";
+      error?: string;
+      artifact?: { id: string; name: string; template: boolean; readonly: boolean };
+    }> => {
       const seq = ++openSeqRef.current;
+      const yamlBeforeFetch = yamlRef.current;
       setBusy(true);
       setError("");
       try {
         const loaded = await api.getStrategyYaml(id);
-        if (seq !== openSeqRef.current) return false;
-        return applyOpenedYaml(loaded.yaml, loaded, `'${loaded.name}' 전략을 불러왔습니다.`);
+        if (seq !== openSeqRef.current) return { outcome: "cancelled" };
+        setBusy(false);
+        const editedDuringFetch =
+          dirtyRef.current &&
+          (!options?.alreadyConfirmedDirty || yamlRef.current !== yamlBeforeFetch);
+        if (editedDuringFetch) {
+          const confirmed = await new Promise<boolean>((resolve) => {
+            confirmIfDirtyRef.current(
+              () => resolve(true),
+              () => resolve(false),
+            );
+          });
+          if (!confirmed || seq !== openSeqRef.current) {
+            return { outcome: "cancelled" };
+          }
+        }
+        const ok = applyOpenedYaml(loaded.yaml, loaded, `'${loaded.name}' 전략을 불러왔습니다.`);
+        if (!ok) {
+          return {
+            outcome: "failed",
+            error: lastApplyErrorRef.current || "전략을 불러오지 못했습니다.",
+          };
+        }
+        return {
+          outcome: "applied",
+          artifact: {
+            id: loaded.id,
+            name: loaded.name,
+            template: Boolean(loaded.template || loaded.readonly),
+            readonly: Boolean(loaded.readonly),
+          },
+        };
       } catch (err) {
-        if (seq !== openSeqRef.current) return false;
-        setError(err instanceof Error ? err.message : "전략을 불러오지 못했습니다.");
-        return false;
+        if (seq !== openSeqRef.current) return { outcome: "cancelled" };
+        const msg = err instanceof Error ? err.message : "전략을 불러오지 못했습니다.";
+        setError(msg);
+        return { outcome: "failed", error: msg };
       } finally {
         if (seq === openSeqRef.current) setBusy(false);
       }
@@ -474,8 +562,6 @@ export function StrategyFlowEditor({
     [api, applyOpenedYaml],
   );
 
-  const confirmIfDirtyRef = useRef(confirmIfDirty);
-  confirmIfDirtyRef.current = confirmIfDirty;
   const openStrategyByIdRef = useRef(openStrategyById);
   openStrategyByIdRef.current = openStrategyById;
 
@@ -486,9 +572,9 @@ export function StrategyFlowEditor({
     const idChanged = selectedStrategyId !== lastSelectedIdRef.current;
     if (!keyChanged && !idChanged) return;
     lastSelectionKeyRef.current = selectionRequestKey;
-    lastSelectedIdRef.current = selectedStrategyId;
+    const wasDirty = dirtyRef.current;
     confirmIfDirtyRef.current(() => {
-      void openStrategyByIdRef.current(selectedStrategyId);
+      void openStrategyByIdRef.current(selectedStrategyId, { alreadyConfirmedDirty: wasDirty });
     });
   }, [selectedStrategyId, selectionRequestKey]);
 
@@ -533,12 +619,20 @@ export function StrategyFlowEditor({
   useEffect(() => {
     if (!strategyOpenRequest || strategyOpenRequest.key === lastStrategyOpenReqKeyRef.current) return;
     lastStrategyOpenReqKeyRef.current = strategyOpenRequest.key;
+    const wasDirty = dirtyRef.current;
     confirmIfDirtyRef.current(
       () => {
         if (strategyOpenRequest.kind === "saved" && strategyOpenRequest.strategyId) {
-          void openStrategyByIdRef.current(strategyOpenRequest.strategyId).then((ok) => {
-            strategyOpenRequest.onSettled?.(ok, ok ? lastOpenedYamlRef.current : undefined);
-          });
+          void openStrategyByIdRef
+            .current(strategyOpenRequest.strategyId, { alreadyConfirmedDirty: wasDirty })
+            .then((res) => {
+              strategyOpenRequest.onSettled?.(
+                res.outcome,
+                res.outcome === "applied" ? lastOpenedYamlRef.current : undefined,
+                res.error,
+                res.outcome === "applied" ? (res.artifact ?? null) : null,
+              );
+            });
         } else if (strategyOpenRequest.kind === "inline" && strategyOpenRequest.yaml !== undefined) {
           const ok = applyOpenedYaml(
             strategyOpenRequest.yaml,
@@ -546,13 +640,17 @@ export function StrategyFlowEditor({
             strategyOpenRequest.notice,
             { preserveClean: strategyOpenRequest.preserveClean },
           );
-          strategyOpenRequest.onSettled?.(ok, ok ? lastOpenedYamlRef.current : undefined);
+          strategyOpenRequest.onSettled?.(
+            ok ? "applied" : "failed",
+            ok ? lastOpenedYamlRef.current : undefined,
+            ok ? undefined : lastApplyErrorRef.current || "전략을 불러오지 못했습니다.",
+          );
         } else {
-          strategyOpenRequest.onSettled?.(false);
+          strategyOpenRequest.onSettled?.("failed", undefined, "열 전략 정보가 비어 있습니다.");
         }
       },
       () => {
-        strategyOpenRequest.onSettled?.(false);
+        strategyOpenRequest.onSettled?.("cancelled");
       },
     );
   }, [applyOpenedYaml, artifact, strategyOpenRequest]);
@@ -563,6 +661,10 @@ export function StrategyFlowEditor({
   }, []);
 
   const handleSave = async (): Promise<boolean> => {
+    if (buildError) {
+      setError(buildError);
+      return false;
+    }
     setBusy(true);
     setError("");
     setNotice("");
@@ -598,6 +700,10 @@ export function StrategyFlowEditor({
   };
 
   const handleDuplicate = async () => {
+    if (buildError) {
+      setError(buildError);
+      return;
+    }
     setBusy(true);
     setError("");
     try {
@@ -845,7 +951,7 @@ export function StrategyFlowEditor({
 
   const currentTrigger = state.algorithm.graph.entryTrigger ?? "bar_close";
   const visibleTriggers = TRIGGER_OPTIONS.filter((t) => showLiveOptions || !t.liveOnly || t.id === currentTrigger);
-  const canPreviewSignals = !error && !liveReport.hasLiveOnly && hasAnyCondition(state.entry);
+  const canPreviewSignals = !buildError && !error && !liveReport.hasLiveOnly && hasAnyCondition(state.entry);
 
   const entryElseIfs = flowFeatures.elseIfNodes.filter((n) => n.id.startsWith("else_cond_entry_"));
   const exitElseIfs = flowFeatures.elseIfNodes.filter((n) => n.id.startsWith("else_cond_exit_"));
@@ -914,11 +1020,12 @@ export function StrategyFlowEditor({
             onChange={(e) => {
               const id = e.target.value;
               if (!id) return;
+              const wasDirty = dirtyRef.current;
               confirmIfDirty(() => {
                 if (templateIds.has(id) && !userStrategies.some((s) => s.id === id)) {
                   void handleOpenTemplate(id);
                 } else {
-                  void openStrategyById(id);
+                  void openStrategyById(id, { alreadyConfirmedDirty: wasDirty });
                 }
               });
             }}
@@ -998,7 +1105,7 @@ export function StrategyFlowEditor({
           <button
             type="button"
             className="ds-btn ds-btn--secondary ds-btn--sm"
-            disabled={busy}
+            disabled={busy || Boolean(buildError)}
             onClick={() => void handleDuplicate()}
           >
             <Copy className="ds-icon ds-icon--sm" size={14} /> 복제
@@ -1015,7 +1122,7 @@ export function StrategyFlowEditor({
           <button
             type="button"
             className={`ds-btn ds-btn--sm ${dirty || !artifact ? "ds-btn--primary" : "ds-btn--secondary"}`}
-            disabled={busy}
+            disabled={busy || Boolean(buildError)}
             onClick={() => void handleSave()}
           >
             <Save className="ds-icon ds-icon--sm" size={14} /> {busy ? "처리 중…" : isTemplate ? "복제 저장" : "저장"}
@@ -1029,29 +1136,35 @@ export function StrategyFlowEditor({
         <span className="sfe-summary-text">{intentSummary}</span>
         <span
           className={`sfe-summary-status ${
-            validating
+            !buildError && validating
               ? "sfe-status--warn"
-              : validation?.valid
+              : effectiveValidation?.valid
                 ? "sfe-status--ok"
-                : validation
+                : effectiveValidation
                   ? "sfe-status--error"
                   : ""
           }`}
           role="status"
         >
-          {validating ? (
+          {!buildError && validating ? (
             "검사 중…"
-          ) : validation?.valid ? (
+          ) : effectiveValidation?.valid ? (
             <>
               <CheckCircle2 className="ds-icon ds-icon--sm" size={14} /> 검증 통과
             </>
-          ) : validation ? (
+          ) : effectiveValidation ? (
             <>
-              <AlertTriangle className="ds-icon ds-icon--sm" size={14} /> {validation.message}
+              <AlertTriangle className="ds-icon ds-icon--sm" size={14} /> {effectiveValidation.message}
             </>
           ) : null}
         </span>
       </div>
+
+      {buildError && (
+        <div className="sfe-banner sfe-banner--error" role="alert" data-testid="strategy-build-error">
+          <span>{buildError}</span>
+        </div>
+      )}
 
       {listError && (
         <div className="sfe-banner sfe-banner--error" role="alert">
@@ -2193,7 +2306,7 @@ export function StrategyFlowEditor({
             <button
               type="button"
               className="ds-btn ds-btn--primary ds-btn--sm"
-              disabled={busy}
+              disabled={busy || Boolean(buildError)}
               onClick={() => {
                 const action = pendingActionRef.current;
                 void handleSave().then((ok) => {

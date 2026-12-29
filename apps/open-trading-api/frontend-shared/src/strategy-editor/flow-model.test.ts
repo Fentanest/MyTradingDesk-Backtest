@@ -11,7 +11,7 @@ import {
   type ConditionOperator,
 } from "../strategy/builder-types";
 import { CANDLESTICK_IDS, INDICATORS } from "../strategy/constants";
-import { canonicalizeHhmm, isValidOrEmptyHhmm } from "../strategy/yamlNormalization";
+import { canonicalizeHhmm, humanizeYamlBuildError, isValidOrEmptyHhmm } from "../strategy/yamlNormalization";
 import { applyOperatorChange } from "./boolean-brackets";
 import { setTakeProfitBasis } from "./risk-sizing-helpers";
 import {
@@ -1010,4 +1010,103 @@ watch_bot:
   };
   const parsedInvalid = yaml.load(buildYamlString(invalidState)) as Record<string, any>;
   assert.equal(parsedInvalid.risk.time_stop.force_exit_at_hhmm, "25:99");
+});
+
+test("R5-BLOCKING-1: humanizeYamlBuildError maps all intermediate condition errors to Korean guidance without crashing", () => {
+  const safeBuild = (mutator: (c: BuilderCondition) => BuilderCondition): { ok: boolean; error: string | null } => {
+    const base = createStarterState("mean_reversion", []);
+    const next = {
+      ...base,
+      entry: {
+        ...base.entry,
+        conditions: [mutator(base.entry.conditions[0])],
+      },
+    };
+    try {
+      buildYamlString(next);
+      return { ok: true, error: null };
+    } catch (err) {
+      return { ok: false, error: humanizeYamlBuildError(err) };
+    }
+  };
+
+  // 1) between 30 ~ 7 (typing '7' before '0') & 150 ~ 100
+  const b30to7 = safeBuild((c) => ({
+    ...c,
+    operator: "between",
+    low: { type: "value", value: 30 },
+    high: { type: "value", value: 7 },
+  }));
+  assert.equal(b30to7.ok, false);
+  assert.equal(b30to7.error, "범위(사이) 조건의 하한은 상한 이하의 값이어야 합니다.");
+
+  const b150to100 = safeBuild((c) => ({
+    ...c,
+    operator: "between",
+    low: { type: "value", value: 150 },
+    high: { type: "value", value: 100 },
+  }));
+  assert.equal(b150to100.ok, false);
+  assert.equal(b150to100.error, "범위(사이) 조건의 하한은 상한 이하의 값이어야 합니다.");
+
+  // between with cleared upper bound ("")
+  const bMissing = safeBuild((c) => ({
+    ...c,
+    operator: "between",
+    low: { type: "value", value: 30 },
+    high: { type: "value", value: "" },
+  }));
+  assert.equal(bMissing.ok, false);
+  assert.equal(bMissing.error, "범위(사이) 조건의 하한과 상한을 모두 입력해 주세요.");
+
+  // 2) rising lookbackBars: 1 and undefined
+  const r1 = safeBuild((c) => ({ ...applyOperatorChange(c, "rising"), lookbackBars: 1 }));
+  assert.equal(r1.ok, false);
+  assert.equal(r1.error, "연속 상승·하락 봉 수는 2~2000 사이의 정수 또는 $매개변수여야 합니다.");
+
+  const rEmpty = safeBuild((c) => ({ ...applyOperatorChange(c, "rising"), lookbackBars: undefined }));
+  assert.equal(rEmpty.ok, false);
+  assert.equal(rEmpty.error, "연속 상승·하락 봉 수는 2~2000 사이의 정수 또는 $매개변수여야 합니다.");
+
+  // 3) slopeBars: 1
+  const s1 = safeBuild((c) => ({ ...c, slopeBars: 1 }));
+  assert.equal(s1.ok, false);
+  assert.equal(s1.error, "좌변 기울기 봉 수는 2~2000 사이의 정수 또는 $매개변수여야 합니다.");
+
+  // 4) compareOperation: "div" with compareScalar: 0 and NaN
+  const div0 = safeBuild((c) => ({ ...c, compareOperation: "div", compareScalar: 0 }));
+  assert.equal(div0.ok, false);
+  assert.equal(div0.error, "나누기(÷) 보정값에는 0을 사용할 수 없습니다.");
+
+  const divNaN = safeBuild((c) => ({ ...c, compareOperation: "div", compareScalar: Number.NaN }));
+  assert.equal(divNaN.ok, false);
+  assert.equal(divNaN.error, "우변 보정값을 유효한 숫자로 입력해 주세요.");
+
+  // 5) temporal bars: 0
+  const temp0 = safeBuild((c) => ({ ...c, temporal: { kind: "within_bars", bars: 0 } }));
+  assert.equal(temp0.ok, false);
+  assert.equal(temp0.error, "시간 조건(연속·이내) 봉 수는 1~2000 사이의 정수 또는 $매개변수여야 합니다.");
+
+  // 6) RHS cleared ("")
+  const rhsEmpty = safeBuild((c) => ({ ...c, right: { type: "value", value: "" } }));
+  assert.equal(rhsEmpty.ok, false);
+  assert.equal(rhsEmpty.error, "비교할 기준값(우변)을 입력해 주세요.");
+
+  // 7) Direct code mapping for TIMEFRAME_UNSUPPORTED & fallback
+  assert.equal(
+    humanizeYamlBuildError(new Error("TIMEFRAME_UNSUPPORTED: bad")),
+    "봉 주기 형식을 확인해 주세요(예: 1m, 5m, 1d).",
+  );
+  assert.equal(humanizeYamlBuildError(new Error("UNKNOWN_SOMETHING")), "입력 중인 조건 값을 확인해 주세요.");
+
+  // Valid completion succeeds
+  assert.equal(
+    safeBuild((c) => ({
+      ...c,
+      operator: "between",
+      low: { type: "value", value: 30 },
+      high: { type: "value", value: 70 },
+    })).ok,
+    true,
+  );
 });

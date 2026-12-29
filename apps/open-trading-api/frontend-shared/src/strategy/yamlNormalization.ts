@@ -565,3 +565,30 @@ export function isValidOrEmptyHhmm(raw?: string | null): boolean {
   if (trimmed === "") return true;
   return HHMM_COLON_RE.test(trimmed) || HHMM_COMPACT_RE.test(trimmed);
 }
+
+export function humanizeYamlBuildError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const code = raw.split(":", 1)[0]?.trim() ?? "";
+  switch (code) {
+    case "BETWEEN_BOUNDS_INVALID":
+      return "범위(사이) 조건의 하한은 상한 이하의 값이어야 합니다.";
+    case "BETWEEN_BOUNDS_MISSING":
+      return "범위(사이) 조건의 하한과 상한을 모두 입력해 주세요.";
+    case "TREND_LOOKBACK_INVALID":
+      return "연속 상승·하락 봉 수는 2~2000 사이의 정수 또는 $매개변수여야 합니다.";
+    case "SLOPE_BARS_INVALID":
+      return "좌변 기울기 봉 수는 2~2000 사이의 정수 또는 $매개변수여야 합니다.";
+    case "COMPARE_DIV_ZERO":
+      return "나누기(÷) 보정값에는 0을 사용할 수 없습니다.";
+    case "COMPARE_OPERATION_INVALID":
+      return "우변 보정값을 유효한 숫자로 입력해 주세요.";
+    case "TEMPORAL_INVALID":
+      return "시간 조건(연속·이내) 봉 수는 1~2000 사이의 정수 또는 $매개변수여야 합니다.";
+    case "RHS_MISSING":
+      return "비교할 기준값(우변)을 입력해 주세요.";
+    case "TIMEFRAME_UNSUPPORTED":
+      return "봉 주기 형식을 확인해 주세요(예: 1m, 5m, 1d).";
+    default:
+      return "입력 중인 조건 값을 확인해 주세요.";
+  }
+}

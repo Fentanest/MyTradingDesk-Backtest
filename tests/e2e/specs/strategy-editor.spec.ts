@@ -993,3 +993,558 @@ watch_bot:
   expect(putLog.at(-1)?.yaml).not.toContain('force_exit_at_hhmm');
   expect(putLog.at(-1)?.yaml).toContain('max_bars: 5');
 });
+
+test('R6-BLOCKING-1 (BT): 조건 값 한 글자씩 입력 시 화면 깨짐 없음·한국어 안내·저장/실행 차단 및 복구', async ({ page }) => {
+  const docs = new Map<string, string>();
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const api = new URL(req.url()).pathname.replace(/^\/backtest(?=\/api\/)/, '');
+    if (!api.startsWith('/api/')) return route.fallback();
+    const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+    if (api === '/api/system/ops-session') return reply({ authenticated: true, required: false });
+    if (api === '/api/strategy/signal-preview') {
+      return reply({
+        status: 'success',
+        candles: [],
+        indicators: [],
+        signals: [],
+        meta: { market: 'kr', symbol: '005930', timeframe: '1d', timezone: 'Asia/Seoul', bar_count: 0, truncated: false, warnings: [] },
+      });
+    }
+    if (api === '/api/backtest/confirmed-end-date') return reply({ data: { end_date: '2026-12-20' } });
+    if (api === '/api/candles/provider-bad-rows/summary') {
+      return reply({ schema_version: 2, unhandled_gap_count: 0, approved_excluded_gap_count: 0 });
+    }
+    if (api === '/api/strategies') return reply({ strategies: [...docs.keys()].map((id) => ({ id, name: id })) });
+    if (api === '/api/files/templates') return reply({ success: true, data: [] });
+    if (api === '/api/backtest/jobs') return reply({ success: true, data: [] });
+    if (api === '/api/backtest/check') {
+      const rawBody = req.postData() ?? '{}';
+      const payload = req.postDataJSON() as { yaml_content?: string };
+      return reply({
+        data: {
+          source_hash: sha(payload.yaml_content ?? ''),
+          context_hash: sha(rawBody),
+          document: { valid: true },
+          execution: { target: 'rust', status: 'supported' },
+        },
+      });
+    }
+    if (api === '/api/files/validate') {
+      const body = req.postDataBuffer()?.toString('utf8') ?? '';
+      const yaml = extractMultipartField(body, 'file');
+      const ctx = extractMultipartField(body, 'context') || '{}';
+      return reply({
+        success: true,
+        data: {
+          valid: true,
+          source_hash: sha(yaml),
+          context_hash: sha(ctx),
+          document: { valid: true },
+          execution: { target: 'rust', status: 'supported' },
+        },
+      });
+    }
+    if (/\/api\/strategies\/[^/]+\/yaml$/.test(api)) {
+      const id = api.split('/').at(-2)!;
+      if (req.method() === 'PUT') {
+        const body = req.postDataJSON() as { yaml_content: string };
+        docs.set(id, body.yaml_content);
+      }
+      const yaml = docs.get(id) ?? '';
+      return reply({ success: true, data: { id, storage_id: id, name: id, yaml, source_sha256: sha(yaml), readonly: false, template: false } });
+    }
+    return route.fallback();
+  });
+
+  const clearAndType = async (locator: import('@playwright/test').Locator, text: string) => {
+    await locator.click();
+    await locator.press('ControlOrMeta+a');
+    await locator.press('Backspace');
+    for (const ch of text) {
+      await page.keyboard.type(ch);
+    }
+  };
+
+  await page.goto(`${base}/backtest/backtest?tab=design&market=kr&symbol=005930`);
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+
+  const entrySection = page.locator('section[aria-label="신규 진입 판정"]');
+  const saveBtn = page.getByRole('button', { name: '저장', exact: true });
+  const runBtn = page.getByTestId('backtest-run-button');
+  const buildErrBanner = page.getByTestId('strategy-build-error');
+
+  await entrySection.getByRole('button', { name: '수정', exact: true }).first().click();
+
+  // 1) between: lower 30, upper cleared -> type '7' (invalid) -> type '0' (valid 30~70)
+  await entrySection.getByRole('button', { name: '사이', exact: true }).click();
+  const lowInput = entrySection.getByPlaceholder('숫자 / $값').nth(0);
+  const highInput = entrySection.getByPlaceholder('숫자 / $값').nth(1);
+  await clearAndType(lowInput, '30');
+  await highInput.click();
+  await highInput.press('ControlOrMeta+a');
+  await highInput.press('Backspace');
+  await expect(buildErrBanner).toContainText('하한과 상한');
+  await expect(saveBtn).toBeDisabled();
+  await expect(runBtn).toBeDisabled();
+  await page.keyboard.type('7');
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  await expect(buildErrBanner).toContainText('하한은 상한 이하');
+  await expect(saveBtn).toBeDisabled();
+  await expect(runBtn).toBeDisabled();
+  await page.keyboard.type('0');
+  await expect(buildErrBanner).toHaveCount(0);
+  await expect(highInput).toHaveValue('70');
+  await expect(saveBtn).toBeEnabled();
+  await expect(runBtn).toBeEnabled();
+
+  // 2) between: lower typed '1', '5', '0' while upper is 100 -> error & disabled -> corrected to '50'
+  await clearAndType(highInput, '100');
+  await clearAndType(lowInput, '150');
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  await expect(buildErrBanner).toContainText('하한은 상한 이하');
+  await expect(saveBtn).toBeDisabled();
+  await expect(runBtn).toBeDisabled();
+  await clearAndType(lowInput, '50');
+  await expect(buildErrBanner).toHaveCount(0);
+  await expect(saveBtn).toBeEnabled();
+
+  // 3) rising: lookback cleared -> type '1' (invalid) -> type '0' (valid 10)
+  await entrySection.getByRole('button', { name: '연속 상승 ↑', exact: true }).click();
+  const lookbackInput = entrySection.getByLabel(/연속 봉 수/);
+  await lookbackInput.click();
+  await lookbackInput.press('ControlOrMeta+a');
+  await lookbackInput.press('Backspace');
+  await expect(buildErrBanner).toContainText('연속 상승·하락 봉 수');
+  await expect(saveBtn).toBeDisabled();
+  await page.keyboard.type('1');
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  await expect(buildErrBanner).toContainText('연속 상승·하락 봉 수');
+  await expect(saveBtn).toBeDisabled();
+  await page.keyboard.type('0');
+  await expect(buildErrBanner).toHaveCount(0);
+  await expect(lookbackInput).toHaveValue('10');
+  await expect(saveBtn).toBeEnabled();
+
+  // 4) slopeBars: switch back to '>' -> open advanced -> type '1' then '0' (10)
+  await entrySection.getByRole('button', { name: '>', exact: true }).click();
+  await entrySection.getByRole('button', { name: /고급 봉 · 지수 · 기울기/ }).click();
+  const slopeInput = entrySection.getByLabel(/좌변 기울기/);
+  await slopeInput.click();
+  await page.keyboard.type('1');
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  await expect(buildErrBanner).toContainText('좌변 기울기 봉 수');
+  await expect(saveBtn).toBeDisabled();
+  await page.keyboard.type('0');
+  await expect(buildErrBanner).toHaveCount(0);
+  await expect(slopeInput).toHaveValue('10');
+  await expect(saveBtn).toBeEnabled();
+
+  // 5) ÷ 나누기 scalar cleared -> type '0', '.', '5' (0.5)
+  await entrySection.getByLabel('우변 배수/보정').selectOption('div');
+  const scalarInput = entrySection.getByLabel('보정값', { exact: true });
+  await scalarInput.click();
+  await scalarInput.press('ControlOrMeta+a');
+  await scalarInput.press('Backspace');
+  await expect(buildErrBanner).toContainText('우변 보정값');
+  await expect(saveBtn).toBeDisabled();
+  await page.keyboard.type('0');
+  await expect(buildErrBanner).toContainText('0을 사용할 수 없습니다');
+  await expect(saveBtn).toBeDisabled();
+  await page.keyboard.type('.');
+  await expect(scalarInput).toHaveValue('0.');
+  await expect(buildErrBanner).toContainText('0을 사용할 수 없습니다');
+  await page.keyboard.type('5');
+  await expect(buildErrBanner).toHaveCount(0);
+  await expect(scalarInput).toHaveValue('0.5');
+  await expect(saveBtn).toBeEnabled();
+
+  // 6) within_bars: type '0' -> Korean error, [저장] & [실행] disabled -> type '5' -> re-enable & save succeeds
+  await entrySection.getByLabel('시간 조건').selectOption('within_bars');
+  const temporalInput = entrySection.getByLabel('봉 수 (N)');
+  await clearAndType(temporalInput, '0');
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  await expect(buildErrBanner).toContainText('시간 조건(연속·이내) 봉 수');
+  await expect(saveBtn).toBeDisabled();
+  await expect(runBtn).toBeDisabled();
+  await clearAndType(temporalInput, '5');
+  await expect(buildErrBanner).toHaveCount(0);
+  await expect(temporalInput).toHaveValue('5');
+  await expect(saveBtn).toBeEnabled();
+  await expect(runBtn).toBeEnabled();
+
+  // Save final YAML and verify values persisted
+  await saveBtn.click();
+  await expect.poll(() => docs.size).toBe(1);
+  const [savedYaml] = [...docs.values()];
+  expect(savedYaml).toContain('slope_bars: 10');
+  expect(savedYaml).toContain('compare_scalar: 0.5');
+  expect(savedYaml).toContain('bars: 5');
+});
+
+test('R6-MAJOR-1/2 & R6-MINOR-1 (BT): 전략 재선택 7경로·조회 실패 시 결과 표시·템플릿 ID 복원·느린 조회 중 수정 보호', async ({ page }) => {
+  const stratA = `version: "1.2"
+metadata:
+  name: 전략 A
+  description: R6 A
+  tags: []
+strategy:
+  id: strat_a
+  category: trend
+  builder_mode: stage_builder
+  params:
+    fast_period:
+      type: int
+      default: 5
+      min: 2
+      max: 20
+      step: 1
+      runtime_input: true
+  indicators:
+    - id: sma
+      alias: sma_fast
+      params: { period: "$fast_period", source: close }
+      output: value
+  entry:
+    logic: AND
+    conditions:
+      - indicator: sma_fast
+        operator: greater_than
+        value: 100
+  exit:
+    logic: OR
+    conditions: []
+watch_bot:
+  signal_timeframe: 5m
+`;
+  const stratB = stratA.replace('전략 A', '전략 B').replace('strat_a', 'strat_b').replace('value: 100', 'value: 200');
+  const templateYaml = stratA
+    .replace('전략 A', '급등 돌파 추적 템플릿')
+    .replace('strat_a', 'surge_breakout_trailing_1m')
+    .replace('value: 100', 'value: 300');
+
+  const docs = new Map<string, string>([
+    ['strat_a', stratA],
+    ['strat_b', stratB],
+  ]);
+  const runPayloads: Array<{ strategy_id?: string; yaml_content?: string; interval?: string }> = [];
+  const checkPayloads: Array<{ interval?: string; param_overrides?: Record<string, unknown>; parameter_grid?: Record<string, unknown> }> = [];
+  let failStrategyId: string | null = null;
+  let failStatus = 503;
+  let delayStrategyId: string | null = null;
+  let runSeq = 0;
+
+  const makeRes = (
+    runId: string,
+    opts: {
+      strategyId: string;
+      strategyName: string;
+      interval: string;
+      paramOverrides?: Record<string, unknown>;
+      parameterGrid?: Record<string, Array<number | string | boolean>>;
+    },
+  ) => ({
+    run_id: runId,
+    strategy_id: opts.strategyId,
+    strategy_name: opts.strategyName,
+    start_date: '2026-01-02',
+    end_date: '2026-06-30',
+    interval: opts.interval,
+    initial_capital: 10_000_000,
+    final_equity: 10_800_000,
+    net_profit: 800_000,
+    net_profit_percent: 8.0,
+    trades_count: 2,
+    win_rate: 100,
+    metrics: {
+      basic: { total_return: 8.0, annual_return: 16.0, max_drawdown: -1.5, start_equity: 10_000_000, end_equity: 10_800_000 },
+      risk: { sharpe_ratio: 1.8, sortino_ratio: 2.2, calmar_ratio: 3.0, probabilistic_sharpe: 0.95 },
+      greeks: { alpha: null, beta: null },
+      volatility: { annual_std_dev: 0.1, annual_variance: 0.01 },
+      benchmark: { information_ratio: null, tracking_error: null, treynor_ratio: null },
+      trading: { total_orders: 4, win_rate: 100, loss_rate: 0, avg_win: 4.0, avg_loss: 0, profit_loss_ratio: 2.0, profit_factor: 2.0, expectancy: 4.0, avg_holding_bars: 8, avg_holding_days: 10 },
+      other: { total_fees: 2000, portfolio_turnover: 0.4, estimated_capacity: 1_000_000_000, drawdown_recovery: 0 },
+    },
+    equity_curve: { '2026-01-02': 10_000_000, '2026-06-30': 10_800_000 },
+    trades: [{ symbol: '005930', direction: 'Buy', quantity: 10, price: 70000, time: '2026-02-02', fee: 105, profit: 80000, profit_percent: 8.0 }],
+    assumptions: { market: 'kr', venue: 'krx', broker: 'kis_bankis', symbols: ['005930'], commission_rate: 0.00015, tax_rate: 0.0018, slippage: 0.0005, fill_model: 'candle_close' },
+    input_settings: {
+      strategy_id: opts.strategyId,
+      yaml_content: null,
+      symbols: ['005930'],
+      broker: 'kis_bankis',
+      commission_rate: 0.00015,
+      tax_rate: 0.0018,
+      slippage: 0.0005,
+      fill_model: 'candle_close',
+      param_overrides: opts.paramOverrides ?? {},
+      ...(opts.parameterGrid ? { parameter_grid: opts.parameterGrid } : {}),
+    },
+  });
+
+  const storedResults = new Map<string, ReturnType<typeof makeRes>>([
+    ['job_b_past', makeRes('job_b_past', { strategyId: 'strat_b', strategyName: '전략 B', interval: '1d', paramOverrides: { fast_period: 11 } })],
+    ['job_deleted_past', makeRes('job_deleted_past', { strategyId: 'deleted_strat_x', strategyName: '삭제된 전략 X', interval: '1d' })],
+    [
+      'job_legacy_tpl',
+      makeRes('job_legacy_tpl', {
+        strategyId: 'surge_breakout_trailing_1m',
+        strategyName: '급등 돌파 추적 템플릿',
+        interval: '1d',
+        paramOverrides: { fast_period: 13 },
+        parameterGrid: { fast_period: [5, 13] },
+      }),
+    ],
+  ]);
+
+  const recentJobsList = [
+    { job_id: 'job_b_past', state: 'completed', progress: 100, result_available: true, strategy_name: '전략 B', symbols: ['005930'], start_date: '2026-01-02', end_date: '2026-06-30', created_at: '2026-12-29T10:00:00Z' },
+    { job_id: 'job_deleted_past', state: 'completed', progress: 100, result_available: true, strategy_name: '삭제된 전략 X', symbols: ['005930'], start_date: '2026-01-02', end_date: '2026-06-30', created_at: '2026-12-29T09:00:00Z' },
+  ];
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const api = new URL(req.url()).pathname.replace(/^\/backtest(?=\/api\/)/, '');
+    if (!api.startsWith('/api/')) return route.fallback();
+    const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+    if (api === '/api/system/ops-session') return reply({ authenticated: true, required: false });
+    if (api === '/api/strategy/signal-preview') {
+      return reply({ status: 'success', candles: [], indicators: [], signals: [], meta: { market: 'kr', symbol: '005930', timeframe: '1d', timezone: 'Asia/Seoul', bar_count: 0, truncated: false, warnings: [] } });
+    }
+    if (api === '/api/backtest/confirmed-end-date') return reply({ data: { end_date: '2026-06-30' } });
+    if (api === '/api/candles/provider-bad-rows/summary') return reply({ schema_version: 2, unhandled_gap_count: 0, approved_excluded_gap_count: 0 });
+    if (api === '/api/strategies') {
+      return reply({
+        strategies: [
+          ...[...docs.entries()].map(([id, y]) => ({
+            id,
+            name: y.match(/name:\s*(.+)/)?.[1]?.trim() ?? id,
+            params: { fast_period: { type: 'int', default: 5, min: 2, max: 20, step: 1, label: '단기 이동평균 기간' } },
+          })),
+        ],
+      });
+    }
+    if (api === '/api/files/templates') {
+      return reply({ success: true, data: [{ id: 'surge_breakout_trailing_1m', name: '급등 돌파 추적 템플릿' }] });
+    }
+    if (api === '/api/backtest/jobs') return reply({ success: true, data: recentJobsList });
+    if (api === '/api/files/validate') {
+      const body = req.postDataBuffer()?.toString('utf8') ?? '';
+      const yaml = extractMultipartField(body, 'file');
+      const ctx = extractMultipartField(body, 'context') || '{}';
+      return reply({ success: true, data: { valid: true, source_hash: sha(yaml), context_hash: sha(ctx), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (api === '/api/backtest/check') {
+      const rawBody = req.postData() ?? '{}';
+      const payload = req.postDataJSON() as { yaml_content?: string; strategy_id?: string; interval?: string; param_overrides?: Record<string, unknown>; parameter_grid?: Record<string, unknown> };
+      checkPayloads.push(payload);
+      const yamlForHash = payload.yaml_content ?? (payload.strategy_id ? docs.get(payload.strategy_id) ?? templateYaml : '');
+      return reply({ data: { source_hash: sha(yamlForHash), context_hash: sha(rawBody), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (api === '/api/backtest/run') {
+      const payload = req.postDataJSON() as { strategy_id?: string; yaml_content?: string; interval?: string };
+      runPayloads.push(payload);
+      const jobId = `job_r6_${++runSeq}`;
+      storedResults.set(jobId, makeRes(jobId, { strategyId: payload.strategy_id ?? 'custom_yaml', strategyName: payload.strategy_id ?? '인라인', interval: payload.interval ?? '1d' }));
+      return reply({ success: true, job_id: jobId });
+    }
+    if (/^\/api\/backtest\/[^/]+\/status$/.test(api)) {
+      const jobId = api.split('/')[3];
+      return reply({ success: true, data: { job_id: jobId, state: 'completed', progress: 100 } });
+    }
+    if (/^\/api\/backtest\/[^/]+\/result$/.test(api)) {
+      const jobId = api.split('/')[3];
+      return reply({ success: true, data: storedResults.get(jobId) });
+    }
+    if (/\/api\/strategies\/[^/]+\/yaml$/.test(api)) {
+      const id = api.split('/').at(-2)!;
+      if (req.method() === 'GET' && id === delayStrategyId) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      if (req.method() === 'GET' && id === failStrategyId) {
+        return reply({ success: false, message: `전략 조회 오류 (${failStatus})` }, failStatus);
+      }
+      if (req.method() === 'GET' && id === 'deleted_strat_x') {
+        return reply({ success: false, message: '삭제된 전략입니다 (404)' }, 404);
+      }
+      if (req.method() === 'GET' && id === 'surge_breakout_trailing_1m') {
+        return reply({
+          success: true,
+          data: {
+            id: 'surge_breakout_trailing_1m',
+            storage_id: 'surge_breakout_trailing_1m',
+            name: '급등 돌파 추적 템플릿',
+            yaml: templateYaml,
+            source_sha256: sha(templateYaml),
+            readonly: true,
+            template: true,
+          },
+        });
+      }
+      if (req.method() === 'PUT') {
+        const body = req.postDataJSON() as { yaml_content: string };
+        docs.set(id, body.yaml_content);
+      }
+      const yaml = docs.get(id) ?? '';
+      const name = yaml.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+      return reply({ success: true, data: { id, storage_id: id, name, yaml, source_sha256: sha(yaml), readonly: false, template: false } });
+    }
+    return route.fallback();
+  });
+
+  const tree = page.locator('[aria-label="내 전략 트리"]');
+  const clickSidebar = async (name: string) => {
+    await tree.locator('button.mr-tree-select', { hasText: name }).first().click();
+  };
+  const openStarter = async () => {
+    await tree.getByRole('button', { name: /새 전략 \/ 템플릿/ }).click();
+    await page.getByRole('button', { name: /단기선이 장기선을 넘으면 매수/ }).click();
+  };
+  const openRecent = async (label: string) => {
+    await page.getByTestId('backtest-run-bar').getByRole('button', { name: /이전 실행/ }).click();
+    const item = page.locator('#backtest-history-popover .se-bt-history-item').filter({ hasText: label }).first();
+    await item.getByRole('button', { name: '결과 보기', exact: true }).click();
+  };
+
+  await page.goto(`${base}/backtest/backtest?tab=design&market=kr&symbol=005930`);
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  const nameInput = page.getByLabel('전략 이름');
+  const dirtyDlg = page.getByTestId('unsaved-changes-dialog');
+
+  // --- R5-MAJOR-1 Sequence 1: Sidebar A -> + 새 전략 (starter) -> Sidebar A ---
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+  await openStarter();
+  await expect(nameInput).toHaveValue('골든크로스 전략');
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+
+  // --- R5-MAJOR-1 Sequence 2: Sidebar A -> editor quick-switcher B -> Sidebar A (opens A, NOT B) ---
+  await page.getByTestId('strategy-quick-switcher').selectOption('strat_b');
+  await expect(nameInput).toHaveValue('전략 B');
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+
+  // --- R5-MAJOR-1 Sequence 3: Sidebar A -> quick-switcher B -> modify B -> Sidebar A -> 「저장하지 않고 이동」 ---
+  await page.getByTestId('strategy-quick-switcher').selectOption('strat_b');
+  await expect(nameInput).toHaveValue('전략 B');
+  await nameInput.fill('전략 B 임시 수정');
+  await clickSidebar('전략 A');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(dirtyDlg).toBeHidden();
+  await expect(nameInput).toHaveValue('전략 A');
+
+  // --- R5-MAJOR-1 Sequence 4: Sidebar A -> [복제] -> Sidebar A ---
+  await page.getByRole('button', { name: '복제', exact: true }).click();
+  await expect(nameInput).toHaveValue(/복사본/);
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+
+  // --- R5-MAJOR-1 Sequence 5: Run Bar <select> A -> + 새 전략 -> Run Bar <select> A -> click Run ---
+  await page.getByTestId('backtest-run-bar').getByRole('button', { name: /^전략/ }).click();
+  await page.getByTestId('backtest-strategy-select').selectOption('strat_a');
+  await page.keyboard.press('Escape');
+  await expect(nameInput).toHaveValue('전략 A');
+  await openStarter();
+  await expect(nameInput).toHaveValue('골든크로스 전략');
+  await page.getByTestId('backtest-run-bar').getByRole('button', { name: /^전략/ }).click();
+  await page.getByTestId('backtest-strategy-select').selectOption('strat_a');
+  await page.keyboard.press('Escape');
+  await expect(nameInput).toHaveValue('전략 A');
+  await page.getByTestId('backtest-run-button').click();
+  await expect.poll(() => runPayloads.length).toBe(1);
+  expect(runPayloads[0].strategy_id).toBe('strat_a');
+
+  // --- R5-MAJOR-1 Sequence 6: Dirty draft -> Sidebar B -> 「계속 편집」 -> edit draft -> Sidebar B again ---
+  await page.getByTestId('workbench-tab-design').click();
+  await openStarter();
+  await nameInput.fill('미저장 초안 1');
+  await clickSidebar('전략 B');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '계속 편집', exact: true }).click();
+  await expect(dirtyDlg).toBeHidden();
+  await nameInput.fill('미저장 초안 2');
+  await clickSidebar('전략 B');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(dirtyDlg).toBeHidden();
+  await expect(nameInput).toHaveValue('전략 B');
+
+  // --- R5-MAJOR-1 Sequence 7: Sidebar A -> open B's past run -> Sidebar A ---
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+  await openRecent('전략 B');
+  await expect(page.getByTestId('workbench-tab-results')).toHaveAttribute('aria-selected', 'true');
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+
+  // --- Slow-fetch dirty race: delayed strategy fetch while user edits in flight prompts before overwrite ---
+  delayStrategyId = 'strat_b';
+  await openRecent('전략 B');
+  // Edit strategy A while strat_b GET is in flight
+  await nameInput.fill('조회 중 수정한 전략 A');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '계속 편집', exact: true }).click();
+  await expect(dirtyDlg).toBeHidden();
+  await expect(nameInput).toHaveValue('조회 중 수정한 전략 A');
+  delayStrategyId = null;
+
+  // Discard dirty edits cleanly back to A before R5-MAJOR-2
+  await clickSidebar('전략 A');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(nameInput).toHaveValue('전략 A');
+
+  // --- R5-MAJOR-2: Strategy fetch 503 via RecentBacktests -> result displayed + role="alert" notice + editor keeps A ---
+  failStrategyId = 'strat_b';
+  failStatus = 503;
+  await openRecent('전략 B');
+  await expect(page.getByTestId('workbench-tab-results')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByTestId('backtest-result-header')).toContainText('전략 B');
+  await expect(page.getByText(/이전 실행 결과 보기/)).toHaveCount(0);
+  await expect(page.getByTestId('backtest-restore-strategy-warning')).toBeVisible();
+  await expect(page.getByTestId('backtest-restore-strategy-warning')).toHaveAttribute('role', 'alert');
+  await expect(page.getByTestId('backtest-restore-strategy-warning')).toContainText('전략 원문을 열지 못했습니다');
+  await page.getByTestId('workbench-tab-design').click();
+  await expect(nameInput).toHaveValue('전략 A');
+  failStrategyId = null;
+
+  // --- R5-MAJOR-2: Deleted strategy (404 without yaml_content) via ?run= reload -> result displayed + role="alert" notice ---
+  await page.evaluate(() => sessionStorage.clear());
+  await page.goto(`${base}/backtest/backtest?run=job_deleted_past`);
+  await expect(page.getByTestId('workbench-tab-results')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByTestId('backtest-result-header')).toContainText('삭제된 전략 X');
+  await expect(page.getByText(/이전 실행 결과 보기/)).toHaveCount(0);
+  await expect(page.getByTestId('backtest-restore-strategy-warning')).toBeVisible();
+  await expect(page.getByTestId('backtest-restore-strategy-warning')).toContainText('전략 원문을 열지 못했습니다');
+
+  // --- R5-MINOR-1: Legacy template-ID job restore preserves 1d, param_overrides, parameter_grid & collapses on capital edit ---
+  checkPayloads.length = 0;
+  await page.evaluate(() => sessionStorage.clear());
+  await page.goto(`${base}/backtest/backtest?run=job_legacy_tpl`);
+  await expect(page.getByTestId('workbench-tab-results')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByTestId('backtest-result-header')).toContainText('급등 돌파 추적 템플릿');
+  await expect
+    .poll(() =>
+      checkPayloads.some(
+        (r) =>
+          r.interval === '1d' &&
+          r.param_overrides?.fast_period === 13 &&
+          Boolean(r.parameter_grid),
+      ),
+    )
+    .toBe(true);
+  await page.waitForTimeout(350);
+  await expect(page.getByText(/이전 실행 결과 보기/)).toHaveCount(0);
+  const latestTplCheck = checkPayloads.at(-1);
+  expect(latestTplCheck?.interval).toBe('1d');
+  expect(latestTplCheck?.param_overrides?.fast_period).toBe(13);
+  expect(latestTplCheck?.parameter_grid).toEqual({ fast_period: [5, 13] });
+
+  // Changing initial capital afterward must collapse result to "이전 실행 결과 보기"
+  await page.getByRole('button', { name: /매개변수·비용/ }).click();
+  await page.getByRole('button', { name: '5천만원', exact: true }).click();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('button', { name: /이전 실행 결과 보기/ })).toBeVisible();
+});

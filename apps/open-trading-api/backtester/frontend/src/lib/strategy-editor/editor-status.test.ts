@@ -21,7 +21,7 @@ test("BT-UI-02: initial default strategy and unmodified readonly preset are not 
 
   const source = fs.readFileSync(new URL("../../generated/frontend-shared/strategy-editor/StrategyFlowEditor.tsx", import.meta.url), "utf8");
   assert.match(source, /savedSource/);
-  assert.match(source, /const dirty = yaml !== savedSource;/);
+  assert.match(source, /const dirty = buildError !== null \|\| yaml !== savedSource;/);
   assert.match(source, /전략 삭제 확인/);
 });
 
