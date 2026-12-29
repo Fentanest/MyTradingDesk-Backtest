@@ -635,3 +635,38 @@ export function humanizeYamlBuildError(err: unknown): string {
       return "입력 중인 조건 값을 확인해 주세요.";
   }
 }
+
+export function humanizeServerValidationError(err: unknown): string {
+  const markLine = (err as { mark?: { line?: unknown } } | null)?.mark?.line;
+  if (typeof markLine === "number" && Number.isInteger(markLine) && markLine >= 0) {
+    return `YAML 문법 오류입니다 (${markLine + 1}행). 들여쓰기와 콜론(:) 형식을 확인해 주세요.`;
+  }
+  const raw = (err instanceof Error ? err.message : typeof err === "string" ? err : "").trim();
+  if (!raw) return "전략 내용을 확인해 주세요.";
+  if (/[가-힣]/.test(raw)) return raw;
+  const posMatch = raw.match(/UNKNOWN_POSITION_FIELD:\s*([^\s,)]+)/i);
+  if (posMatch) {
+    return `지원하지 않는 포지션 항목(${posMatch[1]})이 수식에 사용되었습니다. 지원 항목(position.pnl_pct, position.bars_held, position.quantity 등)을 확인해 주세요. (${raw})`;
+  }
+  if (/^EXPRESSION_INVALID:/i.test(raw)) {
+    return `수식 조건 오류입니다: ${raw.replace(/^EXPRESSION_INVALID:\s*/i, "")}`;
+  }
+  if (/references unknown (node|state variable|param group)/i.test(raw)) {
+    return `그래프·상태·매개변수 참조 오류입니다 (${raw})`;
+  }
+  if (/duplicate (graph node|graph edge|graph entrypoint|state variable|param group)/i.test(raw)) {
+    return `중복된 식별자가 있습니다 (${raw})`;
+  }
+  if (/metadata\.name\s+is\s+required/i.test(raw)) {
+    return "전략 이름(metadata.name)을 입력해 주세요.";
+  }
+  if (/at least one of strategy\.entry/i.test(raw)) {
+    return "매수·분할·매도 조건 또는 그래프 노드를 하나 이상 추가해 주세요.";
+  }
+  const code = raw.split(":", 1)[0]?.trim() ?? "";
+  const ko = humanizeYamlBuildError(code);
+  if (ko !== "입력 중인 조건 값을 확인해 주세요.") {
+    return raw.includes(":") ? `${ko} (${raw})` : ko;
+  }
+  return `서버 검증에서 거절되었습니다: ${raw}`;
+}

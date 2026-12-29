@@ -230,9 +230,7 @@ export function StrategyFlowEditor({
   const bypassUnloadRef = useRef(false);
   const openSeqRef = useRef(0);
   const mutationSeqRef = useRef(0);
-  const latestMutationArtifactRef = useRef<
-    Map<string, { seq: number; artifact: StrategyYamlArtifact }>
-  >(new Map());
+  const latestMutationByIdRef = useRef<Map<string, { seq: number; sha256: string }>>(new Map());
   const fetchingTargetIdRef = useRef<string | null>(null);
   const cancelInFlightFetch = useCallback((onlyIfTargetId?: string) => {
     if (onlyIfTargetId !== undefined && fetchingTargetIdRef.current !== onlyIfTargetId) {
@@ -718,15 +716,17 @@ export function StrategyFlowEditor({
       fetchingTargetIdRef.current = id;
       const stateBeforeFetch = stateRef.current;
       const wasDirtyBeforeFetch = dirtyRef.current;
-      const mutationSeqBeforeFetch = mutationSeqRef.current;
+      let mutationSeqBeforeFetch = mutationSeqRef.current;
       setFetchBusy(true);
       setError("");
       try {
         let loaded = await api.getStrategyYaml(id);
         if (seq !== openSeqRef.current) return { outcome: "cancelled" };
-        const newer = latestMutationArtifactRef.current.get(id);
-        if (newer && newer.seq > mutationSeqBeforeFetch && newer.artifact.source_sha256 !== loaded.source_sha256) {
-          loaded = newer.artifact;
+        const newer = latestMutationByIdRef.current.get(id);
+        if (newer && newer.seq > mutationSeqBeforeFetch && newer.sha256 !== loaded.source_sha256) {
+          mutationSeqBeforeFetch = mutationSeqRef.current;
+          loaded = await api.getStrategyYaml(id);
+          if (seq !== openSeqRef.current) return { outcome: "cancelled" };
         }
         fetchingTargetIdRef.current = null;
         setFetchBusy(false);
@@ -758,6 +758,21 @@ export function StrategyFlowEditor({
                 readonly: Boolean(savedArt.readonly),
               },
             };
+          }
+          const newerAfter = latestMutationByIdRef.current.get(id);
+          if (newerAfter && newerAfter.seq > mutationSeqBeforeFetch && newerAfter.sha256 !== loaded.source_sha256) {
+            fetchingTargetIdRef.current = id;
+            setFetchBusy(true);
+            try {
+              mutationSeqBeforeFetch = mutationSeqRef.current;
+              loaded = await api.getStrategyYaml(id);
+              if (seq !== openSeqRef.current) return { outcome: "cancelled" };
+            } finally {
+              if (seq === openSeqRef.current) {
+                fetchingTargetIdRef.current = null;
+                setFetchBusy(false);
+              }
+            }
           }
         }
         const ok = applyOpenedYaml(loaded.yaml, loaded, `'${loaded.name}' 전략을 불러왔습니다.`);
@@ -871,7 +886,7 @@ export function StrategyFlowEditor({
         closeInternalDialog?: boolean;
       },
     ) => {
-      latestMutationArtifactRef.current.delete(deletedId);
+      latestMutationByIdRef.current.delete(deletedId);
       cancelInFlightFetch(deletedId);
       setLastDeleted({ id: deletedId, name: deletedName });
       if (!opts.isDeletedStrategyOpen) {
@@ -1049,12 +1064,11 @@ export function StrategyFlowEditor({
     setError("");
     if (options?.fromUnsavedDialog) setDialogError("");
     setNotice("");
-    setStaleBaseWarning("");
     try {
       const saved = await api.saveStrategyYaml(id, nextYaml, expectedHash);
-      latestMutationArtifactRef.current.set(saved.id, {
+      latestMutationByIdRef.current.set(saved.id, {
         seq: ++mutationSeqRef.current,
-        artifact: saved,
+        sha256: saved.source_sha256,
       });
       setLastDeleted((prev) => (prev?.id === saved.id ? null : prev));
       await refreshLists();
@@ -1088,6 +1102,7 @@ export function StrategyFlowEditor({
         }
         return true;
       }
+      setStaleBaseWarning("");
       const editedDuringSave = stateRef.current !== stateAtSave;
       lastSelectedIdRef.current = saved.id;
       artifactRef.current = saved;
@@ -1350,9 +1365,9 @@ export function StrategyFlowEditor({
       setError("");
       try {
         const restored = await api.restoreVersion!(targetIdAtCall, versionId, expectedHash);
-        latestMutationArtifactRef.current.set(restored.id, {
+        latestMutationByIdRef.current.set(restored.id, {
           seq: ++mutationSeqRef.current,
-          artifact: restored,
+          sha256: restored.source_sha256,
         });
         setLastDeleted((prev) => (prev?.id === restored.id ? null : prev));
         await refreshLists();

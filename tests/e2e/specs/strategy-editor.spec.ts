@@ -4337,3 +4337,348 @@ watch_bot:
   await expect(buildErr).toHaveCount(0);
   await expect(saveBtn).toBeEnabled();
 });
+
+test('R14 (BT): R13-MINOR-2 다른 탭 H3 재조회·참고 1 확인창 중 저장 재조회·참고 3 503 경고 유지·참고 2 트리 삭제 ?id= 제거·참고 4 트리 복제 원문 보존', async ({ page }) => {
+  test.setTimeout(90_000);
+  const makeYaml = (id: string, name: string, value: number, stopPct = 5) => `version: "1.2"
+metadata:
+  name: ${name}
+  description: R14 BT ${id}
+  tags: []
+strategy:
+  id: ${id}
+  category: trend
+  builder_mode: stage_builder
+  indicators:
+    - id: sma
+      alias: sma_fast
+      params: { period: 5, source: close }
+      output: value
+  entry:
+    logic: AND
+    conditions:
+      - indicator: sma_fast
+        operator: greater_than
+        value: ${value}
+  exit:
+    logic: OR
+    conditions: []
+risk:
+  stop_loss:
+    enabled: true
+    percent: ${stopPct}
+watch_bot:
+  signal_timeframe: 1d
+`;
+
+  const docs = new Map<string, string>([
+    ['strat_r14_m2', makeYaml('strat_r14_m2', '전략 R14마이너2', 101, 5)],
+    ['strat_r14_ref1', makeYaml('strat_r14_ref1', '전략 R14참고1', 102, 5)],
+    ['strat_r14_ref3', makeYaml('strat_r14_ref3', '전략 R14참고3', 103, 5)],
+    ['strat_del_url', makeYaml('strat_del_url', '전략 R14URL삭제', 104, 5)],
+    ['strat_bad_op', makeYaml('strat_bad_op', '전략 R14복제오류', 105, 5)],
+    ['strat_b', makeYaml('strat_b', '전략 B', 200, 5)],
+  ]);
+
+  const putLog: Array<{ id: string; yaml: string; status: number }> = [];
+  const getCountById = new Map<string, number>();
+  let delUrlGetCount = 0;
+  let failPut503Id: string | null = null;
+
+  // Barrier 1: Hold PUT response
+  let holdPutId: string | null = null;
+  let holdPutCommitBefore = false;
+  let putArrivedId: string | null = null;
+  let releasePutResolve: (() => void) | null = null;
+  let holdPutPromise: Promise<void> | null = null;
+  const armHoldPut = (id: string, commitBeforeHold: boolean) => {
+    holdPutId = id;
+    holdPutCommitBefore = commitBeforeHold;
+    putArrivedId = null;
+    holdPutPromise = new Promise<void>((r) => { releasePutResolve = r; });
+  };
+  const releaseHoldPut = () => {
+    releasePutResolve?.();
+    holdPutId = null;
+    releasePutResolve = null;
+    holdPutPromise = null;
+  };
+
+  // Barrier 2: Hold GET (snapshots current docs BEFORE waiting)
+  let holdGetId: string | null = null;
+  let getArrivedId: string | null = null;
+  let releaseGetResolve: (() => void) | null = null;
+  let holdGetPromise: Promise<void> | null = null;
+  const armHoldGet = (id: string) => {
+    holdGetId = id;
+    getArrivedId = null;
+    holdGetPromise = new Promise<void>((r) => { releaseGetResolve = r; });
+  };
+  const releaseHoldGet = () => {
+    releaseGetResolve?.();
+    holdGetId = null;
+    releaseGetResolve = null;
+    holdGetPromise = null;
+  };
+
+  const waitWithTimeout = (p: Promise<void> | null, ms: number) =>
+    p ? Promise.race([p, new Promise<void>((r) => setTimeout(r, ms))]) : Promise.resolve();
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const api = new URL(req.url()).pathname.replace(/^\/backtest(?=\/api\/)/, '');
+    if (!api.startsWith('/api/')) return route.fallback();
+    const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+    if (api === '/api/system/ops-session') return reply({ authenticated: true, required: false });
+    if (api === '/api/strategy/signal-preview') {
+      return reply({
+        status: 'success',
+        candles: [],
+        indicators: [],
+        signals: [],
+        meta: { market: 'kr', symbol: '005930', timeframe: '1d', timezone: 'Asia/Seoul', bar_count: 0, truncated: false, warnings: [] },
+      });
+    }
+    if (api === '/api/backtest/confirmed-end-date') return reply({ data: { end_date: '2026-06-30' } });
+    if (api === '/api/candles/provider-bad-rows/summary') {
+      return reply({ schema_version: 2, old_unhandled_count: 0, unhandled_gap_count: 0, approved_excluded_gap_count: 0, unhandled_count: 0, approved_count: 0, resolved_count: 0 });
+    }
+    if (api === '/api/strategies') {
+      return reply({
+        strategies: [...docs.entries()].map(([id, y]) => ({
+          id,
+          name: y.match(/name:\s*(.+)/)?.[1]?.trim() ?? id,
+        })),
+      });
+    }
+    if (api === '/api/files/templates') return reply({ success: true, data: [] });
+    if (api === '/api/backtest/jobs') return reply({ success: true, data: [] });
+    if (api === '/api/files/validate') {
+      const body = req.postDataBuffer()?.toString('utf8') ?? '';
+      const y = extractMultipartField(body, 'file');
+      const ctx = extractMultipartField(body, 'context') || '{}';
+      return reply({ success: true, data: { valid: true, source_hash: sha(y), context_hash: sha(ctx), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (api === '/api/backtest/check') {
+      const rawBody = req.postData() ?? '{}';
+      const payload = req.postDataJSON() as { yaml_content?: string; strategy_id?: string };
+      const y = payload.yaml_content ?? (payload.strategy_id ? docs.get(payload.strategy_id) ?? '' : '');
+      return reply({ data: { source_hash: sha(y), context_hash: sha(rawBody), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (/\/api\/strategies\/[^/]+\/yaml$/.test(api)) {
+      const id = api.split('/').at(-2)!;
+      if (req.method() === 'GET') {
+        if (id === 'strat_del_url') delUrlGetCount += 1;
+        if (id === 'strat_bad_op') {
+          return reply({ success: false, message: 'OPERATOR_UNSUPPORTED: bad_op' }, 422);
+        }
+        if (!docs.has(id)) {
+          return reply({ success: false, message: '없는 전략입니다 (404)' }, 404);
+        }
+        getCountById.set(id, (getCountById.get(id) ?? 0) + 1);
+        const snapYaml = docs.get(id)!;
+        const snapName = snapYaml.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+        const snapSha = sha(snapYaml);
+        if (holdGetId === id && holdGetPromise) {
+          getArrivedId = id;
+          await waitWithTimeout(holdGetPromise, 8000);
+        }
+        return reply({ success: true, data: { id, storage_id: id, name: snapName, yaml: snapYaml, source_sha256: snapSha, readonly: false, template: false } });
+      }
+      if (req.method() === 'DELETE') {
+        docs.delete(id);
+        return reply({ success: true, data: { id, deleted: true } });
+      }
+      if (req.method() === 'PUT') {
+        const body = req.postDataJSON() as { yaml_content: string; expected_sha256?: string | null };
+        if (failPut503Id === id) {
+          putLog.push({ id, yaml: body.yaml_content, status: 503 });
+          return reply({ success: false, message: '저장소 일시 오류 (503)' }, 503);
+        }
+        const shouldHold = holdPutId === id && Boolean(holdPutPromise);
+        if (shouldHold && holdPutCommitBefore) {
+          const existing = docs.get(id);
+          if (existing && body.expected_sha256 && body.expected_sha256 !== sha(existing)) {
+            putLog.push({ id, yaml: body.yaml_content, status: 409 });
+            return reply({ success: false, message: 'CAS 충돌 (409)' }, 409);
+          }
+          docs.set(id, body.yaml_content);
+          const committedName = body.yaml_content.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+          const committedSha = sha(body.yaml_content);
+          putArrivedId = id;
+          await waitWithTimeout(holdPutPromise, 8000);
+          putLog.push({ id, yaml: body.yaml_content, status: 200 });
+          return reply({ success: true, data: { id, storage_id: id, name: committedName, yaml: body.yaml_content, source_sha256: committedSha, readonly: false, template: false } });
+        }
+        if (shouldHold) {
+          putArrivedId = id;
+          await waitWithTimeout(holdPutPromise, 8000);
+        }
+        const existing = docs.get(id);
+        if (existing && body.expected_sha256 && body.expected_sha256 !== sha(existing)) {
+          putLog.push({ id, yaml: body.yaml_content, status: 409 });
+          return reply({ success: false, message: 'CAS 충돌 (409)' }, 409);
+        }
+        docs.set(id, body.yaml_content);
+        putLog.push({ id, yaml: body.yaml_content, status: 200 });
+        const name = body.yaml_content.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+        return reply({ success: true, data: { id, storage_id: id, name, yaml: body.yaml_content, source_sha256: sha(body.yaml_content), readonly: false, template: false } });
+      }
+    }
+    return route.fallback();
+  });
+
+  await page.goto(`${base}/backtest/backtest?tab=design&market=kr&symbol=005930`);
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  const tree = page.locator('[aria-label="내 전략 트리"]');
+  const clickSidebar = async (label: string) => {
+    await tree.locator('button.mr-tree-select', { hasText: label }).first().click();
+  };
+  const nameInput = page.getByLabel('전략 이름');
+  const saveBtn = page.getByRole('button', { name: '저장', exact: true });
+  const dirtyDlg = page.getByTestId('unsaved-changes-dialog');
+  const staleWarning = page.getByTestId('strategy-stale-base-warning');
+
+  // --- ① R13-MINOR-2: Other tab saves H3 while my PUT(H2) & GET(H3) overlap -> re-fetch keeps H3 & follow-up save 200 OK ---
+  await clickSidebar('전략 R14마이너2');
+  await expect(nameInput).toHaveValue('전략 R14마이너2');
+  armHoldPut('strat_r14_m2', true);
+  const putsBefore1 = putLog.length;
+  await nameInput.fill('전략 R14마이너2 내저장H2');
+  await saveBtn.click();
+  await expect.poll(() => putArrivedId).toBe('strat_r14_m2');
+
+  await clickSidebar('전략 B');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(nameInput).toHaveValue('전략 B');
+
+  // Another tab saves H3 on server
+  docs.set('strat_r14_m2', makeYaml('strat_r14_m2', '전략 R14마이너2 다른탭H3', 333, 5));
+
+  // Reopen A: GET A reads H3 and is delayed
+  const getsBefore1 = getCountById.get('strat_r14_m2') ?? 0;
+  armHoldGet('strat_r14_m2');
+  await clickSidebar('전략 R14마이너2');
+  await expect.poll(() => getArrivedId).toBe('strat_r14_m2');
+
+  // Release PUT A (H2) first -> then release delayed GET A (H3) -> re-fetch returns H3
+  releaseHoldPut();
+  await expect.poll(() => putLog.length).toBe(putsBefore1 + 1);
+  expect(putLog.at(-1)?.status).toBe(200);
+  await page.waitForTimeout(150);
+  releaseHoldGet();
+
+  await expect(nameInput).toHaveValue('전략 R14마이너2 다른탭H3');
+  expect((getCountById.get('strat_r14_m2') ?? 0) - getsBefore1).toBeGreaterThanOrEqual(2);
+  await nameInput.fill('전략 R14마이너2 H3후속저장');
+  const putsBefore1b = putLog.length;
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBefore1b + 1);
+  expect(putLog.at(-1)?.status).toBe(200);
+  expect(putLog.at(-1)?.yaml).toContain('전략 R14마이너2 H3후속저장');
+  await expect(page.getByText('저장 필요', { exact: true })).toHaveCount(0);
+
+  // --- ② 참고 1: PUT A (H2) completes while unsaved-changes-dialog is open -> 저장하지 않고 이동 re-fetches H2 & follow-up save 200 OK ---
+  await clickSidebar('전략 R14참고1');
+  await expect(nameInput).toHaveValue('전략 R14참고1');
+  armHoldPut('strat_r14_ref1', false);
+  const putsBefore2 = putLog.length;
+  await nameInput.fill('전략 R14참고1 저장본H2');
+  await saveBtn.click();
+  await expect.poll(() => putArrivedId).toBe('strat_r14_ref1');
+
+  await clickSidebar('전략 B');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(nameInput).toHaveValue('전략 B');
+
+  armHoldGet('strat_r14_ref1');
+  await clickSidebar('전략 R14참고1');
+  await expect.poll(() => getArrivedId).toBe('strat_r14_ref1');
+  await nameInput.fill('전략 B 확인창유도수정');
+  releaseHoldGet();
+  await expect(dirtyDlg).toBeVisible();
+
+  releaseHoldPut();
+  await expect.poll(() => putLog.length).toBe(putsBefore2 + 1);
+  expect(putLog.at(-1)?.status).toBe(200);
+  await page.waitForTimeout(150);
+
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(dirtyDlg).toBeHidden();
+  await expect(nameInput).toHaveValue('전략 R14참고1 저장본H2');
+
+  await nameInput.fill('전략 R14참고1 H2후속저장');
+  const putsBefore2b = putLog.length;
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBefore2b + 1);
+  expect(putLog.at(-1)?.status).toBe(200);
+  expect(putLog.at(-1)?.yaml).toContain('전략 R14참고1 H2후속저장');
+  await expect(page.getByText('저장 필요', { exact: true })).toHaveCount(0);
+
+  // --- ③ 참고 3: strategy-stale-base-warning survives 503 save failure and clears on 200 save ---
+  await clickSidebar('전략 R14참고3');
+  await expect(nameInput).toHaveValue('전략 R14참고3');
+  armHoldPut('strat_r14_ref3', false);
+  const putsBefore3 = putLog.length;
+  await nameInput.fill('전략 R14참고3 선행저장');
+  await saveBtn.click();
+  await expect.poll(() => putArrivedId).toBe('strat_r14_ref3');
+
+  await clickSidebar('전략 B');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(nameInput).toHaveValue('전략 B');
+
+  await clickSidebar('전략 R14참고3');
+  await expect(nameInput).toHaveValue('전략 R14참고3');
+  await page.getByRole('button', { name: '손절 5%', exact: true }).click();
+  await page.getByLabel('손절 폭 (%)').fill('7');
+  await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
+
+  releaseHoldPut();
+  await expect.poll(() => putLog.length).toBe(putsBefore3 + 1);
+  await expect(staleWarning).toBeVisible();
+
+  failPut503Id = 'strat_r14_ref3';
+  const putsBefore3Fail = putLog.length;
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBefore3Fail + 1);
+  expect(putLog.at(-1)?.status).toBe(503);
+  await expect(page.getByRole('alert').filter({ hasText: '503' })).toBeVisible();
+  await expect(staleWarning).toBeVisible();
+
+  failPut503Id = null;
+  const putsBefore3Ok = putLog.length;
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBefore3Ok + 1);
+  expect(putLog.at(-1)?.status).toBe(200);
+  await expect(staleWarning).toHaveCount(0);
+  await expect(page.getByText('저장 필요', { exact: true })).toHaveCount(0);
+
+  // --- ④ 참고 2: Navigate with ?id=strat_del_url -> delete from left tree -> ?id= removed -> reload has 0 GET strat_del_url (0 404) ---
+  await page.goto(`${base}/backtest/backtest?tab=design&id=strat_del_url&market=kr&symbol=005930`);
+  await expect(nameInput).toHaveValue('전략 R14URL삭제');
+  expect(page.url()).toContain('id=strat_del_url');
+
+  await tree.getByRole('button', { name: '전략 R14URL삭제 삭제', exact: true }).click();
+  const delDlg4 = page.locator('dialog[open]');
+  await delDlg4.getByRole('button', { name: '삭제', exact: true }).click();
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  await expect.poll(() => page.url().includes('id=strat_del_url')).toBe(false);
+
+  delUrlGetCount = 0;
+  await page.reload();
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(delUrlGetCount).toBe(0);
+  await expect(page.getByRole('alert').filter({ hasText: '404' })).toHaveCount(0);
+
+  // --- ⑤ 참고 4: Left tree duplicate with OPERATOR_UNSUPPORTED: bad_op shows Korean guidance AND raw (OPERATOR_UNSUPPORTED: bad_op) ---
+  await tree.getByRole('button', { name: '전략 R14복제오류 복제', exact: true }).click();
+  const treeAlert = tree.getByRole('alert');
+  await expect(treeAlert).toBeVisible();
+  await expect(treeAlert).toContainText('지원하지 않는 비교 연산자입니다.');
+  await expect(treeAlert).toContainText('(OPERATOR_UNSUPPORTED: bad_op)');
+});

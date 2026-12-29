@@ -11,7 +11,7 @@ import {
   type ConditionOperator,
 } from "../strategy/builder-types";
 import { CANDLESTICK_IDS, INDICATORS } from "../strategy/constants";
-import { canonicalizeHhmm, humanizeYamlBuildError, isValidOrEmptyHhmm } from "../strategy/yamlNormalization";
+import { canonicalizeHhmm, humanizeServerValidationError, humanizeYamlBuildError, isValidOrEmptyHhmm } from "../strategy/yamlNormalization";
 import { stageActionNodeData } from "../strategy/algorithmGraph";
 import { buildYamlStrategy } from "../strategy/yamlSerializer";
 import { riskManagementErrors } from "../strategy/riskValidation";
@@ -1370,4 +1370,53 @@ test("R9: R8-MINOR-2 hidden NaN percent, R8-MINOR-3 strategy_default sizing_valu
       `expected isIntegerIndicatorParam(${name}) === true`,
     );
   }
+});
+
+test("R14: humanizeServerValidationError preserves raw server rejection details while adding Korean guidance", () => {
+  // 1) UNKNOWN_POSITION_FIELD direct
+  const posDirect = humanizeServerValidationError(new Error("UNKNOWN_POSITION_FIELD: position.profit"));
+  assert.ok(posDirect.includes("지원하지 않는 포지션 항목(position.profit)"));
+  assert.ok(posDirect.includes("UNKNOWN_POSITION_FIELD: position.profit"));
+
+  // 2) EXPRESSION_INVALID wrapping UNKNOWN_POSITION_FIELD
+  const exprPosRaw =
+    "EXPRESSION_INVALID: strategy.graph.nodes[0] (expr_1).data.expression: UNKNOWN_POSITION_FIELD: position.profit";
+  const exprPos = humanizeServerValidationError(exprPosRaw);
+  assert.ok(exprPos.includes("지원하지 않는 포지션 항목(position.profit)"));
+  assert.ok(exprPos.includes(exprPosRaw));
+
+  // 3) EXPRESSION_INVALID generic
+  const exprGen = humanizeServerValidationError("EXPRESSION_INVALID: unexpected token ')'");
+  assert.equal(exprGen, "수식 조건 오류입니다: unexpected token ')'");
+
+  // 4) Graph/state/param unknown reference & duplicate identifier
+  const refErr = humanizeServerValidationError("edge e1 references unknown node foo");
+  assert.ok(refErr.includes("그래프·상태·매개변수 참조 오류입니다"));
+  assert.ok(refErr.includes("edge e1 references unknown node foo"));
+  const dupErr = humanizeServerValidationError("duplicate graph node id_1");
+  assert.ok(dupErr.includes("중복된 식별자가 있습니다"));
+  assert.ok(dupErr.includes("duplicate graph node id_1"));
+
+  // 5) OPERATOR_UNSUPPORTED: bad_op -> Korean guidance + raw preserved
+  const opErr = humanizeServerValidationError(new Error("OPERATOR_UNSUPPORTED: bad_op"));
+  assert.ok(opErr.includes("지원하지 않는 비교 연산자입니다."));
+  assert.ok(opErr.includes("(OPERATOR_UNSUPPORTED: bad_op)"));
+
+  // 6) Unknown server error code -> preserves raw
+  assert.equal(
+    humanizeServerValidationError("INVALID_WATCH_BOT_RULE"),
+    "서버 검증에서 거절되었습니다: INVALID_WATCH_BOT_RULE",
+  );
+
+  // 7) Korean error message preserved directly
+  assert.equal(
+    humanizeServerValidationError("수식 오류: 괄호가 닫히지 않았습니다."),
+    "수식 오류: 괄호가 닫히지 않았습니다.",
+  );
+
+  // 8) Existing humanizeYamlBuildError contract stays unchanged for local yamlBuild
+  assert.equal(
+    humanizeYamlBuildError(new Error("UNKNOWN_SOMETHING")),
+    "입력 중인 조건 값을 확인해 주세요.",
+  );
 });

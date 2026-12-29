@@ -31,7 +31,7 @@ import { formatMobileBadgeCount } from "@/lib/mobile-nav-badge";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
 import { useFocusTrap } from "@/generated/frontend-shared/hooks/use-focus-trap";
 import { buildYamlString, cloneStrategyWithNewId, parseYamlToBuilderState } from "@/generated/frontend-shared/strategy-editor/flow-model";
-import { humanizeYamlBuildError } from "@/generated/frontend-shared/strategy/yamlNormalization";
+import { humanizeServerValidationError } from "@/generated/frontend-shared/strategy/yamlNormalization";
 import { useWorkbenchSync, workbenchStore } from "@/lib/strategy-editor/workbench-store";
 import "./shell-redesign.css";
 
@@ -195,7 +195,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
       const parsed = parseYamlToBuilderState(loaded.data.yaml);
       if (parsed.validationErrors.length > 0) {
         const firstErr = parsed.validationErrors[0];
-        const msg = /[가-힣]/.test(firstErr) ? firstErr : humanizeYamlBuildError(firstErr);
+        const msg = /[가-힣]/.test(firstErr) ? firstErr : humanizeServerValidationError(firstErr);
         setTreeError(`전략을 복제할 수 없습니다: ${msg}`);
         return;
       }
@@ -206,7 +206,12 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
       workbenchStore.notifyStrategiesChanged();
       handleSelectStrategy(saved.data.id);
     } catch (err) {
-      setTreeError(err instanceof Error && err.message ? `복제 실패: ${err.message}` : "전략을 복제하지 못했습니다.");
+      if (err instanceof Error && err.message) {
+        const msg = /[가-힣]/.test(err.message) ? err.message : humanizeServerValidationError(err);
+        setTreeError(`복제 실패: ${msg}`);
+      } else {
+        setTreeError("전략을 복제하지 못했습니다.");
+      }
     } finally {
       setTreeBusyId(null);
     }
@@ -222,6 +227,13 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
     try {
       const loaded = await getStrategyYaml(targetId);
       await deleteStrategyYaml(targetId, loaded.data.source_sha256);
+      if (typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        if (url.searchParams.get("id") === targetId) {
+          url.searchParams.delete("id");
+          window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+        }
+      }
       setDeleteTarget(null);
       await loadStrategyTree();
       workbenchStore.notifyStrategyDeleted(targetId, targetName);
