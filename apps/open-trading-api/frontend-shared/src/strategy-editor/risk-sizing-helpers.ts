@@ -139,22 +139,32 @@ function withAtrDefaults<T extends RiskPercentRule>(rule: T): T {
 }
 
 export function setStopLossBasis(rule: StopLossRule, basis: StopLossBasisChoice): StopLossRule {
-  return basis === "atr" ? withAtrDefaults({ ...rule, basis }) : stripAtr({ ...rule, basis });
+  if (basis === "atr") return withAtrDefaults({ ...rule, basis });
+  const next = stripAtr({ ...rule, basis });
+  return Number.isFinite(next.percent)
+    ? next
+    : { ...next, percent: DEFAULT_RISK_MANAGEMENT.stopLoss.percent };
 }
 
 export function setTakeProfitBasis(rule: RiskPercentRule, basis: TakeProfitBasisChoice): RiskPercentRule {
   if (basis === "atr") return withAtrDefaults(withOptional({ ...rule, basis }, "rMultiple", null));
   const base = stripAtr({ ...rule, basis });
-  return basis === "r_multiple"
-    ? { ...base, rMultiple: base.rMultiple ?? DEFAULT_R_MULTIPLE }
-    : withOptional(base, "rMultiple", null);
+  if (basis === "r_multiple") {
+    return { ...base, rMultiple: base.rMultiple ?? DEFAULT_R_MULTIPLE };
+  }
+  const next = withOptional(base, "rMultiple", null);
+  return Number.isFinite(next.percent)
+    ? next
+    : { ...next, percent: DEFAULT_RISK_MANAGEMENT.takeProfit.percent };
 }
 
 export function setTrailingBasis(rule: TrailingStopRule, basis: TrailingBasisChoice): TrailingStopRule {
   if (basis === "atr") return withAtrDefaults({ ...rule, basis: "atr" });
   const next = stripAtr(rule) as TrailingStopRule;
   delete next.basis;
-  return next;
+  return Number.isFinite(next.percent)
+    ? next
+    : { ...next, percent: DEFAULT_RISK_MANAGEMENT.trailingStop.percent };
 }
 
 export function trailingBasisOf(rule: TrailingStopRule): TrailingBasisChoice {

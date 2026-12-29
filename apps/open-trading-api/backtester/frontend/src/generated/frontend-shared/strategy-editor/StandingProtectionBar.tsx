@@ -194,9 +194,10 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
   const riskErrors = outputRisk !== undefined ? riskManagementErrors(risk, outputRisk) : [];
   const tpNeedsSl = takeProfitNeedsStopLoss(risk);
   const hasInvalidHhmm =
-    !isValidOrEmptyHhmm(risk.timeStop.forceExitAtHhmm) ||
-    !isValidOrEmptyHhmm(risk.entryWindow.allowEntryAfterHhmm) ||
-    !isValidOrEmptyHhmm(risk.entryWindow.allowEntryBeforeHhmm);
+    (risk.timeStop.enabled && !isValidOrEmptyHhmm(risk.timeStop.forceExitAtHhmm)) ||
+    (risk.entryWindow.enabled &&
+      (!isValidOrEmptyHhmm(risk.entryWindow.allowEntryAfterHhmm) ||
+        !isValidOrEmptyHhmm(risk.entryWindow.allowEntryBeforeHhmm)));
 
   return (
     <section className="sfe-protection-bar" aria-label="상시 보호 규칙">
@@ -250,7 +251,7 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
             <div>시각은 00:00~23:59 범위의 HH:MM(예: 15:15) 형식으로 입력해 주세요.</div>
           )}
           {riskErrors.map((msg, i) => (
-            <div key={i}>{msg}</div>
+            <div key={i}>{msg.replace(/\s*\([A-Z_]+: [^)]+\)$/, "")}</div>
           ))}
         </div>
       )}
@@ -438,7 +439,7 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
             <NumericDraftInput
               className="ds-input"
               style={{ width: 96 }}
-              disabled={!risk.regimeGuard.enabled}
+              disabled={!risk.regimeGuard.enabled && risk.trailingStop.bullPercent == null}
               value={risk.trailingStop.bullPercent}
               emptyValue={null}
               onChange={(v) =>

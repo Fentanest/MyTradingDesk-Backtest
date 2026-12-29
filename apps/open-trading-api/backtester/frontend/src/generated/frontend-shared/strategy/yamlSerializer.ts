@@ -1,6 +1,6 @@
 import { resolveParamRef } from "./resolveParamRef";
 import yaml from "js-yaml";
-import { canonicalizeHhmm, normalizeDocument, operator_normalization } from "./yamlNormalization";
+import { canonicalizeHhmm, isValidOrEmptyHhmm, normalizeDocument, operator_normalization } from "./yamlNormalization";
 import type { KisStrategyFile, ParamValue } from "./file-types";
 
 import type {
@@ -400,15 +400,32 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
     take_profit: { enabled: state.risk.takeProfit.enabled, percent: state.risk.takeProfit.percent, basis: state.risk.takeProfit.basis },
     trailing_stop: { enabled: state.risk.trailingStop.enabled, percent: state.risk.trailingStop.percent, basis: state.risk.trailingStop.basis, bull_percent: state.risk.trailingStop.bullPercent, activation_profit_pct: state.risk.trailingStop.activationProfitPct },
     break_even: { enabled: state.risk.breakEven.enabled, percent: state.risk.breakEven.percent, basis: state.risk.breakEven.basis },
-    time_stop: { enabled: state.risk.timeStop.enabled, force_exit_at_hhmm: canonicalizeHhmm(state.risk.timeStop.forceExitAtHhmm) },
-    entry_window: { enabled: state.risk.entryWindow.enabled, allow_entry_after_hhmm: canonicalizeHhmm(state.risk.entryWindow.allowEntryAfterHhmm), allow_entry_before_hhmm: canonicalizeHhmm(state.risk.entryWindow.allowEntryBeforeHhmm), allow_overnight: state.risk.entryWindow.allowOvernight },
+    time_stop: {
+      enabled: state.risk.timeStop.enabled,
+      force_exit_at_hhmm:
+        !state.risk.timeStop.enabled && !isValidOrEmptyHhmm(state.risk.timeStop.forceExitAtHhmm)
+          ? undefined
+          : canonicalizeHhmm(state.risk.timeStop.forceExitAtHhmm),
+    },
+    entry_window: {
+      enabled: state.risk.entryWindow.enabled,
+      allow_entry_after_hhmm:
+        !state.risk.entryWindow.enabled && !isValidOrEmptyHhmm(state.risk.entryWindow.allowEntryAfterHhmm)
+          ? undefined
+          : canonicalizeHhmm(state.risk.entryWindow.allowEntryAfterHhmm),
+      allow_entry_before_hhmm:
+        !state.risk.entryWindow.enabled && !isValidOrEmptyHhmm(state.risk.entryWindow.allowEntryBeforeHhmm)
+          ? undefined
+          : canonicalizeHhmm(state.risk.entryWindow.allowEntryBeforeHhmm),
+      allow_overnight: state.risk.entryWindow.allowOvernight,
+    },
     profit_protect: { enabled: state.risk.profitProtect.enabled, activation_profit_pct: state.risk.profitProtect.activationProfitPct, protect_profit_pct: state.risk.profitProtect.protectProfitPct },
     regime_guard: { enabled: state.risk.regimeGuard.enabled, bull_floor: state.risk.regimeGuard.bullFloor, regime_lookback: state.risk.regimeGuard.regimeLookback, rsi_period: state.risk.regimeGuard.rsiPeriod, trend_period: state.risk.regimeGuard.trendPeriod, bull_sell_fraction: state.risk.regimeGuard.bullSellFraction },
   };
   for (const [name, keys] of Object.entries(state.riskDeclaredKeys || {})) {
     const rule = rules[name as keyof typeof rules];
     // 가져온 문서가 적은 키(꺼진 블록 포함)를 다시 적되, 켜진 블록이 쓰는 키(예: 켠 뒤의 필수 값)는 잃지 않는다.
-    // 꺼진 규칙의 빈 입력(NaN)은 YAML에 .nan으로 적지 않도록 제외한다.
+    // 빈 입력(NaN)은 기준 전환으로 숨겨진 필드를 포함해 riskDeclaredKeys 경로로 YAML에 복사하지 않는다.
     const declared =
       rule &&
       Object.fromEntries(
@@ -417,7 +434,7 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
             (keys.includes(key) || key === "enabled") &&
             value !== null &&
             value !== undefined &&
-            (rule.enabled || !(typeof value === "number" && Number.isNaN(value))),
+            !(typeof value === "number" && Number.isNaN(value)),
         ),
       );
     if (rule) Object.assign(result.risk, { [name]: { ...result.risk[name as keyof typeof rules], ...declared } });
@@ -484,6 +501,10 @@ function serializePositionSizing(
 function serializeConditionScope(condition: BuilderCondition): Partial<YamlCondition> {
   const scope = condition.candleScope;
   const action = condition.stageAction;
+  const hasValidSizingValue =
+    action &&
+    ((typeof action.value === "number" && Number.isFinite(action.value)) ||
+      (typeof action.value === "string" && action.value.trim() !== ""));
   return {
     ...(scope
       ? {
@@ -497,7 +518,7 @@ function serializeConditionScope(condition: BuilderCondition): Partial<YamlCondi
       ? {
           action: action.type,
           sizing_basis: action.sizingBasis,
-          sizing_value: action.value,
+          ...(hasValidSizingValue ? { sizing_value: action.value } : {}),
         }
       : {}),
   };

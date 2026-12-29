@@ -280,11 +280,14 @@ function conditionScopeData(condition: BuilderCondition): Record<string, unknown
 }
 
 export function stageActionNodeData(action: BuilderStageAction): Record<string, unknown> {
+  const hasValidSizingValue =
+    (typeof action.value === "number" && Number.isFinite(action.value)) ||
+    (typeof action.value === "string" && action.value.trim() !== "");
   const data: Record<string, unknown> = {
     mode: "action",
     action: action.type,
     sizing_basis: action.sizingBasis,
-    sizing_value: action.value,
+    ...(hasValidSizingValue ? { sizing_value: action.value } : {}),
   };
   if (typeof action.value === "number" && Number.isFinite(action.value) && action.value > 0) {
     if (action.sizingBasis === "fixed_quantity") {

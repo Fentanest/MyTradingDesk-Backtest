@@ -2327,3 +2327,465 @@ watch_bot:
   await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
   restoreDelayMs = 0;
 });
+
+test('R9 (BT): R8-MINOR-1 비동기 경합/실패 안내·R8-MINOR-2 숨긴 % 전환·R8-MINOR-3 기본크기 .nan 차단·R8-MINOR-4 꺼진 시간규칙·참고 항목', async ({ page }) => {
+  test.setTimeout(90_000);
+  const stratA = `version: "1.2"
+metadata:
+  name: 전략 A
+  description: R9 BT A
+  tags: []
+strategy:
+  id: strat_a
+  category: trend
+  builder_mode: stage_builder
+  indicators:
+    - id: sma
+      alias: sma_fast
+      params: { period: 5, source: close }
+      output: value
+  entry:
+    logic: AND
+    conditions:
+      - indicator: sma_fast
+        operator: greater_than
+        value: 100
+  exit:
+    logic: OR
+    conditions: []
+risk:
+  stop_loss:
+    enabled: true
+    percent: 5
+watch_bot:
+  signal_timeframe: 1d
+`;
+  const stratB = stratA
+    .replace('전략 A', '전략 B')
+    .replace('R9 BT A', 'R9 BT B')
+    .replace('strat_a', 'strat_b')
+    .replace('value: 100', 'value: 200');
+  const stratARestored = stratA.replace('percent: 5', 'percent: 8').replace('value: 100', 'value: 777');
+  const stratBullActive = `version: "1.2"
+metadata:
+  name: 강세장 잔여값 전략
+  description: R9 bullPercent check
+  tags: []
+strategy:
+  id: strat_bull
+  category: trend
+  builder_mode: stage_builder
+  indicators:
+    - id: sma
+      alias: sma_fast
+      params: { period: 5, source: close }
+      output: value
+  entry:
+    logic: AND
+    conditions:
+      - indicator: sma_fast
+        operator: greater_than
+        value: 100
+  exit:
+    logic: OR
+    conditions: []
+risk:
+  trailing_stop:
+    enabled: true
+    percent: 5
+    bull_percent: 8
+  regime_guard:
+    enabled: true
+    bull_floor: 42
+    regime_lookback: 10
+    rsi_period: 14
+    trend_period: 20
+watch_bot:
+  signal_timeframe: 1d
+`;
+
+  const docs = new Map<string, string>([
+    ['strat_a', stratA],
+    ['strat_b', stratB],
+    ['strat_bull', stratBullActive],
+  ]);
+  const putLog: Array<{ id: string; yaml: string; status: number }> = [];
+  const deleteLog: string[] = [];
+  const putDelayById = new Map<string, number>();
+  let duplicateDelayMs = 0;
+  let duplicateFail = false;
+  let deleteDelayMs = 0;
+  let restoreDelayMs = 0;
+  let failPutId: string | null = null;
+  let restoreCount = 0;
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const api = new URL(req.url()).pathname.replace(/^\/backtest(?=\/api\/)/, '');
+    if (!api.startsWith('/api/')) return route.fallback();
+    const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+    if (api === '/api/system/ops-session') return reply({ authenticated: true, required: false });
+    if (api === '/api/strategy/signal-preview') {
+      return reply({
+        status: 'success',
+        candles: [],
+        indicators: [],
+        signals: [],
+        meta: { market: 'kr', symbol: '005930', timeframe: '1d', timezone: 'Asia/Seoul', bar_count: 0, truncated: false, warnings: [] },
+      });
+    }
+    if (api === '/api/backtest/confirmed-end-date') return reply({ data: { end_date: '2026-06-30' } });
+    if (api === '/api/candles/provider-bad-rows/summary') return reply({ schema_version: 2, unhandled_gap_count: 0, approved_excluded_gap_count: 0 });
+    if (api === '/api/strategies') {
+      return reply({
+        strategies: [...docs.entries()].map(([id, y]) => ({
+          id,
+          name: y.match(/name:\s*(.+)/)?.[1]?.trim() ?? id,
+        })),
+      });
+    }
+    if (api === '/api/files/templates') return reply({ success: true, data: [] });
+    if (api === '/api/backtest/jobs') return reply({ success: true, data: [] });
+    if (api === '/api/files/validate') {
+      const body = req.postDataBuffer()?.toString('utf8') ?? '';
+      const y = extractMultipartField(body, 'file');
+      const ctx = extractMultipartField(body, 'context') || '{}';
+      return reply({ success: true, data: { valid: true, source_hash: sha(y), context_hash: sha(ctx), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (api === '/api/backtest/check') {
+      const rawBody = req.postData() ?? '{}';
+      const payload = req.postDataJSON() as { yaml_content?: string; strategy_id?: string };
+      const y = payload.yaml_content ?? (payload.strategy_id ? docs.get(payload.strategy_id) ?? '' : '');
+      return reply({ data: { source_hash: sha(y), context_hash: sha(rawBody), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (/\/api\/strategies\/[^/]+\/versions\/[^/]+\/restore$/.test(api)) {
+      const id = api.split('/')[3];
+      if (restoreDelayMs > 0) await new Promise((r) => setTimeout(r, restoreDelayMs));
+      restoreCount += 1;
+      docs.set(id, stratARestored);
+      return reply({
+        success: true,
+        data: {
+          id,
+          storage_id: id,
+          name: '전략 A',
+          yaml: stratARestored,
+          source_sha256: sha(stratARestored),
+          readonly: false,
+          template: false,
+        },
+      });
+    }
+    if (/\/api\/strategies\/[^/]+\/versions$/.test(api)) {
+      return reply({
+        success: true,
+        data: { versions: [{ version_id: 'v_r9_1', saved_at: '2026-12-29 12:00 (R9버전)', sha256: 'a'.repeat(64) }] },
+      });
+    }
+    if (/\/api\/strategies\/[^/]+\/yaml$/.test(api)) {
+      const id = api.split('/').at(-2)!;
+      if (req.method() === 'GET') {
+        const y = docs.get(id) ?? '';
+        const name = y.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+        return reply({ success: true, data: { id, storage_id: id, name, yaml: y, source_sha256: sha(y), readonly: false, template: false } });
+      }
+      if (req.method() === 'DELETE') {
+        if (deleteDelayMs > 0) await new Promise((r) => setTimeout(r, deleteDelayMs));
+        deleteLog.push(id);
+        docs.delete(id);
+        return reply({ success: true, data: { id, deleted: true } });
+      }
+      if (req.method() === 'PUT') {
+        const body = req.postDataJSON() as { yaml_content: string };
+        const isDup = id.includes('_copy');
+        const delayMs = isDup ? duplicateDelayMs : (putDelayById.get(id) ?? 0);
+        if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        if ((isDup && duplicateFail) || (!isDup && failPutId === id)) {
+          putLog.push({ id, yaml: body.yaml_content, status: 503 });
+          return reply({ success: false, message: '서버 일시 오류 (503)' }, 503);
+        }
+        docs.set(id, body.yaml_content);
+        putLog.push({ id, yaml: body.yaml_content, status: 200 });
+        const name = body.yaml_content.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+        return reply({ success: true, data: { id, storage_id: id, name, yaml: body.yaml_content, source_sha256: sha(body.yaml_content), readonly: false, template: false } });
+      }
+    }
+    return route.fallback();
+  });
+
+  const clearAndType = async (locator: import('@playwright/test').Locator, text: string) => {
+    await locator.click();
+    await locator.press('ControlOrMeta+a');
+    await locator.press('Backspace');
+    for (const ch of text) {
+      await page.keyboard.type(ch);
+    }
+  };
+  const clearOnly = async (locator: import('@playwright/test').Locator) => {
+    await locator.click();
+    await locator.press('ControlOrMeta+a');
+    await locator.press('Backspace');
+  };
+
+  await page.goto(`${base}/backtest/backtest?tab=design&id=strat_a&market=kr&symbol=005930`);
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  const nameInput = page.getByLabel('전략 이름');
+  await expect(nameInput).toHaveValue('전략 A');
+  const saveBtn = page.getByRole('button', { name: '저장', exact: true });
+  const protSection = page.locator('section[aria-label="상시 보호 규칙"]');
+  const exitSection = page.locator('section[aria-label="보유 중 청산 · 분할매매 판정"]');
+  const ingredients = page.locator('section[aria-label="사용 재료"]');
+  const dirtyDlg = page.getByTestId('unsaved-changes-dialog');
+  const tree = page.locator('[aria-label="내 전략 트리"]');
+  const clickSidebar = async (label: string) => {
+    await tree.locator('button.mr-tree-select', { hasText: label }).first().click();
+  };
+
+  // --- 1. R8-MINOR-2: clear stop-loss % -> switch to ATR 배수 -> type 2.5 -> saves cleanly with no % error ---
+  await protSection.getByRole('button', { name: /^손절/ }).click();
+  const slPct = protSection.getByLabel('손절 폭 (%)');
+  await clearOnly(slPct);
+  await expect(saveBtn).toBeDisabled();
+  await protSection.getByLabel('기준').selectOption('atr');
+  const slAtrMult = protSection.getByLabel('배수', { exact: true });
+  await clearAndType(slAtrMult, '2.5');
+  await expect(saveBtn).toBeEnabled();
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(1);
+  expect(putLog[0].status).toBe(200);
+  expect(putLog[0].yaml).not.toContain('.nan');
+  expect(putLog[0].yaml).toMatch(/atr_multiplier:\s*2\.5\b/);
+  expect(putLog[0].yaml).not.toMatch(/stop_loss:[\s\S]*?percent:/);
+
+  // --- 2. R8-MINOR-3: trading scale_out -> clear value -> switch to 전략 기본 크기 -> value hidden -> save (0 .nan) -> re-open unlocked in graph mode ---
+  await page.getByRole('button', { name: /\+ 아니면 \(ELSE IF\) 분기 추가/ }).first().click();
+  await page.getByLabel('보조 조건 (선택)').fill('close > open');
+  await page.getByRole('button', { name: '분기 추가', exact: true }).click();
+  await exitSection.getByRole('button', { name: /\+ 추가매수 · 분할매도/ }).click();
+  await exitSection.getByRole('button', { name: '조건 추가', exact: true }).last().click();
+  await exitSection.getByLabel('분할매매 행동').selectOption('scale_out');
+  await clearOnly(exitSection.getByLabel('값', { exact: true }));
+  await expect(saveBtn).toBeDisabled();
+  await exitSection.getByLabel('비중 기준').selectOption('strategy_default');
+  await expect(exitSection.getByLabel('값', { exact: true })).toHaveCount(0);
+  await expect(exitSection).toContainText('분할매도 (기본 크기)');
+  await exitSection.getByRole('button', { name: '완료', exact: true }).click();
+  await expect(saveBtn).toBeEnabled();
+  const putsBeforeMinor3 = putLog.length;
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBeforeMinor3 + 1);
+  expect(putLog.at(-1)?.yaml).not.toContain('.nan');
+  expect(putLog.at(-1)?.yaml).not.toContain('sizing_value');
+  // Re-open A -> must stay unlocked in graph mode (zero foreign-graph-warning)
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+  await expect(page.getByTestId('foreign-graph-warning')).toHaveCount(0);
+
+  // --- 3. R8-MINOR-4: enable 시간 청산 -> type 25:99 -> disable 시간 청산 -> saves cleanly without 25:99 ---
+  await protSection.getByRole('button', { name: /시간 청산/ }).click();
+  await protSection.getByLabel('시간 청산 사용').check();
+  const forceExitInput = protSection.getByLabel('강제 청산 시각 (HH:MM)');
+  await forceExitInput.fill('25:99');
+  await expect(saveBtn).toBeDisabled();
+  await protSection.getByLabel('시간 청산 사용').uncheck();
+  await expect(saveBtn).toBeEnabled();
+  const putsBeforeMinor4 = putLog.length;
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBeforeMinor4 + 1);
+  expect(putLog.at(-1)?.yaml).not.toContain('25:99');
+
+  // --- 4. 참고: Ultimate Oscillator period1 2.5 blocked; failed save does NOT leak into deleteDialog; disabled 강세장 판정 leftover bullPercent & no raw RISK_FIELD_INVALID ---
+  await ingredients.getByRole('button', { name: /지표 추가/ }).click();
+  await ingredients.getByLabel('지표 검색').fill('ultosc');
+  await ingredients.getByRole('button', { name: '추가', exact: true }).click();
+  await ingredients.getByRole('button', { name: /궁극 오실레이터/ }).first().click();
+  const p1Input = ingredients.getByLabel('period1', { exact: true });
+  await clearAndType(p1Input, '2.5');
+  await expect(saveBtn).toBeDisabled();
+  await expect(page.getByTestId('strategy-build-error')).toContainText('정수로');
+  await clearAndType(p1Input, '7');
+  await expect(saveBtn).toBeEnabled();
+  await ingredients.getByRole('button', { name: '완료', exact: true }).click();
+  // Save A cleanly
+  const putsBeforeFailLeak = putLog.length;
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBeforeFailLeak + 1);
+
+  // Failed save error must NOT bleed into deleteDialog
+  failPutId = 'strat_a';
+  await nameInput.fill('전략 A 실패누출검사');
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBeforeFailLeak + 2);
+  await expect(page.getByRole('alert').filter({ hasText: '503' })).toBeVisible();
+  failPutId = null;
+  await page.getByRole('button', { name: '삭제', exact: true }).click();
+  const openDelDlg = page.locator('dialog[open]');
+  await expect(openDelDlg).toContainText('전략 삭제 확인');
+  await expect(openDelDlg.getByTestId('dialog-save-error')).toHaveCount(0);
+  await openDelDlg.getByRole('button', { name: '취소', exact: true }).click();
+
+  // Disabling 강세장 판정 clears bullPercent cleanly & UI risk alerts strip raw (RISK_FIELD_INVALID: ...) suffix
+  await clickSidebar('강세장 잔여값 전략');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(nameInput).toHaveValue('강세장 잔여값 전략');
+  await protSection.getByRole('button', { name: /^고점 추적/ }).click();
+  const bullPctInput = protSection.getByLabel(/강세장 추적 폭/);
+  await expect(bullPctInput).toHaveValue('8');
+  await clearAndType(bullPctInput, '-5');
+  await expect(protSection.getByRole('alert')).toBeVisible();
+  await expect(protSection.getByRole('alert')).not.toContainText('RISK_FIELD_INVALID');
+  await expect(saveBtn).toBeDisabled();
+  await protSection.getByRole('button', { name: /^강세장 판정/ }).click();
+  await protSection.getByLabel('강세장 판정 사용').uncheck();
+  await expect(saveBtn).toBeEnabled();
+  await saveBtn.click();
+  await expect.poll(() => putLog.at(-1)?.id).toBe('strat_bull');
+  expect(putLog.at(-1)?.yaml).not.toContain('bull_percent');
+
+  // --- 5. R8-MINOR-1: All 7 async race & background error notification scenarios ---
+  // Reset strat_a to clean % stop-loss version and open it
+  docs.set('strat_a', stratA);
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+
+  // (5a) Slow duplicate A -> clear ATR multiplier -> duplicate finishes -> type 2.5 -> stays 2.5 (NOT 22.5)
+  await protSection.getByRole('button', { name: /^손절/ }).click();
+  await protSection.getByLabel('기준').selectOption('atr');
+  await saveBtn.click();
+  await expect.poll(() => putLog.at(-1)?.id).toBe('strat_a');
+  duplicateDelayMs = 800;
+  const putsBeforeDupRace = putLog.length;
+  await page.getByRole('button', { name: '복제', exact: true }).click();
+  const atrMultInput = protSection.getByLabel('배수', { exact: true });
+  await clearOnly(atrMultInput);
+  await expect(atrMultInput).toHaveValue('');
+  await expect.poll(() => putLog.length).toBe(putsBeforeDupRace + 1);
+  await page.waitForTimeout(150);
+  await expect(atrMultInput).toHaveValue('');
+  for (const ch of '2.5') {
+    await page.keyboard.type(ch);
+  }
+  await expect(atrMultInput).toHaveValue('2.5');
+  duplicateDelayMs = 0;
+
+  // Discard edits and reset strat_a to % stop-loss
+  docs.set('strat_a', stratA);
+  await clickSidebar('전략 B');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+
+  // (5b) Slow restoreVersion A -> close dialog -> clear stop-loss % -> restore finishes -> cleared state preserved
+  restoreDelayMs = 800;
+  const restoresBefore = restoreCount;
+  await page.getByRole('button', { name: /YAML · 이력/ }).click();
+  await expect(page.locator('dialog[open]')).toContainText('R9버전');
+  await page.locator('dialog[open]').getByRole('button', { name: '이 버전 복원', exact: true }).click();
+  await page.locator('dialog[open]').getByRole('button', { name: '닫기', exact: true }).click();
+  const slPctRestore = protSection.getByLabel('손절 폭 (%)');
+  if ((await slPctRestore.count()) === 0) {
+    await protSection.getByRole('button', { name: /^손절/ }).click();
+  }
+  await clearOnly(slPctRestore);
+  await expect(slPctRestore).toHaveValue('');
+  await expect.poll(() => restoreCount).toBe(restoresBefore + 1);
+  await page.waitForTimeout(150);
+  await expect(slPctRestore).toHaveValue('');
+  await expect(saveBtn).toBeDisabled();
+  restoreDelayMs = 0;
+
+  // Reload clean A
+  docs.set('strat_a', stratA);
+  await clickSidebar('전략 B');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+
+  // (5c) Slow 「저장 후 이동」 A -> 「계속 편집」 -> edit A more -> no jump to B and A's new edits stay intact
+  putDelayById.set('strat_a', 800);
+  await nameInput.fill('전략 A 1차수정');
+  await clickSidebar('전략 B');
+  await expect(dirtyDlg).toBeVisible();
+  const putsBeforeSaveMoveCancel = putLog.length;
+  await dirtyDlg.getByRole('button', { name: '저장 후 이동', exact: true }).click();
+  await dirtyDlg.getByRole('button', { name: '계속 편집', exact: true }).click();
+  await expect(dirtyDlg).toBeHidden();
+  await nameInput.fill('전략 A 2차추가수정');
+  await expect.poll(() => putLog.length).toBe(putsBeforeSaveMoveCancel + 1);
+  await page.waitForTimeout(200);
+  await expect(nameInput).toHaveValue('전략 A 2차추가수정');
+  await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
+
+  // (5d) Slow 「저장 후 이동」 A -> 「저장하지 않고 이동」 -> edit B -> no reload of B and B's edits stay intact
+  await clickSidebar('전략 B');
+  await expect(dirtyDlg).toBeVisible();
+  const putsBeforeSaveMoveDiscard = putLog.length;
+  await dirtyDlg.getByRole('button', { name: '저장 후 이동', exact: true }).click();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(dirtyDlg).toBeHidden();
+  await expect(nameInput).toHaveValue('전략 B');
+  await nameInput.fill('전략 B 이동후수정');
+  await expect.poll(() => putLog.length).toBe(putsBeforeSaveMoveDiscard + 1);
+  await page.waitForTimeout(200);
+  await expect(nameInput).toHaveValue('전략 B 이동후수정');
+  putDelayById.delete('strat_a');
+
+  // Discard B edits and reload clean A
+  docs.set('strat_a', stratA);
+  await clickSidebar('전략 A');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(nameInput).toHaveValue('전략 A');
+
+  // (5e) Slow duplicate A -> switch to B -> duplicate fails (503) -> error banner naming A is shown
+  duplicateDelayMs = 600;
+  duplicateFail = true;
+  const putsBeforeDupFail = putLog.length;
+  await page.getByRole('button', { name: '복제', exact: true }).click();
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await expect.poll(() => putLog.length).toBe(putsBeforeDupFail + 1);
+  await expect(page.getByRole('alert').filter({ hasText: /전략 A.*복제에 실패/ })).toBeVisible();
+  duplicateDelayMs = 0;
+  duplicateFail = false;
+
+  // (5f) Slow save A -> 「저장하지 않고 이동」 to B -> save fails (503) -> error banner naming A is shown
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+  putDelayById.set('strat_a', 600);
+  failPutId = 'strat_a';
+  await nameInput.fill('전략 A 저장실패알림');
+  const putsBeforeSaveFail = putLog.length;
+  await saveBtn.click();
+  await clickSidebar('전략 B');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(nameInput).toHaveValue('전략 B');
+  await expect.poll(() => putLog.length).toBe(putsBeforeSaveFail + 1);
+  await expect(page.getByRole('alert').filter({ hasText: /전략 A 저장실패알림.*저장에 실패/ })).toBeVisible();
+  putDelayById.delete('strat_a');
+  failPutId = null;
+
+  // (5g) Slow delete A -> cancel -> switch to B & edit B -> B's edits stay intact after delete finishes
+  await clickSidebar('전략 A');
+  await expect(nameInput).toHaveValue('전략 A');
+  deleteDelayMs = 800;
+  await page.getByRole('button', { name: '삭제', exact: true }).click();
+  const delDlg = page.locator('dialog[open]');
+  await expect(delDlg).toContainText('전략 삭제 확인');
+  await delDlg.getByRole('button', { name: '삭제', exact: true }).click();
+  await delDlg.getByRole('button', { name: '취소', exact: true }).click();
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await nameInput.fill('전략 B 삭제경합 미저장');
+  await expect.poll(() => deleteLog.length).toBe(1);
+  await page.waitForTimeout(200);
+  await expect(nameInput).toHaveValue('전략 B 삭제경합 미저장');
+  await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
+  deleteDelayMs = 0;
+});

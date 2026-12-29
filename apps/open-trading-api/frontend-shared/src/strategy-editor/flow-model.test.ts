@@ -12,10 +12,11 @@ import {
 } from "../strategy/builder-types";
 import { CANDLESTICK_IDS, INDICATORS } from "../strategy/constants";
 import { canonicalizeHhmm, humanizeYamlBuildError, isValidOrEmptyHhmm } from "../strategy/yamlNormalization";
+import { stageActionNodeData } from "../strategy/algorithmGraph";
 import { buildYamlStrategy } from "../strategy/yamlSerializer";
 import { riskManagementErrors } from "../strategy/riskValidation";
 import { applyOperatorChange } from "./boolean-brackets";
-import { setTakeProfitBasis, toggleVolatilityTarget } from "./risk-sizing-helpers";
+import { setStopLossBasis, setTakeProfitBasis, setTrailingBasis, toggleVolatilityTarget } from "./risk-sizing-helpers";
 import {
   addExpressionConditionNode,
   addStateVariable,
@@ -1241,4 +1242,124 @@ test("R8: isIntegerIndicatorParam, toggleVolatilityTarget disable sanitization, 
   assert.ok(summary.includes("추적 ?%"), `expected 추적 ?%, got: ${summary}`);
   assert.ok(summary.includes("익절 ?R"), `expected 익절 ?R, got: ${summary}`);
   assert.equal(summary.includes("ATR×2"), false, `must not fabricate default ATR×2: ${summary}`);
+});
+
+test("R9: R8-MINOR-2 hidden NaN percent, R8-MINOR-3 strategy_default sizing_value, R8-MINOR-4 disabled HH:MM, and expanded integer indicator params", () => {
+  const base = createStarterState("trend", []);
+
+  // 1) R8-MINOR-2: riskDeclaredKeys + cleared % switched to atr / r_multiple emits no percent: NaN; switching back restores default finite %
+  const slClearedToAtr = {
+    ...base,
+    riskDeclaredKeys: {
+      stop_loss: ["enabled", "percent"],
+      take_profit: ["enabled", "percent"],
+      trailing_stop: ["enabled", "percent"],
+    },
+    risk: {
+      ...base.risk,
+      stopLoss: setStopLossBasis({ ...base.risk.stopLoss, enabled: true, percent: Number.NaN }, "atr"),
+      takeProfit: setTakeProfitBasis({ ...base.risk.takeProfit, enabled: true, percent: Number.NaN }, "r_multiple"),
+      trailingStop: setTrailingBasis({ ...base.risk.trailingStop, enabled: true, percent: Number.NaN }, "atr"),
+    },
+  };
+  const slBuilt = buildYamlStrategy(slClearedToAtr);
+  const slYaml = buildYamlString(slClearedToAtr);
+  assert.equal(slYaml.includes(".nan"), false, "no .nan when switched away from %");
+  assert.equal("percent" in (slBuilt.risk.stop_loss ?? {}), false, "stop_loss atr must omit hidden percent");
+  assert.equal("percent" in (slBuilt.risk.take_profit ?? {}), false, "take_profit r_multiple must omit hidden percent");
+  assert.equal("percent" in (slBuilt.risk.trailing_stop ?? {}), false, "trailing_stop atr must omit hidden percent");
+  assert.deepEqual(riskManagementErrors(slClearedToAtr.risk, slBuilt.risk), []);
+
+  // Switching back to % restores finite default percent
+  const slRestored = setStopLossBasis(slClearedToAtr.risk.stopLoss, "entry_pct");
+  assert.equal(slRestored.percent, DEFAULT_RISK_MANAGEMENT.stopLoss.percent);
+  const tpRestored = setTakeProfitBasis(slClearedToAtr.risk.takeProfit, "entry_pct");
+  assert.equal(tpRestored.percent, DEFAULT_RISK_MANAGEMENT.takeProfit.percent);
+  const trRestored = setTrailingBasis(slClearedToAtr.risk.trailingStop, "high_pct");
+  assert.equal(trRestored.percent, DEFAULT_RISK_MANAGEMENT.trailingStop.percent);
+
+  // Enabled % basis with cleared percent: NaN still fails riskManagementErrors
+  const enabledEmptyPct = {
+    ...base,
+    riskDeclaredKeys: { stop_loss: ["enabled", "percent"] },
+    risk: {
+      ...base.risk,
+      stopLoss: { ...base.risk.stopLoss, enabled: true, basis: "entry_pct" as const, percent: Number.NaN },
+    },
+  };
+  assert.ok(riskManagementErrors(enabledEmptyPct.risk, buildYamlStrategy(enabledEmptyPct).risk).length > 0);
+
+  // 2) R8-MINOR-3: strategy_default stageAction with NaN emits no sizing_value in YAML or stageActionNodeData,
+  // and graph equivalence matches omitted sizing_value vs imported value: 1
+  const nodeDataNaN = stageActionNodeData({
+    type: "scale_out",
+    sizingBasis: "strategy_default",
+    value: Number.NaN,
+  });
+  assert.equal("sizing_value" in nodeDataNaN, false, "stageActionNodeData must omit NaN sizing_value");
+
+  const nodeDataFinite = stageActionNodeData({
+    type: "scale_out",
+    sizingBasis: "strategy_default",
+    value: 1,
+  });
+  assert.equal(nodeDataFinite.sizing_value, 1, "stageActionNodeData must preserve finite value 1");
+
+  let tradingState = syncBuilderModeAndGraph({
+    ...base,
+    trading: {
+      logic: "AND",
+      conditions: [
+        {
+          id: "c_scale_out",
+          left: { type: "price", priceField: "close" },
+          operator: "greater_than",
+          right: { type: "value", value: 100 },
+          stageAction: {
+            type: "scale_out",
+            sizingBasis: "strategy_default",
+            value: Number.NaN,
+          },
+        },
+      ],
+    },
+  });
+  tradingState = upsertElseIfBranch(tradingState, "entry", "b1", "close > 100", "buy");
+  const tradingYaml = buildYamlString(tradingState);
+  assert.equal(tradingYaml.includes(".nan"), false, "strategy_default YAML must never contain .nan");
+  assert.equal(tradingYaml.includes("sizing_value"), false, "strategy_default with NaN must omit sizing_value");
+  const reloadedTrading = parseYamlToBuilderState(tradingYaml);
+  assert.deepEqual(reloadedTrading.validationErrors, []);
+  assert.equal(
+    hasUnmergeableForeignGraph(reloadedTrading.state),
+    false,
+    "re-imported graph-mode strategy with strategy_default (omitted -> 1) must not lock as foreign",
+  );
+
+  // 3) R8-MINOR-4: disabled time_stop / entry_window with invalid leftover HH:MM omits it from riskDeclaredKeys output
+  const disabledBadHhmm = {
+    ...base,
+    riskDeclaredKeys: {
+      time_stop: ["enabled", "force_exit_at_hhmm"],
+      entry_window: ["enabled", "allow_entry_after_hhmm", "allow_entry_before_hhmm"],
+    },
+    risk: {
+      ...base.risk,
+      timeStop: { enabled: false, forceExitAtHhmm: "25:99", maxBars: null, maxDays: null },
+      entryWindow: { enabled: false, allowEntryAfterHhmm: "99:99", allowEntryBeforeHhmm: "abc", allowOvernight: true },
+    },
+  };
+  const disabledHhmmYaml = buildYamlString(disabledBadHhmm);
+  assert.equal(disabledHhmmYaml.includes("25:99"), false, "disabled time_stop must omit invalid force_exit_at_hhmm");
+  assert.equal(disabledHhmmYaml.includes("99:99"), false, "disabled entry_window must omit invalid allow_entry_after_hhmm");
+  assert.equal(disabledHhmmYaml.includes("abc"), false, "disabled entry_window must omit invalid allow_entry_before_hhmm");
+
+  // 4) Expanded isIntegerIndicatorParam regex
+  for (const name of ["period1", "period2", "period3", "regime_lookback", "slope_lookback", "force_exit_at_hhmm"]) {
+    assert.equal(
+      isIntegerIndicatorParam({ name, type: "number", default: 14, min: 1 }),
+      true,
+      `expected isIntegerIndicatorParam(${name}) === true`,
+    );
+  }
 });

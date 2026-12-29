@@ -483,6 +483,16 @@ function canonicalizeNodeDataForEquivalence(
     }
     return stripUndefined(out);
   }
+  if (kind === "action") {
+    const out: Record<string, unknown> = { ...raw };
+    if (
+      out.sizing_basis === "strategy_default" &&
+      (out.sizing_value === undefined || out.sizing_value === 1)
+    ) {
+      delete out.sizing_value;
+    }
+    return stripUndefined(out);
+  }
   return stripUndefined(raw);
 }
 
@@ -1893,7 +1903,7 @@ export function isIntegerIndicatorParam(p: {
     Number.isInteger(p.default) &&
     Number.isInteger(p.min ?? 1) &&
     (p.step === undefined || Number.isInteger(p.step)) &&
-    /(?:^|_)(?:period|bars|span|tenkan|kijun|senkou_b|cycle|wma|roc\d*|fast|slow|signal|smooth_k|allow_overnight)$/.test(
+    /(?:^|_)(?:period\d*|bars|lookback|span|tenkan|kijun|senkou_b|cycle|wma|roc\d*|fast|slow|signal|smooth_k|allow_overnight|hhmm)$/.test(
       p.name,
     )
   );

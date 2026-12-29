@@ -185,6 +185,7 @@ export function StrategyFlowEditor({
   );
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [dialogError, setDialogError] = useState("");
 
   // Dialog states
   const [templateDialogOpen, setTemplateDialogOpen] = useState(false);
@@ -224,16 +225,22 @@ export function StrategyFlowEditor({
   const pendingCancelRef = useRef<(() => void) | null>(null);
   const bypassUnloadRef = useRef(false);
   const openSeqRef = useRef(0);
+  const saveMoveSeqRef = useRef(0);
   const sessionKeyRef = useRef(sessionKey);
   sessionKeyRef.current = sessionKey;
   const bumpSessionKey = useCallback(() => {
+    ++saveMoveSeqRef.current;
     const next = sessionKeyRef.current + 1;
     sessionKeyRef.current = next;
     setSessionKey(next);
   }, []);
   const historySeqRef = useRef(0);
+  const deleteDialogOpenRef = useRef(deleteDialogOpen);
+  deleteDialogOpenRef.current = deleteDialogOpen;
   const unsavedDialogOpenRef = useRef(unsavedDialogOpen);
   unsavedDialogOpenRef.current = unsavedDialogOpen;
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const artifactRef = useRef(artifact);
   artifactRef.current = artifact;
   const savedBeforeProceedRef = useRef(false);
@@ -288,7 +295,7 @@ export function StrategyFlowEditor({
           return {
             yaml: fallbackYaml,
             outputRisk: undefined,
-            buildError: `${indLabel}의 ${p.description || p.name} 값은 1 이상의 정수로 입력해 주세요.`,
+            buildError: `${indLabel}의 ${p.description || p.name} 값은 ${(p.min ?? 0) > 0 ? `${p.min ?? 1} 이상의 정수로` : "정수로"} 입력해 주세요.`,
           };
         }
       }
@@ -303,9 +310,10 @@ export function StrategyFlowEditor({
         };
       }
       if (
-        !isValidOrEmptyHhmm(state.risk.timeStop.forceExitAtHhmm) ||
-        !isValidOrEmptyHhmm(state.risk.entryWindow.allowEntryAfterHhmm) ||
-        !isValidOrEmptyHhmm(state.risk.entryWindow.allowEntryBeforeHhmm)
+        (state.risk.timeStop.enabled && !isValidOrEmptyHhmm(state.risk.timeStop.forceExitAtHhmm)) ||
+        (state.risk.entryWindow.enabled &&
+          (!isValidOrEmptyHhmm(state.risk.entryWindow.allowEntryAfterHhmm) ||
+            !isValidOrEmptyHhmm(state.risk.entryWindow.allowEntryBeforeHhmm)))
       ) {
         return {
           yaml: fallbackYaml,
@@ -382,8 +390,6 @@ export function StrategyFlowEditor({
     : validation;
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
-  const yamlRef = useRef(yaml);
-  yamlRef.current = yaml;
   const effectiveTimeframe = normalizeStrategyTimeframe(
     state.watchBot?.signal_timeframe ?? state.signalTimeframe ?? "1d",
   );
@@ -472,6 +478,8 @@ export function StrategyFlowEditor({
         action();
         return;
       }
+      ++saveMoveSeqRef.current;
+      setDialogError("");
       pendingActionRef.current = action;
       pendingCancelRef.current = onCancel ?? null;
       unsavedDialogOpenRef.current = true;
@@ -674,7 +682,7 @@ export function StrategyFlowEditor({
       artifact?: { id: string; name: string; template: boolean; readonly: boolean };
     }> => {
       const seq = ++openSeqRef.current;
-      const yamlBeforeFetch = yamlRef.current;
+      const stateBeforeFetch = stateRef.current;
       setFetchBusy(true);
       setError("");
       try {
@@ -683,7 +691,7 @@ export function StrategyFlowEditor({
         setFetchBusy(false);
         const editedDuringFetch =
           dirtyRef.current &&
-          (!options?.alreadyConfirmedDirty || yamlRef.current !== yamlBeforeFetch);
+          (!options?.alreadyConfirmedDirty || stateRef.current !== stateBeforeFetch);
         if (editedDuringFetch) {
           if (unsavedDialogOpenRef.current) {
             return { outcome: "cancelled" };
@@ -882,8 +890,11 @@ export function StrategyFlowEditor({
     setNotice("");
   }, []);
 
-  const handleSave = async (): Promise<boolean> => {
+  const handleSave = async (options?: { fromUnsavedDialog?: boolean; moveSeq?: number }): Promise<boolean> => {
     if (buildError) {
+      if (options?.fromUnsavedDialog && unsavedDialogOpenRef.current && options.moveSeq === saveMoveSeqRef.current) {
+        setDialogError(buildError);
+      }
       setError(buildError);
       return false;
     }
@@ -892,14 +903,16 @@ export function StrategyFlowEditor({
     const targetState = wasTemplate ? cloneStrategyWithNewId(state, existingIds) : state;
     const expectedHash: string | null =
       wasTemplate ? null : artifact && !artifact.readonly ? artifact.source_sha256 : null;
-    const stateYamlAtSave = yamlRef.current;
+    const stateAtSave = stateRef.current;
     const id = targetState.metadata.id || generateStrategySlug(targetState.metadata.name, existingIds);
+    const targetName = targetState.metadata.name || id;
     const nextYaml =
       !wasTemplate && baseDoc
         ? editFlowDocument(baseDoc.source, baseDoc.state, targetState)
         : buildYamlString({ ...targetState, metadata: { ...targetState.metadata, id } });
     beginMutate();
     setError("");
+    if (options?.fromUnsavedDialog) setDialogError("");
     setNotice("");
     try {
       const saved = await api.saveStrategyYaml(id, nextYaml, expectedHash);
@@ -909,7 +922,7 @@ export function StrategyFlowEditor({
       if (sessionKeyRef.current !== sessionAtSave) {
         return true;
       }
-      const editedDuringSave = yamlRef.current !== stateYamlAtSave;
+      const editedDuringSave = stateRef.current !== stateAtSave;
       lastSelectedIdRef.current = saved.id;
       artifactRef.current = saved;
       setArtifact(saved);
@@ -933,9 +946,15 @@ export function StrategyFlowEditor({
       );
       return true;
     } catch (err) {
-      if (sessionKeyRef.current === sessionAtSave || unsavedDialogOpenRef.current) {
-        setError(err instanceof Error ? err.message : "전략을 저장하지 못했습니다.");
+      const rawMsg = err instanceof Error ? err.message : "전략을 저장하지 못했습니다.";
+      if (options?.fromUnsavedDialog && unsavedDialogOpenRef.current && options.moveSeq === saveMoveSeqRef.current) {
+        setDialogError(rawMsg);
       }
+      setError(
+        sessionKeyRef.current === sessionAtSave
+          ? rawMsg
+          : `'${targetName}' 전략 저장에 실패했습니다: ${rawMsg}`,
+      );
       return false;
     } finally {
       endMutate();
@@ -950,8 +969,9 @@ export function StrategyFlowEditor({
     const seqAtStart = ++openSeqRef.current;
     setFetchBusy(false);
     const sessionAtStart = sessionKeyRef.current;
-    const yamlAtStart = yamlRef.current;
+    const stateAtStart = stateRef.current;
     const cloned = cloneStrategyWithNewId(state, existingIds);
+    const sourceName = stateAtStart.metadata.name || stateAtStart.metadata.id || cloned.metadata.name;
     const nextYaml = buildYamlString(cloned);
     beginMutate();
     setError("");
@@ -962,7 +982,7 @@ export function StrategyFlowEditor({
       if (
         seqAtStart === openSeqRef.current &&
         sessionKeyRef.current === sessionAtStart &&
-        yamlRef.current === yamlAtStart &&
+        stateRef.current === stateAtStart &&
         !unsavedDialogOpenRef.current
       ) {
         lastSelectedIdRef.current = saved.id;
@@ -981,9 +1001,12 @@ export function StrategyFlowEditor({
       }
     } catch (err) {
       // Never replace the currently open strategy on failed duplicate save.
-      if (sessionKeyRef.current === sessionAtStart) {
-        setError(err instanceof Error ? `복제에 실패했습니다: ${err.message}` : "복제에 실패했습니다.");
-      }
+      const rawMsg = err instanceof Error ? err.message : "복제에 실패했습니다.";
+      setError(
+        sessionKeyRef.current === sessionAtStart
+          ? `복제에 실패했습니다: ${rawMsg}`
+          : `'${sourceName}' 전략 복제에 실패했습니다: ${rawMsg}`,
+      );
     } finally {
       endMutate();
     }
@@ -993,33 +1016,60 @@ export function StrategyFlowEditor({
     if (!artifact || isTemplate) return;
     ++openSeqRef.current;
     setFetchBusy(false);
+    const sessionAtDelete = sessionKeyRef.current;
+    const stateAtDelete = stateRef.current;
     const deletedId = artifact.id;
     const deletedName = artifact.name;
     const deletedSha = artifact.source_sha256;
     beginMutate();
     setError("");
+    setDialogError("");
     try {
       await api.deleteStrategyYaml(deletedId, deletedSha);
-      const fresh = createStarterState("blank", existingIds.filter((id) => id !== deletedId));
-      const freshYaml = buildYamlString(fresh);
-      ++historySeqRef.current;
-      setVersions([]);
-      setDeleteDialogOpen(false);
       setLastDeleted({ id: deletedId, name: deletedName });
-      lastSelectedIdRef.current = null;
-      lastValidYamlRef.current = freshYaml;
-      artifactRef.current = null;
-      setState(fresh);
-      setOrderOffsetUnit(strategyOrderOffsetModeOf(fresh.strategyOrder));
-      setArtifact(null);
-      setBaseDoc(null);
-      bumpSessionKey();
-      setSavedSource(freshYaml);
-      setNotice(`'${deletedName}' 전략을 삭제했습니다. YAML · 이력 창에서 복원할 수 있습니다.`);
       await refreshLists();
       onStrategiesMutated?.({ kind: "deleted", id: deletedId });
+      if (sessionKeyRef.current === sessionAtDelete && artifactRef.current?.id === deletedId) {
+        if (stateRef.current === stateAtDelete) {
+          const fresh = createStarterState("blank", existingIds.filter((id) => id !== deletedId));
+          const freshYaml = buildYamlString(fresh);
+          ++historySeqRef.current;
+          setVersions([]);
+          setDeleteDialogOpen(false);
+          setDialogError("");
+          lastSelectedIdRef.current = null;
+          lastValidYamlRef.current = freshYaml;
+          artifactRef.current = null;
+          setState(fresh);
+          setOrderOffsetUnit(strategyOrderOffsetModeOf(fresh.strategyOrder));
+          setArtifact(null);
+          setBaseDoc(null);
+          bumpSessionKey();
+          setSavedSource(freshYaml);
+          setNotice(`'${deletedName}' 전략을 삭제했습니다. YAML · 이력 창에서 복원할 수 있습니다.`);
+        } else {
+          setDeleteDialogOpen(false);
+          setDialogError("");
+          lastSelectedIdRef.current = null;
+          artifactRef.current = null;
+          setArtifact(null);
+          setBaseDoc(null);
+          setSavedSource("");
+          setNotice(`'${deletedName}' 서버 전략이 삭제되어 현재 수정 내용은 미저장 초안으로 유지됩니다.`);
+        }
+      } else {
+        setNotice(`'${deletedName}' 전략을 목록에서 삭제했습니다. 현재 편집 중인 내용은 유지됩니다.`);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "전략을 삭제하지 못했습니다.");
+      const rawMsg = err instanceof Error ? err.message : "전략을 삭제하지 못했습니다.";
+      if (deleteDialogOpenRef.current && sessionKeyRef.current === sessionAtDelete) {
+        setDialogError(rawMsg);
+      }
+      setError(
+        sessionKeyRef.current === sessionAtDelete
+          ? rawMsg
+          : `'${deletedName}' 전략 삭제에 실패했습니다: ${rawMsg}`,
+      );
     } finally {
       endMutate();
     }
@@ -1139,6 +1189,10 @@ export function StrategyFlowEditor({
   const handleRestoreVersion = async (versionId: string) => {
     if (!historyTargetId || !api.restoreVersion) return;
     const targetIdAtCall = historyTargetId;
+    const targetLabel =
+      (artifactRef.current?.id === targetIdAtCall
+        ? artifactRef.current.name
+        : strategies.find((s) => s.id === targetIdAtCall)?.name ?? lastDeleted?.name) || targetIdAtCall;
     ++openSeqRef.current;
     setFetchBusy(false);
     const isRestoringDeleted = !artifact || artifact.id !== targetIdAtCall || isTemplate;
@@ -1147,7 +1201,7 @@ export function StrategyFlowEditor({
       const seqAtStart = ++openSeqRef.current;
       setFetchBusy(false);
       const sessionAtStart = sessionKeyRef.current;
-      const yamlAtStart = yamlRef.current;
+      const stateAtStart = stateRef.current;
       beginMutate();
       setError("");
       try {
@@ -1158,7 +1212,7 @@ export function StrategyFlowEditor({
         if (
           seqAtStart === openSeqRef.current &&
           sessionKeyRef.current === sessionAtStart &&
-          yamlRef.current === yamlAtStart &&
+          stateRef.current === stateAtStart &&
           !unsavedDialogOpenRef.current
         ) {
           applyOpenedYaml(restored.yaml, restored, `'${restored.name}' 전략을 선택한 버전으로 복원했습니다.`);
@@ -1168,9 +1222,12 @@ export function StrategyFlowEditor({
           setNotice(`'${restored.name}' 전략을 선택한 버전으로 복원했습니다. 현재 편집 중인 내용은 유지됩니다.`);
         }
       } catch (err) {
-        if (sessionKeyRef.current === sessionAtStart) {
-          setError(err instanceof Error ? err.message : "버전 복원에 실패했습니다.");
-        }
+        const rawMsg = err instanceof Error ? err.message : "버전 복원에 실패했습니다.";
+        setError(
+          sessionKeyRef.current === sessionAtStart
+            ? rawMsg
+            : `'${targetLabel}' 전략 버전 복원에 실패했습니다: ${rawMsg}`,
+        );
       } finally {
         endMutate();
       }
@@ -1435,7 +1492,10 @@ export function StrategyFlowEditor({
             className="ds-btn ds-btn--danger ds-btn--sm"
             disabled={busy || !artifact || isTemplate}
             title={isTemplate ? "기본 제공 템플릿은 삭제할 수 없습니다" : !artifact ? "저장된 전략만 삭제할 수 있습니다" : "전략 삭제"}
-            onClick={() => setDeleteDialogOpen(true)}
+            onClick={() => {
+              setDialogError("");
+              setDeleteDialogOpen(true);
+            }}
           >
             <Trash2 className="ds-icon ds-icon--sm" size={14} /> 삭제
           </button>
@@ -1816,7 +1876,7 @@ export function StrategyFlowEditor({
                 {(orderErrors.length > 0 || orderBacktestNotice) && (
                   <div role="alert" style={{ fontSize: 11, color: "var(--ds-danger)", marginTop: 4 }}>
                     {orderErrors.map((msg, i) => (
-                      <div key={i}>{msg}</div>
+                      <div key={i}>{msg.replace(RAW_CODE_SUFFIX_RE, "")}</div>
                     ))}
                     {orderBacktestNotice && <div style={{ color: "var(--ds-ink-secondary)" }}>{orderBacktestNotice}</div>}
                   </div>
@@ -2604,19 +2664,34 @@ export function StrategyFlowEditor({
       </dialog>
 
       {/* Delete Confirmation Dialog */}
-      <dialog ref={deleteDialogRef} className="sfe-dialog" style={{ width: "min(440px, calc(100vw - 32px))" }} onClose={() => setDeleteDialogOpen(false)}>
+      <dialog
+        ref={deleteDialogRef}
+        className="sfe-dialog"
+        style={{ width: "min(440px, calc(100vw - 32px))" }}
+        onClose={() => {
+          setDialogError("");
+          setDeleteDialogOpen(false);
+        }}
+      >
         <div className="sfe-dialog-body">
           <h2 style={{ margin: 0, fontSize: 16 }}>전략 삭제 확인</h2>
           <p style={{ margin: 0, fontSize: 13, color: "var(--ds-ink-secondary)" }}>
             <strong>{artifact?.name}</strong> 전략을 삭제할까요? 삭제 직전 버전은 서버 이력에 보관되며, [YAML · 이력]에서 복원할 수 있습니다.
           </p>
-          {error && (
+          {dialogError && (
             <div className="sfe-banner sfe-banner--error" role="alert" data-testid="dialog-save-error">
-              <span style={{ whiteSpace: "pre-wrap" }}>{error}</span>
+              <span style={{ whiteSpace: "pre-wrap" }}>{dialogError}</span>
             </div>
           )}
           <div className="sfe-composer-row" style={{ justifyContent: "flex-end" }}>
-            <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setDeleteDialogOpen(false)}>
+            <button
+              type="button"
+              className="ds-btn ds-btn--secondary ds-btn--sm"
+              onClick={() => {
+                setDialogError("");
+                setDeleteDialogOpen(false);
+              }}
+            >
               취소
             </button>
             <button type="button" className="ds-btn ds-btn--danger ds-btn--sm" disabled={busy} onClick={() => void handleConfirmDelete()}>
@@ -2633,6 +2708,8 @@ export function StrategyFlowEditor({
         data-testid="unsaved-changes-dialog"
         style={{ width: "min(460px, calc(100vw - 32px))" }}
         onClose={() => {
+          ++saveMoveSeqRef.current;
+          setDialogError("");
           const cancel = pendingCancelRef.current;
           pendingActionRef.current = null;
           pendingCancelRef.current = null;
@@ -2646,9 +2723,9 @@ export function StrategyFlowEditor({
           <p style={{ margin: 0, fontSize: 13, color: "var(--ds-ink-secondary)" }}>
             편집 중인 전략에 저장하지 않은 수정 내용이 있습니다. 이동하기 전에 저장할까요?
           </p>
-          {error && (
+          {dialogError && (
             <div className="sfe-banner sfe-banner--error" role="alert" data-testid="dialog-save-error">
-              <span style={{ whiteSpace: "pre-wrap" }}>{error}</span>
+              <span style={{ whiteSpace: "pre-wrap" }}>{dialogError}</span>
             </div>
           )}
           <div className="sfe-composer-row" style={{ justifyContent: "flex-end" }}>
@@ -2656,6 +2733,8 @@ export function StrategyFlowEditor({
               type="button"
               className="ds-btn ds-btn--secondary ds-btn--sm"
               onClick={() => {
+                ++saveMoveSeqRef.current;
+                setDialogError("");
                 const cancel = pendingCancelRef.current;
                 pendingActionRef.current = null;
                 pendingCancelRef.current = null;
@@ -2670,6 +2749,8 @@ export function StrategyFlowEditor({
               type="button"
               className="ds-btn ds-btn--danger ds-btn--sm"
               onClick={() => {
+                ++saveMoveSeqRef.current;
+                setDialogError("");
                 const action = pendingActionRef.current;
                 pendingActionRef.current = null;
                 pendingCancelRef.current = null;
@@ -2685,19 +2766,31 @@ export function StrategyFlowEditor({
               className="ds-btn ds-btn--primary ds-btn--sm"
               disabled={busy || Boolean(buildError)}
               onClick={() => {
-                const action = pendingActionRef.current;
-                void handleSave().then((ok) => {
-                  if (ok) {
-                    pendingActionRef.current = null;
-                    pendingCancelRef.current = null;
-                    unsavedDialogOpenRef.current = false;
-                    setUnsavedDialogOpen(false);
-                    savedBeforeProceedRef.current = true;
-                    try {
-                      action?.();
-                    } finally {
-                      savedBeforeProceedRef.current = false;
-                    }
+                const moveSeq = ++saveMoveSeqRef.current;
+                const sessionAtMove = sessionKeyRef.current;
+                const stateAtMove = stateRef.current;
+                setDialogError("");
+                void handleSave({ fromUnsavedDialog: true, moveSeq }).then((ok) => {
+                  if (
+                    !ok ||
+                    moveSeq !== saveMoveSeqRef.current ||
+                    !unsavedDialogOpenRef.current ||
+                    sessionKeyRef.current !== sessionAtMove ||
+                    stateRef.current !== stateAtMove
+                  ) {
+                    return;
+                  }
+                  const action = pendingActionRef.current;
+                  pendingActionRef.current = null;
+                  pendingCancelRef.current = null;
+                  unsavedDialogOpenRef.current = false;
+                  setDialogError("");
+                  setUnsavedDialogOpen(false);
+                  savedBeforeProceedRef.current = true;
+                  try {
+                    action?.();
+                  } finally {
+                    savedBeforeProceedRef.current = false;
                   }
                 });
               }}

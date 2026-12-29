@@ -507,7 +507,7 @@ export function IngredientsTray({
                   role="alert"
                   style={{ fontSize: 12, color: "var(--ds-danger)", flexBasis: "100%" }}
                 >
-                  {paramLabel}: 1 이상의 정수로 입력해 주세요.
+                  {paramLabel}: {(p.min ?? 0) > 0 ? `${p.min ?? 1} 이상의 정수로` : "정수로"} 입력해 주세요.
                 </span>
               );
             }

@@ -253,7 +253,14 @@ export function BooleanBracketGroup({
                   {liveFlag && <span className="sfe-live-badge">실전 전용</span>}
                   {cond.stageAction && cond.stageAction.type !== "none" && (
                     <span className="sfe-branch-pill sfe-branch-pill--no">
-                      {cond.stageAction.type === "scale_in" ? "추가매수" : "분할매도"} {cond.stageAction.value}
+                      {cond.stageAction.type === "scale_in" ? "추가매수" : "분할매도"}{" "}
+                      {cond.stageAction.sizingBasis === "strategy_default"
+                        ? "(기본 크기)"
+                        : typeof cond.stageAction.value === "number"
+                          ? Number.isFinite(cond.stageAction.value)
+                            ? cond.stageAction.value
+                            : "?"
+                          : cond.stageAction.value || "?"}
                     </span>
                   )}
                 </button>

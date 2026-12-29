@@ -849,29 +849,31 @@ export function TokenConditionComposer({
                   <option value="strategy_default">전략 기본 크기</option>
                 </select>
               </label>
-              <label className="sfe-field">
-                값
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  className="ds-input"
-                  style={{ width: 80 }}
-                  value={stageActionValueDraft}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setStageActionValueDraft(raw);
-                    const trimmed = raw.trim();
-                    const nextVal =
-                      trimmed !== "" && Number.isFinite(Number(trimmed)) ? Number(trimmed) : Number.NaN;
-                    onUpdate({
-                      stageAction: {
-                        ...condition.stageAction!,
-                        value: nextVal,
-                      },
-                    });
-                  }}
-                />
-              </label>
+              {condition.stageAction.sizingBasis !== "strategy_default" && (
+                <label className="sfe-field">
+                  값
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    className="ds-input"
+                    style={{ width: 80 }}
+                    value={stageActionValueDraft}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setStageActionValueDraft(raw);
+                      const trimmed = raw.trim();
+                      const nextVal =
+                        trimmed !== "" && Number.isFinite(Number(trimmed)) ? Number(trimmed) : Number.NaN;
+                      onUpdate({
+                        stageAction: {
+                          ...condition.stageAction!,
+                          value: nextVal,
+                        },
+                      });
+                    }}
+                  />
+                </label>
+              )}
               {condition.stageAction.sizingBasis !== "strategy_default" &&
                 !(
                   typeof condition.stageAction.value === "number" &&
