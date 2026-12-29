@@ -1,6 +1,6 @@
 import { resolveParamRef } from "./resolveParamRef";
 import yaml from "js-yaml";
-import { normalizeDocument, operator_normalization } from "./yamlNormalization";
+import { canonicalizeHhmm, normalizeDocument, operator_normalization } from "./yamlNormalization";
 import type { KisStrategyFile, ParamValue } from "./file-types";
 
 import type {
@@ -219,7 +219,7 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
 
   const result: YamlStrategy = {
     version: "1.2",
-    watch_bot: state.watchBot,
+    watch_bot: serializeWatchBot(state.watchBot),
     metadata: {
       ...state.metadataExtras,
       name: state.metadata.name,
@@ -327,7 +327,7 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
       time_stop: state.risk.timeStop.enabled
         ? {
             enabled: true,
-            force_exit_at_hhmm: state.risk.timeStop.forceExitAtHhmm,
+            force_exit_at_hhmm: canonicalizeHhmm(state.risk.timeStop.forceExitAtHhmm),
             max_bars: state.risk.timeStop.maxBars ?? undefined,
             max_days: state.risk.timeStop.maxDays ?? undefined,
           }
@@ -341,8 +341,8 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
       entry_window: state.risk.entryWindow.enabled
         ? {
             enabled: true,
-            allow_entry_after_hhmm: state.risk.entryWindow.allowEntryAfterHhmm,
-            allow_entry_before_hhmm: state.risk.entryWindow.allowEntryBeforeHhmm,
+            allow_entry_after_hhmm: canonicalizeHhmm(state.risk.entryWindow.allowEntryAfterHhmm),
+            allow_entry_before_hhmm: canonicalizeHhmm(state.risk.entryWindow.allowEntryBeforeHhmm),
             allow_overnight: state.risk.entryWindow.allowOvernight,
           }
         : undefined,
@@ -394,8 +394,8 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
     take_profit: { enabled: state.risk.takeProfit.enabled, percent: state.risk.takeProfit.percent, basis: state.risk.takeProfit.basis },
     trailing_stop: { enabled: state.risk.trailingStop.enabled, percent: state.risk.trailingStop.percent, basis: state.risk.trailingStop.basis, bull_percent: state.risk.trailingStop.bullPercent, activation_profit_pct: state.risk.trailingStop.activationProfitPct },
     break_even: { enabled: state.risk.breakEven.enabled, percent: state.risk.breakEven.percent, basis: state.risk.breakEven.basis },
-    time_stop: { enabled: state.risk.timeStop.enabled, force_exit_at_hhmm: state.risk.timeStop.forceExitAtHhmm },
-    entry_window: { enabled: state.risk.entryWindow.enabled, allow_entry_after_hhmm: state.risk.entryWindow.allowEntryAfterHhmm, allow_entry_before_hhmm: state.risk.entryWindow.allowEntryBeforeHhmm, allow_overnight: state.risk.entryWindow.allowOvernight },
+    time_stop: { enabled: state.risk.timeStop.enabled, force_exit_at_hhmm: canonicalizeHhmm(state.risk.timeStop.forceExitAtHhmm) },
+    entry_window: { enabled: state.risk.entryWindow.enabled, allow_entry_after_hhmm: canonicalizeHhmm(state.risk.entryWindow.allowEntryAfterHhmm), allow_entry_before_hhmm: canonicalizeHhmm(state.risk.entryWindow.allowEntryBeforeHhmm), allow_overnight: state.risk.entryWindow.allowOvernight },
     profit_protect: { enabled: state.risk.profitProtect.enabled, activation_profit_pct: state.risk.profitProtect.activationProfitPct, protect_profit_pct: state.risk.profitProtect.protectProfitPct },
     regime_guard: { enabled: state.risk.regimeGuard.enabled, bull_floor: state.risk.regimeGuard.bullFloor, regime_lookback: state.risk.regimeGuard.regimeLookback, rsi_period: state.risk.regimeGuard.rsiPeriod, trend_period: state.risk.regimeGuard.trendPeriod, bull_sell_fraction: state.risk.regimeGuard.bullSellFraction },
   };
@@ -415,6 +415,28 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
  * 두 엔진이 다른 필드를 보기 때문이 아니라, 한쪽만 적으면 나중에 어느 한
  * 엔진이 필드 하나를 못 읽게 됐을 때 조용히 다른 수량이 나오기 때문이다.
  */
+function serializeWatchBot(watchBot: BuilderState["watchBot"]): BuilderState["watchBot"] {
+  if (!watchBot) return undefined;
+  const next: NonNullable<BuilderState["watchBot"]> = { ...watchBot };
+  if (watchBot.time_window) {
+    const rawTw = watchBot.time_window;
+    const tw: Record<string, unknown> = {
+      ...rawTw,
+      allow_entry_after_hhmm: canonicalizeHhmm(rawTw.allow_entry_after_hhmm),
+      allow_entry_before_hhmm: canonicalizeHhmm(rawTw.allow_entry_before_hhmm),
+      force_exit_at_hhmm: canonicalizeHhmm(rawTw.force_exit_at_hhmm),
+    };
+    const cleanedTw = Object.fromEntries(Object.entries(tw).filter(([, value]) => value !== undefined));
+    if (Object.keys(cleanedTw).length > 0) {
+      next.time_window = cleanedTw as NonNullable<BuilderState["watchBot"]>["time_window"];
+    } else {
+      delete next.time_window;
+    }
+  }
+  const cleanedWb = Object.fromEntries(Object.entries(next).filter(([, value]) => value !== undefined));
+  return Object.keys(cleanedWb).length > 0 ? (cleanedWb as BuilderState["watchBot"]) : undefined;
+}
+
 /** 켜졌거나 꺼진 채 기본값과 다른 값을 가진 경우만 적는다 — 기본 상태의 내보내기는 바이트 그대로다. */
 function serializeVolatilityTarget(vt?: RiskManagement["volatilityTarget"]): YamlVolatilityTarget | undefined {
   if (!vt) return undefined;

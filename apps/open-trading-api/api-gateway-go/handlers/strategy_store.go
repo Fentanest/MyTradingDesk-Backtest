@@ -144,7 +144,11 @@ func saveStrategy(d *Deps, id, source string, expected *string) (savedStrategy, 
 		return savedStrategy{}, storeError(502, "CHECK_UNAVAILABLE", "전략 검사에 연결하지 못했습니다. 잠시 후 다시 저장해 주세요.")
 	}
 	if !validation.Document.Valid {
-		return savedStrategy{}, &strategyStoreError{status: 422, code: "STRATEGY_DOCUMENT_INVALID", message: "전략 내용을 확인한 뒤 다시 저장해 주세요.", detail: validation.Document.FirstError}
+		msg := "전략 내용을 확인한 뒤 다시 저장해 주세요."
+		if validation.Document.FirstError != nil && strings.Contains(strings.ToLower(validation.Document.FirstError.Path), "hhmm") {
+			msg = "시각 항목은 HH:MM(예: 15:15) 형식으로 입력하거나 비워 주세요."
+		}
+		return savedStrategy{}, &strategyStoreError{status: 422, code: "STRATEGY_DOCUMENT_INVALID", message: msg, detail: validation.Document.FirstError}
 	}
 	dir, err := strategyWriteDir(d)
 	if err != nil {

@@ -290,3 +290,25 @@ func TestStrategyStorageDeleteSnapshotsAndProtectsTemplates(t *testing.T) {
 		t.Fatalf("symlink target deleted: %v", err)
 	}
 }
+
+func TestStrategyStorageInvalidHHMMReturnsKoreanFormatMessage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"document":{"valid":false,"first_error":{"code":"DOCUMENT_SCHEMA_INVALID","path":"risk.time_stop.force_exit_at_hhmm","message":"does not match pattern"}}}`)
+	}))
+	t.Cleanup(server.Close)
+	d := &Deps{DataRoot: t.TempDir(), RustEngine: server.URL}
+	app := fiber.New()
+	RegisterStrategies(app.Group("/api/strategies"), d)
+
+	status, res := storageRequest(t, app, "PUT", "/api/strategies/bad_hhmm/yaml", strategySaveRequest{
+		YAMLContent: storageYAML("bad_hhmm", "bad-hhmm"),
+	})
+	if status != 422 {
+		t.Fatalf("expected 422, got %d %+v", status, res)
+	}
+	want := "시각 항목은 HH:MM(예: 15:15) 형식으로 입력하거나 비워 주세요."
+	if res["message"] != want {
+		t.Fatalf("expected Korean HH:MM message %q, got %+v", want, res)
+	}
+}

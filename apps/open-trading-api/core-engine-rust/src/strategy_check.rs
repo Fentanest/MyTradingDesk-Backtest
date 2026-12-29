@@ -451,4 +451,46 @@ mod investor_flow_and_fundamental_tests {
         assert_eq!(result["execution"]["status"], "unsupported", "{result}");
         assert_eq!(result["execution"]["first_error"]["code"], "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE", "{result}");
     }
+
+    #[test]
+    fn r5_major2_hhmm_valid_omitted_and_invalid_rejected() {
+        let base_prefix = r#"version: "1.2"
+metadata:
+  name: HHMM 테스트
+strategy:
+  id: hhmm_test
+  builder_mode: stage_builder
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: greater_than
+        value: 100
+  exit:
+    logic: OR
+    conditions: []
+"#;
+        // 1) Omitted force_exit_at_hhmm with max_bars=5 passes
+        let omitted = format!("{base_prefix}risk:\n  time_stop:\n    enabled: true\n    max_bars: 5\n");
+        let r_omitted = check(request(&omitted, "kr", "1d"));
+        assert_eq!(r_omitted["document"]["valid"], true, "omitted force_exit_at_hhmm: {r_omitted}");
+
+        // 2) Normalized HH:MM ("15:15", "09:05", "15:00") passes
+        let valid_hhmm = format!(
+            "{base_prefix}risk:\n  time_stop:\n    enabled: true\n    max_bars: 5\n    force_exit_at_hhmm: \"15:15\"\n  entry_window:\n    enabled: true\n    allow_entry_after_hhmm: \"09:05\"\n    allow_entry_before_hhmm: \"15:00\"\n    allow_overnight: true\n"
+        );
+        let r_valid = check(request(&valid_hhmm, "kr", "1d"));
+        assert_eq!(r_valid["document"]["valid"], true, "valid HH:MM: {r_valid}");
+
+        // 3) Raw invalid "25:99", compact "1515", and empty "" are rejected by schema $defs/hhmm
+        for bad in ["25:99", "1515", ""] {
+            let bad_yaml = format!(
+                "{base_prefix}risk:\n  time_stop:\n    enabled: true\n    force_exit_at_hhmm: \"{bad}\"\n"
+            );
+            let r_bad = check(request(&bad_yaml, "kr", "1d"));
+            assert_eq!(r_bad["document"]["valid"], false, "expected rejection for {bad:?}: {r_bad}");
+            let path = r_bad["document"]["first_error"]["path"].as_str().unwrap_or("");
+            assert!(path.to_lowercase().contains("hhmm"), "expected hhmm path for {bad:?}, got {path:?}");
+        }
+    }
 }

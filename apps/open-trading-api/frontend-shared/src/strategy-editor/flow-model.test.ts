@@ -11,6 +11,7 @@ import {
   type ConditionOperator,
 } from "../strategy/builder-types";
 import { CANDLESTICK_IDS, INDICATORS } from "../strategy/constants";
+import { canonicalizeHhmm, isValidOrEmptyHhmm } from "../strategy/yamlNormalization";
 import { applyOperatorChange } from "./boolean-brackets";
 import { setTakeProfitBasis } from "./risk-sizing-helpers";
 import {
@@ -793,4 +794,220 @@ test("R3-BLOCKING-2 & R3-BLOCKING-3: time_stop (maxBars/maxDays/forceExit) + ELS
     },
   };
   assert.equal(hasUnmergeableForeignGraph(tamperedRisk), true, "hand-edited risk_time_stop max_bars mismatch must remain locked as foreign");
+});
+
+test("R4-MINOR-1: external graphs with missing required operand values MUST lock as foreign", () => {
+  const makeEntryGraph = (cond: BuilderCondition, stripKey: string, extraIndicators = false) => {
+    let base = createStarterState("blank", []);
+    if (extraIndicators) {
+      const sma = createIndicatorInstance("sma", []);
+      assert.ok(sma);
+      base = { ...base, indicators: [sma] };
+    }
+    base = {
+      ...base,
+      entry: { logic: "AND", conditions: [cond] },
+    };
+    const withElse = upsertElseIfBranch(base, "entry", "b1", "close > 100", "buy");
+    const entryNode = withElse.algorithm.graph.nodes.find((n) => n.id.startsWith("entry_condition_"));
+    assert.ok(entryNode, "expected entry condition node");
+    const strippedData = { ...(entryNode.data ?? {}) };
+    delete strippedData[stripKey];
+    return {
+      ...withElse,
+      algorithm: {
+        ...withElse.algorithm,
+        graph: {
+          ...withElse.algorithm.graph,
+          nodes: withElse.algorithm.graph.nodes.map((n) =>
+            n.id === entryNode.id ? { ...n, data: strippedData } : n,
+          ),
+        },
+      },
+    };
+  };
+
+  // 1) Missing low_value on between
+  const betweenCond: BuilderCondition = {
+    id: "c_between",
+    left: { type: "price", priceField: "close" },
+    operator: "between",
+    right: { type: "value", value: 0 },
+    low: { type: "value", value: 0 },
+    high: { type: "value", value: 100 },
+  };
+  assert.equal(hasUnmergeableForeignGraph(makeEntryGraph(betweenCond, "low_value")), true, "missing low_value must lock");
+  assert.equal(hasUnmergeableForeignGraph(makeEntryGraph(betweenCond, "high_value")), true, "missing high_value must lock");
+
+  // 2) Missing right_value even when strategy.entry has value: 0
+  const zeroValCond: BuilderCondition = {
+    id: "c_zero",
+    left: { type: "price", priceField: "close" },
+    operator: "greater_than",
+    right: { type: "value", value: 0 },
+  };
+  assert.equal(hasUnmergeableForeignGraph(makeEntryGraph(zeroValCond, "right_value")), true, "missing right_value (vs 0) must lock");
+
+  // 3) Missing left_calendar_field
+  const calCond: BuilderCondition = {
+    id: "c_cal",
+    left: { type: "calendar", calendarField: "weekday" },
+    operator: "equals",
+    right: { type: "value", value: 1 },
+  };
+  assert.equal(hasUnmergeableForeignGraph(makeEntryGraph(calCond, "left_calendar_field")), true, "missing left_calendar_field must lock");
+
+  // 4) Missing left_fundamental_field
+  const fundCond: BuilderCondition = {
+    id: "c_fund",
+    left: { type: "fundamental", fundamentalField: "per" },
+    operator: "less_than",
+    right: { type: "value", value: 15 },
+  };
+  assert.equal(hasUnmergeableForeignGraph(makeEntryGraph(fundCond, "left_fundamental_field")), true, "missing left_fundamental_field must lock");
+
+  // 5) Missing left_session_field
+  const sessCond: BuilderCondition = {
+    id: "c_sess",
+    left: { type: "session", sessionField: "high" },
+    operator: "greater_than",
+    right: { type: "price", priceField: "close" },
+  };
+  assert.equal(hasUnmergeableForeignGraph(makeEntryGraph(sessCond, "left_session_field")), true, "missing left_session_field must lock");
+
+  // 6) Missing left_event_field
+  const evtCond: BuilderCondition = {
+    id: "c_evt",
+    left: { type: "event", eventField: "side" },
+    operator: "equals",
+    right: { type: "value", value: "buy" },
+  };
+  assert.equal(hasUnmergeableForeignGraph(makeEntryGraph(evtCond, "left_event_field")), true, "missing left_event_field must lock");
+
+  // 7) Missing left_indicator_alias
+  const indCond: BuilderCondition = {
+    id: "c_ind",
+    left: { type: "indicator", indicatorAlias: "sma", indicatorOutput: "value" },
+    operator: "greater_than",
+    right: { type: "value", value: 100 },
+  };
+  assert.equal(hasUnmergeableForeignGraph(makeEntryGraph(indCond, "left_indicator_alias", true)), true, "missing left_indicator_alias must lock");
+});
+
+test("R4-MAJOR-2: HHMM canonicalization, empty omission, riskDeclaredKeys clearing, and invalid preservation", () => {
+  assert.equal(canonicalizeHhmm("1515"), "15:15");
+  assert.equal(canonicalizeHhmm("0905"), "09:05");
+  assert.equal(canonicalizeHhmm("15:00"), "15:00");
+  assert.equal(canonicalizeHhmm(""), undefined);
+  assert.equal(canonicalizeHhmm("   "), undefined);
+  assert.equal(canonicalizeHhmm(null), undefined);
+  assert.equal(canonicalizeHhmm(undefined), undefined);
+  // Invalid values preserved so backend schema rejects them
+  assert.equal(canonicalizeHhmm("2599"), "2599");
+  assert.equal(canonicalizeHhmm("25:99"), "25:99");
+  assert.equal(canonicalizeHhmm("abc"), "abc");
+
+  assert.equal(isValidOrEmptyHhmm(""), true);
+  assert.equal(isValidOrEmptyHhmm("1515"), true);
+  assert.equal(isValidOrEmptyHhmm("15:15"), true);
+  assert.equal(isValidOrEmptyHhmm("00:00"), true);
+  assert.equal(isValidOrEmptyHhmm("23:59"), true);
+  assert.equal(isValidOrEmptyHhmm("2599"), false);
+  assert.equal(isValidOrEmptyHhmm("25:99"), false);
+  assert.equal(isValidOrEmptyHhmm("99"), false);
+  assert.equal(isValidOrEmptyHhmm("abc"), false);
+
+  // 1) Compact HHMM normalizes to HH:MM on serialize
+  let state = createStarterState("trend", []);
+  state = {
+    ...state,
+    risk: {
+      ...state.risk,
+      timeStop: { enabled: true, forceExitAtHhmm: "1515", maxBars: 5, maxDays: null },
+      entryWindow: { enabled: true, allowEntryAfterHhmm: "0905", allowEntryBeforeHhmm: "1500", allowOvernight: true },
+    },
+  };
+  const yamlCompact = buildYamlString(state);
+  const parsedCompact = yaml.load(yamlCompact) as Record<string, any>;
+  assert.equal(parsedCompact.risk.time_stop.force_exit_at_hhmm, "15:15");
+  assert.equal(parsedCompact.risk.entry_window.allow_entry_after_hhmm, "09:05");
+  assert.equal(parsedCompact.risk.entry_window.allow_entry_before_hhmm, "15:00");
+
+  // 2) Clearing force_exit_at_hhmm to "" omits it even when riskDeclaredKeys previously contained force_exit_at_hhmm
+  const loadedWithDeclared = parseYamlToBuilderState(yamlCompact).state;
+  assert.ok(loadedWithDeclared.riskDeclaredKeys?.time_stop?.includes("force_exit_at_hhmm"));
+  const clearedState = {
+    ...loadedWithDeclared,
+    risk: {
+      ...loadedWithDeclared.risk,
+      timeStop: { ...loadedWithDeclared.risk.timeStop, forceExitAtHhmm: "" },
+      entryWindow: { ...loadedWithDeclared.risk.entryWindow, allowEntryBeforeHhmm: "" },
+    },
+  };
+  const yamlCleared = buildYamlString(clearedState);
+  const parsedCleared = yaml.load(yamlCleared) as Record<string, any>;
+  assert.equal("force_exit_at_hhmm" in parsedCleared.risk.time_stop, false, "empty force_exit_at_hhmm must be omitted");
+  assert.equal(parsedCleared.risk.time_stop.max_bars, 5);
+  assert.equal("allow_entry_before_hhmm" in parsedCleared.risk.entry_window, false, "empty allow_entry_before_hhmm must be omitted");
+  assert.equal(parsedCleared.risk.entry_window.allow_entry_after_hhmm, "09:05");
+
+  // 3) Reopening cleared YAML preserves "" without re-injecting defaults ("15:10" / "15:00")
+  const reopenedCleared = parseYamlToBuilderState(yamlCleared).state;
+  assert.equal(reopenedCleared.risk.timeStop.forceExitAtHhmm, "");
+  assert.equal(reopenedCleared.risk.timeStop.maxBars, 5);
+  assert.equal(reopenedCleared.risk.entryWindow.allowEntryAfterHhmm, "09:05");
+  assert.equal(reopenedCleared.risk.entryWindow.allowEntryBeforeHhmm, "");
+
+  // 4) Legacy WTS YAML with "1515" and "" cleans on import AND editFlowDocument
+  const legacyWtsYaml = `version: "1.2"
+metadata:
+  name: Legacy WTS HHMM
+strategy:
+  id: legacy_wts_hhmm
+  builder_mode: stage_builder
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: greater_than
+        value: 100
+  exit:
+    logic: OR
+    conditions: []
+risk:
+  time_stop:
+    enabled: true
+    force_exit_at_hhmm: "1515"
+    max_bars: 5
+  entry_window:
+    enabled: true
+    allow_entry_after_hhmm: "0905"
+    allow_entry_before_hhmm: ""
+    allow_overnight: true
+watch_bot:
+  time_window:
+    force_exit_at_hhmm: ""
+    allow_entry_after_hhmm: "0905"
+`;
+  const legacyParsed = parseYamlToBuilderState(legacyWtsYaml).state;
+  assert.equal(legacyParsed.risk.timeStop.forceExitAtHhmm, "15:15");
+  assert.equal(legacyParsed.risk.entryWindow.allowEntryAfterHhmm, "09:05");
+  assert.equal(legacyParsed.risk.entryWindow.allowEntryBeforeHhmm, "");
+  const cleanedDoc = yaml.load(editFlowDocument(legacyWtsYaml, legacyParsed, legacyParsed)) as Record<string, any>;
+  assert.equal(cleanedDoc.risk.time_stop.force_exit_at_hhmm, "15:15");
+  assert.equal(cleanedDoc.risk.entry_window.allow_entry_after_hhmm, "09:05");
+  assert.equal("allow_entry_before_hhmm" in cleanedDoc.risk.entry_window, false);
+  assert.equal(cleanedDoc.watch_bot.time_window.allow_entry_after_hhmm, "09:05");
+  assert.equal("force_exit_at_hhmm" in cleanedDoc.watch_bot.time_window, false);
+
+  // 5) Invalid HHMM preserved in YAML so backend validation rejects it
+  const invalidState = {
+    ...state,
+    risk: {
+      ...state.risk,
+      timeStop: { enabled: true, forceExitAtHhmm: "25:99", maxBars: 5, maxDays: null },
+    },
+  };
+  const parsedInvalid = yaml.load(buildYamlString(invalidState)) as Record<string, any>;
+  assert.equal(parsedInvalid.risk.time_stop.force_exit_at_hhmm, "25:99");
 });

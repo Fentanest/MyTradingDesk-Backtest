@@ -48,6 +48,7 @@ export interface StrategyValidationSummary {
 export interface ActiveStrategyContext {
   id: string | null;
   persisted: boolean;
+  sessionKey: number;
   name: string;
   yaml: string;
   state: BuilderState;
@@ -106,6 +107,17 @@ export interface StrategyFlowEditorProps {
   legacyCustomStrategiesSlot?: ReactNode;
   /** External initial YAML to open (e.g. from legacy migration or handoff). */
   externalOpenRequest?: { key: number; yaml: string; notice?: string; asNewCopy?: boolean; preserveClean?: boolean } | null;
+  /** Atomic host-driven strategy/inline open request with dirty-confirmation settlement callback. */
+  strategyOpenRequest?: {
+    key: number;
+    kind: "saved" | "inline";
+    strategyId?: string;
+    yaml?: string;
+    notice?: string;
+    asNewCopy?: boolean;
+    preserveClean?: boolean;
+    onSettled?: (applied: boolean, loadedYaml?: string) => void;
+  } | null;
   /** Optional extra action buttons rendered at the right of the editor toolbar (e.g. Run Backtest). */
   extraToolbarActions?: ReactNode;
 }

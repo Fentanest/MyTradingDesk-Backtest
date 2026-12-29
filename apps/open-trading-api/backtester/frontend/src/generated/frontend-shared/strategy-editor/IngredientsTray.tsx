@@ -583,7 +583,7 @@ export function IngredientsTray({
           )}
 
           {paramError && (
-            <span role="alert" style={{ fontSize: 12, color: "var(--ds-danger-ink, #dc2626)", flexBasis: "100%" }}>
+            <span role="alert" style={{ fontSize: 12, color: "var(--ds-danger)", flexBasis: "100%" }}>
               {paramError}
             </span>
           )}

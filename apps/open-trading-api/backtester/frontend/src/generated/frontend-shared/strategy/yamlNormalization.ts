@@ -538,3 +538,30 @@ export function normalizeDocument(doc: KisStrategyFile): KisStrategyFile {
   if (doc.watch_bot?.signal_timeframe !== undefined) timeframe_normalization(doc.watch_bot.signal_timeframe, "watch_bot.signal_timeframe");
   return doc;
 }
+
+const HHMM_COLON_RE = /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/;
+const HHMM_COMPACT_RE = /^(?:[01][0-9]|2[0-3])[0-5][0-9]$/;
+
+/**
+ * Canonicalize HH:MM time strings for YAML risk/watch_bot fields matching `$defs/hhmm`.
+ * - `undefined`, `null`, empty or whitespace-only -> `undefined` (omit from YAML).
+ * - Valid `"HH:MM"` (00:00..23:59) -> `"HH:MM"`.
+ * - Valid 4-digit `"HHMM"` (0000..2359, e.g. `"1515"`, `"0905"`) -> `"15:15"`, `"09:05"`.
+ * - Invalid non-empty string (e.g. `"2599"`, `"25:99"`, `"99"`, `"abc"`) -> preserved trimmed as-is
+ *   so backend schema validation rejects invalid times.
+ */
+export function canonicalizeHhmm(raw?: string | number | null): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const trimmed = String(raw).trim();
+  if (trimmed === "") return undefined;
+  if (HHMM_COLON_RE.test(trimmed)) return trimmed;
+  if (HHMM_COMPACT_RE.test(trimmed)) return `${trimmed.slice(0, 2)}:${trimmed.slice(2, 4)}`;
+  return trimmed;
+}
+
+export function isValidOrEmptyHhmm(raw?: string | null): boolean {
+  if (raw === undefined || raw === null) return true;
+  const trimmed = raw.trim();
+  if (trimmed === "") return true;
+  return HHMM_COLON_RE.test(trimmed) || HHMM_COMPACT_RE.test(trimmed);
+}

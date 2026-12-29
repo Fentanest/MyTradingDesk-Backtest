@@ -7,7 +7,7 @@ import { operandForDisplay, resolveParamRef } from "./resolveParamRef";
  */
 
 import yaml from "js-yaml";
-import { STOP_LOSS_BASIS_DEFAULT, canonicalSizingBasis, canonicalStopLossBasis, legacy_normalization, legacy_risk_key_rejection, normalizeDocument, normalizeExtendedBasis, operator_normalization, timeframe_normalization, validateDocumentSemantics } from "./yamlNormalization";
+import { STOP_LOSS_BASIS_DEFAULT, canonicalSizingBasis, canonicalStopLossBasis, canonicalizeHhmm, legacy_normalization, legacy_risk_key_rejection, normalizeDocument, normalizeExtendedBasis, operator_normalization, timeframe_normalization, validateDocumentSemantics } from "./yamlNormalization";
 import {
   DEFAULT_POSITION_SIZING,
   DEFAULT_RISK_MANAGEMENT,
@@ -744,21 +744,23 @@ function convertRisk(parsed: KisStrategyFile): RiskManagement {
   const timeWindow = parsed.watch_bot?.time_window;
   const sessionGate = indicatorById(parsed, "time_window_guard");
 
+  const hasTimeStopBlock = risk?.time_stop !== undefined;
+  const hasEntryWindowBlock = risk?.entry_window !== undefined;
   const entryAfter =
-    risk?.entry_window?.allow_entry_after_hhmm ||
-    timeWindow?.allow_entry_after_hhmm ||
-    normalizeHhmm(sessionGate?.params?.allow_entry_after_hhmm as string | number | undefined) ||
-    defaults.entryWindow.allowEntryAfterHhmm;
+    canonicalizeHhmm(risk?.entry_window?.allow_entry_after_hhmm) ??
+    canonicalizeHhmm(timeWindow?.allow_entry_after_hhmm) ??
+    (normalizeHhmm(sessionGate?.params?.allow_entry_after_hhmm as string | number | undefined) || undefined) ??
+    (hasEntryWindowBlock ? "" : defaults.entryWindow.allowEntryAfterHhmm);
   const entryBefore =
-    risk?.entry_window?.allow_entry_before_hhmm ||
-    timeWindow?.allow_entry_before_hhmm ||
-    normalizeHhmm(sessionGate?.params?.allow_entry_before_hhmm as string | number | undefined) ||
-    defaults.entryWindow.allowEntryBeforeHhmm;
+    canonicalizeHhmm(risk?.entry_window?.allow_entry_before_hhmm) ??
+    canonicalizeHhmm(timeWindow?.allow_entry_before_hhmm) ??
+    (normalizeHhmm(sessionGate?.params?.allow_entry_before_hhmm as string | number | undefined) || undefined) ??
+    (hasEntryWindowBlock ? "" : defaults.entryWindow.allowEntryBeforeHhmm);
   const forceExit =
-    risk?.time_stop?.force_exit_at_hhmm ||
-    timeWindow?.force_exit_at_hhmm ||
-    normalizeHhmm(sessionGate?.params?.force_exit_at_hhmm as string | number | undefined) ||
-    defaults.timeStop.forceExitAtHhmm;
+    canonicalizeHhmm(risk?.time_stop?.force_exit_at_hhmm) ??
+    canonicalizeHhmm(timeWindow?.force_exit_at_hhmm) ??
+    (normalizeHhmm(sessionGate?.params?.force_exit_at_hhmm as string | number | undefined) || undefined) ??
+    (hasTimeStopBlock ? "" : defaults.timeStop.forceExitAtHhmm);
   const allowOvernight =
     risk?.entry_window?.allow_overnight ??
     timeWindow?.allow_overnight ??

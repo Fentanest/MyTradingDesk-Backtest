@@ -577,8 +577,8 @@ export interface YamlRisk {
   volatility_target?: YamlVolatilityTarget;
   entry_window?: {
     enabled: boolean;
-    allow_entry_after_hhmm: string;
-    allow_entry_before_hhmm: string;
+    allow_entry_after_hhmm?: string;
+    allow_entry_before_hhmm?: string;
     allow_overnight: boolean;
   };
   profit_protect?: {

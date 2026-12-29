@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Shield } from "../ui/icons";
 import type { RiskManagement } from "../strategy/builder-types";
 import { riskManagementErrors } from "../strategy/riskValidation";
+import { canonicalizeHhmm, isValidOrEmptyHhmm } from "../strategy/yamlNormalization";
 import {
   PORTFOLIO_RISK_FIELDS,
   TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE,
@@ -105,6 +106,10 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
 
   const riskErrors = outputRisk !== undefined ? riskManagementErrors(risk, outputRisk) : [];
   const tpNeedsSl = takeProfitNeedsStopLoss(risk);
+  const hasInvalidHhmm =
+    !isValidOrEmptyHhmm(risk.timeStop.forceExitAtHhmm) ||
+    !isValidOrEmptyHhmm(risk.entryWindow.allowEntryAfterHhmm) ||
+    !isValidOrEmptyHhmm(risk.entryWindow.allowEntryBeforeHhmm);
 
   return (
     <section className="sfe-protection-bar" aria-label="상시 보호 규칙">
@@ -151,9 +156,12 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
         </button>
       </div>
 
-      {(tpNeedsSl || riskErrors.length > 0) && (
-        <div role="alert" style={{ fontSize: 12, color: "var(--ds-danger-ink, #dc2626)", marginTop: 6, display: "grid", gap: 4 }}>
+      {(tpNeedsSl || riskErrors.length > 0 || hasInvalidHhmm) && (
+        <div role="alert" style={{ fontSize: 12, color: "var(--ds-danger)", marginTop: 6, display: "grid", gap: 4 }}>
           {tpNeedsSl && <div>{TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE}</div>}
+          {hasInvalidHhmm && (
+            <div>시각은 00:00~23:59 범위의 HH:MM(예: 15:15) 형식으로 입력해 주세요.</div>
+          )}
           {riskErrors.map((msg, i) => (
             <div key={i}>{msg}</div>
           ))}
@@ -656,16 +664,22 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
             />
           </label>
           <label className="sfe-field">
-            강제 청산 시각 (HHMM)
+            강제 청산 시각 (HH:MM)
             <input
               type="text"
               className="ds-input"
               style={{ width: 92 }}
-              placeholder="1515"
+              placeholder="15:15"
               value={risk.timeStop.forceExitAtHhmm}
               onChange={(e) =>
                 onChangeRisk({ ...risk, timeStop: { ...risk.timeStop, forceExitAtHhmm: e.target.value } })
               }
+              onBlur={(e) => {
+                const next = canonicalizeHhmm(e.target.value) ?? "";
+                if (next !== risk.timeStop.forceExitAtHhmm) {
+                  onChangeRisk({ ...risk, timeStop: { ...risk.timeStop, forceExitAtHhmm: next } });
+                }
+              }}
             />
           </label>
         </div>
@@ -856,12 +870,12 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
             진입 시간 제한
           </label>
           <label className="sfe-field">
-            시작 (HHMM)
+            시작 (HH:MM)
             <input
               type="text"
               className="ds-input"
               style={{ width: 88 }}
-              placeholder="0905"
+              placeholder="09:05"
               value={risk.entryWindow.allowEntryAfterHhmm}
               onChange={(e) =>
                 onChangeRisk({
@@ -869,15 +883,24 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
                   entryWindow: { ...risk.entryWindow, allowEntryAfterHhmm: e.target.value },
                 })
               }
+              onBlur={(e) => {
+                const next = canonicalizeHhmm(e.target.value) ?? "";
+                if (next !== risk.entryWindow.allowEntryAfterHhmm) {
+                  onChangeRisk({
+                    ...risk,
+                    entryWindow: { ...risk.entryWindow, allowEntryAfterHhmm: next },
+                  });
+                }
+              }}
             />
           </label>
           <label className="sfe-field">
-            종료 (HHMM)
+            종료 (HH:MM)
             <input
               type="text"
               className="ds-input"
               style={{ width: 88 }}
-              placeholder="1500"
+              placeholder="15:00"
               value={risk.entryWindow.allowEntryBeforeHhmm}
               onChange={(e) =>
                 onChangeRisk({
@@ -885,6 +908,15 @@ export function StandingProtectionBar({ risk, outputRisk, onChangeRisk }: Standi
                   entryWindow: { ...risk.entryWindow, allowEntryBeforeHhmm: e.target.value },
                 })
               }
+              onBlur={(e) => {
+                const next = canonicalizeHhmm(e.target.value) ?? "";
+                if (next !== risk.entryWindow.allowEntryBeforeHhmm) {
+                  onChangeRisk({
+                    ...risk,
+                    entryWindow: { ...risk.entryWindow, allowEntryBeforeHhmm: next },
+                  });
+                }
+              }}
             />
           </label>
           <label className="sfe-live-switch">

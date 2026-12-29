@@ -41,6 +41,7 @@ interface StrategyEditorProps {
   deletedStrategyEvent?: { id: string; key: number } | null;
   newStrategyRequestKey?: number;
   externalOpenRequest?: StrategyFlowEditorProps["externalOpenRequest"];
+  strategyOpenRequest?: StrategyFlowEditorProps["strategyOpenRequest"];
   previewContext?: {
     market?: PreviewMarket;
     symbol?: string;
@@ -59,6 +60,7 @@ export function StrategyEditor({
   deletedStrategyEvent,
   newStrategyRequestKey,
   externalOpenRequest,
+  strategyOpenRequest,
   previewContext,
   onActiveStrategyChange,
   extraToolbarActions,
@@ -208,6 +210,7 @@ export function StrategyEditor({
       deletedStrategyEvent={deletedStrategyEvent}
       newStrategyRequestKey={newStrategyRequestKey}
       externalOpenRequest={externalOpenRequest}
+      strategyOpenRequest={strategyOpenRequest}
       onActiveStrategyChange={onActiveStrategyChange}
       onStrategiesMutated={() => workbenchStore.notifyStrategiesChanged()}
       extraToolbarActions={extraToolbarActions}

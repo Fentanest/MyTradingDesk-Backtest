@@ -113,12 +113,14 @@ export function StrategyFlowEditor({
   onStrategiesMutated,
   legacyCustomStrategiesSlot,
   externalOpenRequest,
+  strategyOpenRequest,
   extraToolbarActions,
 }: StrategyFlowEditorProps) {
   const initialState = useMemo(() => createStarterState("trend", []), []);
   const [state, setState] = useState<BuilderState>(initialState);
   const [baseDoc, setBaseDoc] = useState<{ source: string; state: BuilderState } | null>(null);
   const [artifact, setArtifact] = useState<StrategyYamlArtifact | null>(null);
+  const [sessionKey, setSessionKey] = useState<number>(0);
   const [savedSource, setSavedSource] = useState<string>(() => buildYamlString(initialState));
   const [showLiveOptions, setShowLiveOptions] = useState<boolean>(defaultShowLiveOptions);
   const [dockLayout, setDockLayout] = useState<SignalPreviewDockLayout>("top");
@@ -173,12 +175,15 @@ export function StrategyFlowEditor({
   const usageDialogRef = useRef<HTMLDialogElement>(null);
 
   const pendingActionRef = useRef<(() => void) | null>(null);
+  const pendingCancelRef = useRef<(() => void) | null>(null);
   const bypassUnloadRef = useRef(false);
   const openSeqRef = useRef(0);
-  const lastSelectionKeyRef = useRef<number | undefined>(undefined);
+  const lastSelectionKeyRef = useRef<number | undefined>(selectionRequestKey);
   const lastSelectedIdRef = useRef<string | null | undefined>(undefined);
+  const lastOpenedYamlRef = useRef<string | undefined>(undefined);
   const lastDeletedKeyRef = useRef<number | undefined>(undefined);
   const lastExternalKeyRef = useRef<number | undefined>(undefined);
+  const lastStrategyOpenReqKeyRef = useRef<number | undefined>(undefined);
   const lastNewKeyRef = useRef<number | undefined>(undefined);
 
   const yaml = useMemo(
@@ -261,13 +266,14 @@ export function StrategyFlowEditor({
   }, [mounted, usageConfirm]);
 
   const confirmIfDirty = useCallback(
-    (action: () => void) => {
+    (action: () => void, onCancel?: () => void) => {
       bypassUnloadRef.current = false;
       if (!dirty) {
         action();
         return;
       }
       pendingActionRef.current = action;
+      pendingCancelRef.current = onCancel ?? null;
       setUnsavedDialogOpen(true);
     },
     [dirty],
@@ -323,6 +329,7 @@ export function StrategyFlowEditor({
     onActiveStrategyChange?.({
       id: persisted ? artifact!.id : null,
       persisted,
+      sessionKey,
       name: state.metadata.name,
       yaml,
       state,
@@ -341,6 +348,7 @@ export function StrategyFlowEditor({
     intentSummary,
     isTemplate,
     onActiveStrategyChange,
+    sessionKey,
     state,
     validation,
     yaml,
@@ -390,10 +398,15 @@ export function StrategyFlowEditor({
       }
       const nextState = parsed.state;
       const detectedLive = detectLiveOnlyFeatures(nextState);
+      const normalizedSource = editFlowDocument(source, nextState, nextState);
+      lastOpenedYamlRef.current = normalizedSource;
+      lastSelectedIdRef.current =
+        loadedArtifact && !loadedArtifact.template && !loadedArtifact.readonly ? loadedArtifact.id : null;
       setState(nextState);
       setBaseDoc({ source, state: nextState });
       setArtifact(loadedArtifact);
-      setSavedSource(loadedArtifact || options?.preserveClean ? source : "");
+      setSessionKey((k) => k + 1);
+      setSavedSource(loadedArtifact || options?.preserveClean ? normalizedSource : "");
       setShowTradingBlock(hasAnyCondition(nextState.trading));
       setSizingOpen(Boolean(nextState.positionSizing?.enabled));
       if (detectedLive.hasLiveOnly) {
@@ -411,17 +424,18 @@ export function StrategyFlowEditor({
   );
 
   const openStrategyById = useCallback(
-    async (id: string) => {
+    async (id: string): Promise<boolean> => {
       const seq = ++openSeqRef.current;
       setBusy(true);
       setError("");
       try {
         const loaded = await api.getStrategyYaml(id);
-        if (seq !== openSeqRef.current) return;
-        applyOpenedYaml(loaded.yaml, loaded, `'${loaded.name}' 전략을 불러왔습니다.`);
+        if (seq !== openSeqRef.current) return false;
+        return applyOpenedYaml(loaded.yaml, loaded, `'${loaded.name}' 전략을 불러왔습니다.`);
       } catch (err) {
-        if (seq !== openSeqRef.current) return;
+        if (seq !== openSeqRef.current) return false;
         setError(err instanceof Error ? err.message : "전략을 불러오지 못했습니다.");
+        return false;
       } finally {
         if (seq === openSeqRef.current) setBusy(false);
       }
@@ -460,6 +474,11 @@ export function StrategyFlowEditor({
     [api, applyOpenedYaml],
   );
 
+  const confirmIfDirtyRef = useRef(confirmIfDirty);
+  confirmIfDirtyRef.current = confirmIfDirty;
+  const openStrategyByIdRef = useRef(openStrategyById);
+  openStrategyByIdRef.current = openStrategyById;
+
   // Sync controlled sidebar selection from host (BacktesterShell), supporting re-click of same ID
   useEffect(() => {
     if (!selectedStrategyId) return;
@@ -468,10 +487,10 @@ export function StrategyFlowEditor({
     if (!keyChanged && !idChanged) return;
     lastSelectionKeyRef.current = selectionRequestKey;
     lastSelectedIdRef.current = selectedStrategyId;
-    confirmIfDirty(() => {
-      void openStrategyById(selectedStrategyId);
+    confirmIfDirtyRef.current(() => {
+      void openStrategyByIdRef.current(selectedStrategyId);
     });
-  }, [confirmIfDirty, openStrategyById, selectedStrategyId, selectionRequestKey]);
+  }, [selectedStrategyId, selectionRequestKey]);
 
   // Handle strategy deleted from host tree
   useEffect(() => {
@@ -481,9 +500,11 @@ export function StrategyFlowEditor({
     if (artifact?.id === deletedStrategyEvent.id) {
       const fresh = createStarterState("blank", existingIds.filter((id) => id !== deletedStrategyEvent.id));
       const freshYaml = buildYamlString(fresh);
+      lastSelectedIdRef.current = null;
       setState(fresh);
       setArtifact(null);
       setBaseDoc(null);
+      setSessionKey((k) => k + 1);
       setSavedSource(freshYaml);
       setNotice("삭제된 전략을 편집기에서 닫았습니다.");
     }
@@ -509,6 +530,33 @@ export function StrategyFlowEditor({
     });
   }, [applyOpenedYaml, artifact, confirmIfDirty, externalOpenRequest]);
 
+  useEffect(() => {
+    if (!strategyOpenRequest || strategyOpenRequest.key === lastStrategyOpenReqKeyRef.current) return;
+    lastStrategyOpenReqKeyRef.current = strategyOpenRequest.key;
+    confirmIfDirtyRef.current(
+      () => {
+        if (strategyOpenRequest.kind === "saved" && strategyOpenRequest.strategyId) {
+          void openStrategyByIdRef.current(strategyOpenRequest.strategyId).then((ok) => {
+            strategyOpenRequest.onSettled?.(ok, ok ? lastOpenedYamlRef.current : undefined);
+          });
+        } else if (strategyOpenRequest.kind === "inline" && strategyOpenRequest.yaml !== undefined) {
+          const ok = applyOpenedYaml(
+            strategyOpenRequest.yaml,
+            strategyOpenRequest.asNewCopy ? null : artifact,
+            strategyOpenRequest.notice,
+            { preserveClean: strategyOpenRequest.preserveClean },
+          );
+          strategyOpenRequest.onSettled?.(ok, ok ? lastOpenedYamlRef.current : undefined);
+        } else {
+          strategyOpenRequest.onSettled?.(false);
+        }
+      },
+      () => {
+        strategyOpenRequest.onSettled?.(false);
+      },
+    );
+  }, [applyOpenedYaml, artifact, strategyOpenRequest]);
+
   const mutateState = useCallback((updater: (prev: BuilderState) => BuilderState) => {
     setState((prev) => (hasUnmergeableForeignGraph(prev) ? prev : syncBuilderModeAndGraph(updater(prev))));
     setNotice("");
@@ -532,6 +580,7 @@ export function StrategyFlowEditor({
           ? editFlowDocument(baseDoc.source, baseDoc.state, targetState)
           : buildYamlString({ ...targetState, metadata: { ...targetState.metadata, id } });
       const saved = await api.saveStrategyYaml(id, nextYaml, expectedHash);
+      lastSelectedIdRef.current = saved.id;
       setArtifact(saved);
       setBaseDoc({ source: saved.yaml, state: targetState });
       setSavedSource(saved.yaml);
@@ -555,6 +604,7 @@ export function StrategyFlowEditor({
       const cloned = cloneStrategyWithNewId(state, existingIds);
       const nextYaml = buildYamlString(cloned);
       const saved = await api.saveStrategyYaml(cloned.metadata.id, nextYaml, null);
+      lastSelectedIdRef.current = saved.id;
       setState(cloned);
       setArtifact(saved);
       setBaseDoc({ source: saved.yaml, state: cloned });
@@ -582,9 +632,11 @@ export function StrategyFlowEditor({
       const freshYaml = buildYamlString(fresh);
       setDeleteDialogOpen(false);
       setLastDeleted({ id: deletedId, name: deletedName });
+      lastSelectedIdRef.current = null;
       setState(fresh);
       setArtifact(null);
       setBaseDoc(null);
+      setSessionKey((k) => k + 1);
       setSavedSource(freshYaml);
       setNotice(`'${deletedName}' 전략을 삭제했습니다. YAML · 이력 창에서 복원할 수 있습니다.`);
       await refreshLists();
@@ -600,9 +652,11 @@ export function StrategyFlowEditor({
     confirmIfDirty(() => {
       const starter = createStarterState(kind, existingIds);
       const starterYaml = buildYamlString(starter);
+      lastSelectedIdRef.current = null;
       setState(starter);
       setBaseDoc(null);
       setArtifact(null);
+      setSessionKey((k) => k + 1);
       setSavedSource(starterYaml);
       setShowTradingBlock(false);
       setSizingOpen(false);
@@ -1310,7 +1364,7 @@ export function StrategyFlowEditor({
                 </div>
 
                 {(orderErrors.length > 0 || orderBacktestNotice) && (
-                  <div role="alert" style={{ fontSize: 11, color: "var(--ds-danger-ink, #dc2626)", marginTop: 4 }}>
+                  <div role="alert" style={{ fontSize: 11, color: "var(--ds-danger)", marginTop: 4 }}>
                     {orderErrors.map((msg, i) => (
                       <div key={i}>{msg}</div>
                     ))}
@@ -1426,7 +1480,7 @@ export function StrategyFlowEditor({
                           </>
                         )}
                         {sizingErrors.length > 0 && (
-                          <div role="alert" style={{ fontSize: 11, color: "var(--ds-danger-ink, #dc2626)", flexBasis: "100%" }}>
+                          <div role="alert" style={{ fontSize: 11, color: "var(--ds-danger)", flexBasis: "100%" }}>
                             {sizingErrors.join(" / ")}
                           </div>
                         )}
@@ -2097,8 +2151,11 @@ export function StrategyFlowEditor({
         data-testid="unsaved-changes-dialog"
         style={{ width: "min(460px, calc(100vw - 32px))" }}
         onClose={() => {
+          const cancel = pendingCancelRef.current;
           pendingActionRef.current = null;
+          pendingCancelRef.current = null;
           setUnsavedDialogOpen(false);
+          cancel?.();
         }}
       >
         <div className="sfe-dialog-body">
@@ -2111,8 +2168,11 @@ export function StrategyFlowEditor({
               type="button"
               className="ds-btn ds-btn--secondary ds-btn--sm"
               onClick={() => {
+                const cancel = pendingCancelRef.current;
                 pendingActionRef.current = null;
+                pendingCancelRef.current = null;
                 setUnsavedDialogOpen(false);
+                cancel?.();
               }}
             >
               계속 편집
@@ -2123,6 +2183,7 @@ export function StrategyFlowEditor({
               onClick={() => {
                 const action = pendingActionRef.current;
                 pendingActionRef.current = null;
+                pendingCancelRef.current = null;
                 setUnsavedDialogOpen(false);
                 action?.();
               }}
@@ -2138,6 +2199,7 @@ export function StrategyFlowEditor({
                 void handleSave().then((ok) => {
                   if (ok) {
                     pendingActionRef.current = null;
+                    pendingCancelRef.current = null;
                     setUnsavedDialogOpen(false);
                     action?.();
                   }

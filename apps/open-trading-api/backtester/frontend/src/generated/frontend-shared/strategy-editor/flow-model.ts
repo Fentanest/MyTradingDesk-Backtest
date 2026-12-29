@@ -40,7 +40,7 @@ import { CANDLESTICK_IDS, getIndicatorById } from "../strategy/constants";
 import { groupHasContent, hasAnyCondition, walkConditionGroup } from "../strategy/condition-group";
 import { buildYamlStrategy, buildYamlString } from "../strategy/yamlSerializer";
 import { parseYamlToBuilderState } from "../strategy/yamlImporter";
-import { operator_normalization } from "../strategy/yamlNormalization";
+import { canonicalizeHhmm, operator_normalization } from "../strategy/yamlNormalization";
 import { resolveParamRef } from "../strategy/resolveParamRef";
 import { isPlainObject } from "../utils/runtime-guards";
 import { formatBooleanFormulaPreview, countConditionsDeep, filterConditionsDeep } from "./boolean-brackets";
@@ -368,23 +368,28 @@ function canonicalizeOperandDataForEquivalence(
     if (tf !== undefined && tf !== "context") out[`${prefix}_series_timeframe`] = tf;
   } else if (type === "indicator") {
     const alias = raw[`${prefix}_indicator_alias`];
-    if (alias !== undefined) out[`${prefix}_indicator_alias`] = alias;
-    const defaultOutput = typeof alias === "string" ? indicatorOutputsByAlias.get(alias) : undefined;
+    if (typeof alias === "string" && alias.length > 0) out[`${prefix}_indicator_alias`] = alias;
+    const defaultOutput = typeof alias === "string" && alias.length > 0 ? indicatorOutputsByAlias.get(alias) : undefined;
     out[`${prefix}_output`] = raw[`${prefix}_output`] || defaultOutput || "value";
     const target = raw[`${prefix}_series_target`];
     if (target !== undefined && target !== "self") out[`${prefix}_series_target`] = target;
     const tf = raw[`${prefix}_series_timeframe`];
     if (tf !== undefined && tf !== "context") out[`${prefix}_series_timeframe`] = tf;
   } else if (type === "value") {
-    out[`${prefix}_value`] = raw[`${prefix}_value`] ?? 0;
+    const val = raw[`${prefix}_value`];
+    if (val !== undefined && val !== null) out[`${prefix}_value`] = val;
   } else if (type === "fundamental") {
-    out[`${prefix}_fundamental_field`] = raw[`${prefix}_fundamental_field`] || "per";
+    const field = raw[`${prefix}_fundamental_field`];
+    if (typeof field === "string" && field.length > 0) out[`${prefix}_fundamental_field`] = field;
   } else if (type === "session") {
-    out[`${prefix}_session_field`] = raw[`${prefix}_session_field`] || "high";
+    const field = raw[`${prefix}_session_field`];
+    if (typeof field === "string" && field.length > 0) out[`${prefix}_session_field`] = field;
   } else if (type === "event") {
-    out[`${prefix}_event_field`] = raw[`${prefix}_event_field`] || "side";
+    const field = raw[`${prefix}_event_field`];
+    if (typeof field === "string" && field.length > 0) out[`${prefix}_event_field`] = field;
   } else if (type === "calendar") {
-    out[`${prefix}_calendar_field`] = raw[`${prefix}_calendar_field`] || "weekday";
+    const field = raw[`${prefix}_calendar_field`];
+    if (typeof field === "string" && field.length > 0) out[`${prefix}_calendar_field`] = field;
   } else {
     const prefixWithUnderscore = `${prefix}_`;
     for (const [k, v] of Object.entries(raw)) {
@@ -1805,6 +1810,54 @@ function patchYamlTree(original: unknown, before: unknown, after: unknown): unkn
   return after;
 }
 
+function sanitizeYamlHhmmObject(obj: unknown, keys: readonly string[]): boolean {
+  if (!isPlainObject(obj)) return false;
+  let changed = false;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+    const raw = obj[key];
+    if (typeof raw !== "string" && typeof raw !== "number") continue;
+    const canon = canonicalizeHhmm(raw);
+    if (canon === undefined) {
+      delete obj[key];
+      changed = true;
+    } else if (canon !== raw) {
+      obj[key] = canon;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function sanitizeYamlHhmmFields(doc: unknown): boolean {
+  if (!isPlainObject(doc)) return false;
+  let changed = false;
+  if (isPlainObject(doc.risk)) {
+    if (sanitizeYamlHhmmObject(doc.risk.time_stop, ["force_exit_at_hhmm"])) changed = true;
+    if (sanitizeYamlHhmmObject(doc.risk.entry_window, ["allow_entry_after_hhmm", "allow_entry_before_hhmm"])) {
+      changed = true;
+    }
+  }
+  if (isPlainObject(doc.watch_bot)) {
+    if (
+      sanitizeYamlHhmmObject(doc.watch_bot.time_window, [
+        "allow_entry_after_hhmm",
+        "allow_entry_before_hhmm",
+        "force_exit_at_hhmm",
+      ])
+    ) {
+      changed = true;
+      if (isPlainObject(doc.watch_bot.time_window) && Object.keys(doc.watch_bot.time_window).length === 0) {
+        delete doc.watch_bot.time_window;
+      }
+      if (Object.keys(doc.watch_bot).length === 0) {
+        delete doc.watch_bot;
+      }
+    }
+  }
+  return changed;
+}
+
 /**
  * Patches only fields modified by the visual editor onto the original YAML AST,
  * keeping existing `ui.canvas` coordinates and unknown extension fields intact.
@@ -1814,9 +1867,14 @@ export function editFlowDocument(
   baseline: BuilderState,
   current: BuilderState,
 ): string {
-  if (same(baseline, current)) return originalSource;
+  const unchanged = same(baseline, current);
   const loaded = yaml.load(originalSource);
+  if (unchanged) {
+    if (!sanitizeYamlHhmmFields(loaded)) return originalSource;
+    return yaml.dump(loaded, { noRefs: true, lineWidth: -1 });
+  }
   const patched = patchYamlTree(loaded, buildYamlStrategy(baseline), buildYamlStrategy(current));
+  sanitizeYamlHhmmFields(patched);
   return yaml.dump(patched, { noRefs: true, lineWidth: -1 });
 }
 

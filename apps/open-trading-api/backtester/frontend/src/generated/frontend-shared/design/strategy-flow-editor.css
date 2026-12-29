@@ -900,6 +900,9 @@
 
 /* Dialog / Modal & Drawer */
 .sfe-dialog {
+  inset: 0;
+  margin: auto;
+  font-family: var(--ds-font-sans);
   width: min(760px, calc(100vw - 32px));
   max-height: calc(100vh - 48px);
   border: 1px solid var(--ds-hairline-strong);
