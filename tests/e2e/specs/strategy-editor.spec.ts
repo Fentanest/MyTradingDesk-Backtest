@@ -3190,3 +3190,405 @@ watch_bot:
   expect(putLog.at(-1)?.status).toBe(200);
   expect(putLog.at(-1)?.yaml).toContain('전략 A 복원중수정 즉시저장');
 });
+
+test('R11 (BT): R10-MINOR-1 삭제 중 B 열기 보존·R10-MINOR-2 A→B→A 삭제 처리·참고 1 이동 재재생 차단·참고 2 무수정 복원 200 저장', async ({ page }) => {
+  test.setTimeout(90_000);
+  const makeYaml = (id: string, name: string, value: number, stopPct = 5) => `version: "1.2"
+metadata:
+  name: ${name}
+  description: R11 BT ${id}
+  tags: []
+strategy:
+  id: ${id}
+  category: trend
+  builder_mode: stage_builder
+  indicators:
+    - id: sma
+      alias: sma_fast
+      params: { period: 5, source: close }
+      output: value
+  entry:
+    logic: AND
+    conditions:
+      - indicator: sma_fast
+        operator: greater_than
+        value: ${value}
+  exit:
+    logic: OR
+    conditions: []
+risk:
+  stop_loss:
+    enabled: true
+    percent: ${stopPct}
+watch_bot:
+  signal_timeframe: 1d
+`;
+
+  const docs = new Map<string, string>([
+    ['strat_tb_m1', makeYaml('strat_tb_m1', '전략 툴바M1', 101)],
+    ['strat_sb_m1', makeYaml('strat_sb_m1', '전략 사이드M1', 102)],
+    ['strat_tb_m2a', makeYaml('strat_tb_m2a', '전략 툴바M2A', 103)],
+    ['strat_tb_m2b', makeYaml('strat_tb_m2b', '전략 툴바M2B', 104)],
+    ['strat_sb_m2a', makeYaml('strat_sb_m2a', '전략 사이드M2A', 105)],
+    ['strat_sb_m2b', makeYaml('strat_sb_m2b', '전략 사이드M2B', 106)],
+    ['strat_ref1_del', makeYaml('strat_ref1_del', '전략 재재생차단', 107)],
+    ['strat_ref2', makeYaml('strat_ref2', '전략 복원무수정', 108, 5)],
+    ['strat_b', makeYaml('strat_b', '전략 B', 200)],
+  ]);
+  const stratRef2Restored = makeYaml('strat_ref2', '전략 복원무수정 복원본', 777, 8);
+
+  const putLog: Array<{ id: string; yaml: string; status: number }> = [];
+  const deleteLog: Array<{ id: string; status: number }> = [];
+  const eventOrder: string[] = [];
+
+  // Barrier 1: DELETE A completes BEFORE GET B resolves (R10-MINOR-1)
+  let m1TargetDeleteId: string | null = null;
+  let m1GetBStartedResolve: (() => void) | null = null;
+  let m1GetBStartedPromise: Promise<void> | null = null;
+  let m1DeleteCompletedResolve: (() => void) | null = null;
+  let m1DeleteCompletedPromise: Promise<void> | null = null;
+  const armM1Barrier = (deleteId: string) => {
+    eventOrder.length = 0;
+    m1TargetDeleteId = deleteId;
+    m1GetBStartedPromise = new Promise<void>((r) => { m1GetBStartedResolve = r; });
+    m1DeleteCompletedPromise = new Promise<void>((r) => { m1DeleteCompletedResolve = r; });
+  };
+  const disarmM1Barrier = () => {
+    m1TargetDeleteId = null;
+    m1GetBStartedResolve = null;
+    m1GetBStartedPromise = null;
+    m1DeleteCompletedResolve = null;
+    m1DeleteCompletedPromise = null;
+  };
+
+  // Barrier 2: Manual hold gate for DELETE A (R10-MINOR-2)
+  let holdDeleteId: string | null = null;
+  let deleteArrivedId: string | null = null;
+  let releaseDeleteResolve: (() => void) | null = null;
+  let holdDeletePromise: Promise<void> | null = null;
+  const armHoldDelete = (id: string) => {
+    holdDeleteId = id;
+    deleteArrivedId = null;
+    holdDeletePromise = new Promise<void>((r) => { releaseDeleteResolve = r; });
+  };
+  const releaseHoldDelete = () => {
+    releaseDeleteResolve?.();
+    holdDeleteId = null;
+    releaseDeleteResolve = null;
+    holdDeletePromise = null;
+  };
+
+  // Barrier 3: Manual hold gate for restoreVersion (R10 참고 2)
+  let holdRestore = false;
+  let restoreArrived = false;
+  let releaseRestoreResolve: (() => void) | null = null;
+  let holdRestorePromise: Promise<void> | null = null;
+  let restoreCount = 0;
+  const armHoldRestore = () => {
+    holdRestore = true;
+    restoreArrived = false;
+    holdRestorePromise = new Promise<void>((r) => { releaseRestoreResolve = r; });
+  };
+  const releaseHoldRestore = () => {
+    releaseRestoreResolve?.();
+    holdRestore = false;
+    releaseRestoreResolve = null;
+    holdRestorePromise = null;
+  };
+
+  const waitWithTimeout = (p: Promise<void> | null, ms: number) =>
+    p ? Promise.race([p, new Promise<void>((r) => setTimeout(r, ms))]) : Promise.resolve();
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const api = new URL(req.url()).pathname.replace(/^\/backtest(?=\/api\/)/, '');
+    if (!api.startsWith('/api/')) return route.fallback();
+    const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+    if (api === '/api/system/ops-session') return reply({ authenticated: true, required: false });
+    if (api === '/api/strategy/signal-preview') {
+      return reply({
+        status: 'success',
+        candles: [],
+        indicators: [],
+        signals: [],
+        meta: { market: 'kr', symbol: '005930', timeframe: '1d', timezone: 'Asia/Seoul', bar_count: 0, truncated: false, warnings: [] },
+      });
+    }
+    if (api === '/api/backtest/confirmed-end-date') return reply({ data: { end_date: '2026-06-30' } });
+    if (api === '/api/candles/provider-bad-rows/summary') {
+      return reply({ schema_version: 2, unhandled_gap_count: 0, approved_excluded_gap_count: 0, unhandled_count: 0, approved_count: 0, resolved_count: 0 });
+    }
+    if (api.startsWith('/api/candles/') || api.startsWith('/api/system/ops/')) {
+      return reply({ status: 'unavailable', message: 'offline mock' }, 503);
+    }
+    if (api === '/api/strategies') {
+      return reply({
+        strategies: [...docs.entries()].map(([id, y]) => ({
+          id,
+          name: y.match(/name:\s*(.+)/)?.[1]?.trim() ?? id,
+        })),
+      });
+    }
+    if (api === '/api/files/templates') return reply({ success: true, data: [] });
+    if (api === '/api/backtest/jobs') return reply({ success: true, data: [] });
+    if (api === '/api/files/validate') {
+      const body = req.postDataBuffer()?.toString('utf8') ?? '';
+      const y = extractMultipartField(body, 'file');
+      const ctx = extractMultipartField(body, 'context') || '{}';
+      return reply({ success: true, data: { valid: true, source_hash: sha(y), context_hash: sha(ctx), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (api === '/api/backtest/check') {
+      const rawBody = req.postData() ?? '{}';
+      const payload = req.postDataJSON() as { yaml_content?: string; strategy_id?: string };
+      const y = payload.yaml_content ?? (payload.strategy_id ? docs.get(payload.strategy_id) ?? '' : '');
+      return reply({ data: { source_hash: sha(y), context_hash: sha(rawBody), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (/\/api\/strategies\/[^/]+\/versions\/[^/]+\/restore$/.test(api)) {
+      const id = api.split('/')[3];
+      if (holdRestore) {
+        restoreArrived = true;
+        await waitWithTimeout(holdRestorePromise, 5000);
+      }
+      restoreCount += 1;
+      docs.set(id, stratRef2Restored);
+      return reply({
+        success: true,
+        data: {
+          id,
+          storage_id: id,
+          name: '전략 복원무수정 복원본',
+          yaml: stratRef2Restored,
+          source_sha256: sha(stratRef2Restored),
+          readonly: false,
+          template: false,
+        },
+      });
+    }
+    if (/\/api\/strategies\/[^/]+\/versions$/.test(api)) {
+      return reply({
+        success: true,
+        data: { versions: [{ version_id: 'v_r11_1', saved_at: '2026-12-30 02:00 (R11버전)', sha256: 'b'.repeat(64) }] },
+      });
+    }
+    if (/\/api\/strategies\/[^/]+\/yaml$/.test(api)) {
+      const id = api.split('/').at(-2)!;
+      if (req.method() === 'GET') {
+        if (id === 'strat_b' && m1GetBStartedResolve) {
+          m1GetBStartedResolve();
+          await waitWithTimeout(m1DeleteCompletedPromise, 5000);
+          await new Promise((r) => setTimeout(r, 350));
+          eventOrder.push('GET_B_SENT');
+        }
+        const y = docs.get(id) ?? '';
+        const name = y.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+        return reply({ success: true, data: { id, storage_id: id, name, yaml: y, source_sha256: sha(y), readonly: false, template: false } });
+      }
+      if (req.method() === 'DELETE') {
+        if (m1TargetDeleteId === id && m1GetBStartedPromise) {
+          await waitWithTimeout(m1GetBStartedPromise, 5000);
+        }
+        if (holdDeleteId === id && holdDeletePromise) {
+          deleteArrivedId = id;
+          await waitWithTimeout(holdDeletePromise, 8000);
+        }
+        deleteLog.push({ id, status: 200 });
+        docs.delete(id);
+        eventOrder.push(`DELETE_${id}_SENT`);
+        if (m1TargetDeleteId === id) {
+          m1DeleteCompletedResolve?.();
+        }
+        return reply({ success: true, data: { id, deleted: true } });
+      }
+      if (req.method() === 'PUT') {
+        const body = req.postDataJSON() as { yaml_content: string; expected_sha256?: string | null };
+        const existing = docs.get(id);
+        if (existing && body.expected_sha256 && body.expected_sha256 !== sha(existing)) {
+          putLog.push({ id, yaml: body.yaml_content, status: 409 });
+          return reply({ success: false, message: 'CAS 충돌 (409)' }, 409);
+        }
+        docs.set(id, body.yaml_content);
+        putLog.push({ id, yaml: body.yaml_content, status: 200 });
+        const name = body.yaml_content.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+        return reply({ success: true, data: { id, storage_id: id, name, yaml: body.yaml_content, source_sha256: sha(body.yaml_content), readonly: false, template: false } });
+      }
+    }
+    return route.fallback();
+  });
+
+  await page.goto(`${base}/backtest/backtest?tab=design&id=strat_tb_m1&market=kr&symbol=005930`);
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  const nameInput = page.getByLabel('전략 이름');
+  const saveBtn = page.getByRole('button', { name: '저장', exact: true });
+  const switcher = page.getByTestId('strategy-quick-switcher');
+  const tree = page.locator('[aria-label="내 전략 트리"]');
+  const clickSidebar = async (label: string) => {
+    await tree.locator('button.mr-tree-select', { hasText: label }).first().click();
+  };
+  const currentOptionText = () => switcher.locator('option[value=""]').textContent();
+
+  // --- 1a. R10-MINOR-1 (Toolbar): DELETE A completes BEFORE GET B resolves -> B opens cleanly (NOT blank "새 전략") ---
+  await expect(nameInput).toHaveValue('전략 툴바M1');
+  armM1Barrier('strat_tb_m1');
+  await page.getByRole('button', { name: '삭제', exact: true }).click();
+  const tbDelDlg1 = page.locator('dialog[open]');
+  await expect(tbDelDlg1).toContainText('전략 삭제 확인');
+  await tbDelDlg1.getByRole('button', { name: '삭제', exact: true }).click();
+  await tbDelDlg1.getByRole('button', { name: '취소', exact: true }).click();
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await expect.poll(currentOptionText).toBe('현재: 전략 B');
+  expect(eventOrder).toEqual(['DELETE_strat_tb_m1_SENT', 'GET_B_SENT']);
+  disarmM1Barrier();
+
+  // --- 1b. R10-MINOR-1 (Sidebar): Left sidebar DELETE A completes BEFORE GET B resolves -> B opens cleanly ---
+  await clickSidebar('전략 사이드M1');
+  await expect(nameInput).toHaveValue('전략 사이드M1');
+  armM1Barrier('strat_sb_m1');
+  await tree.getByRole('button', { name: '전략 사이드M1 삭제', exact: true }).click();
+  const sbDelDlg1 = page.locator('dialog[open]');
+  await expect(sbDelDlg1).toContainText('전략 삭제 확인');
+  await sbDelDlg1.getByRole('button', { name: '삭제', exact: true }).click();
+  await sbDelDlg1.getByRole('button', { name: '취소', exact: true }).click();
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await expect.poll(currentOptionText).toBe('현재: 전략 B');
+  expect(eventOrder).toEqual(['DELETE_strat_sb_m1_SENT', 'GET_B_SENT']);
+  disarmM1Barrier();
+
+  // --- 2a. R10-MINOR-2 (Toolbar, no edits after A->B->A): resets to blank starter ---
+  await clickSidebar('전략 툴바M2A');
+  await expect(nameInput).toHaveValue('전략 툴바M2A');
+  armHoldDelete('strat_tb_m2a');
+  await page.getByRole('button', { name: '삭제', exact: true }).click();
+  const tbDelDlg2a = page.locator('dialog[open]');
+  await tbDelDlg2a.getByRole('button', { name: '삭제', exact: true }).click();
+  await tbDelDlg2a.getByRole('button', { name: '취소', exact: true }).click();
+  await expect.poll(() => deleteArrivedId).toBe('strat_tb_m2a');
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await clickSidebar('전략 툴바M2A');
+  await expect(nameInput).toHaveValue('전략 툴바M2A');
+  await expect.poll(currentOptionText).toBe('현재: 전략 툴바M2A');
+  releaseHoldDelete();
+  await expect.poll(currentOptionText).toBe('새 전략 (미저장)');
+  await expect(nameInput).toHaveValue('새 전략');
+  await expect(page.getByText('저장 필요', { exact: true })).toHaveCount(0);
+
+  // --- 2b. R10-MINOR-2 (Toolbar, edited after A->B->A): detaches as unsaved draft -> [저장] 200 OK (zero 409) ---
+  await clickSidebar('전략 툴바M2B');
+  await expect(nameInput).toHaveValue('전략 툴바M2B');
+  armHoldDelete('strat_tb_m2b');
+  await page.getByRole('button', { name: '삭제', exact: true }).click();
+  const tbDelDlg2b = page.locator('dialog[open]');
+  await tbDelDlg2b.getByRole('button', { name: '삭제', exact: true }).click();
+  await tbDelDlg2b.getByRole('button', { name: '취소', exact: true }).click();
+  await expect.poll(() => deleteArrivedId).toBe('strat_tb_m2b');
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await clickSidebar('전략 툴바M2B');
+  await expect(nameInput).toHaveValue('전략 툴바M2B');
+  await nameInput.fill('전략 툴바M2B 재열기수정');
+  await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
+  releaseHoldDelete();
+  await expect.poll(currentOptionText).toBe('새 전략 (미저장)');
+  await expect(nameInput).toHaveValue('전략 툴바M2B 재열기수정');
+  await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
+  const putsBefore2b = putLog.length;
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBefore2b + 1);
+  expect(putLog.at(-1)?.status).toBe(200);
+  expect(putLog.at(-1)?.yaml).toContain('전략 툴바M2B 재열기수정');
+
+  // --- 2c. R10-MINOR-2 (Sidebar, no edits after A->B->A): resets to blank starter ---
+  await clickSidebar('전략 사이드M2A');
+  await expect(nameInput).toHaveValue('전략 사이드M2A');
+  armHoldDelete('strat_sb_m2a');
+  await tree.getByRole('button', { name: '전략 사이드M2A 삭제', exact: true }).click();
+  const sbDelDlg2a = page.locator('dialog[open]');
+  await sbDelDlg2a.getByRole('button', { name: '삭제', exact: true }).click();
+  await sbDelDlg2a.getByRole('button', { name: '취소', exact: true }).click();
+  await expect.poll(() => deleteArrivedId).toBe('strat_sb_m2a');
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await clickSidebar('전략 사이드M2A');
+  await expect(nameInput).toHaveValue('전략 사이드M2A');
+  await expect.poll(currentOptionText).toBe('현재: 전략 사이드M2A');
+  releaseHoldDelete();
+  await expect.poll(currentOptionText).toBe('새 전략 (미저장)');
+  await expect(nameInput).toHaveValue('새 전략');
+  await expect(page.getByText('저장 필요', { exact: true })).toHaveCount(0);
+
+  // --- 2d. R10-MINOR-2 (Sidebar, edited after A->B->A): detaches as unsaved draft -> [저장] 200 OK (zero 409) ---
+  await clickSidebar('전략 사이드M2B');
+  await expect(nameInput).toHaveValue('전략 사이드M2B');
+  armHoldDelete('strat_sb_m2b');
+  await tree.getByRole('button', { name: '전략 사이드M2B 삭제', exact: true }).click();
+  const sbDelDlg2b = page.locator('dialog[open]');
+  await sbDelDlg2b.getByRole('button', { name: '삭제', exact: true }).click();
+  await sbDelDlg2b.getByRole('button', { name: '취소', exact: true }).click();
+  await expect.poll(() => deleteArrivedId).toBe('strat_sb_m2b');
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await clickSidebar('전략 사이드M2B');
+  await expect(nameInput).toHaveValue('전략 사이드M2B');
+  await nameInput.fill('전략 사이드M2B 재열기수정');
+  await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
+  releaseHoldDelete();
+  await expect.poll(currentOptionText).toBe('새 전략 (미저장)');
+  await expect(nameInput).toHaveValue('전략 사이드M2B 재열기수정');
+  await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
+  const putsBefore2d = putLog.length;
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBefore2d + 1);
+  expect(putLog.at(-1)?.status).toBe(200);
+  expect(putLog.at(-1)?.yaml).toContain('전략 사이드M2B 재열기수정');
+
+  // --- 3. R10 참고 1: Sidebar delete -> navigate to /backtest/markets/candle-store and return -> past deletion notice NOT replayed ---
+  await clickSidebar('전략 B');
+  await expect(nameInput).toHaveValue('전략 B');
+  await tree.getByRole('button', { name: '전략 재재생차단 삭제', exact: true }).click();
+  const ref1DelDlg = page.locator('dialog[open]');
+  await ref1DelDlg.getByRole('button', { name: '삭제', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: '전략 재재생차단' })).toBeVisible();
+
+  await page.locator('aside[aria-label="백테스터 탐색"]').getByRole('link', { name: '데이터 상태', exact: true }).click();
+  await expect(page).toHaveURL(/\/backtest\/markets\/candle-store/);
+  await page.locator('aside[aria-label="백테스터 탐색"]').getByRole('link', { name: '백테스트 · 전략', exact: true }).click();
+  await expect(page).toHaveURL(/\/backtest\/backtest/);
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  await page.waitForTimeout(200);
+  await expect(page.getByRole('status').filter({ hasText: '전략 재재생차단' })).toHaveCount(0);
+
+  // --- 4. R10 참고 2: Slow restoreVersion on A -> close YAML dialog, open & close "+ 새 전략 / 템플릿" without editing A -> restore finishes -> restored applied & edit + [저장] 200 OK (zero 409) ---
+  await clickSidebar('전략 복원무수정');
+  await expect(nameInput).toHaveValue('전략 복원무수정');
+  armHoldRestore();
+  const restoresBefore4 = restoreCount;
+  await page.getByRole('button', { name: /YAML · 이력/ }).click();
+  await expect(page.locator('dialog[open]')).toContainText('R11버전');
+  await page.locator('dialog[open]').getByRole('button', { name: '이 버전 복원', exact: true }).click();
+  await expect.poll(() => restoreArrived).toBe(true);
+  await page.locator('dialog[open]').getByRole('button', { name: '닫기', exact: true }).click();
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+
+  // Open & close "+ 새 전략 / 템플릿" without editing A
+  await page.getByTestId('strategy-flow-editor').getByRole('button', { name: /새 전략 \/ 템플릿/ }).click();
+  const tplDlg = page.locator('dialog[open]');
+  await expect(tplDlg).toContainText('새 전략 / 템플릿 선택');
+  await tplDlg.getByRole('button', { name: '닫기', exact: true }).click();
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+
+  releaseHoldRestore();
+  await expect.poll(() => restoreCount).toBe(restoresBefore4 + 1);
+  await expect(nameInput).toHaveValue('전략 복원무수정 복원본');
+  await expect(page.getByRole('status').filter({ hasText: '선택한 버전으로 복원했습니다' })).toBeVisible();
+
+  await nameInput.fill('전략 복원무수정 복원후저장');
+  const putsBefore4 = putLog.length;
+  await saveBtn.click();
+  await expect.poll(() => putLog.length).toBe(putsBefore4 + 1);
+  expect(putLog.at(-1)?.id).toBe('strat_ref2');
+  expect(putLog.at(-1)?.status).toBe(200);
+  expect(putLog.at(-1)?.yaml).toContain('전략 복원무수정 복원후저장');
+  expect(putLog.at(-1)?.yaml).toMatch(/percent:\s*8\b/);
+});
