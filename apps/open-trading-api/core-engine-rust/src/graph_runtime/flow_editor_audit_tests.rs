@@ -289,3 +289,312 @@ strategy:
         assert_eq!(plan.entrypoints[0].trigger, trigger);
     }
 }
+
+#[test]
+fn trading_stage_action_groups_match_between_stage_builder_and_algorithm_graph() {
+    // 8 synthetic bars with varied (open, close) so close > open, close > 105, and close < open
+    // all activate on distinct subsets of bars while holding.
+    let bar_specs: [(f64, f64); 8] = [
+        (100.0, 102.0), // 0: close > open (T), close > 105 (F)
+        (103.0, 101.0), // 1: close > open (F), close > 105 (F)
+        (104.0, 107.0), // 2: close > open (T), close > 105 (T)
+        (108.0, 106.0), // 3: close > open (F), close > 105 (T)
+        (105.0, 109.0), // 4: close > open (T), close > 105 (T)
+        (110.0, 104.0), // 5: close > open (F), close > 105 (F)
+        (102.0, 104.0), // 6: close > open (T), close > 105 (F)
+        (106.0, 108.0), // 7: close > open (T), close > 105 (T)
+    ];
+
+    let eval_series = |yaml: &str| -> Vec<(usize, &'static str, bool)> {
+        let doc = parse_yaml_str(yaml).expect("parse yaml");
+        let plan = build_plan_from_strategy(&doc, &BTreeMap::new())
+            .expect("build plan")
+            .expect("some plan");
+        let mut row = WatchBotStockRuntime::default();
+        row.strategy_qty = Some(100);
+        row.strategy_avg_entry_price = Some(100.0);
+        row.strategy_peak_price = Some(100.0);
+        row.graph_state.insert("position_state".to_string(), Value::String("in_position".into()));
+        row.graph_state.insert("entry_price".to_string(), Value::from(100.0));
+        row.graph_state.insert("position_qty".to_string(), Value::from(100.0));
+        seed_graph_state_defaults(&mut row, &plan.state_defaults);
+
+        let mut bars = Vec::new();
+        let mut fired = Vec::new();
+        for (i, (open, close)) in bar_specs.iter().enumerate() {
+            let high = open.max(*close) + 1.0;
+            let low = open.min(*close) - 1.0;
+            bars.push(Candle::new(1_700_000_000 + i as i64 * 86_400, *open, high, low, *close, 1_000.0));
+            let sig = evaluate_graph_plan_with_context(&plan, &row, &bars, None, &BTreeMap::new()).expect("eval");
+            match sig.action {
+                Action::Buy => fired.push((i, "BUY", sig.position_adjustment)),
+                Action::Sell => fired.push((i, "SELL", sig.position_adjustment)),
+                Action::Hold => {}
+            }
+        }
+        fired
+    };
+
+    // Case 1: AND [common false (close > 999999), close > open -> 30% scale_out] -> 0 fills on both
+    let c1_stage = r#"
+version: "1.2"
+metadata: { name: t1_stage }
+strategy:
+  id: t1_stage
+  builder_mode: stage_builder
+  entry: { logic: AND, conditions: [{ indicator: close, operator: greater_than, value: 0 }] }
+  trading:
+    logic: AND
+    conditions:
+      - { indicator: close, operator: greater_than, value: 999999 }
+      - { indicator: close, operator: greater_than, compare_to: open, action: scale_out, sizing_basis: holding_quantity_pct, sizing_value: 30 }
+  exit: { logic: OR, conditions: [] }
+"#;
+    let c1_graph = r#"
+version: "1.2"
+metadata: { name: t1_graph }
+strategy:
+  id: t1_graph
+  builder_mode: algorithm_graph
+  graph:
+    entry_trigger: bar_close
+    entrypoints: [{ id: trigger_bar_close, trigger: bar_close }]
+    nodes:
+      - { id: trigger_bar_close, kind: trigger, data: { mode: trigger, trigger: bar_close } }
+      - { id: trading_window, kind: flow, data: { flow: trading_window } }
+      - { id: condition_trading_scale_out_group, kind: condition, data: { mode: logic_group, logic: AND, condition_count: 2 } }
+      - { id: trading_scale_out_condition_common, kind: condition, data: { mode: condition, left_type: price, left_price_field: close, operator: greater_than, right_type: value, right_value: 999999 } }
+      - { id: trading_scale_out_condition_act, kind: condition, data: { mode: condition, left_type: price, left_price_field: close, operator: greater_than, right_type: price, right_price_field: open } }
+      - { id: action_scale_out, kind: action, data: { mode: action, action: scale_out, sizing_basis: holding_quantity_pct, sizing_value: 30, size_mode: holding_fraction, size_value: 0.3 } }
+    edges:
+      - { id: e1, source: trigger_bar_close, target: trading_window, branch: default }
+      - { id: e2, source: trading_window, target: trading_scale_out_condition_common, branch: "true" }
+      - { id: e3, source: trading_scale_out_condition_common, target: condition_trading_scale_out_group, branch: default }
+      - { id: e4, source: trading_window, target: trading_scale_out_condition_act, branch: "true" }
+      - { id: e5, source: trading_scale_out_condition_act, target: condition_trading_scale_out_group, branch: default }
+      - { id: e6, source: condition_trading_scale_out_group, target: action_scale_out, branch: "true" }
+"#;
+    assert_eq!(eval_series(c1_stage), vec![]);
+    assert_eq!(eval_series(c1_graph), eval_series(c1_stage));
+
+    // Case 2: AND [nested child group false, close > open -> 30% scale_out] -> 0 fills on both
+    let c2_stage = r#"
+version: "1.2"
+metadata: { name: t2_stage }
+strategy:
+  id: t2_stage
+  builder_mode: stage_builder
+  entry: { logic: AND, conditions: [{ indicator: close, operator: greater_than, value: 0 }] }
+  trading:
+    logic: AND
+    conditions:
+      - { indicator: close, operator: greater_than, compare_to: open, action: scale_out, sizing_basis: holding_quantity_pct, sizing_value: 30 }
+    groups:
+      - logic: AND
+        conditions:
+          - { indicator: close, operator: greater_than, value: 999999 }
+  exit: { logic: OR, conditions: [] }
+"#;
+    let c2_graph = r#"
+version: "1.2"
+metadata: { name: t2_graph }
+strategy:
+  id: t2_graph
+  builder_mode: algorithm_graph
+  graph:
+    entry_trigger: bar_close
+    entrypoints: [{ id: trigger_bar_close, trigger: bar_close }]
+    nodes:
+      - { id: trigger_bar_close, kind: trigger, data: { mode: trigger, trigger: bar_close } }
+      - { id: trading_window, kind: flow, data: { flow: trading_window } }
+      - { id: condition_trading_scale_out_group, kind: condition, data: { mode: logic_group, logic: AND, condition_count: 2 } }
+      - { id: condition_trading_scale_out_group_0, kind: condition, data: { mode: logic_group, logic: AND, condition_count: 1 } }
+      - { id: trading_scale_out_condition_nested, kind: condition, data: { mode: condition, left_type: price, left_price_field: close, operator: greater_than, right_type: value, right_value: 999999 } }
+      - { id: trading_scale_out_condition_act, kind: condition, data: { mode: condition, left_type: price, left_price_field: close, operator: greater_than, right_type: price, right_price_field: open } }
+      - { id: action_scale_out, kind: action, data: { mode: action, action: scale_out, sizing_basis: holding_quantity_pct, sizing_value: 30, size_mode: holding_fraction, size_value: 0.3 } }
+    edges:
+      - { id: e1, source: trigger_bar_close, target: trading_window, branch: default }
+      - { id: e2, source: trading_window, target: trading_scale_out_condition_nested, branch: "true" }
+      - { id: e3, source: trading_scale_out_condition_nested, target: condition_trading_scale_out_group_0, branch: default }
+      - { id: e4, source: condition_trading_scale_out_group_0, target: condition_trading_scale_out_group, branch: default }
+      - { id: e5, source: trading_window, target: trading_scale_out_condition_act, branch: "true" }
+      - { id: e6, source: trading_scale_out_condition_act, target: condition_trading_scale_out_group, branch: default }
+      - { id: e7, source: condition_trading_scale_out_group, target: action_scale_out, branch: "true" }
+"#;
+    assert_eq!(eval_series(c2_stage), vec![]);
+    assert_eq!(eval_series(c2_graph), eval_series(c2_stage));
+
+    // Case 3: AND [cond1 -> scale_out, cond2 -> scale_out] -> exact same bars (2, 4, 7)
+    let c3_stage = r#"
+version: "1.2"
+metadata: { name: t3_stage }
+strategy:
+  id: t3_stage
+  builder_mode: stage_builder
+  entry: { logic: AND, conditions: [{ indicator: close, operator: greater_than, value: 0 }] }
+  trading:
+    logic: AND
+    conditions:
+      - { indicator: close, operator: greater_than, compare_to: open, action: scale_out, sizing_basis: holding_quantity_pct, sizing_value: 30 }
+      - { indicator: close, operator: greater_than, value: 105, action: scale_out, sizing_basis: holding_quantity_pct, sizing_value: 30 }
+  exit: { logic: OR, conditions: [] }
+"#;
+    let c3_graph = r#"
+version: "1.2"
+metadata: { name: t3_graph }
+strategy:
+  id: t3_graph
+  builder_mode: algorithm_graph
+  graph:
+    entry_trigger: bar_close
+    entrypoints: [{ id: trigger_bar_close, trigger: bar_close }]
+    nodes:
+      - { id: trigger_bar_close, kind: trigger, data: { mode: trigger, trigger: bar_close } }
+      - { id: trading_window, kind: flow, data: { flow: trading_window } }
+      - { id: condition_trading_scale_out_group, kind: condition, data: { mode: logic_group, logic: AND, condition_count: 2 } }
+      - { id: trading_scale_out_condition_1, kind: condition, data: { mode: condition, left_type: price, left_price_field: close, operator: greater_than, right_type: price, right_price_field: open } }
+      - { id: trading_scale_out_condition_2, kind: condition, data: { mode: condition, left_type: price, left_price_field: close, operator: greater_than, right_type: value, right_value: 105 } }
+      - { id: action_scale_out, kind: action, data: { mode: action, action: scale_out, sizing_basis: holding_quantity_pct, sizing_value: 30, size_mode: holding_fraction, size_value: 0.3 } }
+    edges:
+      - { id: e1, source: trigger_bar_close, target: trading_window, branch: default }
+      - { id: e2, source: trading_window, target: trading_scale_out_condition_1, branch: "true" }
+      - { id: e3, source: trading_scale_out_condition_1, target: condition_trading_scale_out_group, branch: default }
+      - { id: e4, source: trading_window, target: trading_scale_out_condition_2, branch: "true" }
+      - { id: e5, source: trading_scale_out_condition_2, target: condition_trading_scale_out_group, branch: default }
+      - { id: e6, source: condition_trading_scale_out_group, target: action_scale_out, branch: "true" }
+"#;
+    let c3_expected = vec![(2, "SELL", true), (4, "SELL", true), (7, "SELL", true)];
+    assert_eq!(eval_series(c3_stage), c3_expected);
+    assert_eq!(eval_series(c3_graph), c3_expected);
+
+    // Case 4: NOT [cond -> scale_out] -> inverted bars (1, 3, 5)
+    let c4_stage = r#"
+version: "1.2"
+metadata: { name: t4_stage }
+strategy:
+  id: t4_stage
+  builder_mode: stage_builder
+  entry: { logic: AND, conditions: [{ indicator: close, operator: greater_than, value: 0 }] }
+  trading:
+    logic: AND
+    negate: true
+    conditions:
+      - { indicator: close, operator: greater_than, compare_to: open, action: scale_out, sizing_basis: holding_quantity_pct, sizing_value: 30 }
+  exit: { logic: OR, conditions: [] }
+"#;
+    let c4_graph = r#"
+version: "1.2"
+metadata: { name: t4_graph }
+strategy:
+  id: t4_graph
+  builder_mode: algorithm_graph
+  graph:
+    entry_trigger: bar_close
+    entrypoints: [{ id: trigger_bar_close, trigger: bar_close }]
+    nodes:
+      - { id: trigger_bar_close, kind: trigger, data: { mode: trigger, trigger: bar_close } }
+      - { id: trading_window, kind: flow, data: { flow: trading_window } }
+      - { id: condition_trading_scale_out_group, kind: condition, data: { mode: logic_group, logic: AND, negate: true, condition_count: 1 } }
+      - { id: trading_scale_out_condition_1, kind: condition, data: { mode: condition, left_type: price, left_price_field: close, operator: greater_than, right_type: price, right_price_field: open } }
+      - { id: action_scale_out, kind: action, data: { mode: action, action: scale_out, sizing_basis: holding_quantity_pct, sizing_value: 30, size_mode: holding_fraction, size_value: 0.3 } }
+    edges:
+      - { id: e1, source: trigger_bar_close, target: trading_window, branch: default }
+      - { id: e2, source: trading_window, target: trading_scale_out_condition_1, branch: "true" }
+      - { id: e3, source: trading_scale_out_condition_1, target: condition_trading_scale_out_group, branch: default }
+      - { id: e4, source: condition_trading_scale_out_group, target: action_scale_out, branch: "true" }
+"#;
+    let c4_expected = vec![(1, "SELL", true), (3, "SELL", true), (5, "SELL", true)];
+    assert_eq!(eval_series(c4_stage), c4_expected);
+    assert_eq!(eval_series(c4_graph), c4_expected);
+
+    // Case 5: scale_in alone -> exact same bars (1, 3, 5 where close < open)
+    let c5_stage = r#"
+version: "1.2"
+metadata: { name: t5_stage }
+strategy:
+  id: t5_stage
+  builder_mode: stage_builder
+  entry: { logic: AND, conditions: [{ indicator: close, operator: greater_than, value: 0 }] }
+  trading:
+    logic: AND
+    conditions:
+      - { indicator: close, operator: less_than, compare_to: open, action: scale_in, sizing_basis: entry_quantity_pct, sizing_value: 50 }
+  exit: { logic: OR, conditions: [] }
+"#;
+    let c5_graph = r#"
+version: "1.2"
+metadata: { name: t5_graph }
+strategy:
+  id: t5_graph
+  builder_mode: algorithm_graph
+  graph:
+    entry_trigger: bar_close
+    entrypoints: [{ id: trigger_bar_close, trigger: bar_close }]
+    nodes:
+      - { id: trigger_bar_close, kind: trigger, data: { mode: trigger, trigger: bar_close } }
+      - { id: trading_window, kind: flow, data: { flow: trading_window } }
+      - { id: condition_trading_scale_in_group, kind: condition, data: { mode: logic_group, logic: AND, condition_count: 1 } }
+      - { id: trading_scale_in_condition_1, kind: condition, data: { mode: condition, left_type: price, left_price_field: close, operator: less_than, right_type: price, right_price_field: open } }
+      - { id: action_scale_in, kind: action, data: { mode: action, action: scale_in, sizing_basis: entry_quantity_pct, sizing_value: 50, size_mode: fraction, size_value: 0.5 } }
+    edges:
+      - { id: e1, source: trigger_bar_close, target: trading_window, branch: default }
+      - { id: e2, source: trading_window, target: trading_scale_in_condition_1, branch: "true" }
+      - { id: e3, source: trading_scale_in_condition_1, target: condition_trading_scale_in_group, branch: default }
+      - { id: e4, source: condition_trading_scale_in_group, target: action_scale_in, branch: "true" }
+"#;
+    let c5_expected = vec![(1, "BUY", true), (3, "BUY", true), (5, "BUY", true)];
+    assert_eq!(eval_series(c5_stage), c5_expected);
+    assert_eq!(eval_series(c5_graph), c5_expected);
+}
+
+#[test]
+fn dormant_action_with_state_write_passes_plan_and_never_auto_fires() {
+    let yaml = r#"
+version: "1.2"
+metadata: { name: dormant_write }
+strategy:
+  id: dormant_write
+  builder_mode: algorithm_graph
+  state:
+    scope: per_symbol
+    variables:
+      - { id: state_flag, name: flag, value_type: number, initial_value: 0, scope: per_symbol }
+  graph:
+    entry_trigger: bar_close
+    entrypoints: [{ id: trigger_bar_close, trigger: bar_close }]
+    nodes:
+      - { id: trigger_bar_close, kind: trigger, data: { mode: trigger, trigger: bar_close } }
+      - { id: entry_position_gate, kind: condition, data: { mode: expression, expression: 'state.position_state == "flat"' } }
+      - { id: action_buy, kind: action, data: { mode: action, action: buy } }
+      - { id: state_write_entry_flag, kind: state, data: { state_action: write, variable: flag, write_mode: overwrite, write_expression: "1" } }
+      - { id: trading_window, kind: flow, data: { flow: trading_window } }
+      - { id: action_sell, kind: action, data: { mode: action, action: sell } }
+      - { id: state_write_exit_flag, kind: state, data: { state_action: write, variable: flag, write_mode: overwrite, write_expression: "0" } }
+    edges:
+      - { id: e1, source: trigger_bar_close, target: entry_position_gate, branch: default }
+      - { id: e2, source: entry_position_gate, target: action_buy, branch: loop }
+      - { id: e3, source: action_buy, target: state_write_entry_flag, branch: default }
+      - { id: e4, source: trigger_bar_close, target: trading_window, branch: default }
+      - { id: e5, source: trading_window, target: action_sell, branch: loop }
+      - { id: e6, source: action_sell, target: state_write_exit_flag, branch: default }
+"#;
+    let doc = parse_yaml_str(yaml).expect("parse");
+    let plan = build_plan_from_strategy(&doc, &BTreeMap::new())
+        .expect("build")
+        .expect("plan");
+    let bars = vec![Candle::new(1_700_000_000, 100.0, 105.0, 99.0, 104.0, 1_000.0)];
+
+    // Flat: dormant action_buy must not fire
+    let mut flat_row = WatchBotStockRuntime::default();
+    flat_row.graph_state.insert("position_state".to_string(), Value::String("flat".into()));
+    let flat_sig = evaluate_graph_plan_with_context(&plan, &flat_row, &bars, None, &BTreeMap::new()).expect("eval flat");
+    assert!(matches!(flat_sig.action, Action::Hold));
+
+    // Holding: dormant action_sell must not fire
+    let mut hold_row = WatchBotStockRuntime::default();
+    hold_row.strategy_qty = Some(10);
+    hold_row.strategy_avg_entry_price = Some(100.0);
+    hold_row.graph_state.insert("position_state".to_string(), Value::String("in_position".into()));
+    let hold_sig = evaluate_graph_plan_with_context(&plan, &hold_row, &bars, None, &BTreeMap::new()).expect("eval hold");
+    assert!(matches!(hold_sig.action, Action::Hold));
+}

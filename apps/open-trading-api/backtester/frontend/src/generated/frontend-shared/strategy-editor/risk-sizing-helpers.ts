@@ -22,6 +22,7 @@ type VolatilityTarget = RiskManagement["volatilityTarget"];
 
 export const DEFAULT_ATR_PERIOD = 14;
 export const DEFAULT_ATR_MULTIPLIER = 2;
+export const DEFAULT_R_MULTIPLE = 2;
 export const DEFAULT_STOP_OFFSET_PCT = 1;
 
 export type StopLossBasisChoice = StopLossRule["basis"];
@@ -145,7 +146,9 @@ export function setStopLossBasis(rule: StopLossRule, basis: StopLossBasisChoice)
 export function setTakeProfitBasis(rule: RiskPercentRule, basis: TakeProfitBasisChoice): RiskPercentRule {
   if (basis === "atr") return withAtrDefaults(withOptional({ ...rule, basis }, "rMultiple", null));
   const base = stripAtr({ ...rule, basis });
-  return basis === "r_multiple" ? base : withOptional(base, "rMultiple", null);
+  return basis === "r_multiple"
+    ? { ...base, rMultiple: base.rMultiple ?? DEFAULT_R_MULTIPLE }
+    : withOptional(base, "rMultiple", null);
 }
 
 export function setTrailingBasis(rule: TrailingStopRule, basis: TrailingBasisChoice): TrailingStopRule {

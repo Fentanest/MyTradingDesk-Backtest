@@ -32,6 +32,7 @@ import {
   buildConditionNode,
   createInitialAlgorithmState,
   deriveAlgorithmGraphFromLegacy,
+  graphToStageBuilder,
   hasActiveStageAction,
   stageActionNodeData,
 } from "../strategy/algorithmGraph";
@@ -290,6 +291,8 @@ const FIXED_MANAGED_NODE_IDS = new Set([
   "action_buy",
   "action_manage",
   "action_sell",
+  "action_scale_in",
+  "action_scale_out",
   "state_position",
   "entry_position_gate",
   "trading_window",
@@ -315,20 +318,199 @@ export function isManagedFlowEditorNode(node: BuilderAlgorithmNode): boolean {
   if (node.kind === "trigger" && node.id.startsWith("trigger_")) return true;
   if (node.kind === "indicator" && node.id.startsWith("indicator_")) return true;
   if (/^condition_(entry|trading|exit)_group(_\d+)*$/.test(node.id)) return true;
+  if (/^condition_trading_(scale_in|scale_out)_group(_\d+)*$/.test(node.id)) return true;
   if (/^(entry|trading|exit)_condition_/.test(node.id)) return true;
+  if (/^trading_(scale_in|scale_out)_condition_/.test(node.id)) return true;
   if (/^action_(entry|trading|exit)_/.test(node.id)) return true;
   return false;
 }
 
+function stripUndefined(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripUndefined);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) out[key] = stripUndefined(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(stripUndefined(value)) ?? "null";
+}
+
+function conditionNodePrefix(node: BuilderAlgorithmNode): string | null {
+  if (node.kind !== "condition" || (node.data?.mode !== undefined && node.data.mode !== "condition")) {
+    return null;
+  }
+  const match = node.id.match(/^(entry|exit|trading|trading_scale_in|trading_scale_out)_condition_/);
+  return match ? `${match[1]}_condition` : null;
+}
+
+function normalizeGraphForEquivalence(graph: BuilderAlgorithmGraph): string {
+  const incomingByNode = new Map<string, string[]>();
+  const outgoingByNode = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    const branch = edge.branch ?? "default";
+    const inc = incomingByNode.get(edge.target) ?? [];
+    inc.push(`${edge.source}:${branch}`);
+    incomingByNode.set(edge.target, inc);
+    const out = outgoingByNode.get(edge.source) ?? [];
+    out.push(`${edge.target}:${branch}`);
+    outgoingByNode.set(edge.source, out);
+  }
+
+  // Canonicalize ephemeral condition node IDs (which regenerate on YAML import)
+  // using their stage prefix, wiring, and canonical data so saved editor graphs
+  // remain recognized on reload while any value/wiring divergence is caught.
+  const idMap = new Map<string, string>();
+  const conditionBuckets = new Map<string, BuilderAlgorithmNode[]>();
+  for (const node of graph.nodes) {
+    const prefix = conditionNodePrefix(node);
+    if (!prefix) {
+      idMap.set(node.id, node.id);
+      continue;
+    }
+    const inc = [...(incomingByNode.get(node.id) ?? [])].sort();
+    const out = [...(outgoingByNode.get(node.id) ?? [])].sort();
+    const sig = canonicalJson({
+      prefix,
+      data: stripUndefined(node.data ?? {}),
+      inc,
+      out,
+    });
+    const bucket = conditionBuckets.get(sig) ?? [];
+    bucket.push(node);
+    conditionBuckets.set(sig, bucket);
+  }
+  const sortedSigs = [...conditionBuckets.keys()].sort();
+  sortedSigs.forEach((sig, sigIdx) => {
+    const bucket = conditionBuckets.get(sig)!;
+    bucket.forEach((node, dupIdx) => {
+      idMap.set(node.id, `__cond_${sigIdx}_${dupIdx}`);
+    });
+  });
+
+  const nodes = graph.nodes
+    .map((node) => ({
+      id: idMap.get(node.id) ?? node.id,
+      kind: node.kind,
+      data: canonicalJson(stripUndefined(node.data ?? {})),
+    }))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+  const edges = graph.edges
+    .map((edge) => ({
+      source: idMap.get(edge.source) ?? edge.source,
+      target: idMap.get(edge.target) ?? edge.target,
+      branch: edge.branch ?? "default",
+    }))
+    .sort((a, b) => {
+      const ka = `${a.source}->${a.target}->${a.branch}`;
+      const kb = `${b.source}->${b.target}->${b.branch}`;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+
+  return canonicalJson({
+    entryTrigger: graph.entryTrigger ?? "bar_close",
+    entrypoints: (graph.entrypoints ?? []).map((ep) => ({ id: ep.id, trigger: ep.trigger })),
+    nodes,
+    edges,
+  });
+}
+
+function normalizeOperandForEquivalence(op: ConditionOperand | undefined): unknown {
+  if (!op) return undefined;
+  return stripUndefined({
+    ...op,
+    ...(op.type === "indicator" ? { indicatorOutput: op.indicatorOutput || "value" } : {}),
+  });
+}
+
+function normalizeConditionForEquivalence(cond: BuilderCondition): unknown {
+  const { id: _id, rhsKey: _rhsKey, sourceSeriesTimeframe: _sst, left, right, low, high, ...rest } = cond;
+  return stripUndefined({
+    ...rest,
+    left: normalizeOperandForEquivalence(left),
+    right: normalizeOperandForEquivalence(right),
+    ...(low ? { low: normalizeOperandForEquivalence(low) } : {}),
+    ...(high ? { high: normalizeOperandForEquivalence(high) } : {}),
+  });
+}
+
+function normalizeGroupForEquivalence(group: BuilderConditionGroup | undefined): unknown {
+  if (!group || !groupHasContent(group)) return { logic: "AND", conditions: [] };
+  return {
+    logic: group.logic,
+    ...(group.negate ? { negate: true } : {}),
+    conditions: group.conditions.map(normalizeConditionForEquivalence),
+    ...(group.groups?.length ? { groups: group.groups.map(normalizeGroupForEquivalence) } : {}),
+  };
+}
+
+function normalizeIndicatorForEquivalence(ind: BuilderIndicator): unknown {
+  const { id: _id, displayName: _dn, ...rest } = ind;
+  return stripUndefined({ ...rest, output: rest.output || "value" });
+}
+
+function hasStructuralForeignGraph(state: BuilderState): boolean {
+  if (state.algorithm?.builderMode !== "algorithm_graph") return false;
+  const graph = state.algorithm.graph;
+  if (!graph) return false;
+  if (graph.nodes.some((node) => !isManagedFlowEditorNode(node))) return true;
+  const entrypoints = graph.entrypoints ?? [];
+  if (entrypoints.length > 1) return true;
+  if (graph.nodes.filter((n) => n.kind === "trigger").length > 1) return true;
+  const currentTrigger: BuilderGraphTrigger = graph.entryTrigger ?? "bar_close";
+  if (
+    entrypoints.length === 1 &&
+    (entrypoints[0].trigger !== currentTrigger || entrypoints[0].id !== `trigger_${entrypoints[0].trigger}`)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * True when an `algorithm_graph` document contains hand-authored or external nodes
- * outside the structured flow editor's ownership. Visual stage edits must not
- * silently overwrite or pretend to edit such graphs.
+ * True when an `algorithm_graph` document contains hand-authored/external nodes,
+ * multiple triggers/entrypoints, or diverges semantically (values/wiring) from what
+ * the structured flow editor would emit. Visual stage edits must not silently
+ * overwrite or pretend to edit such graphs.
  */
 export function hasUnmergeableForeignGraph(state: BuilderState): boolean {
   if (state.algorithm?.builderMode !== "algorithm_graph") return false;
-  const nodes = state.algorithm.graph?.nodes ?? [];
-  return nodes.some((node) => !isManagedFlowEditorNode(node));
+  if (hasStructuralForeignGraph(state)) return true;
+
+  const graph = state.algorithm.graph;
+  const currentTrigger: BuilderGraphTrigger = graph.entryTrigger ?? "bar_close";
+  const overlayNodes = graph.nodes.filter(isOverlayNode);
+  const rebuilt = buildExecutableFlowGraph(state, currentTrigger, overlayNodes);
+  if (normalizeGraphForEquivalence(graph) === normalizeGraphForEquivalence(rebuilt)) {
+    return false;
+  }
+
+  if (!detectFlowFeatures(state).requiresGraphMode && currentTrigger === "bar_close") {
+    const conv = graphToStageBuilder(state);
+    if (!conv.ok) return true;
+    const stateSemantic = canonicalJson({
+      indicators: state.indicators.map(normalizeIndicatorForEquivalence),
+      entry: normalizeGroupForEquivalence(state.entry),
+      trading: normalizeGroupForEquivalence(state.trading),
+      exit: normalizeGroupForEquivalence(state.exit),
+    });
+    const convSemantic = canonicalJson({
+      indicators: conv.indicators.map(normalizeIndicatorForEquivalence),
+      entry: normalizeGroupForEquivalence(conv.entry),
+      trading: normalizeGroupForEquivalence(conv.trading),
+      exit: normalizeGroupForEquivalence(conv.exit),
+    });
+    return stateSemantic !== convSemantic;
+  }
+
+  return true;
 }
 
 export function detectFlowFeatures(state: BuilderState): FlowModeFeatures {
@@ -490,6 +672,7 @@ function buildExecutableFlowGraph(
     position: { x: number; y: number },
     title: string,
     extraExprNodes: BuilderAlgorithmNode[],
+    conditionIdPrefix: string = stage,
   ) => {
     const children = group.groups ?? [];
     const totalCount = group.conditions.length + children.length + extraExprNodes.length;
@@ -517,7 +700,11 @@ function buildExecutableFlowGraph(
     }
 
     group.conditions.forEach((condition, index) => {
-      const condNode = buildConditionNode(stage, condition, index);
+      const rawCondNode = buildConditionNode(stage, condition, index);
+      const condNode =
+        conditionIdPrefix !== stage
+          ? { ...rawCondNode, id: `${conditionIdPrefix}_condition_${condition.id}` }
+          : rawCondNode;
       nodes.push(condNode);
       edges.push({
         id: `edge_${gateSource}_${condNode.id}`,
@@ -531,23 +718,6 @@ function buildExecutableFlowGraph(
         target: nodeId,
         branch: "default",
       });
-
-      if (stage === "trading" && hasActiveStageAction(condition)) {
-        const actId = `action_${stage}_${condition.id}`;
-        nodes.push({
-          id: actId,
-          kind: "action",
-          title: condition.stageAction.type === "scale_in" ? "Scale In" : "Scale Out",
-          position: { x: condNode.position.x + 280, y: condNode.position.y },
-          data: stageActionNodeData(condition.stageAction),
-        });
-        edges.push({
-          id: `edge_${condNode.id}_${actId}`,
-          source: condNode.id,
-          target: actId,
-          branch: "true",
-        });
-      }
     });
 
     extraExprNodes.forEach((exprNode) => {
@@ -576,6 +746,7 @@ function buildExecutableFlowGraph(
         { x: position.x - 240, y: position.y + (index + 1) * 90 },
         `${title} / ${index + 1}`,
         [],
+        conditionIdPrefix,
       );
       edges.push({
         id: `edge_${childId}_${nodeId}`,
@@ -594,7 +765,7 @@ function buildExecutableFlowGraph(
   const exitWrites = overlayNodes.filter((n) => n.id.startsWith("state_write_exit_"));
 
   const hasPrimaryEntry = hasAnyCondition(state.entry) || entryExprs.length > 0;
-  const hasEntrySection = hasPrimaryEntry || entryElses.length > 0;
+  const hasEntrySection = hasPrimaryEntry || entryElses.length > 0 || entryWrites.length > 0;
   const buyActionIds: string[] = [];
 
   if (hasEntrySection) {
@@ -669,6 +840,25 @@ function buildExecutableFlowGraph(
       }
     });
 
+    if (entryWrites.length > 0 && buyActionIds.length === 0) {
+      nodes.push({
+        id: STAGE_ACTION_NODE_IDS.entry,
+        kind: "action",
+        title: "Buy Action",
+        position: { x: 1080, y: 120 },
+        data: { mode: "action", action: "buy" },
+      });
+      // Dormant loop edge keeps action_buy unreachable in Rust (no entry-less auto-fire)
+      // while preserving state_write_entry_* until an entry condition is added.
+      edges.push({
+        id: `edge_entry_position_gate_${STAGE_ACTION_NODE_IDS.entry}_dormant`,
+        source: "entry_position_gate",
+        target: STAGE_ACTION_NODE_IDS.entry,
+        branch: "loop",
+      });
+      buyActionIds.push(STAGE_ACTION_NODE_IDS.entry);
+    }
+
     if (buyActionIds.length > 0 && entryWrites.length > 0) {
       entryWrites.forEach((w, idx) => {
         nodes.push(w);
@@ -697,7 +887,7 @@ function buildExecutableFlowGraph(
   const hasPrimaryExit = hasAnyCondition(state.exit) || exitExprs.length > 0;
   const hasExitElses = exitElses.length > 0;
   const riskRules = activeNativeRiskRules(state.risk);
-  const hasHoldingSection = hasTrading || hasPrimaryExit || hasExitElses || riskRules.length > 0;
+  const hasHoldingSection = hasTrading || hasPrimaryExit || hasExitElses || riskRules.length > 0 || exitWrites.length > 0;
   const sellActionIds: string[] = [];
 
   if (hasHoldingSection) {
@@ -716,28 +906,77 @@ function buildExecutableFlowGraph(
     });
 
     if (hasTrading && tradingGroup) {
-      appendExecutableGroup(
-        "trading",
-        tradingGroup,
-        STAGE_GROUP_NODE_IDS.trading,
-        "trading_window",
-        { x: 760, y: 310 },
-        "Trading Logic",
-        [],
-      );
-      nodes.push({
-        id: STAGE_ACTION_NODE_IDS.trading,
-        kind: "action",
-        title: "Trading Action",
-        position: { x: 1080, y: 310 },
-        data: { mode: "action", action: "set_state" },
-      });
-      edges.push({
-        id: `edge_${STAGE_GROUP_NODE_IDS.trading}_${STAGE_ACTION_NODE_IDS.trading}`,
-        source: STAGE_GROUP_NODE_IDS.trading,
-        target: STAGE_ACTION_NODE_IDS.trading,
-        branch: "true",
-      });
+      const commonConditions = tradingGroup.conditions.filter((c) => !hasActiveStageAction(c));
+      const actionBuckets: Array<["scale_in" | "scale_out", BuilderCondition[]]> = [
+        [
+          "scale_in",
+          tradingGroup.conditions.filter((c) => hasActiveStageAction(c) && c.stageAction.type === "scale_in"),
+        ],
+        [
+          "scale_out",
+          tradingGroup.conditions.filter((c) => hasActiveStageAction(c) && c.stageAction.type === "scale_out"),
+        ],
+      ];
+      const activeBuckets = actionBuckets.filter(([, conds]) => conds.length > 0);
+      if (activeBuckets.length === 0) {
+        appendExecutableGroup(
+          "trading",
+          tradingGroup,
+          STAGE_GROUP_NODE_IDS.trading,
+          "trading_window",
+          { x: 760, y: 310 },
+          "Trading Logic",
+          [],
+        );
+        nodes.push({
+          id: STAGE_ACTION_NODE_IDS.trading,
+          kind: "action",
+          title: "Trading Action",
+          position: { x: 1080, y: 310 },
+          data: { mode: "action", action: "set_state" },
+        });
+        edges.push({
+          id: `edge_${STAGE_GROUP_NODE_IDS.trading}_${STAGE_ACTION_NODE_IDS.trading}`,
+          source: STAGE_GROUP_NODE_IDS.trading,
+          target: STAGE_ACTION_NODE_IDS.trading,
+          branch: "true",
+        });
+      } else {
+        activeBuckets.forEach(([action, actionConds], bucketIdx) => {
+          const actionGroup: BuilderConditionGroup = {
+            logic: tradingGroup.logic,
+            ...(tradingGroup.negate !== undefined ? { negate: tradingGroup.negate } : {}),
+            conditions: [...commonConditions, ...actionConds],
+            ...(tradingGroup.groups?.length ? { groups: tradingGroup.groups } : {}),
+          };
+          const groupId = `condition_trading_${action}_group`;
+          const actionId = `action_${action}`;
+          const posY = 270 + bucketIdx * 90;
+          appendExecutableGroup(
+            "trading",
+            actionGroup,
+            groupId,
+            "trading_window",
+            { x: 760, y: posY },
+            `Trading ${action}`,
+            [],
+            `trading_${action}`,
+          );
+          nodes.push({
+            id: actionId,
+            kind: "action",
+            title: action === "scale_in" ? "Scale In" : "Scale Out",
+            position: { x: 1080, y: posY },
+            data: stageActionNodeData(actionConds[0].stageAction!),
+          });
+          edges.push({
+            id: `edge_${groupId}_${actionId}`,
+            source: groupId,
+            target: actionId,
+            branch: "true",
+          });
+        });
+      }
     }
 
     if (hasPrimaryExit || riskRules.length > 0) {
@@ -823,6 +1062,25 @@ function buildExecutableFlowGraph(
       });
     });
 
+    if (exitWrites.length > 0 && sellActionIds.length === 0) {
+      nodes.push({
+        id: STAGE_ACTION_NODE_IDS.exit,
+        kind: "action",
+        title: "Sell Action",
+        position: { x: 1080, y: 480 },
+        data: { mode: "action", action: "sell" },
+      });
+      // Dormant loop edge keeps action_sell unreachable in Rust (no entry-less auto-fire)
+      // while preserving state_write_exit_* until an exit condition or risk rule is added.
+      edges.push({
+        id: `edge_trading_window_${STAGE_ACTION_NODE_IDS.exit}_dormant`,
+        source: "trading_window",
+        target: STAGE_ACTION_NODE_IDS.exit,
+        branch: "loop",
+      });
+      sellActionIds.push(STAGE_ACTION_NODE_IDS.exit);
+    }
+
     if (sellActionIds.length > 0 && exitWrites.length > 0) {
       exitWrites.forEach((w, idx) => {
         nodes.push(w);
@@ -863,7 +1121,7 @@ function buildExecutableFlowGraph(
  */
 export function syncBuilderModeAndGraph(state: BuilderState): BuilderState {
   const currentCanvas = state.algorithm.canvas;
-  if (hasUnmergeableForeignGraph(state)) {
+  if (hasStructuralForeignGraph(state)) {
     return {
       ...state,
       algorithm: {
@@ -922,6 +1180,7 @@ export function setTriggerSelection(
   state: BuilderState,
   trigger: BuilderGraphTrigger,
 ): BuilderState {
+  if (hasUnmergeableForeignGraph(state)) return state;
   const next: BuilderState = {
     ...state,
     algorithm: {
@@ -943,6 +1202,7 @@ export function upsertStateVariableWrite(
   variableName: string,
   expression: string,
 ): BuilderState {
+  if (hasUnmergeableForeignGraph(state)) return state;
   const cleanName = sanitizeStateVariableName(variableName);
   const nodeId = `state_write_${stage}_${cleanName}`;
   const nodes = [...state.algorithm.graph.nodes];
@@ -972,6 +1232,7 @@ export function upsertStateVariableWrite(
 }
 
 export function removeStateVariableWrite(state: BuilderState, nodeId: string): BuilderState {
+  if (hasUnmergeableForeignGraph(state)) return state;
   return syncBuilderModeAndGraph({
     ...state,
     algorithm: {
@@ -998,6 +1259,7 @@ export function upsertElseIfBranch(
   expression: string,
   action: "buy" | "sell" | "wait",
 ): BuilderState {
+  if (hasUnmergeableForeignGraph(state)) return state;
   const condExpr = expression.trim() || "true";
   const condNodeId = `else_cond_${stage}_${branchId}`;
   const actNodeId = `else_act_${stage}_${branchId}`;
@@ -1037,6 +1299,7 @@ export function upsertElseIfBranch(
 }
 
 export function removeElseIfBranch(state: BuilderState, condNodeId: string): BuilderState {
+  if (hasUnmergeableForeignGraph(state)) return state;
   const actNodeId = condNodeId.startsWith("else_cond_")
     ? `else_act_${condNodeId.slice("else_cond_".length)}`
     : null;
@@ -1061,6 +1324,7 @@ export function addExpressionConditionNode(
   expression: string,
   title?: string,
 ): BuilderState {
+  if (hasUnmergeableForeignGraph(state)) return state;
   const nodeId = `expr_${stage}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
   const node: BuilderAlgorithmNode = {
     id: nodeId,
@@ -1082,6 +1346,7 @@ export function addExpressionConditionNode(
 }
 
 export function removeGraphNode(state: BuilderState, nodeId: string): BuilderState {
+  if (hasUnmergeableForeignGraph(state)) return state;
   return syncBuilderModeAndGraph({
     ...state,
     algorithm: {
@@ -1101,6 +1366,7 @@ export function addStateVariable(
   valueType: BuilderStateVariable["valueType"],
   initialValue: ParamValue,
 ): BuilderState {
+  if (hasUnmergeableForeignGraph(state)) return state;
   const cleanName = sanitizeStateVariableName(rawName);
   const existing = state.algorithm.stateVariables;
   if (existing.some((v) => v.name === cleanName)) return state;
@@ -1220,6 +1486,7 @@ export function removeIngredientWithUsages(
   kind: "indicator" | "param" | "state",
   identifier: string,
 ): BuilderState {
+  if (hasStructuralForeignGraph(state)) return state;
   if (kind === "indicator") {
     const aliasRe = new RegExp(`(^|[^A-Za-z0-9_.$])${escapeRegExp(identifier)}([^A-Za-z0-9_]|$)`);
     const dropNodes = new Set(
@@ -1373,20 +1640,24 @@ export function cloneStrategyWithNewId(
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 function patchYamlTree(original: unknown, before: unknown, after: unknown): unknown {
+  if (original === undefined) return after;
   if (same(before, after)) return original;
   if (Array.isArray(before) && Array.isArray(after)) {
-    const originals = Array.isArray(original) ? original : [];
+    if (!Array.isArray(original)) return after;
     const identity = (v: unknown) => (isPlainObject(v) ? v.id ?? v.alias ?? v.name : undefined);
     return after.map((value, i) => {
       const id = identity(value);
       const oldIndex = id === undefined ? i : before.findIndex((v) => identity(v) === id);
-      return oldIndex < 0 ? value : patchYamlTree(originals[oldIndex], before[oldIndex], value);
+      return oldIndex < 0 ? value : patchYamlTree(original[oldIndex], before[oldIndex], value);
     });
   }
   if (isPlainObject(before) && isPlainObject(after)) {
-    const result: Record<string, unknown> = { ...(isPlainObject(original) ? original : {}) };
+    if (!isPlainObject(original)) return after;
+    const result: Record<string, unknown> = { ...original };
     for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) {
-      if (same(before[name], after[name])) continue;
+      if (same(before[name], after[name]) && Object.prototype.hasOwnProperty.call(original, name)) {
+        continue;
+      }
       if (after[name] === undefined) delete result[name];
       else result[name] = patchYamlTree(result[name], before[name], after[name]);
     }

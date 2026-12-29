@@ -29,8 +29,10 @@ test("stop-loss atr fills defaults 14/2 and leaving atr drops them", () => {
 });
 
 test("take-profit r_multiple / atr switching cleans stale keys", () => {
-  const r = setAtrField(setTakeProfitBasis(DEFAULT_RISK_MANAGEMENT.takeProfit, "r_multiple"), "rMultiple", 2);
-  assert.equal(r.rMultiple, 2);
+  const defaultR = setTakeProfitBasis(DEFAULT_RISK_MANAGEMENT.takeProfit, "r_multiple");
+  assert.equal(defaultR.rMultiple, 2);
+  const r = setAtrField(defaultR, "rMultiple", 3);
+  assert.equal(r.rMultiple, 3);
   const atr = setTakeProfitBasis(r, "atr");
   assert.equal("rMultiple" in atr, false);
   assert.equal(atr.atrPeriod, 14);

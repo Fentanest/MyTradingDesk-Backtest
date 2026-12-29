@@ -1,6 +1,11 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import assert from "node:assert/strict";
 import yaml from "js-yaml";
+import { DEFAULT_RISK_MANAGEMENT, type BuilderCondition } from "../strategy/builder-types";
+import { setTakeProfitBasis } from "./risk-sizing-helpers";
 import {
   addExpressionConditionNode,
   addStateVariable,
@@ -251,4 +256,296 @@ test("MAJOR-8: foreign graph detection and deep ingredient usage cleanup", () =>
   assert.ok(stateUsages.length > 0);
   const cleanedState = removeIngredientWithUsages(withDerived, "state", "my_flag");
   assert.equal(cleanedState.algorithm.state?.variables?.length ?? 0, 0);
+});
+
+test("R2-BLOCKING-1: trading action groups wire common conditions, nested groups, NOT, and separate scale_in/scale_out IDs", () => {
+  const mkPriceCond = (
+    id: string,
+    operator: BuilderCondition["operator"],
+    right: BuilderCondition["right"],
+    stageAction?: BuilderCondition["stageAction"],
+  ): BuilderCondition => ({
+    id,
+    left: { type: "price", priceField: "close" },
+    operator,
+    right,
+    ...(stageAction ? { stageAction } : {}),
+  });
+
+  const makeGraphState = (trading: ReturnType<typeof createStarterState>["trading"]) => {
+    let s = createStarterState("trend", []);
+    s = { ...s, trading };
+    s = addStateVariable(s, "flag", "number", 0);
+    s = upsertStateVariableWrite(s, "entry", "flag", "1");
+    return s;
+  };
+
+  // 1) AND [common false, scale_out] -> both conditions feed condition_trading_scale_out_group -> action_scale_out
+  const c1 = makeGraphState({
+    logic: "AND",
+    conditions: [
+      mkPriceCond("common_false", "greater_than", { type: "value", value: 999999 }),
+      mkPriceCond(
+        "so_1",
+        "greater_than",
+        { type: "price", priceField: "open" },
+        { type: "scale_out", sizingBasis: "holding_quantity_pct", value: 30 },
+      ),
+    ],
+  });
+  assert.deepEqual(validateGraphIntegrity(c1.algorithm.graph), []);
+  assert.equal(hasUnmergeableForeignGraph(c1), false);
+  assert.ok(c1.algorithm.graph.nodes.some((n) => n.id === "condition_trading_scale_out_group"));
+  assert.ok(c1.algorithm.graph.nodes.some((n) => n.id === "action_scale_out" && n.data?.size_mode === "holding_fraction" && n.data?.size_value === 0.3));
+  assert.ok(c1.algorithm.graph.edges.some((e) => e.source === "trading_scale_out_condition_common_false" && e.target === "condition_trading_scale_out_group"));
+  assert.ok(c1.algorithm.graph.edges.some((e) => e.source === "trading_scale_out_condition_so_1" && e.target === "condition_trading_scale_out_group"));
+  assert.ok(c1.algorithm.graph.edges.some((e) => e.source === "condition_trading_scale_out_group" && e.target === "action_scale_out" && e.branch === "true"));
+  // Must NOT bypass group by wiring condition directly to action_trading_*
+  assert.equal(c1.algorithm.graph.nodes.some((n) => n.id.startsWith("action_trading_")), false);
+
+  // 2) AND [child group, scale_out]
+  const c2 = makeGraphState({
+    logic: "AND",
+    conditions: [
+      mkPriceCond(
+        "so_1",
+        "greater_than",
+        { type: "price", priceField: "open" },
+        { type: "scale_out", sizingBasis: "holding_quantity_pct", value: 30 },
+      ),
+    ],
+    groups: [
+      {
+        logic: "AND",
+        conditions: [mkPriceCond("nested_false", "greater_than", { type: "value", value: 999999 })],
+      },
+    ],
+  });
+  assert.deepEqual(validateGraphIntegrity(c2.algorithm.graph), []);
+  assert.ok(c2.algorithm.graph.nodes.some((n) => n.id === "condition_trading_scale_out_group_0"));
+  assert.ok(c2.algorithm.graph.edges.some((e) => e.source === "condition_trading_scale_out_group_0" && e.target === "condition_trading_scale_out_group"));
+
+  // 3) AND [scale_out 1, scale_out 2]
+  const c3 = makeGraphState({
+    logic: "AND",
+    conditions: [
+      mkPriceCond("so_1", "greater_than", { type: "price", priceField: "open" }, { type: "scale_out", sizingBasis: "holding_quantity_pct", value: 30 }),
+      mkPriceCond("so_2", "greater_than", { type: "value", value: 105 }, { type: "scale_out", sizingBasis: "holding_quantity_pct", value: 30 }),
+    ],
+  });
+  assert.equal(
+    c3.algorithm.graph.edges.filter((e) => e.target === "condition_trading_scale_out_group").length,
+    2,
+  );
+
+  // 4) NOT [scale_out]
+  const c4 = makeGraphState({
+    logic: "AND",
+    negate: true,
+    conditions: [
+      mkPriceCond("so_1", "greater_than", { type: "price", priceField: "open" }, { type: "scale_out", sizingBasis: "holding_quantity_pct", value: 30 }),
+    ],
+  });
+  const c4Group = c4.algorithm.graph.nodes.find((n) => n.id === "condition_trading_scale_out_group");
+  assert.equal(c4Group?.data?.negate, true);
+
+  // 5) scale_in alone + combined scale_in & scale_out sharing common condition & nested group without ID collision
+  const c5 = makeGraphState({
+    logic: "AND",
+    conditions: [
+      mkPriceCond("shared_c", "greater_than", { type: "value", value: 10 }),
+      mkPriceCond("si_1", "less_than", { type: "price", priceField: "open" }, { type: "scale_in", sizingBasis: "entry_quantity_pct", value: 50 }),
+      mkPriceCond("so_1", "greater_than", { type: "price", priceField: "open" }, { type: "scale_out", sizingBasis: "holding_quantity_pct", value: 30 }),
+    ],
+    groups: [
+      {
+        logic: "OR",
+        conditions: [mkPriceCond("shared_nested", "greater_than", { type: "value", value: 5 })],
+      },
+    ],
+  });
+  assert.deepEqual(validateGraphIntegrity(c5.algorithm.graph), []);
+  const ids = c5.algorithm.graph.nodes.map((n) => n.id);
+  assert.equal(new Set(ids).size, ids.length, "no duplicate node IDs when scale_in and scale_out share conditions/groups");
+  assert.ok(ids.includes("action_scale_in"));
+  assert.ok(ids.includes("action_scale_out"));
+  assert.ok(ids.includes("trading_scale_in_condition_shared_c"));
+  assert.ok(ids.includes("trading_scale_out_condition_shared_c"));
+  // Save & reload remains editor-owned (not foreign)
+  const reloaded = parseYamlToBuilderState(buildYamlString(c5));
+  assert.deepEqual(reloaded.validationErrors, []);
+  assert.equal(hasUnmergeableForeignGraph(reloaded.state), false);
+});
+
+test("R2-BLOCKING-2: editing all 14 templates (without graph) with ELSE IF + state_write produces complete valid graphs", () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, "../../../backtester/templates"),
+    path.resolve(here, "../../../../../../backtester/templates"),
+  ];
+  const templatesDir = candidates.find((dir) => fs.existsSync(dir));
+  assert.ok(templatesDir, `templates directory not found in ${candidates.join(", ")}`);
+  const files = fs
+    .readdirSync(templatesDir)
+    .filter((name) => name.endsWith(".kis.yaml"))
+    .sort();
+  assert.equal(files.length, 14, `expected 14 templates, got ${files.length}`);
+
+  for (const file of files) {
+    const original = fs.readFileSync(path.join(templatesDir, file), "utf8");
+    const parsed = parseYamlToBuilderState(original);
+    assert.deepEqual(parsed.validationErrors, [], `initial parse failed for ${file}`);
+
+    let edited = upsertElseIfBranch(parsed.state, "entry", "b1", "close > 100", "buy");
+    edited = addStateVariable(edited, "audit_flag", "number", 0);
+    edited = upsertStateVariableWrite(edited, "entry", "audit_flag", "1");
+
+    const patchedYaml = editFlowDocument(original, parsed.state, edited);
+    const doc = yaml.load(patchedYaml) as {
+      strategy?: {
+        builder_mode?: string;
+        graph?: {
+          entry_trigger?: string;
+          entrypoints?: Array<{ id?: string; trigger?: string }>;
+          nodes?: Array<{ id?: string; kind?: string }>;
+        };
+      };
+    };
+    assert.equal(doc.strategy?.builder_mode, "algorithm_graph", `${file}: builder_mode`);
+    assert.ok(doc.strategy?.graph?.entry_trigger, `${file}: entry_trigger missing`);
+    assert.ok((doc.strategy?.graph?.entrypoints?.length ?? 0) >= 1, `${file}: entrypoints missing`);
+    assert.ok((doc.strategy?.graph?.nodes?.length ?? 0) > 0, `${file}: nodes empty`);
+    for (const [idx, node] of (doc.strategy?.graph?.nodes ?? []).entries()) {
+      assert.ok(node && typeof node.id === "string" && node.id.length > 0, `${file}: nodes[${idx}].id empty`);
+      assert.ok(node && typeof node.kind === "string" && node.kind.length > 0, `${file}: nodes[${idx}].kind empty`);
+    }
+    const reparsed = parseYamlToBuilderState(patchedYaml);
+    assert.deepEqual(reparsed.validationErrors, [], `reparse failed for ${file}`);
+    assert.equal(hasUnmergeableForeignGraph(reparsed.state), false, `${file}: reparsed should remain editor-owned`);
+  }
+});
+
+test("R2-BLOCKING-3: foreign graph detection catches value mismatch (999 vs 100) and multi-trigger graphs", () => {
+  const base = createStarterState("trend", []);
+  const entryCondId = base.entry.conditions[0].id;
+  // 1) Value mismatch on legacy-style algorithm_graph: graph has 999 while strategy.entry has 100
+  const mismatchedNodes = base.algorithm.graph.nodes.map((node) =>
+    node.id === `entry_condition_${entryCondId}`
+      ? {
+          ...node,
+          data: {
+            mode: "condition",
+            left_type: "price",
+            left_price_field: "close",
+            operator: "greater_than",
+            right_type: "value",
+            right_value: 999,
+          },
+        }
+      : node,
+  );
+  const valueDiverged = {
+    ...base,
+    entry: {
+      logic: "AND" as const,
+      conditions: [
+        {
+          id: entryCondId,
+          left: { type: "price" as const, priceField: "close" as const },
+          operator: "greater_than" as const,
+          right: { type: "value" as const, value: 100 },
+        },
+      ],
+    },
+    algorithm: {
+      ...base.algorithm,
+      builderMode: "algorithm_graph" as const,
+      graph: { ...base.algorithm.graph, nodes: mismatchedNodes },
+    },
+  };
+  assert.equal(hasUnmergeableForeignGraph(valueDiverged), true);
+  // Mutators must refuse to overwrite locked foreign graphs
+  assert.equal(setTriggerSelection(valueDiverged, "session_open"), valueDiverged);
+
+  // 2) Multi-trigger graph (bar_close + session_open)
+  const multiTrigger = {
+    ...base,
+    algorithm: {
+      ...base.algorithm,
+      builderMode: "algorithm_graph" as const,
+      graph: {
+        ...base.algorithm.graph,
+        entrypoints: [
+          { id: "trigger_bar_close", trigger: "bar_close" as const },
+          { id: "trigger_session_open", trigger: "session_open" as const },
+        ],
+        nodes: [
+          ...base.algorithm.graph.nodes,
+          {
+            id: "trigger_session_open",
+            kind: "trigger" as const,
+            title: "Session Open",
+            position: { x: 60, y: 360 },
+            data: { mode: "trigger", trigger: "session_open" },
+          },
+        ],
+      },
+    },
+  };
+  assert.equal(hasUnmergeableForeignGraph(multiTrigger), true);
+
+  // 3) Matching legacy algorithm_graph (same values as stage builder) is NOT locked
+  const matchingLegacy = {
+    ...base,
+    algorithm: { ...base.algorithm, builderMode: "algorithm_graph" as const },
+  };
+  assert.equal(hasUnmergeableForeignGraph(matchingLegacy), false);
+});
+
+test("R2-MINOR-1 & R2-MINOR-3: state writes survive empty conditions and R-multiple take-profit defaults to 2", () => {
+  // R2-MINOR-1: exit state write preserved when all exit conditions & risk rules are removed, then re-wired when condition returns
+  let state = createStarterState("trend", []);
+  state = {
+    ...state,
+    risk: JSON.parse(JSON.stringify(DEFAULT_RISK_MANAGEMENT)),
+  };
+  state = addStateVariable(state, "exit_flag", "number", 0);
+  state = upsertStateVariableWrite(state, "exit", "exit_flag", "0");
+  assert.ok(state.algorithm.graph.nodes.some((n) => n.id === "state_write_exit_exit_flag"));
+
+  // Delete all exit conditions
+  const emptied = syncBuilderModeAndGraph({
+    ...state,
+    exit: { logic: "AND", conditions: [] },
+  });
+  assert.ok(emptied.algorithm.graph.nodes.some((n) => n.id === "state_write_exit_exit_flag"));
+  assert.ok(emptied.algorithm.graph.nodes.some((n) => n.id === "action_sell"));
+  assert.ok(emptied.algorithm.graph.edges.some((e) => e.source === "trading_window" && e.target === "action_sell" && e.branch === "loop"));
+  assert.ok(emptied.algorithm.graph.edges.some((e) => e.source === "action_sell" && e.target === "state_write_exit_exit_flag"));
+  assert.deepEqual(validateGraphIntegrity(emptied.algorithm.graph), []);
+
+  // Re-add an exit condition -> active edge restored and dormant loop edge removed
+  const restored = syncBuilderModeAndGraph({
+    ...emptied,
+    exit: {
+      logic: "AND",
+      conditions: [
+        {
+          id: "c_exit_new",
+          left: { type: "price", priceField: "close" },
+          operator: "less_than",
+          right: { type: "value", value: 90 },
+        },
+      ],
+    },
+  });
+  assert.ok(restored.algorithm.graph.nodes.some((n) => n.id === "state_write_exit_exit_flag"));
+  assert.ok(restored.algorithm.graph.edges.some((e) => e.source === "condition_exit_group" && e.target === "action_sell" && e.branch === "true"));
+  assert.equal(restored.algorithm.graph.edges.some((e) => e.target === "action_sell" && e.branch === "loop"), false);
+  assert.ok(restored.algorithm.graph.edges.some((e) => e.source === "action_sell" && e.target === "state_write_exit_exit_flag"));
+
+  // R2-MINOR-3: setTakeProfitBasis(..., "r_multiple") fills default rMultiple = 2
+  const rMult = setTakeProfitBasis(DEFAULT_RISK_MANAGEMENT.takeProfit, "r_multiple");
+  assert.equal(rMult.basis, "r_multiple");
+  assert.equal(rMult.rMultiple, 2);
 });

@@ -47,6 +47,7 @@ export interface StrategyValidationSummary {
 
 export interface ActiveStrategyContext {
   id: string | null;
+  persisted: boolean;
   name: string;
   yaml: string;
   state: BuilderState;

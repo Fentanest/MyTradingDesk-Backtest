@@ -573,6 +573,7 @@ export default function BacktestPage() {
   }, [selectedId, allStrategies]);
 
   const [savedYaml, setSavedYaml] = useState<string | null>(null);
+  const editorProvidedIdYamlRef = useRef<{ id: string; yaml: string } | null>(null);
   const [handoffName, setHandoffName] = useState("");
   const handoffRequested = useRef(false);
   const [support, setSupport] = useState<StrategyCheckResult | null>(null);
@@ -588,8 +589,27 @@ export default function BacktestPage() {
     }
   }, [activeYaml]);
   useEffect(() => {
-    let active = true; setSavedYaml(null);
-    if (selectedId) void getStrategyYaml(selectedId).then(r => { if (active) { setSavedYaml(r.data.yaml); applyStrategyTimeframe(r.data.yaml); } }).catch(() => { if (active) setError("전략 내용을 불러오지 못했습니다. 다시 선택해 주세요."); });
+    let active = true;
+    if (!selectedId) {
+      setSavedYaml(null);
+      return () => { active = false; };
+    }
+    const provided = editorProvidedIdYamlRef.current;
+    if (provided && provided.id === selectedId) {
+      setSavedYaml(provided.yaml);
+      return () => { active = false; };
+    }
+    setSavedYaml(null);
+    void getStrategyYaml(selectedId)
+      .then((r) => {
+        if (active) {
+          setSavedYaml(r.data.yaml);
+          applyStrategyTimeframe(r.data.yaml);
+        }
+      })
+      .catch(() => {
+        if (active) setError("전략 내용을 불러오지 못했습니다. 다시 선택해 주세요.");
+      });
     return () => { active = false; };
   }, [selectedId, applyStrategyTimeframe]);
   useEffect(() => {
@@ -854,11 +874,13 @@ export default function BacktestPage() {
       setSelectedInterval((curr) => (curr === ctx.effectiveTimeframe ? curr : ctx.effectiveTimeframe));
     }
     lastEditorIdentityRef.current = { id: ctx.id, tf: ctx.effectiveTimeframe };
-    if (ctx.dirty || !ctx.id || ctx.template) {
+    if (!ctx.persisted || ctx.dirty || !ctx.id || ctx.template) {
+      editorProvidedIdYamlRef.current = null;
       setImportedYaml(ctx.yaml);
       setHandoffName(ctx.name);
       setSelectedId(null);
     } else {
+      editorProvidedIdYamlRef.current = { id: ctx.id, yaml: ctx.yaml };
       setImportedYaml(null);
       setSelectedId(ctx.id);
       setSavedYaml(ctx.yaml);
@@ -946,19 +968,31 @@ export default function BacktestPage() {
     const knownStrategyId = strategyId && strategiesRef.current.some(strategy => strategy.id === strategyId) ? strategyId : null;
     const inlineYaml = input?.yaml_content ?? null;
     if (knownStrategyId) {
+      editorProvidedIdYamlRef.current = null;
       setSelectedId(knownStrategyId);
       setImportedYaml(null);
       setHandoffName("");
+      setEditorSelectedId(knownStrategyId);
     } else if (strategyId && !inlineYaml) {
+      editorProvidedIdYamlRef.current = null;
       setSelectedId(strategyId);
       setImportedYaml(null);
       setHandoffName("");
+      setEditorSelectedId(strategyId);
     } else if (inlineYaml) {
       // 최근 실행에서 되살린 인라인 YAML 을 파일 업로드로 오인시키지 않는다.
+      editorProvidedIdYamlRef.current = null;
       setSelectedId(null);
       setImportedYaml(inlineYaml);
       setHandoffName(`최근 실행 전략: ${strategyText(saved.strategy_name) || "이름 미확인"}`);
+      setEditorExternalOpen({
+        key: Date.now(),
+        yaml: inlineYaml,
+        notice: `최근 실행 전략('${strategyText(saved.strategy_name) || "복원 전략"}')을 편집기에 불러왔습니다.`,
+        asNewCopy: true,
+      });
     } else {
+      editorProvidedIdYamlRef.current = null;
       setSelectedId(strategyId);
       setImportedYaml(null);
       setHandoffName("");

@@ -299,8 +299,10 @@ export function StrategyFlowEditor({
 
   // Notify host workbench on state/YAML changes
   useEffect(() => {
+    const persisted = Boolean(artifact && !artifact.template && !artifact.readonly);
     onActiveStrategyChange?.({
-      id: artifact?.id ?? state.metadata.id ?? null,
+      id: persisted ? artifact!.id : null,
+      persisted,
       name: state.metadata.name,
       yaml,
       state,
@@ -313,9 +315,7 @@ export function StrategyFlowEditor({
       validation,
     });
   }, [
-    artifact?.id,
-    artifact?.readonly,
-    artifact?.source_sha256,
+    artifact,
     dirty,
     effectiveTimeframe,
     intentSummary,
@@ -484,7 +484,7 @@ export function StrategyFlowEditor({
   }, [applyOpenedYaml, artifact, confirmIfDirty, externalOpenRequest]);
 
   const mutateState = useCallback((updater: (prev: BuilderState) => BuilderState) => {
-    setState((prev) => syncBuilderModeAndGraph(updater(prev)));
+    setState((prev) => (hasUnmergeableForeignGraph(prev) ? prev : syncBuilderModeAndGraph(updater(prev))));
     setNotice("");
   }, []);
 
@@ -715,7 +715,7 @@ export function StrategyFlowEditor({
   };
 
   const handleAddStateVar = (name: string, valueType: BuilderStateVariable["valueType"], initialValue: ParamValue) => {
-    setState((prev) => addStateVariable(prev, name, valueType, initialValue));
+    setState((prev) => (hasUnmergeableForeignGraph(prev) ? prev : addStateVariable(prev, name, valueType, initialValue)));
   };
 
   const updateGroup = (stage: "entry" | "trading" | "exit", next: BuilderConditionGroup) => {
@@ -1030,7 +1030,12 @@ export function StrategyFlowEditor({
       <div className={`sfe-body ${renderSignalPreview && dockLayout === "right" ? "sfe-body--right" : ""}`}>
         {renderSignalPreview && dockLayout !== "right" && previewNode}
 
-        <div className="sfe-flow-column" style={isForeignGraph ? { opacity: 0.72, pointerEvents: "none" } : undefined}>
+        <div
+          className="sfe-flow-column"
+          inert={isForeignGraph ? true : undefined}
+          aria-disabled={isForeignGraph || undefined}
+          style={isForeignGraph ? { opacity: 0.72, pointerEvents: "none" } : undefined}
+        >
           {/* Top Ingredients Tray (사용 재료) */}
           <IngredientsTray
             indicators={state.indicators}
@@ -1054,7 +1059,9 @@ export function StrategyFlowEditor({
               value={currentTrigger}
               onChange={(e) =>
                 setState((prev) =>
-                  setTriggerSelection(prev, e.target.value as BuilderState["algorithm"]["graph"]["entryTrigger"]),
+                  hasUnmergeableForeignGraph(prev)
+                    ? prev
+                    : setTriggerSelection(prev, e.target.value as BuilderState["algorithm"]["graph"]["entryTrigger"]),
                 )
               }
             >
@@ -1131,7 +1138,7 @@ export function StrategyFlowEditor({
                 <button
                   type="button"
                   className="sfe-mini-btn sfe-mini-btn--danger"
-                  onClick={() => setState((prev) => removeGraphNode(prev, node.id))}
+                  onClick={() => setState((prev) => (hasUnmergeableForeignGraph(prev) ? prev : removeGraphNode(prev, node.id)))}
                 >
                   삭제
                 </button>
@@ -1159,7 +1166,9 @@ export function StrategyFlowEditor({
                       setError(problem);
                       return;
                     }
-                    setState((prev) => addExpressionConditionNode(prev, "entry", exprDraftText.trim()));
+                    setState((prev) =>
+                      hasUnmergeableForeignGraph(prev) ? prev : addExpressionConditionNode(prev, "entry", exprDraftText.trim()),
+                    );
                     setExprDraftStage(null);
                     setExprDraftText("");
                   }}
@@ -1408,7 +1417,7 @@ export function StrategyFlowEditor({
                     <button
                       type="button"
                       className="sfe-mini-btn sfe-mini-btn--danger"
-                      onClick={() => setState((prev) => removeStateVariableWrite(prev, w.id))}
+                      onClick={() => setState((prev) => (hasUnmergeableForeignGraph(prev) ? prev : removeStateVariableWrite(prev, w.id)))}
                     >
                       제거
                     </button>
@@ -1440,6 +1449,7 @@ export function StrategyFlowEditor({
                       onClick={() => {
                         const cleanName = sanitizeStateVariableName(stateWriteVar);
                         setState((prev) => {
+                          if (hasUnmergeableForeignGraph(prev)) return prev;
                           const withVar = addStateVariable(prev, cleanName, "number", 0);
                           return upsertStateVariableWrite(withVar, "entry", cleanName, stateWriteExpr.trim() || "1");
                         });
@@ -1475,7 +1485,7 @@ export function StrategyFlowEditor({
                       <button
                         type="button"
                         className="sfe-mini-btn sfe-mini-btn--danger"
-                        onClick={() => setState((prev) => removeElseIfBranch(prev, node.id))}
+                        onClick={() => setState((prev) => (hasUnmergeableForeignGraph(prev) ? prev : removeElseIfBranch(prev, node.id)))}
                       >
                         제거
                       </button>
@@ -1517,7 +1527,9 @@ export function StrategyFlowEditor({
                             }
                           }
                           setState((prev) =>
-                            upsertElseIfBranch(prev, "entry", Date.now().toString(36), trimmed || "true", elseAction),
+                            hasUnmergeableForeignGraph(prev)
+                              ? prev
+                              : upsertElseIfBranch(prev, "entry", Date.now().toString(36), trimmed || "true", elseAction),
                           );
                           setElseDraftOpen(null);
                           setElseExpr("");
@@ -1614,7 +1626,7 @@ export function StrategyFlowEditor({
                 <button
                   type="button"
                   className="sfe-mini-btn sfe-mini-btn--danger"
-                  onClick={() => setState((prev) => removeGraphNode(prev, node.id))}
+                  onClick={() => setState((prev) => (hasUnmergeableForeignGraph(prev) ? prev : removeGraphNode(prev, node.id)))}
                 >
                   삭제
                 </button>
@@ -1655,7 +1667,9 @@ export function StrategyFlowEditor({
                       setError(problem);
                       return;
                     }
-                    setState((prev) => addExpressionConditionNode(prev, "exit", exprDraftText.trim()));
+                    setState((prev) =>
+                      hasUnmergeableForeignGraph(prev) ? prev : addExpressionConditionNode(prev, "exit", exprDraftText.trim()),
+                    );
                     setExprDraftStage(null);
                     setExprDraftText("");
                   }}
@@ -1690,7 +1704,7 @@ export function StrategyFlowEditor({
                     <button
                       type="button"
                       className="sfe-mini-btn sfe-mini-btn--danger"
-                      onClick={() => setState((prev) => removeStateVariableWrite(prev, w.id))}
+                      onClick={() => setState((prev) => (hasUnmergeableForeignGraph(prev) ? prev : removeStateVariableWrite(prev, w.id)))}
                     >
                       제거
                     </button>
@@ -1722,6 +1736,7 @@ export function StrategyFlowEditor({
                       onClick={() => {
                         const cleanName = sanitizeStateVariableName(stateWriteVar);
                         setState((prev) => {
+                          if (hasUnmergeableForeignGraph(prev)) return prev;
                           const withVar = addStateVariable(prev, cleanName, "number", 0);
                           return upsertStateVariableWrite(withVar, "exit", cleanName, stateWriteExpr.trim() || "0");
                         });
@@ -1757,7 +1772,7 @@ export function StrategyFlowEditor({
                       <button
                         type="button"
                         className="sfe-mini-btn sfe-mini-btn--danger"
-                        onClick={() => setState((prev) => removeElseIfBranch(prev, node.id))}
+                        onClick={() => setState((prev) => (hasUnmergeableForeignGraph(prev) ? prev : removeElseIfBranch(prev, node.id)))}
                       >
                         제거
                       </button>
@@ -1812,7 +1827,9 @@ export function StrategyFlowEditor({
                             }
                           }
                           setState((prev) =>
-                            upsertElseIfBranch(prev, "exit", Date.now().toString(36), trimmed || "true", elseAction),
+                            hasUnmergeableForeignGraph(prev)
+                              ? prev
+                              : upsertElseIfBranch(prev, "exit", Date.now().toString(36), trimmed || "true", elseAction),
                           );
                           setElseDraftOpen(null);
                           setElseExpr("");
