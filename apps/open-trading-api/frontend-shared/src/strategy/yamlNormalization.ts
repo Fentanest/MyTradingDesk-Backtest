@@ -567,15 +567,25 @@ export function isValidOrEmptyHhmm(raw?: string | null): boolean {
 }
 
 export function humanizeYamlBuildError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const markLine = (err as { mark?: { line?: unknown } } | null)?.mark?.line;
+  if (typeof markLine === "number" && Number.isInteger(markLine) && markLine >= 0) {
+    return `YAML 문법 오류입니다 (${markLine + 1}행). 들여쓰기와 콜론(:) 형식을 확인해 주세요.`;
+  }
+  const raw = (err instanceof Error ? err.message : typeof err === "string" ? err : "").trim();
   const code = raw.split(":", 1)[0]?.trim() ?? "";
   switch (code) {
     case "BETWEEN_BOUNDS_INVALID":
       return "범위(사이) 조건의 하한은 상한 이하의 값이어야 합니다.";
     case "BETWEEN_BOUNDS_MISSING":
       return "범위(사이) 조건의 하한과 상한을 모두 입력해 주세요.";
+    case "BETWEEN_SCALAR_UNSUPPORTED":
+      return "범위(사이) 조건에는 우변 배수/보정을 함께 사용할 수 없습니다.";
+    case "BETWEEN_BOUNDS_UNEXPECTED":
+      return "범위(사이) 외의 조건에는 하한·상한을 지정할 수 없습니다.";
     case "TREND_LOOKBACK_INVALID":
       return "연속 상승·하락 봉 수는 2~2000 사이의 정수 또는 $매개변수여야 합니다.";
+    case "TREND_LOOKBACK_UNEXPECTED":
+      return "연속 상승·하락 외의 조건에는 연속 봉 수(lookback_bars)를 지정할 수 없습니다.";
     case "SLOPE_BARS_INVALID":
       return "좌변 기울기 봉 수는 2~2000 사이의 정수 또는 $매개변수여야 합니다.";
     case "COMPARE_DIV_ZERO":
@@ -586,9 +596,40 @@ export function humanizeYamlBuildError(err: unknown): string {
       return "시간 조건(연속·이내) 봉 수는 1~2000 사이의 정수 또는 $매개변수여야 합니다.";
     case "RHS_MISSING":
       return "비교할 기준값(우변)을 입력해 주세요.";
+    case "RHS_AMBIGUOUS":
+      return "비교 기준값(compare_to / value)은 하나만 지정해 주세요.";
+    case "RHS_UNEXPECTED":
+      return "연속 상승·하락 조건에는 비교 기준값을 지정할 수 없습니다.";
     case "TIMEFRAME_UNSUPPORTED":
       return "봉 주기 형식을 확인해 주세요(예: 1m, 5m, 1d).";
+    case "SCHEMA_VERSION_UNSUPPORTED":
+      return "지원하지 않는 전략 파일 버전입니다(1.0~1.2만 지원).";
+    case "RISK_LEGACY_KEY_REMOVED":
+      return "더 이상 사용하지 않는 이전 버전 위험 관리 항목이 포함되어 있습니다.";
+    case "RISK_FIELD_INVALID":
+      return "위험 관리 설정값의 범위 또는 필수 항목을 확인해 주세요.";
+    case "RISK_NODE_CONFIG_MISSING":
+      return "그래프 위험 관리 노드에 짝이 되는 보호 규칙 설정이 없습니다.";
+    case "POSITION_SIZING_INVALID":
+      return "진입 비중·수량(position_sizing) 설정값을 확인해 주세요.";
+    case "ORDER_FIELD_INVALID":
+      return "주문 방식(strategy.order) 설정값을 확인해 주세요.";
+    case "STATE_SEMANTICS_UNRESOLVED":
+      return "상태 변수 범위(per_symbol) 또는 저장 방식을 확인해 주세요.";
+    case "UNKNOWN_EXECUTION_KEY":
+      return "알 수 없는 전략 설정 키가 포함되어 있습니다.";
+    case "OPERATOR_UNSUPPORTED":
+      return "지원하지 않는 비교 연산자입니다.";
+    case "EXECUTION_TYPE_MISMATCH":
+      return "전략 항목의 자료형(숫자·문자열·목록·매핑)이 올바르지 않습니다.";
+    case "REFERENCE_AMBIGUOUS":
+      return "중복되거나 모호한 지표 별칭(alias)이 있습니다.";
+    case "CONDITION_GROUP_DEPTH_EXCEEDED":
+      return "조건 괄호 중첩 깊이는 최대 4단계까지 허용됩니다.";
+    case "OUTPUT_ALIAS_CONFLICT":
+      return "지표 출력(output) 지정이 서로 충돌합니다.";
     default:
+      if (/[가-힣]/.test(raw)) return raw;
       return "입력 중인 조건 값을 확인해 주세요.";
   }
 }

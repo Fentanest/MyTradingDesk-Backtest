@@ -332,6 +332,11 @@ export function TokenConditionComposer({
   const [slopeBarsDraft, setSlopeBarsDraft] = useState<string>(() =>
     condition.slopeBars !== undefined ? String(condition.slopeBars) : "",
   );
+  const [stageActionValueDraft, setStageActionValueDraft] = useState<string>(() =>
+    condition.stageAction && condition.stageAction.type !== "none"
+      ? String(condition.stageAction.value ?? "")
+      : "",
+  );
 
   useEffect(() => {
     const idChanged = prevCondIdRef.current !== condition.id;
@@ -377,6 +382,13 @@ export function TokenConditionComposer({
       }
       return String(condition.compareScalar);
     });
+    setStageActionValueDraft((prev) => {
+      if (!condition.stageAction || condition.stageAction.type === "none") return "";
+      if (idChanged) return String(condition.stageAction.value ?? "");
+      return draftMatchesOperandValue(prev, condition.stageAction.value)
+        ? prev
+        : String(condition.stageAction.value ?? "");
+    });
   }, [
     condition.id,
     condition.lookbackBars,
@@ -387,6 +399,8 @@ export function TokenConditionComposer({
     condition.slopeBars,
     condition.compareOperation,
     condition.compareScalar,
+    condition.stageAction?.type,
+    condition.stageAction?.value,
   ]);
   const hasAdvancedScope = Boolean(
     (condition.candleScope?.seriesTarget && condition.candleScope.seriesTarget !== "self") ||
@@ -836,13 +850,23 @@ export function TokenConditionComposer({
                   type="text"
                   className="ds-input"
                   style={{ width: 80 }}
-                  value={String(condition.stageAction.value)}
+                  value={stageActionValueDraft}
                   onChange={(e) => {
-                    const raw = e.target.value.trim();
+                    const raw = e.target.value;
+                    setStageActionValueDraft(raw);
+                    const trimmed = raw.trim();
+                    const nextVal: number | string =
+                      trimmed === ""
+                        ? ""
+                        : trimmed.startsWith("$")
+                          ? trimmed
+                          : Number.isFinite(Number(trimmed))
+                            ? Number(trimmed)
+                            : trimmed;
                     onUpdate({
                       stageAction: {
                         ...condition.stageAction!,
-                        value: raw.startsWith("$") ? raw : Number.isFinite(Number(raw)) ? Number(raw) : raw,
+                        value: nextVal,
                       },
                     });
                   }}

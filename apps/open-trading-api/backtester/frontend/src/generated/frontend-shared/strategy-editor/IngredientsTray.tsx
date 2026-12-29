@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Plus, X } from "../ui/icons";
 import type { ParamValue } from "../strategy/file-types";
 import type {
@@ -8,9 +8,60 @@ import type {
   BuilderRuntimeParam,
   BuilderStateVariable,
 } from "../strategy/builder-types";
-import { INDICATORS, getIndicatorById } from "../strategy/constants";
+import { INDICATORS, PARAM_REF, getIndicatorById } from "../strategy/constants";
 import { formatIndicatorChipLabel, sanitizeParamName } from "./token-composer";
 import { createIndicatorInstance } from "./flow-model";
+
+function draftMatchesNumericOrParam(draft: string, val: ParamValue | undefined): boolean {
+  const trimmed = draft.trim();
+  if (val === undefined) return trimmed === "";
+  if (typeof val === "number") {
+    return trimmed !== "" && Number.isFinite(Number(trimmed)) && Number(trimmed) === val;
+  }
+  return trimmed === String(val);
+}
+
+function IndicatorParamInput({
+  value,
+  defaultValue,
+  paramType,
+  onChange,
+}: {
+  value: ParamValue | undefined;
+  defaultValue: ParamValue;
+  paramType: "number" | "string" | "boolean";
+  onChange: (next: ParamValue) => void;
+}) {
+  const [draft, setDraft] = useState<string>(() => String(value ?? defaultValue));
+
+  useEffect(() => {
+    const target = value ?? defaultValue;
+    setDraft((prev) => (draftMatchesNumericOrParam(prev, target) ? prev : String(target)));
+  }, [value, defaultValue]);
+
+  return (
+    <input
+      type="text"
+      className="ds-input"
+      style={{ width: 92 }}
+      value={draft}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        const trimmed = raw.trim();
+        if (trimmed === "") {
+          onChange("");
+        } else if (trimmed.startsWith("$")) {
+          onChange(trimmed);
+        } else if (paramType === "number" && Number.isFinite(Number(trimmed))) {
+          onChange(Number(trimmed));
+        } else {
+          onChange(trimmed);
+        }
+      }}
+    />
+  );
+}
 
 interface IngredientsTrayProps {
   indicators: BuilderIndicator[];
@@ -25,7 +76,7 @@ interface IngredientsTrayProps {
   onRemoveStateVar: (name: string) => void;
 }
 
-const POPULAR_INDICATOR_IDS = ["sma", "ema", "rsi", "macd", "bbands", "atr", "highest", "lowest", "adx", "stochastic"];
+const POPULAR_INDICATOR_IDS = ["sma", "ema", "rsi", "macd", "bollinger", "atr", "highest", "lowest", "adx", "stochastic"];
 
 interface ParamDraft {
   originalName?: string;
@@ -88,6 +139,10 @@ export function IngredientsTray({
         ];
     return list.filter((d): d is NonNullable<typeof d> => Boolean(d)).slice(0, 30);
   })();
+
+  const effectiveNewIndId = filteredCatalog.some((d) => d.id === newIndId)
+    ? newIndId
+    : (filteredCatalog[0]?.id ?? newIndId);
 
   const handleCreateIndicator = (indicatorId: string) => {
     const inst = createIndicatorInstance(indicatorId, indicators);
@@ -351,7 +406,7 @@ export function IngredientsTray({
             종류 선택
             <select
               className="ds-select"
-              value={newIndId}
+              value={effectiveNewIndId}
               onChange={(e) => setNewIndId(e.target.value)}
             >
               {filteredCatalog.map((def) => (
@@ -361,7 +416,7 @@ export function IngredientsTray({
               ))}
             </select>
           </label>
-          <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" onClick={() => handleCreateIndicator(newIndId)}>
+          <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" onClick={() => handleCreateIndicator(effectiveNewIndId)}>
             추가
           </button>
           <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setPopover("none")}>
@@ -395,28 +450,59 @@ export function IngredientsTray({
                   ))}
                 </select>
               ) : (
-                <input
-                  type="text"
-                  className="ds-input"
-                  style={{ width: 92 }}
-                  value={String(editingIndicator.params[p.name] ?? p.default)}
-                  onChange={(e) => {
-                    const raw = e.target.value.trim();
-                    const parsed: ParamValue = raw.startsWith("$")
-                      ? raw
-                      : raw !== "" && Number.isFinite(Number(raw))
-                        ? Number(raw)
-                        : raw;
+                <IndicatorParamInput
+                  key={`${editingIndicator.alias}:${p.name}`}
+                  value={editingIndicator.params[p.name]}
+                  defaultValue={p.default}
+                  paramType={p.type}
+                  onChange={(parsed) =>
                     onUpdateIndicator(
                       editingIndicator.alias,
                       { ...editingIndicator.params, [p.name]: parsed },
                       editingIndicator.output,
-                    );
-                  }}
+                    )
+                  }
                 />
               )}
             </label>
           ))}
+          {editingIndDef.params.map((p) => {
+            if (p.type !== "number" || p.options) return null;
+            const val = editingIndicator.params[p.name];
+            if (val === undefined) return null;
+            const paramLabel = p.description || p.name;
+            if (
+              val === "" ||
+              (typeof val === "string" && !PARAM_REF.test(val.trim())) ||
+              (typeof val === "number" && !Number.isFinite(val))
+            ) {
+              return (
+                <span
+                  key={`err:${p.name}`}
+                  role="alert"
+                  style={{ fontSize: 12, color: "var(--ds-danger)", flexBasis: "100%" }}
+                >
+                  {paramLabel}: 숫자 또는 $매개변수를 입력해 주세요.
+                </span>
+              );
+            }
+            if (
+              typeof val === "number" &&
+              ((p.min !== undefined && val < p.min) || (p.max !== undefined && val > p.max))
+            ) {
+              return (
+                <span
+                  key={`warn:${p.name}`}
+                  role="status"
+                  data-testid="indicator-param-range-warning"
+                  style={{ fontSize: 12, color: "var(--ds-warning)", flexBasis: "100%" }}
+                >
+                  {paramLabel}: 권장 범위({p.min ?? "-"} ~ {p.max ?? "-"})를 벗어났습니다.
+                </span>
+              );
+            }
+            return null;
+          })}
           {editingIndDef.outputs.length > 1 && (
             <label className="sfe-field">
               출력선

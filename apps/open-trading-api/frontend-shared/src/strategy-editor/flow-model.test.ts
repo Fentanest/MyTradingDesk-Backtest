@@ -1110,3 +1110,49 @@ test("R5-BLOCKING-1: humanizeYamlBuildError maps all intermediate condition erro
     true,
   );
 });
+
+test("R6-MINOR-3: humanizeYamlBuildError translates YAML syntax, missing strategy, and all schema/semantic error codes to Korean", () => {
+  // 1) js-yaml YAMLException with mark.line
+  let syntaxErr: unknown;
+  try {
+    yaml.load("version: '1.2'\nstrategy:\n  id: [unclosed");
+  } catch (e) {
+    syntaxErr = e;
+  }
+  const syntaxMsg = humanizeYamlBuildError(syntaxErr);
+  assert.match(syntaxMsg, /YAML 문법 오류입니다 \(\d+행\)/);
+  assert.equal(/[A-Z]{3,}_[A-Z]{3,}/.test(syntaxMsg), false);
+
+  // 2) Missing strategy section (Korean error from parseYamlToBuilderState preserved directly)
+  let missingStratErr: unknown;
+  try {
+    parseYamlToBuilderState("version: '1.2'\nmetadata:\n  name: NoStrategy\n");
+  } catch (e) {
+    missingStratErr = e;
+  }
+  const missingStratMsg = humanizeYamlBuildError(missingStratErr);
+  assert.equal(missingStratMsg, "strategy 섹션이 필요합니다");
+
+  // 3) All document error codes map to Korean without raw English codes
+  const codeCases: Array<[string, string]> = [
+    ["BETWEEN_BOUNDS_INVALID: strategy.entry.conditions[0]", "하한은 상한 이하"],
+    ["SCHEMA_VERSION_UNSUPPORTED: version=\"9.9\"", "전략 파일 버전"],
+    ["RISK_LEGACY_KEY_REMOVED: risk.adaptive_exit", "이전 버전 위험 관리"],
+    ["RISK_FIELD_INVALID: risk.stop_loss.percent", "위험 관리 설정값"],
+    ["RISK_NODE_CONFIG_MISSING: strategy.graph.nodes.r1", "보호 규칙 설정"],
+    ["POSITION_SIZING_INVALID: strategy.position_sizing.value", "진입 비중·수량"],
+    ["ORDER_FIELD_INVALID: strategy.order.offset_pct", "주문 방식"],
+    ["STATE_SEMANTICS_UNRESOLVED: strategy.state.scope", "상태 변수 범위"],
+    ["UNKNOWN_EXECUTION_KEY: strategy.foo", "알 수 없는 전략 설정 키"],
+    ["OPERATOR_UNSUPPORTED: strategy.entry.conditions[0].operator", "비교 연산자"],
+    ["EXECUTION_TYPE_MISMATCH: strategy.params", "자료형"],
+    ["REFERENCE_AMBIGUOUS: strategy.indicators[1].alias", "지표 별칭"],
+    ["CONDITION_GROUP_DEPTH_EXCEEDED: strategy.entry.groups[0]", "중첩 깊이"],
+    ["OUTPUT_ALIAS_CONFLICT: strategy.entry.conditions[0]", "지표 출력"],
+  ];
+  for (const [raw, expectedSubstring] of codeCases) {
+    const out = humanizeYamlBuildError(new Error(raw));
+    assert.ok(out.includes(expectedSubstring), `${raw} -> got "${out}", expected to include "${expectedSubstring}"`);
+    assert.equal(/[A-Z]{2,}_[A-Z]{2,}/.test(out), false, `${raw} -> raw code leaked in "${out}"`);
+  }
+});

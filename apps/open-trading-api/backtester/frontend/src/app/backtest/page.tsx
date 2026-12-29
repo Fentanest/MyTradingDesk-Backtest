@@ -931,6 +931,7 @@ export default function BacktestPage() {
       if (prev && prev.sessionKey !== ctx.sessionKey) {
         setParamOverrides({});
         setParameterGridText("");
+        setRestoreStrategyWarning(null);
       }
       const hasRunParam = typeof window !== "undefined" && new URL(window.location.href).searchParams.has("run");
       const shouldSyncTimeframe = prev
