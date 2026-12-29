@@ -218,7 +218,20 @@ export function StrategyEditor({
       externalOpenRequest={externalOpenRequest}
       strategyOpenRequest={strategyOpenRequest}
       onActiveStrategyChange={onActiveStrategyChange}
-      onStrategiesMutated={() => workbenchStore.notifyStrategiesChanged()}
+      onStrategiesMutated={(event) => {
+        if (event.kind === "deleted") {
+          workbenchStore.clearSelectedStrategyIfMatches(event.id);
+          if (typeof window !== "undefined") {
+            const url = new URL(window.location.href);
+            if (url.searchParams.get("id") === event.id) {
+              url.searchParams.delete("id");
+              const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+              window.history.replaceState(null, "", nextUrl);
+            }
+          }
+        }
+        workbenchStore.notifyStrategiesChanged();
+      }}
       extraToolbarActions={extraToolbarActions}
       renderSignalPreview={({ yaml, canPreview, effectiveTimeframe }) => (
         <SignalPreviewPanel

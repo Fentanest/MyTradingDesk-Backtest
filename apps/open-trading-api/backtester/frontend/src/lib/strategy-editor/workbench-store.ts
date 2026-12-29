@@ -94,6 +94,8 @@ export const workbenchStore = {
   },
   notifyStrategyDeleted(id: string, name?: string) {
     emit({
+      ...(currentState.selectedStrategyId === id ? { selectedStrategyId: null } : {}),
+      ...(currentState.activeStrategyId === id ? { activeStrategyId: null } : {}),
       deletedStrategyEvent: {
         id,
         name,
@@ -102,6 +104,12 @@ export const workbenchStore = {
       },
       strategiesRefreshKey: currentState.strategiesRefreshKey + 1,
     });
+  },
+  clearSelectedStrategyIfMatches(id: string) {
+    const next: Partial<WorkbenchSyncState> = {};
+    if (currentState.selectedStrategyId === id) next.selectedStrategyId = null;
+    if (currentState.activeStrategyId === id) next.activeStrategyId = null;
+    if (Object.keys(next).length > 0) emit(next);
   },
   requestNewStrategy() {
     emit({

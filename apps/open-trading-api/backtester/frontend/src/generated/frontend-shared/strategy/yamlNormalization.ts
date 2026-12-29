@@ -630,6 +630,8 @@ export function humanizeYamlBuildError(err: unknown): string {
       return "지표 출력(output) 지정이 서로 충돌합니다.";
     default:
       if (/[가-힣]/.test(raw)) return raw;
+      if (/metadata\.name\s+is\s+required/i.test(raw)) return "전략 이름(metadata.name)을 입력해 주세요.";
+      if (/at least one of strategy\.entry/i.test(raw)) return "매수·분할·매도 조건 또는 그래프 노드를 하나 이상 추가해 주세요.";
       return "입력 중인 조건 값을 확인해 주세요.";
   }
 }

@@ -186,6 +186,7 @@ export function StrategyFlowEditor({
     strategyOrderOffsetModeOf(initialState.strategyOrder),
   );
   const [notice, setNotice] = useState("");
+  const [staleBaseWarning, setStaleBaseWarning] = useState("");
   const [error, setError] = useState("");
   const [bgError, setBgError] = useState("");
   const [dialogError, setDialogError] = useState("");
@@ -228,6 +229,10 @@ export function StrategyFlowEditor({
   const pendingCancelRef = useRef<(() => void) | null>(null);
   const bypassUnloadRef = useRef(false);
   const openSeqRef = useRef(0);
+  const mutationSeqRef = useRef(0);
+  const latestMutationArtifactRef = useRef<
+    Map<string, { seq: number; artifact: StrategyYamlArtifact }>
+  >(new Map());
   const fetchingTargetIdRef = useRef<string | null>(null);
   const cancelInFlightFetch = useCallback((onlyIfTargetId?: string) => {
     if (onlyIfTargetId !== undefined && fetchingTargetIdRef.current !== onlyIfTargetId) {
@@ -289,6 +294,13 @@ export function StrategyFlowEditor({
     buildError: string | null;
   } => {
     const fallbackYaml = lastValidYamlRef.current || baseDoc?.source || "";
+    if (!state.metadata.name.trim()) {
+      return {
+        yaml: fallbackYaml,
+        outputRisk: undefined,
+        buildError: "전략 이름을 입력해 주세요.",
+      };
+    }
     for (const ind of state.indicators) {
       const indDef = getIndicatorById(ind.indicatorId);
       if (!indDef) continue;
@@ -672,6 +684,7 @@ export function StrategyFlowEditor({
         setArtifact(loadedArtifact);
         bumpSessionKey();
         setSavedSource(loadedArtifact || options?.preserveClean ? normalizedSource : "");
+        setStaleBaseWarning("");
       }
       setShowTradingBlock(hasAnyCondition(nextState.trading));
       setSizingOpen(Boolean(nextState.positionSizing?.enabled));
@@ -705,11 +718,16 @@ export function StrategyFlowEditor({
       fetchingTargetIdRef.current = id;
       const stateBeforeFetch = stateRef.current;
       const wasDirtyBeforeFetch = dirtyRef.current;
+      const mutationSeqBeforeFetch = mutationSeqRef.current;
       setFetchBusy(true);
       setError("");
       try {
-        const loaded = await api.getStrategyYaml(id);
+        let loaded = await api.getStrategyYaml(id);
         if (seq !== openSeqRef.current) return { outcome: "cancelled" };
+        const newer = latestMutationArtifactRef.current.get(id);
+        if (newer && newer.seq > mutationSeqBeforeFetch && newer.artifact.source_sha256 !== loaded.source_sha256) {
+          loaded = newer.artifact;
+        }
         fetchingTargetIdRef.current = null;
         setFetchBusy(false);
         const editedDuringFetch =
@@ -774,9 +792,11 @@ export function StrategyFlowEditor({
   );
 
   const handleOpenTemplate = useCallback(
-    async (id: string) => {
+    async (id: string, options?: { alreadyConfirmedDirty?: boolean }) => {
       const seq = ++openSeqRef.current;
       fetchingTargetIdRef.current = id;
+      const stateBeforeFetch = stateRef.current;
+      const wasDirtyBeforeFetch = dirtyRef.current;
       setFetchBusy(true);
       setError("");
       try {
@@ -784,6 +804,20 @@ export function StrategyFlowEditor({
         if (seq !== openSeqRef.current) return;
         fetchingTargetIdRef.current = null;
         setFetchBusy(false);
+        const editedDuringFetch =
+          dirtyRef.current &&
+          (stateRef.current !== stateBeforeFetch ||
+            (!options?.alreadyConfirmedDirty && wasDirtyBeforeFetch));
+        if (editedDuringFetch) {
+          if (unsavedDialogOpenRef.current) return;
+          const confirmed = await new Promise<"proceed" | "saved" | "cancelled">((resolve) => {
+            confirmIfDirtyRef.current(
+              () => resolve(savedBeforeProceedRef.current ? "saved" : "proceed"),
+              () => resolve("cancelled"),
+            );
+          });
+          if (confirmed === "cancelled" || seq !== openSeqRef.current) return;
+        }
         const ok = applyOpenedYaml(
           tpl.yaml,
           {
@@ -837,12 +871,14 @@ export function StrategyFlowEditor({
         closeInternalDialog?: boolean;
       },
     ) => {
+      latestMutationArtifactRef.current.delete(deletedId);
       cancelInFlightFetch(deletedId);
       setLastDeleted({ id: deletedId, name: deletedName });
       if (!opts.isDeletedStrategyOpen) {
         setNotice(`'${deletedName}' 전략을 목록에서 삭제했습니다. 현재 편집 중인 내용은 유지됩니다.`);
         return;
       }
+      setStaleBaseWarning("");
       if (opts.hasUnsavedEdits) {
         if (opts.closeInternalDialog) {
           setDeleteDialogOpen(false);
@@ -1013,13 +1049,19 @@ export function StrategyFlowEditor({
     setError("");
     if (options?.fromUnsavedDialog) setDialogError("");
     setNotice("");
+    setStaleBaseWarning("");
     try {
       const saved = await api.saveStrategyYaml(id, nextYaml, expectedHash);
+      latestMutationArtifactRef.current.set(saved.id, {
+        seq: ++mutationSeqRef.current,
+        artifact: saved,
+      });
       setLastDeleted((prev) => (prev?.id === saved.id ? null : prev));
       await refreshLists();
       onStrategiesMutated?.({ kind: wasTemplate ? "duplicated" : "saved", id: saved.id });
       if (sessionKeyRef.current !== sessionAtSave) {
         if (artifactRef.current?.id === saved.id) {
+          const alreadyOnSavedVersion = artifactRef.current.source_sha256 === saved.source_sha256;
           artifactRef.current = saved;
           setArtifact(saved);
           setSavedSource(saved.yaml);
@@ -1029,11 +1071,17 @@ export function StrategyFlowEditor({
             setOrderOffsetUnit(strategyOrderOffsetModeOf(targetState.strategyOrder));
             lastOpenedYamlRef.current = saved.yaml;
             lastValidYamlRef.current = saved.yaml;
+            setStaleBaseWarning("");
+            setNotice(
+              wasTemplate ? `'${saved.name}' 새 전략으로 복제 저장했습니다.` : `'${saved.name}' 전략을 저장했습니다.`,
+            );
+          } else if (alreadyOnSavedVersion) {
+            setStaleBaseWarning("");
             setNotice(
               wasTemplate ? `'${saved.name}' 새 전략으로 복제 저장했습니다.` : `'${saved.name}' 전략을 저장했습니다.`,
             );
           } else {
-            setNotice(
+            setStaleBaseWarning(
               `'${saved.name}' 전략의 앞서 요청한 저장이 서버에 반영되었습니다. 현재 화면은 이전 버전에서 수정 중이므로 그대로 [저장]하면 현재 화면 내용으로 덮어쓰며, 둘 다 남기려면 [복제]를 사용하세요.`,
             );
           }
@@ -1114,6 +1162,7 @@ export function StrategyFlowEditor({
         setBaseDoc({ source: saved.yaml, state: cloned });
         setSavedSource(saved.yaml);
         bumpSessionKey();
+        setStaleBaseWarning("");
         setNotice(`'${saved.name}' 전략으로 복제했습니다.`);
       } else {
         setNotice(`'${saved.name}' 전략을 목록에 복제 저장했습니다. 현재 편집 중인 내용은 유지됩니다.`);
@@ -1193,6 +1242,7 @@ export function StrategyFlowEditor({
       setShowTradingBlock(false);
       setSizingOpen(false);
       setTemplateDialogOpen(false);
+      setStaleBaseWarning("");
       setNotice(`'${starter.metadata.name}' 초안을 열었습니다.`);
     });
   };
@@ -1300,6 +1350,10 @@ export function StrategyFlowEditor({
       setError("");
       try {
         const restored = await api.restoreVersion!(targetIdAtCall, versionId, expectedHash);
+        latestMutationArtifactRef.current.set(restored.id, {
+          seq: ++mutationSeqRef.current,
+          artifact: restored,
+        });
         setLastDeleted((prev) => (prev?.id === restored.id ? null : prev));
         await refreshLists();
         onStrategiesMutated?.({ kind: "saved", id: restored.id });
@@ -1322,6 +1376,7 @@ export function StrategyFlowEditor({
             setYamlDialogOpen(false);
           }
         } else if (isRestoredStrategyOpen) {
+          const alreadyOnRestoredVersion = artifactRef.current?.source_sha256 === restored.source_sha256;
           artifactRef.current = restored;
           setArtifact(restored);
           setSavedSource(restored.yaml);
@@ -1331,9 +1386,14 @@ export function StrategyFlowEditor({
           } catch {
             setBaseDoc(null);
           }
-          setNotice(
-            `'${restored.name}' 서버 파일이 선택한 버전으로 복원되었습니다. 현재 편집 중인 수정 내용은 유지되며 바로 [저장]하거나 [복제]할 수 있습니다.`,
-          );
+          if (alreadyOnRestoredVersion) {
+            setStaleBaseWarning("");
+            setNotice(`'${restored.name}' 전략을 선택한 버전으로 복원했습니다.`);
+          } else {
+            setStaleBaseWarning(
+              `'${restored.name}' 서버 파일이 선택한 버전으로 복원되었습니다. 현재 편집 중인 수정 내용은 유지되며 바로 [저장]하거나 [복제]할 수 있습니다.`,
+            );
+          }
         } else {
           setNotice(`'${restored.name}' 전략을 선택한 버전으로 복원했습니다. 현재 편집 중인 내용은 유지됩니다.`);
         }
@@ -1513,7 +1573,7 @@ export function StrategyFlowEditor({
               const wasDirty = dirtyRef.current;
               confirmIfDirty(() => {
                 if (templateIds.has(id) && !userStrategies.some((s) => s.id === id)) {
-                  void handleOpenTemplate(id);
+                  void handleOpenTemplate(id, { alreadyConfirmedDirty: wasDirty });
                 } else {
                   void openStrategyById(id, { alreadyConfirmedDirty: wasDirty });
                 }
@@ -1552,6 +1612,7 @@ export function StrategyFlowEditor({
                   ...(!artifact || isTemplate ? { id: generateStrategySlug(name, existingIds) } : {}),
                 },
               }));
+              setNotice("");
             }}
           />
           <span className="sfe-slug-pill">{state.metadata.id}</span>
@@ -1714,6 +1775,18 @@ export function StrategyFlowEditor({
           <span style={{ whiteSpace: "pre-wrap" }}>{error}</span>
           <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setError("")}>
             닫기
+          </button>
+        </div>
+      )}
+      {staleBaseWarning && (
+        <div className="sfe-banner" role="status" data-testid="strategy-stale-base-warning">
+          <span>{staleBaseWarning}</span>
+          <button
+            type="button"
+            className="ds-btn ds-btn--secondary ds-btn--sm"
+            onClick={() => setStaleBaseWarning("")}
+          >
+            확인
           </button>
         </div>
       )}
@@ -2667,8 +2740,9 @@ export function StrategyFlowEditor({
                 className="sfe-template-card"
                 onClick={() => {
                   cancelInFlightFetch();
+                  const wasDirty = dirtyRef.current;
                   confirmIfDirty(() => {
-                    void handleOpenTemplate(tpl.id);
+                    void handleOpenTemplate(tpl.id, { alreadyConfirmedDirty: wasDirty });
                   });
                 }}
               >

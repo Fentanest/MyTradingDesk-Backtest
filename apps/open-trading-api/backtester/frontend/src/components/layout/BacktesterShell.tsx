@@ -31,6 +31,7 @@ import { formatMobileBadgeCount } from "@/lib/mobile-nav-badge";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
 import { useFocusTrap } from "@/generated/frontend-shared/hooks/use-focus-trap";
 import { buildYamlString, cloneStrategyWithNewId, parseYamlToBuilderState } from "@/generated/frontend-shared/strategy-editor/flow-model";
+import { humanizeYamlBuildError } from "@/generated/frontend-shared/strategy/yamlNormalization";
 import { useWorkbenchSync, workbenchStore } from "@/lib/strategy-editor/workbench-store";
 import "./shell-redesign.css";
 
@@ -193,7 +194,9 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
       const loaded = await getStrategyYaml(id);
       const parsed = parseYamlToBuilderState(loaded.data.yaml);
       if (parsed.validationErrors.length > 0) {
-        setTreeError(`전략을 복제할 수 없습니다: ${parsed.validationErrors[0]}`);
+        const firstErr = parsed.validationErrors[0];
+        const msg = /[가-힣]/.test(firstErr) ? firstErr : humanizeYamlBuildError(firstErr);
+        setTreeError(`전략을 복제할 수 없습니다: ${msg}`);
         return;
       }
       const allIds = [...userStrategies.map((s) => s.id), ...templateItems.map((t) => t.id)];

@@ -1096,10 +1096,18 @@ test("R5-BLOCKING-1: humanizeYamlBuildError maps all intermediate condition erro
   assert.equal(rhsEmpty.ok, false);
   assert.equal(rhsEmpty.error, "비교할 기준값(우변)을 입력해 주세요.");
 
-  // 7) Direct code mapping for TIMEFRAME_UNSUPPORTED & fallback
+  // 7) Direct code mapping for TIMEFRAME_UNSUPPORTED, required-field English messages & fallback
   assert.equal(
     humanizeYamlBuildError(new Error("TIMEFRAME_UNSUPPORTED: bad")),
     "봉 주기 형식을 확인해 주세요(예: 1m, 5m, 1d).",
+  );
+  assert.equal(
+    humanizeYamlBuildError(new Error("metadata.name is required")),
+    "전략 이름(metadata.name)을 입력해 주세요.",
+  );
+  assert.equal(
+    humanizeYamlBuildError(new Error("at least one of strategy.entry, strategy.trading, strategy.exit, or strategy.graph.nodes is required")),
+    "매수·분할·매도 조건 또는 그래프 노드를 하나 이상 추가해 주세요.",
   );
   assert.equal(humanizeYamlBuildError(new Error("UNKNOWN_SOMETHING")), "입력 중인 조건 값을 확인해 주세요.");
 
