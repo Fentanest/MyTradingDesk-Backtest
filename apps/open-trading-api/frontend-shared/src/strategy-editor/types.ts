@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import type { BuilderState } from "../strategy/builder-types";
 import type { CanonicalStrategyTimeframe } from "../strategy/strategy-timeframes";
 
@@ -87,12 +86,12 @@ export interface SignalPreviewSlotContext {
   onChangeDockLayout: (next: SignalPreviewDockLayout) => void;
 }
 
-export interface StrategyFlowEditorProps {
+export interface StrategyFlowEditorProps<TSlot = unknown> {
   productMode: "backtest" | "wts";
   defaultShowLiveOptions: boolean;
   api: StrategyEditorApiAdapter;
   /** Optional live buy/sell signal preview dock (provided in Backtest, omitted in WTS). */
-  renderSignalPreview?: (ctx: SignalPreviewSlotContext) => ReactNode;
+  renderSignalPreview?: (ctx: SignalPreviewSlotContext) => TSlot;
   /** Controlled selection trigger from host sidebar tree (e.g. BacktesterShell). */
   selectedStrategyId?: string | null;
   /** Counter bumped on each sidebar click so re-selecting the same ID still reloads. */
@@ -115,7 +114,7 @@ export interface StrategyFlowEditorProps {
   /** Optional callback fired after save / duplicate / delete mutations so host tree refreshes. */
   onStrategiesMutated?: (event: { kind: "saved" | "deleted" | "duplicated"; id: string }) => void;
   /** Optional legacy WTS workspace custom-strategies section rendered beneath the flow. */
-  legacyCustomStrategiesSlot?: ReactNode;
+  legacyCustomStrategiesSlot?: TSlot;
   /** External initial YAML to open (e.g. from legacy migration or handoff). */
   externalOpenRequest?: { key: number; yaml: string; notice?: string; asNewCopy?: boolean; preserveClean?: boolean } | null;
   /** Atomic host-driven strategy/inline open request with dirty-confirmation settlement callback. */
@@ -135,5 +134,5 @@ export interface StrategyFlowEditorProps {
     ) => void;
   } | null;
   /** Optional extra action buttons rendered at the right of the editor toolbar (e.g. Run Backtest). */
-  extraToolbarActions?: ReactNode;
+  extraToolbarActions?: TSlot;
 }

@@ -55,11 +55,12 @@ test("LIVE3 완료 결과는 다른 메뉴에 다녀와도 다시 열리고 일�
   }, jobId);
   await page.goto(`${gateway}/backtest/backtest`);
   await expect(page.getByTestId("backtest-result-header")).toBeVisible();
+  await page.locator("details", { hasText: "구간 분리·거래 순서 검증" }).locator("> summary").click();
   await expect(page.getByText(/캔들 날짜 기준/)).toBeVisible();
 
-  await menuLink(page, "봉 수집 설정").click();
+  await menuLink(page, "내 수집 종목").click();
   await expect(page).toHaveURL(/\/backtest\/collection-targets/);
-  await menuLink(page, "백테스트").click();
+  await menuLink(page, "백테스트 · 전략").click();
   await expect(page).toHaveURL(/\/backtest\/backtest/);
   await expect(page.getByTestId("backtest-result-header")).toBeVisible();
   await expect(page.getByText("실행 결과가 없습니다")).toHaveCount(0);

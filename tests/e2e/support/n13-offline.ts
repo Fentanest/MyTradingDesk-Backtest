@@ -7,9 +7,10 @@
  * page.route가 없으면 실패한다.
  */
 
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { expect, test as base } from "@playwright/test";
+import { expect, test as base, type Request } from "@playwright/test";
 
 type NetworkCounters = {
   fixtureRequests: number;
@@ -29,14 +30,109 @@ function json(body: unknown, status = 200) {
   return { status, contentType: "application/json", body: JSON.stringify(body) };
 }
 
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function extractMultipartFileAndContext(request: Request): { source: string; context: string } {
+  const raw = request.postDataBuffer()?.toString("utf8") ?? "";
+  const contentType = request.headers()["content-type"] ?? "";
+  const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  if (boundaryMatch) {
+    const boundary = boundaryMatch[1] ?? boundaryMatch[2];
+    let source: string | null = null;
+    let context: string | null = null;
+    for (const part of raw.split(`--${boundary}`)) {
+      const sepIdx = part.indexOf("\r\n\r\n");
+      if (sepIdx === -1) continue;
+      const headers = part.slice(0, sepIdx);
+      const body = part.slice(sepIdx + 4).replace(/\r\n$/, "");
+      if (/\bname="file"/.test(headers)) source = body;
+      else if (/\bname="context"/.test(headers)) context = body;
+    }
+    if (source !== null || context !== null) {
+      return { source: source ?? "", context: context ?? "{}" };
+    }
+  }
+  const fileMatch = raw.match(/filename="[^"]+"\r\nContent-Type:[^\r]+\r\n\r\n([\s\S]*?)\r\n--/);
+  const ctxMatch = raw.match(/name="context"\r\n\r\n([^\r]*)/);
+  return {
+    source: fileMatch ? fileMatch[1] : raw,
+    context: ctxMatch ? ctxMatch[1] : "{}",
+  };
+}
+
 const deniedReadOwners: Array<[RegExp, string]> = [
   [/^\/api\/symbols(\/|$)/, "symbol search read"],
   [/^\/api\/backtest(\/|$)/, "backtester inactive job read"],
 ];
 
-function fixtureFor(method: string, url: URL) {
+function fixtureFor(method: string, url: URL, request: Request) {
   const pathname = url.pathname.replace(/^\/(backtest)(?=\/api\/)/, "");
+  if (method === "POST") {
+    if (pathname === "/api/strategy/signal-preview") {
+      return {
+        kind: "fixture" as const,
+        response: json({
+          status: "success",
+          candles: [],
+          indicators: [],
+          signals: [],
+          meta: {
+            market: "kr",
+            symbol: "005930",
+            timeframe: "1d",
+            timezone: "Asia/Seoul",
+            bar_count: 0,
+            truncated: false,
+            warnings: [],
+          },
+        }),
+      };
+    }
+    if (pathname === "/api/backtest/check") {
+      const rawBody = request.postData() ?? "";
+      let yamlContent = "";
+      try {
+        const parsed = request.postDataJSON() as { yaml_content?: unknown } | null;
+        if (parsed && typeof parsed.yaml_content === "string") yamlContent = parsed.yaml_content;
+      } catch {
+        yamlContent = "";
+      }
+      return {
+        kind: "fixture" as const,
+        response: json({
+          data: {
+            source_hash: sha256Hex(yamlContent),
+            context_hash: sha256Hex(rawBody),
+            document: { valid: true },
+            execution: { target: "rust", status: "supported" },
+          },
+        }),
+      };
+    }
+    if (pathname === "/api/files/validate") {
+      const { source, context } = extractMultipartFileAndContext(request);
+      return {
+        kind: "fixture" as const,
+        response: json({
+          success: true,
+          data: {
+            valid: true,
+            source_hash: sha256Hex(source),
+            context_hash: sha256Hex(context),
+            document: { valid: true },
+            execution: { target: "rust", status: "supported" },
+          },
+        }),
+      };
+    }
+    return { kind: "mutation" as const, pathname };
+  }
   if (method !== "GET") return { kind: "mutation" as const, pathname };
+  if (pathname === "/api/system/ops-session") return { kind: "fixture" as const, response: json({ authenticated: true, required: false }) };
+  if (pathname === "/api/system/ops/candle-ingestion/collectors/status") return { kind: "fixture" as const, response: json({ paused: false, drained: false, maintenance: false, observed_at: "2026-12-20T00:00:00Z" }) };
+  if (pathname === "/api/universes") return { kind: "fixture" as const, response: json({ universes: [] }) };
   if (pathname === "/api/strategies") return { kind: "fixture" as const, response: json({ strategies: [] }) };
   if (pathname === "/api/files/templates") return { kind: "fixture" as const, response: json({ success: true, data: [], templates: [], total: 0 }) };
   // 백테스트 화면이 입력 후보마다 부르는 증권사 오류 영향 요약: 오류 없음으로 고정한다(영향 표시가 필요한 spec 은 자체 page.route 가 우선한다).
@@ -87,7 +183,7 @@ export const test = base.extend<{ n13Network: NetworkCounters }>({
         counters.fixtureRequests += 1;
         return route.fulfill(json({ status: "success", data: { user: "n13-fixture", mode: "prod", count: 0, entries: [] } }));
       }
-      const match = fixtureFor(request.method(), url);
+      const match = fixtureFor(request.method(), url, request);
       if (match.kind === "fixture") {
         counters.fixtureRequests += 1;
         return route.fulfill(match.response);

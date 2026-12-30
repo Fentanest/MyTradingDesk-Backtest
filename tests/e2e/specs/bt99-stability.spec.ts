@@ -10,17 +10,39 @@ test.use({ actionTimeout: 10_000, launchOptions: { executablePath: process.env.P
 
 test('초기 자본 0 입력 시 실행이 막히고 시장 전환 시 기본 자본으로 돌아온다', async ({ page }, info) => {
   await page.goto(`${base}/backtest/backtest`, { waitUntil: 'domcontentloaded' });
-  const field = page.locator('.ds-field', { hasText: '초기 자본' }).locator('input');
-  await expect(field).toHaveValue('100000000');
-  await field.fill('0');
+  const closePopovers = async () => {
+    if ((await page.locator('.se-bt-popover').count()) > 0) {
+      await page.keyboard.press('Escape');
+      await expect(page.locator('.se-bt-popover')).toHaveCount(0);
+    }
+  };
+  const openSettings = async () => {
+    await closePopovers();
+    await page.locator('[data-popover="settings"] > button').click();
+  };
+  const openStock = async () => {
+    await closePopovers();
+    await page.locator('[data-popover="stock"] > button').click();
+  };
+  const field = () => page.locator('#backtest-popover-settings .ds-field', { hasText: '초기 자본' }).locator('input');
+
+  await openSettings();
+  await expect(field()).toHaveValue('100000000');
+  await field().fill('0');
   await expect(page.getByTestId(info.project.name === 'mobile-chromium' ? 'backtest-mobile-run-button' : 'backtest-run-button')).toBeDisabled();
+
+  await openStock();
   await page.locator('#backtest-market').selectOption('us');
-  await expect(field).toHaveValue('100000');
+  await openSettings();
+  await expect(field()).toHaveValue('100000');
+
+  await openStock();
   await page.locator('#backtest-market').selectOption('kr');
-  await expect(field).toHaveValue('100000000');
+  await openSettings();
+  await expect(field()).toHaveValue('100000000');
 });
 
-test('전략을 열면 "전략을 열었습니다." 메시지가 유지된다', async ({ page }) => {
+test('전략을 열면 "전략을 열었습니다." 메시지가 유지된다', async ({ page, isMobile }) => {
   await page.route('**/*', async route => {
     const req = route.request(), api = new URL(req.url()).pathname.replace(/^\/backtest(?=\/api\/)/, '');
     const reply = (json: unknown) => route.fulfill({ json });
@@ -36,7 +58,12 @@ test('전략을 열면 "전략을 열었습니다." 메시지가 유지된다', 
   });
   await page.goto(`${base}/backtest/strategies`);
   await expect(page).toHaveURL(/\/backtest\/backtest\?tab=design/);
-  await page.getByRole('complementary', { name: '백테스터 탐색' }).getByRole('button', { name: 'BT99 전략', exact: true }).click();
+  if (isMobile) {
+    await page.locator('[data-popover="strategy"] > button').click();
+    await page.getByTestId('backtest-strategy-select').selectOption('bt99_s');
+  } else {
+    await page.getByRole('complementary', { name: '백테스터 탐색' }).getByRole('button', { name: 'BT99 전략', exact: true }).click();
+  }
   await expect(page.getByTestId('strategy-flow-editor')).toContainText('불러왔습니다.');
   await page.waitForTimeout(500);
   await expect(page.getByTestId('strategy-flow-editor')).toContainText('불러왔습니다.');

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -148,7 +148,7 @@ export function StrategyFlowEditor({
   externalOpenRequest,
   strategyOpenRequest,
   extraToolbarActions,
-}: StrategyFlowEditorProps) {
+}: StrategyFlowEditorProps<ReactNode>) {
   const initialState = useMemo(() => createStarterState("trend", []), []);
   const [state, setState] = useState<BuilderState>(initialState);
   const [baseDoc, setBaseDoc] = useState<{ source: string; state: BuilderState } | null>(null);

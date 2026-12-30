@@ -122,9 +122,9 @@ test("BLOCKING-1/2/3/4: graph sync wires risks, sequential ELSE IF, post-action 
     ...state.risk,
     stopLoss: { enabled: true, percent: 5, basis: "entry_pct" },
     takeProfit: { enabled: true, percent: 12, basis: "entry_pct" },
-    trailingStop: { enabled: true, percent: 4 },
+    trailingStop: { enabled: true, percent: 4, bullPercent: null, activationProfitPct: null },
     breakEven: { enabled: true, percent: 3 },
-    timeStop: { enabled: true, maxBars: 10 },
+    timeStop: { enabled: true, forceExitAtHhmm: "", maxBars: 10 },
   };
   state = addStateVariable(state, "my flag", "number", 0);
   state = upsertStateVariableWrite(state, "entry", "my flag", "1");
@@ -149,7 +149,7 @@ test("BLOCKING-1/2/3/4: graph sync wires risks, sequential ELSE IF, post-action 
   // Trailing stop with activationProfitPct omits risk_trailing_stop so it won't bypass activation threshold
   const activated = syncBuilderModeAndGraph({
     ...state,
-    risk: { ...state.risk, trailingStop: { enabled: true, percent: 4, activationProfitPct: 5 } },
+    risk: { ...state.risk, trailingStop: { enabled: true, percent: 4, bullPercent: null, activationProfitPct: 5 } },
   });
   assert.equal(activated.algorithm.graph.nodes.some((n) => n.id === "risk_trailing_stop"), false);
   // Trailing stop with basis: "atr" also omits risk_trailing_stop (executed via protection.trail)
@@ -157,7 +157,7 @@ test("BLOCKING-1/2/3/4: graph sync wires risks, sequential ELSE IF, post-action 
     ...state,
     risk: {
       ...state.risk,
-      trailingStop: { enabled: true, percent: 0, basis: "atr", atrPeriod: 14, atrMultiplier: 2 },
+      trailingStop: { enabled: true, percent: 0, bullPercent: null, activationProfitPct: null, basis: "atr", atrPeriod: 14, atrMultiplier: 2 },
     },
   });
   assert.equal(atrTrailing.algorithm.graph.nodes.some((n) => n.id === "risk_trailing_stop"), false);
@@ -268,7 +268,8 @@ test("MAJOR-8: foreign graph detection and deep ingredient usage cleanup", () =>
   const stateUsages = findIngredientUsages(withDerived, "state", "my_flag");
   assert.ok(stateUsages.length > 0);
   const cleanedState = removeIngredientWithUsages(withDerived, "state", "my_flag");
-  assert.equal(cleanedState.algorithm.state?.variables?.length ?? 0, 0);
+  assert.equal(cleanedState.algorithm.stateVariables.some((v) => v.name === "my_flag"), false);
+  assert.equal(findIngredientUsages(cleanedState, "state", "my_flag").length, 0);
 });
 
 test("R2-BLOCKING-1: trading action groups wire common conditions, nested groups, NOT, and separate scale_in/scale_out IDs", () => {
@@ -1239,7 +1240,7 @@ test("R8: isIntegerIndicatorParam, toggleVolatilityTarget disable sanitization, 
     risk: {
       ...base.risk,
       stopLoss: { enabled: true, basis: "atr" as const, percent: 5, atrPeriod: undefined, atrMultiplier: undefined },
-      trailingStop: { enabled: true, percent: Number.NaN },
+      trailingStop: { enabled: true, percent: Number.NaN, bullPercent: null, activationProfitPct: null },
       takeProfit: { enabled: true, basis: "r_multiple" as const, percent: 10, rMultiple: undefined },
       timeStop: { enabled: true, forceExitAtHhmm: "", maxBars: Number.NaN, maxDays: null },
     },

@@ -78,10 +78,12 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
       waitUntil: "domcontentloaded",
     });
     await expect(page.locator(".ds-topbar-title")).toHaveText(
-      "백테스트 워크벤치",
+      "백테스트 · 전략",
     );
-    await expect(page.getByRole("heading", { name: "백테스트 실행", level: 1 })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "백테스트 · 전략 워크벤치", level: 1 })).toBeVisible();
+    await page.locator('[data-popover="strategy"] > button').click();
     await expect(page.getByTestId("backtest-strategy-select")).toBeVisible();
+    await page.locator('[data-popover="stock"] > button').click();
     await expect(page.getByTestId("backtest-stock-search-input")).toBeVisible();
     await expect(page.getByTestId("backtest-run-button")).toBeVisible();
     // 엔진 출처 문구는 화면에서 제거됐다(단일 엔진) — 옛 문구가 되살아나지 않는지만 확인한다.
@@ -93,6 +95,7 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ strategies: [] }) });
     });
     await page.goto(`${gateway}/backtest/backtest`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("workbench-tab-results").click();
     await expect(page.getByTestId("backtest-empty-result")).toBeVisible();
 
     // 셸에서 성과·체결 링크가 사라졌으므로 hash 이동으로 앵커 계약을 검증한다.
@@ -102,6 +105,12 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
     await expect(results).toBeFocused();
     await expect(results).toHaveClass(/ds-backtest-anchor-highlight/);
     const main = page.locator(".ds-backtester-main");
+    await page.setViewportSize({ width: 1280, height: 420 });
+    await page.evaluate(() => {
+      const target = document.getElementById("backtest-results");
+      target?.scrollIntoView({ behavior: "auto", block: "start" });
+      target?.focus({ preventScroll: true });
+    });
     await expect
       .poll(() =>
         main.evaluate((node) => ({
@@ -116,7 +125,14 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
     await page.mouse.wheel(0, -2000);
     await expect.poll(() => main.evaluate((node) => node.scrollTop)).toBe(0);
     await expect(results).toBeFocused();
+    await page.setViewportSize({ width: 1280, height: 720 });
 
+    await page.getByRole("button", { name: "종목 선택 열기", exact: true }).click();
+    await expect(page.locator("#backtest-popover-stock")).toBeVisible();
+    await expect(page.locator("#backtest-popover-stock")).toHaveAttribute("role", "dialog");
+    await page.locator('[data-popover="strategy"] > button').click();
+    await page.getByTestId("backtest-strategy-select").selectOption("");
+    await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "전략 선택 열기", exact: true }).click();
     await expect(page.locator("#backtest-popover-strategy")).toBeVisible();
     await expect(page.locator("#backtest-popover-strategy")).toHaveAttribute("role", "dialog");
@@ -168,15 +184,19 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
       }));
       await page.goto(`${gateway}/backtest/backtest`, { waitUntil: "domcontentloaded" });
       await expect(page.getByTestId("backtest-result-header")).toBeVisible();
+      // 거래 0건 결과는 기본적으로 타점 차트 탭이 선택되므로 자산 곡선 탭으로 전환한다.
+      await page.getByRole("tab", { name: "자산 곡선", exact: true }).click();
       const chart = page.locator(".ds-backtest-equity-card");
       await chart.scrollIntoViewIfNeeded();
+      await page.getByTestId("backtest-advanced-analysis").locator("> summary").click();
       if (market === "kr") {
         await expect(chart.locator(".ds-backtest-chart-legend")).toContainText("KOSPI");
-        await expect(page.getByText("KOSPI 기준", { exact: true })).toHaveCount(1);
+        await expect(page.getByTestId("backtest-advanced-analysis").getByText("KOSPI 기준", { exact: true })).toHaveCount(1);
         await expect(chart.locator(".recharts-surface").first()).toContainText("1.2억");
       } else {
         await expect(chart).not.toContainText("KOSPI");
-        await expect(page.getByText("비교 지수 미제공", { exact: true })).toHaveCount(1);
+        await expect(page.getByTestId("backtest-kpi-grid").getByText("비교 지수 미제공", { exact: true })).toHaveCount(1);
+        await expect(page.getByTestId("backtest-advanced-analysis").getByText("비교 지수 미제공", { exact: true })).toHaveCount(1);
         await expect(chart.locator(".recharts-surface").first()).toContainText("$");
         await expect(chart.locator(".recharts-area")).toHaveCount(1);
       }

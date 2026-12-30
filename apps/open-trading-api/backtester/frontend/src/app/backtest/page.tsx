@@ -1004,6 +1004,11 @@ export default function BacktestPage() {
     previousResult.current = result;
   }, [settingsKey, result]);
   const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (error && !result && !isRunning) {
+      setWorkbenchTab("results");
+    }
+  }, [error, result, isRunning]);
   const [tradesOpen, setTradesOpen] = useState(false);
   const [tradesPage, setTradesPage] = useState(0);
   const [compareJobId, setCompareJobId] = useState("");
@@ -1120,7 +1125,7 @@ export default function BacktestPage() {
         setSelectedId(null);
         setImportedYaml(loadedYaml ?? inlineYaml);
         setHandoffName(`최근 실행 전략: ${strategyText(saved.strategy_name) || "이름 미확인"}`);
-      } else {
+      } else if (!live) {
         editorProvidedIdYamlRef.current = null;
         setSelectedId(strategyId);
         setImportedYaml(null);
@@ -2678,7 +2683,7 @@ export default function BacktestPage() {
                 </div>
 
                 <div role="tabpanel" id="se-bt-panel-equity" hidden={resultTab !== "equity"} className="ds-stack se-bt-chart-stage">
-                  {chartData.length > 0 && (
+                  {workbenchTab === "results" && resultTab === "equity" && chartData.length > 0 && (
                     <EquityChart
                       key={result.run_id}
                       chartData={chartData}
@@ -3270,7 +3275,7 @@ export default function BacktestPage() {
           <button
             type="button"
             data-testid="backtest-mobile-result-button"
-            onClick={() => { setResultCollapsed(false); scrollToSection(resultSectionRef.current); }}
+            onClick={() => { switchWorkbenchTab("results"); setResultCollapsed(false); window.requestAnimationFrame(() => scrollToSection(resultSectionRef.current)); }}
             disabled={!result && !error}
             className="ds-btn ds-btn--secondary ds-btn--sm"
           >
