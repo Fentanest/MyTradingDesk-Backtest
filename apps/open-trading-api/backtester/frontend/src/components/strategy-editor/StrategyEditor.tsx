@@ -8,6 +8,7 @@ import type {
   StrategyFlowEditorProps,
 } from "@/generated/frontend-shared/strategy-editor/types";
 import { normalizeStrategyTimeframe } from "@/generated/frontend-shared/strategy/strategy-timeframes";
+import { humanizeServerValidationError } from "@/generated/frontend-shared/strategy/yamlNormalization";
 import { parseYamlToBuilderState } from "@/lib/strategy-editor/document";
 import {
   deleteStrategyYaml,
@@ -34,6 +35,22 @@ import { strategyCheckErrorSummary } from "@/components/backtest/StrategyCheckDe
 import { wtsIssueText } from "@/lib/strategy-editor/wts-compat";
 import { resolveBacktestSession, resolveBacktestVenue } from "@/lib/api/backtest-run-check";
 import type { UsOrderWindow } from "@/types";
+
+function rethrowWithFirstErrorDetail(err: unknown, fallback: string): never {
+  const firstErr = (err as { payload?: { first_error?: { message?: unknown } } } | null)?.payload?.first_error;
+  const detailMsg = typeof firstErr?.message === "string" ? firstErr.message.trim() : "";
+  if (detailMsg) {
+    const detail = humanizeServerValidationError(detailMsg);
+    const baseMsg = err instanceof Error && err.message ? err.message.trim() : fallback;
+    if (/[가-힣]/.test(baseMsg) && !baseMsg.includes(detail)) {
+      throw new Error(`${baseMsg} (${detail})`);
+    }
+    if (!/[가-힣]/.test(baseMsg)) {
+      throw new Error(detail);
+    }
+  }
+  throw err;
+}
 
 interface StrategyEditorProps {
   selectedStrategyId?: string | null;
@@ -113,8 +130,12 @@ export function StrategyEditor({
         };
       },
       async saveStrategyYaml(id, yaml, expectedSha256) {
-        const res = await saveStrategyYaml(id, yaml, expectedSha256 ?? null);
-        return res.data;
+        try {
+          const res = await saveStrategyYaml(id, yaml, expectedSha256 ?? null);
+          return res.data;
+        } catch (err) {
+          rethrowWithFirstErrorDetail(err, "전략을 저장하지 못했습니다.");
+        }
       },
       async deleteStrategyYaml(id, expectedSha256) {
         await deleteStrategyYaml(id, expectedSha256 ?? null);
@@ -199,7 +220,11 @@ export function StrategyEditor({
         return detail.yaml;
       },
       async restoreVersion(id, versionId, expectedSha256) {
-        return restoreStrategyVersion(id, versionId, expectedSha256);
+        try {
+          return await restoreStrategyVersion(id, versionId, expectedSha256);
+        } catch (err) {
+          rethrowWithFirstErrorDetail(err, "버전 복원에 실패했습니다.");
+        }
       },
     };
   }, [defaultDates.endDate, defaultDates.startDate]);

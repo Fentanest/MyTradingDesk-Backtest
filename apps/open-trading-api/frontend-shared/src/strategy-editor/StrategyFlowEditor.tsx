@@ -1276,7 +1276,9 @@ export function StrategyFlowEditor({
           if (hSeq !== historySeqRef.current) return;
           setVersions([]);
           const msg = err instanceof Error ? err.message : "버전 이력을 불러오지 못했습니다.";
-          if (yamlDialogOpenRef.current) setYamlDialogError(msg);
+          if (yamlDialogOpenRef.current) {
+            setYamlDialogError((prev) => (prev && !prev.includes(msg) ? `${prev}\n${msg}` : msg));
+          }
           setError(msg);
         }
       }
@@ -1360,12 +1362,13 @@ export function StrategyFlowEditor({
         ? artifactRef.current.name
         : strategies.find((s) => s.id === targetIdAtCall)?.name ?? lastDeleted?.name) || targetIdAtCall;
     cancelInFlightFetch();
-    const isRestoringDeleted = !artifact || artifact.id !== targetIdAtCall || isTemplate;
-    const expectedHash = isRestoringDeleted ? null : artifact.source_sha256;
     const run = async () => {
       const seqAtStart = (cancelInFlightFetch(), openSeqRef.current);
       const sessionAtStart = sessionKeyRef.current;
       const stateAtStart = stateRef.current;
+      const live = artifactRef.current;
+      const expectedHash =
+        live && !live.readonly && !live.template && live.id === targetIdAtCall ? live.source_sha256 : null;
       beginMutate();
       setError("");
       if (yamlDialogOpenRef.current) setYamlDialogError("");
@@ -1375,7 +1378,7 @@ export function StrategyFlowEditor({
           seq: ++mutationSeqRef.current,
           sha256: restored.source_sha256,
         });
-        setYamlDialogError("");
+        if (sessionKeyRef.current === sessionAtStart) setYamlDialogError("");
         setLastDeleted((prev) => (prev?.id === restored.id ? null : prev));
         await refreshLists();
         onStrategiesMutated?.({ kind: "saved", id: restored.id });

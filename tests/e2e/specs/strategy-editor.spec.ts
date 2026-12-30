@@ -5092,3 +5092,300 @@ watch_bot:
   await expect(yamlDlg.getByTestId('yaml-dialog-error')).toHaveCount(0);
   await yamlDlg.getByRole('button', { name: '닫기', exact: true }).click();
 });
+
+test('R17 (BT): R16-MINOR-1 저장 후 이동 CAS 첫 시도 200 복원·참고 1 백그라운드 복원 시 B 오류 보존·참고 3 복원 422 상세·참고 4 늦은 이력 503 오류 병기', async ({ page }) => {
+  test.setTimeout(90_000);
+  const makeYaml = (id: string, name: string, value: number) => `version: "1.2"
+metadata:
+  name: ${name}
+  description: R17 BT ${id}
+  tags: []
+strategy:
+  id: ${id}
+  category: trend
+  builder_mode: stage_builder
+  indicators:
+    - id: sma
+      alias: sma_fast
+      params: { period: 5, source: close }
+      output: value
+  entry:
+    logic: AND
+    conditions:
+      - indicator: sma_fast
+        operator: greater_than
+        value: ${value}
+  exit:
+    logic: OR
+    conditions: []
+watch_bot:
+  signal_timeframe: 1d
+`;
+  const stratAInitial = makeYaml('strat_r17_a', '전략 R17A', 100);
+  const stratARestored = makeYaml('strat_r17_a', '전략 R17A 복원본', 777);
+  const stratBInitial = makeYaml('strat_r17_b', '전략 R17B', 200);
+  const docs = new Map<string, string>([
+    ['strat_r17_a', stratAInitial],
+    ['strat_r17_b', stratBInitial],
+  ]);
+
+  const putLog: Array<{ id: string; status: number; expectedSha?: string | null; savedSha?: string }> = [];
+  const restoreLog: Array<{ id: string; status: number; expectedSha?: string | null }> = [];
+  let restore422ForId: string | null = null;
+
+  // Barrier for holding restoreVersion on A (참고 1)
+  let holdRestoreId: string | null = null;
+  let restoreArrivedId: string | null = null;
+  let releaseRestoreResolve: (() => void) | null = null;
+  let holdRestorePromise: Promise<void> | null = null;
+  const armHoldRestore = (id: string) => {
+    holdRestoreId = id;
+    restoreArrivedId = null;
+    holdRestorePromise = new Promise<void>((r) => { releaseRestoreResolve = r; });
+  };
+  const releaseHoldRestore = () => {
+    releaseRestoreResolve?.();
+    holdRestoreId = null;
+    releaseRestoreResolve = null;
+    holdRestorePromise = null;
+  };
+
+  // Barrier for holding listVersions 503 (참고 4)
+  let holdVersions503 = false;
+  let versionsArrivedCount = 0;
+  let releaseVersionsResolve: (() => void) | null = null;
+  let holdVersionsPromise: Promise<void> | null = null;
+  const armHoldVersions503 = () => {
+    holdVersions503 = true;
+    versionsArrivedCount = 0;
+    holdVersionsPromise = new Promise<void>((r) => { releaseVersionsResolve = r; });
+  };
+  const releaseHoldVersions503 = () => {
+    releaseVersionsResolve?.();
+    holdVersions503 = false;
+    releaseVersionsResolve = null;
+    holdVersionsPromise = null;
+  };
+
+  const waitWithTimeout = (p: Promise<void> | null, ms: number) =>
+    p ? Promise.race([p, new Promise<void>((r) => setTimeout(r, ms))]) : Promise.resolve();
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const api = new URL(req.url()).pathname.replace(/^\/backtest(?=\/api\/)/, '');
+    if (!api.startsWith('/api/')) return route.fallback();
+    const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+    if (api === '/api/system/ops-session') return reply({ authenticated: true, required: false });
+    if (api === '/api/strategy/signal-preview') {
+      return reply({
+        status: 'success',
+        candles: [],
+        indicators: [],
+        signals: [],
+        meta: { market: 'kr', symbol: '005930', timeframe: '1d', timezone: 'Asia/Seoul', bar_count: 0, truncated: false, warnings: [] },
+      });
+    }
+    if (api === '/api/backtest/confirmed-end-date') return reply({ data: { end_date: '2026-06-30' } });
+    if (api === '/api/candles/provider-bad-rows/summary') {
+      return reply({ schema_version: 2, unhandled_gap_count: 0, approved_excluded_gap_count: 0 });
+    }
+    if (api === '/api/strategies') {
+      return reply({
+        strategies: [...docs.entries()].map(([id, y]) => ({
+          id,
+          name: y.match(/name:\s*(.+)/)?.[1]?.trim() ?? id,
+        })),
+      });
+    }
+    if (api === '/api/files/templates') return reply({ success: true, data: [] });
+    if (api === '/api/backtest/jobs') return reply({ success: true, data: [] });
+    if (api === '/api/files/validate') {
+      const body = req.postDataBuffer()?.toString('utf8') ?? '';
+      const y = extractMultipartField(body, 'file');
+      const ctx = extractMultipartField(body, 'context') || '{}';
+      return reply({ success: true, data: { valid: true, source_hash: sha(y), context_hash: sha(ctx), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (api === '/api/backtest/check') {
+      const rawBody = req.postData() ?? '{}';
+      const payload = req.postDataJSON() as { yaml_content?: string; strategy_id?: string };
+      const y = payload.yaml_content ?? (payload.strategy_id ? docs.get(payload.strategy_id) ?? '' : '');
+      return reply({ data: { source_hash: sha(y), context_hash: sha(rawBody), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (/\/api\/strategies\/[^/]+\/versions\/[^/]+\/restore$/.test(api)) {
+      const id = decodeURIComponent(api.split('/')[3] ?? '');
+      const body = (req.postDataJSON() ?? {}) as { expected_sha256?: string | null };
+      if (restore422ForId === id) {
+        restoreLog.push({ id, status: 422, expectedSha: body.expected_sha256 ?? null });
+        return reply(
+          {
+            success: false,
+            message: '복원하려는 전략 내용을 확인해 주세요.',
+            error_code: 'STRATEGY_DOCUMENT_INVALID',
+            first_error: {
+              code: 'STRATEGY_DOCUMENT_INVALID',
+              path: 'strategy',
+              message:
+                'EXPRESSION_INVALID: strategy.graph.nodes[0] (expr_1).data.expression: UNKNOWN_POSITION_FIELD: position.profit',
+            },
+          },
+          422,
+        );
+      }
+      if (holdRestoreId === id && holdRestorePromise) {
+        restoreArrivedId = id;
+        await waitWithTimeout(holdRestorePromise, 8000);
+      }
+      const current = docs.get(id);
+      if (current && (!body.expected_sha256 || body.expected_sha256 !== sha(current))) {
+        restoreLog.push({ id, status: 409, expectedSha: body.expected_sha256 ?? null });
+        return reply({ success: false, message: '다른 곳에서 바뀐 전략입니다. 다시 불러온 뒤 복원해 주세요.' }, 409);
+      }
+      const restoredYaml = id === 'strat_r17_a' ? stratARestored : makeYaml(id, `${id} 복원본`, 888);
+      docs.set(id, restoredYaml);
+      restoreLog.push({ id, status: 200, expectedSha: body.expected_sha256 ?? null });
+      const name = restoredYaml.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+      return reply({
+        success: true,
+        data: {
+          id,
+          storage_id: id,
+          name,
+          yaml: restoredYaml,
+          source_sha256: sha(restoredYaml),
+          readonly: false,
+          template: false,
+        },
+      });
+    }
+    if (/\/api\/strategies\/[^/]+\/versions$/.test(api)) {
+      if (holdVersions503 && holdVersionsPromise) {
+        versionsArrivedCount += 1;
+        await waitWithTimeout(holdVersionsPromise, 8000);
+        return reply({ success: false, message: '버전 이력 조회 일시 오류 (503)' }, 503);
+      }
+      return reply({
+        success: true,
+        data: {
+          versions: [
+            { version_id: 'v_r17_1', saved_at: '2026-12-30 11:00 (R17 버전)', sha256: 'a'.repeat(64) },
+          ],
+        },
+      });
+    }
+    if (/\/api\/strategies\/[^/]+\/yaml$/.test(api)) {
+      const id = decodeURIComponent(api.split('/').at(-2)!);
+      if (req.method() === 'PUT') {
+        const body = req.postDataJSON() as { yaml_content: string; expected_sha256?: string | null };
+        const current = docs.get(id);
+        if (current && body.expected_sha256 && body.expected_sha256 !== sha(current)) {
+          putLog.push({ id, status: 409, expectedSha: body.expected_sha256 });
+          return reply({ success: false, message: 'CAS 충돌 (409)' }, 409);
+        }
+        docs.set(id, body.yaml_content);
+        const savedSha = sha(body.yaml_content);
+        putLog.push({ id, status: 200, expectedSha: body.expected_sha256 ?? null, savedSha });
+        const name = body.yaml_content.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+        return reply({
+          success: true,
+          data: { id, storage_id: id, name, yaml: body.yaml_content, source_sha256: savedSha, readonly: false, template: false },
+        });
+      }
+      const yaml = docs.get(id) ?? '';
+      const name = yaml.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+      return reply({
+        success: true,
+        data: { id, storage_id: id, name, yaml, source_sha256: sha(yaml), readonly: false, template: false },
+      });
+    }
+    return route.fallback();
+  });
+
+  await page.goto(`${base}/backtest/backtest?tab=design&id=strat_r17_a&market=kr&symbol=005930`);
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  const tree = page.locator('[aria-label="내 전략 트리"]');
+  const clickSidebar = async (label: string) => {
+    await tree.locator('button.mr-tree-select', { hasText: label }).first().click();
+  };
+  const nameInput = page.getByLabel('전략 이름');
+  const openYamlBtn = page.getByRole('button', { name: /YAML · 이력/ });
+  const yamlDlg = page.locator('dialog[open]');
+  const dirtyDlg = page.getByTestId('unsaved-changes-dialog');
+
+  // --- ① R16-MINOR-1: Edit saved strategy -> [YAML · 이력] -> 이 버전 복원 -> 저장 후 이동 -> PUT 200 + restore 200 on first try (0 409s) ---
+  await expect(nameInput).toHaveValue('전략 R17A');
+  await nameInput.fill('전략 R17A 저장후복원 수정');
+  await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
+
+  await openYamlBtn.click();
+  await expect(yamlDlg).toBeVisible();
+  await expect(yamlDlg).toContainText('R17 버전');
+  await yamlDlg.getByRole('button', { name: '이 버전 복원', exact: true }).click();
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장 후 이동', exact: true }).click();
+
+  await expect.poll(() => putLog.length).toBe(1);
+  await expect.poll(() => restoreLog.length).toBe(1);
+  expect(putLog[0].status).toBe(200);
+  expect(restoreLog[0].status).toBe(200);
+  expect(restoreLog[0].expectedSha).toBe(putLog[0].savedSha);
+  expect(restoreLog.filter((r) => r.status === 409)).toHaveLength(0);
+  await expect(nameInput).toHaveValue('전략 R17A 복원본');
+  await expect(page.getByTestId('entry-formula-preview')).toContainText('777');
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+
+  // --- ② 참고 1: Hold A restore -> close -> switch to B -> trigger B yaml-dialog-error -> release A restore 200 -> B's yaml-dialog-error stays visible ---
+  armHoldRestore('strat_r17_a');
+  const restoresBefore2 = restoreLog.length;
+  await openYamlBtn.click();
+  await expect(yamlDlg).toBeVisible();
+  await yamlDlg.getByRole('button', { name: '이 버전 복원', exact: true }).click();
+  await expect.poll(() => restoreArrivedId).toBe('strat_r17_a');
+  await yamlDlg.getByRole('button', { name: '닫기', exact: true }).click();
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+
+  await clickSidebar('전략 R17B');
+  await expect(nameInput).toHaveValue('전략 R17B');
+  await openYamlBtn.click();
+  await expect(yamlDlg).toBeVisible();
+  await yamlDlg.getByLabel('전략 YAML').fill('version: "1.2"\nstrategy:\n  id: [broken');
+  await yamlDlg.getByRole('button', { name: '흐름도에 반영', exact: true }).click();
+  await expect(yamlDlg.getByTestId('yaml-dialog-error')).toBeVisible();
+  await expect(yamlDlg.getByTestId('yaml-dialog-error')).toContainText('YAML 문법 오류');
+
+  releaseHoldRestore();
+  await expect.poll(() => restoreLog.length).toBe(restoresBefore2 + 1);
+  expect(restoreLog.at(-1)?.status).toBe(200);
+  await page.waitForTimeout(150);
+  await expect(yamlDlg.getByTestId('yaml-dialog-error')).toBeVisible();
+  await expect(yamlDlg.getByTestId('yaml-dialog-error')).toContainText('YAML 문법 오류');
+  await yamlDlg.getByRole('button', { name: '닫기', exact: true }).click();
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+
+  // --- ③ 참고 3: BT restoreVersion 422 surfaces Korean guidance AND raw position.profit inside yaml-dialog-error ---
+  restore422ForId = 'strat_r17_b';
+  await openYamlBtn.click();
+  await expect(yamlDlg).toBeVisible();
+  await expect(yamlDlg).toContainText('R17 버전');
+  await yamlDlg.getByRole('button', { name: '이 버전 복원', exact: true }).click();
+  await expect(yamlDlg).toBeVisible();
+  await expect(yamlDlg.getByTestId('yaml-dialog-error')).toBeVisible();
+  await expect(yamlDlg.getByTestId('yaml-dialog-error')).toContainText('지원하지 않는 포지션 항목(position.profit)');
+  await expect(yamlDlg.getByTestId('yaml-dialog-error')).toContainText('position.profit');
+  await yamlDlg.getByRole('button', { name: '닫기', exact: true }).click();
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  restore422ForId = null;
+
+  // --- ④ 참고 4: Delayed listVersions 503 appends to existing YAML apply error instead of overwriting ---
+  armHoldVersions503();
+  await openYamlBtn.click();
+  await expect(yamlDlg).toBeVisible();
+  await expect.poll(() => versionsArrivedCount).toBe(1);
+  await yamlDlg.getByLabel('전략 YAML').fill('version: "1.2"\nstrategy:\n  id: [broken');
+  await yamlDlg.getByRole('button', { name: '흐름도에 반영', exact: true }).click();
+  await expect(yamlDlg.getByTestId('yaml-dialog-error')).toContainText('YAML 문법 오류');
+
+  releaseHoldVersions503();
+  await expect(yamlDlg.getByTestId('yaml-dialog-error')).toContainText('버전 이력 조회 일시 오류 (503)');
+  await expect(yamlDlg.getByTestId('yaml-dialog-error')).toContainText('YAML 문법 오류');
+  await yamlDlg.getByRole('button', { name: '닫기', exact: true }).click();
+});
