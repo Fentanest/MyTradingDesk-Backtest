@@ -1266,6 +1266,7 @@ export function StrategyFlowEditor({
       const hSeq = ++historySeqRef.current;
       setHistoryTargetId(targetId);
       setVersions([]);
+      if (yamlDialogOpenRef.current) setYamlDialogError("");
       if (targetId && api.listVersions) {
         try {
           const list = await api.listVersions(targetId);
@@ -1274,7 +1275,9 @@ export function StrategyFlowEditor({
         } catch (err) {
           if (hSeq !== historySeqRef.current) return;
           setVersions([]);
-          setError(err instanceof Error ? err.message : "버전 이력을 불러오지 못했습니다.");
+          const msg = err instanceof Error ? err.message : "버전 이력을 불러오지 못했습니다.";
+          if (yamlDialogOpenRef.current) setYamlDialogError(msg);
+          setError(msg);
         }
       }
     },
@@ -1284,6 +1287,7 @@ export function StrategyFlowEditor({
   const handleOpenYamlDialog = async () => {
     setYamlDraft(yaml);
     setYamlDialogError("");
+    yamlDialogOpenRef.current = true;
     setYamlDialogOpen(true);
     const targetId = artifact && !artifact.readonly ? artifact.id : lastDeleted?.id ?? null;
     await loadHistoryForId(targetId);
@@ -1314,6 +1318,7 @@ export function StrategyFlowEditor({
       const ok = applyOpenedYaml(text, null, `'${file.name}' 파일을 가져왔습니다. [저장]을 눌러 보관하세요.`);
       if (ok) {
         setYamlDialogError("");
+        yamlDialogOpenRef.current = false;
         setYamlDialogOpen(false);
       } else {
         setYamlDialogError(lastApplyErrorRef.current || "YAML 파일을 확인해 주세요.");
@@ -1340,6 +1345,7 @@ export function StrategyFlowEditor({
     );
     if (ok) {
       setYamlDialogError("");
+      yamlDialogOpenRef.current = false;
       setYamlDialogOpen(false);
     } else {
       setYamlDialogError(lastApplyErrorRef.current || "YAML 내용을 확인해 주세요.");
@@ -1362,12 +1368,14 @@ export function StrategyFlowEditor({
       const stateAtStart = stateRef.current;
       beginMutate();
       setError("");
+      if (yamlDialogOpenRef.current) setYamlDialogError("");
       try {
         const restored = await api.restoreVersion!(targetIdAtCall, versionId, expectedHash);
         latestMutationByIdRef.current.set(restored.id, {
           seq: ++mutationSeqRef.current,
           sha256: restored.source_sha256,
         });
+        setYamlDialogError("");
         setLastDeleted((prev) => (prev?.id === restored.id ? null : prev));
         await refreshLists();
         onStrategiesMutated?.({ kind: "saved", id: restored.id });
@@ -1387,6 +1395,7 @@ export function StrategyFlowEditor({
           applyOpenedYaml(restored.yaml, restored, `'${restored.name}' 전략을 선택한 버전으로 복원했습니다.`);
           if (yamlDialogOpenRef.current) {
             await loadHistoryForId(restored.id);
+            yamlDialogOpenRef.current = false;
             setYamlDialogOpen(false);
           }
         } else if (isRestoredStrategyOpen) {
@@ -1418,6 +1427,9 @@ export function StrategyFlowEditor({
         if (movedOrMovingAway) {
           setBgError(`'${targetLabel}' 전략 버전 복원에 실패했습니다: ${rawMsg}`);
         } else {
+          if (yamlDialogOpenRef.current) {
+            setYamlDialogError(rawMsg);
+          }
           setError(rawMsg);
         }
       } finally {
@@ -2777,6 +2789,7 @@ export function StrategyFlowEditor({
         onClose={() => {
           ++historySeqRef.current;
           setVersions([]);
+          yamlDialogOpenRef.current = false;
           setYamlDialogOpen(false);
           setYamlDialogError("");
         }}
@@ -2790,7 +2803,9 @@ export function StrategyFlowEditor({
               onClick={() => {
                 ++historySeqRef.current;
                 setVersions([]);
+                yamlDialogOpenRef.current = false;
                 setYamlDialogOpen(false);
+                setYamlDialogError("");
               }}
             >
               닫기
