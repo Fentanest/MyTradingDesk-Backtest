@@ -210,6 +210,28 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
     });
 
     await mockCompletedResult(page, true);
+    await page.route("**/api/backtest/lean-v3-with-trade/result", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          success: true,
+          data: {
+            ...resultFixture,
+            start_date: "2026-08-28",
+            end_date: "2026-09-02",
+            equity_curve: {
+              "2026-08-28": 100_000_000,
+              "2026-08-29": 100_200_000,
+              "2026-08-30": 100_400_000,
+              "2026-08-31": 100_600_000,
+              "2026-09-01": 100_800_000,
+              "2026-09-02": 101_000_000,
+            },
+          },
+        }),
+      });
+    });
     await page.goto(`${gateway}/backtest/backtest`, { waitUntil: "domcontentloaded" });
     await expect(page.getByTestId("backtest-result-header")).toBeVisible();
 
@@ -229,16 +251,31 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
     expect(zoomedRangeText).toBeTruthy();
     expect(zoomedRangeText).not.toBe(fullRangeText);
 
+    const chartPlot = page.locator(".ds-backtest-equity-chart");
+    await chartPlot.scrollIntoViewIfNeeded();
+    const box = await chartPlot.boundingBox();
+    expect(box).toBeTruthy();
+    const dragY = box!.y + box!.height * 0.5;
+    await page.mouse.move(box!.x + box!.width * 0.75, dragY);
+    await page.mouse.down();
+    await page.mouse.move(box!.x + box!.width * 0.2, dragY, { steps: 8 });
+    await page.mouse.up();
+
+    await expect(rangeLabel).not.toHaveText(zoomedRangeText!);
+    const draggedRangeText = await rangeLabel.textContent();
+    expect(draggedRangeText).toBeTruthy();
+    expect(draggedRangeText).not.toBe(fullRangeText);
+
     await page.getByTestId("workbench-tab-trades").click();
     await expect(page.getByTestId("backtest-trades-section")).toBeVisible();
     await page.getByTestId("workbench-tab-results").click();
     await expect(zoomOutBtn).toBeEnabled();
-    await expect(rangeLabel).toHaveText(zoomedRangeText!);
+    await expect(rangeLabel).toHaveText(draggedRangeText!);
 
     await page.getByRole("tab", { name: "월별 수익률", exact: true }).click();
     await page.getByRole("tab", { name: "자산 곡선", exact: true }).click();
     await expect(zoomOutBtn).toBeEnabled();
-    await expect(rangeLabel).toHaveText(zoomedRangeText!);
+    await expect(rangeLabel).toHaveText(draggedRangeText!);
 
     await fullRangeBtn.click();
     await expect(zoomOutBtn).toBeDisabled();
@@ -272,6 +309,37 @@ strategy:
     logic: OR
     conditions: []
 `;
+    const stratYYaml = `version: "1.2"
+metadata:
+  name: 전략 Y
+  description: R20 risk_pct without stop_loss fixture
+  tags: []
+strategy:
+  id: strat_y
+  category: trend
+  builder_mode: stage_builder
+  position_sizing:
+    basis: risk_pct
+    value: 1
+  indicators:
+    - id: sma
+      alias: sma_fast
+      params: { period: 10, source: close }
+      output: value
+  entry:
+    logic: AND
+    conditions:
+      - indicator: sma_fast
+        operator: greater_than
+        value: 100
+  exit:
+    logic: OR
+    conditions: []
+risk:
+  stop_loss:
+    enabled: false
+    percent: 3
+`;
     const legacyZeroResult = {
       ...resultFixture,
       run_id: "job_legacy_zero",
@@ -279,6 +347,16 @@ strategy:
       trades_count: 0,
       trades: [],
     };
+    const fetchFailZeroResult = {
+      ...resultFixture,
+      run_id: "job_fetch_fail_zero",
+      strategy_id: "missing_strat",
+      strategy_name: "삭제된 전략 결과",
+      trades_count: 0,
+      trades: [],
+    };
+    let delayStratXMs = 0;
+    let stratXYamlResolvedCount = 0;
 
     await page.route("**/*", async (route) => {
       const api = new URL(route.request().url()).pathname.replace(/^\/backtest(?=\/api\/)/, "");
@@ -294,14 +372,34 @@ strategy:
                 fast_period: { type: "int", default: 10, min: 2, max: 30, step: 1, label: "단기 기간" },
               },
             },
+            {
+              id: "strat_y",
+              name: "전략 Y",
+              params: {
+                fast_period: { type: "int", default: 10, min: 2, max: 30, step: 1, label: "단기 기간" },
+              },
+            },
           ],
         });
       }
       if (api === "/api/strategies/strat_x/yaml") {
+        if (delayStratXMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayStratXMs));
+        }
+        stratXYamlResolvedCount += 1;
         return reply({
           success: true,
           data: { id: "strat_x", storage_id: "strat_x", name: "전략 X", yaml: stratXYaml, template: false, readonly: false },
         });
+      }
+      if (api === "/api/strategies/strat_y/yaml") {
+        return reply({
+          success: true,
+          data: { id: "strat_y", storage_id: "strat_y", name: "전략 Y", yaml: stratYYaml, template: false, readonly: false },
+        });
+      }
+      if (api === "/api/strategies/missing_strat/yaml") {
+        return reply({ success: false, detail: "not found" }, 404);
       }
       if (api === "/api/backtest/jobs") {
         return reply({
@@ -318,6 +416,18 @@ strategy:
               end_date: "2026-09-02",
               created_at: "2026-12-29T10:00:00Z",
             },
+            {
+              job_id: "job_fetch_fail_zero",
+              state: "completed",
+              progress: 100,
+              result_available: true,
+              strategy_id: "missing_strat",
+              strategy_name: "삭제된 전략 결과",
+              symbols: ["005930"],
+              start_date: "2026-08-31",
+              end_date: "2026-09-02",
+              created_at: "2026-12-29T09:00:00Z",
+            },
           ],
         });
       }
@@ -329,6 +439,15 @@ strategy:
       }
       if (api === "/api/backtest/job_legacy_zero/result") {
         return reply({ success: true, data: legacyZeroResult });
+      }
+      if (api === "/api/backtest/job_fetch_fail_zero/status") {
+        return reply({
+          success: true,
+          data: { job_id: "job_fetch_fail_zero", state: "completed", progress: 100, logs: ["job completed"] },
+        });
+      }
+      if (api === "/api/backtest/job_fetch_fail_zero/result") {
+        return reply({ success: true, data: fetchFailZeroResult });
       }
       if (api === "/api/strategy/signal-preview") {
         return reply({
@@ -381,6 +500,20 @@ strategy:
     await page.getByTestId("workbench-tab-design").click();
     await expect(nameInput).toHaveValue("전략 X");
 
+    // 1b. 전략 Y(risk_pct + 손절 꺼짐 + 런타임 파라미터)로 전환 후 접힌 결과를 다시 펼쳐도 문구·완화제안·손절진단 분리 유지
+    await page.locator('[aria-label="내 전략 트리"] button.mr-tree-select', { hasText: "전략 Y" }).first().click();
+    await expect(nameInput).toHaveValue("전략 Y");
+    await page.getByTestId("workbench-tab-results").click();
+    await expect(page.getByTestId("backtest-restore-strategy-warning")).toHaveCount(0);
+    await page.getByRole("button", { name: /이전 실행 결과 보기/ }).click();
+    await expect(page.getByTestId("backtest-result-header")).toContainText(
+      "이전 결과: 기록된 기간·비용만 복원했습니다. 전략 정보가 없어 현재 편집기 전략을 유지합니다.",
+    );
+    await expect(diagnosis).toBeVisible();
+    await expect(diagnosis.getByRole("button", { name: /으로 다시 실행/ })).toHaveCount(0);
+    await expect(diagnosis.locator('[data-cause-kind="risk_pct_without_stop_loss"]')).toHaveCount(0);
+    await expect(diagnosis).not.toContainText("손절이 꺼져 있어요");
+
     // 2. 초기 ?run= 로드 직후에도 경고 배너가 즉시 지워지지 않고 유지되는지 검증
     await page.evaluate(() => window.sessionStorage.clear());
     await page.goto(`${gateway}/backtest/backtest?run=job_legacy_zero`, { waitUntil: "domcontentloaded" });
@@ -390,6 +523,35 @@ strategy:
       "전략 정보가 없는 이전 실행 결과이므로 현재 편집기 전략을 그대로 유지합니다.",
     );
     await expect(page.getByRole("tab", { name: "자산 곡선", exact: true })).toHaveAttribute("aria-selected", "true");
+
+    // 3. ?id=strat_x&run=job_legacy_zero에서 strat_x 원문이 350ms 늦게 도착해도 경고·결과 펼쳐짐·캡션·완화 제안 숨김 유지
+    delayStratXMs = 350;
+    const resolvedBeforeRace = stratXYamlResolvedCount;
+    await page.evaluate(() => window.sessionStorage.clear());
+    await page.goto(`${gateway}/backtest/backtest?id=strat_x&run=job_legacy_zero`, { waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("backtest-result-header")).toContainText("레거시 무전략 결과");
+    await expect.poll(() => stratXYamlResolvedCount).toBeGreaterThan(resolvedBeforeRace);
+    await page.waitForTimeout(100);
+    await expect(page.getByTestId("backtest-restore-strategy-warning")).toBeVisible();
+    await expect(page.getByTestId("backtest-restore-strategy-warning")).toContainText(
+      "전략 정보가 없는 이전 실행 결과이므로 현재 편집기 전략을 그대로 유지합니다.",
+    );
+    await expect(page.getByRole("button", { name: /이전 실행 결과 보기/ })).toHaveCount(0);
+    await expect(page.getByTestId("backtest-result-header")).toContainText(
+      "이전 결과: 기록된 기간·비용만 복원했습니다. 전략 정보가 없어 현재 편집기 전략을 유지합니다.",
+    );
+    await expect(page.getByTestId("backtest-zero-trade-diagnosis").getByRole("button", { name: /으로 다시 실행/ })).toHaveCount(0);
+    delayStratXMs = 0;
+
+    // 4. !input_settings + strategy_id 404 복원 시 경고 배너와 헤더 캡션 모두 "전략 원문을 열지 못해" 문구로 일치
+    await page.evaluate(() => window.sessionStorage.clear());
+    await page.goto(`${gateway}/backtest/backtest?run=job_fetch_fail_zero`, { waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("backtest-restore-strategy-warning")).toBeVisible();
+    await expect(page.getByTestId("backtest-restore-strategy-warning")).toContainText("전략 원문을 열지 못했습니다");
+    await expect(page.getByTestId("backtest-result-header")).toContainText(
+      "이전 결과: 기록된 기간·비용만 복원했습니다. 전략 원문을 열지 못해 현재 편집기 전략을 유지합니다.",
+    );
+    await expect(page.getByTestId("backtest-zero-trade-diagnosis").getByRole("button", { name: /으로 다시 실행/ })).toHaveCount(0);
   });
 
 });

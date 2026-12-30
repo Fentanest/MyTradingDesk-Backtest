@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState, type PointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import {
   AreaChart,
   Area,
@@ -340,14 +340,34 @@ export function EquityChart({
   onWindowRangeChange,
 }: EquityChartProps) {
   const [internalWindowRange, setInternalWindowRange] = useState<[number, number] | null>(null);
-  const windowRange = controlledWindowRange !== undefined ? controlledWindowRange : internalWindowRange;
-  const setWindowRange = useCallback(
-    (next: [number, number] | null) => {
-      if (onWindowRangeChange) onWindowRangeChange(next);
-      else setInternalWindowRange(next);
-    },
-    [onWindowRangeChange],
-  );
+  const [dragWindowRange, setDragWindowRange] = useState<[number, number] | null>(null);
+  const dragWindowRangeRef = useRef<[number, number] | null>(null);
+  const onWindowRangeChangeRef = useRef(onWindowRangeChange);
+  onWindowRangeChangeRef.current = onWindowRangeChange;
+  const windowRange =
+    dragWindowRange ??
+    (controlledWindowRange !== undefined ? controlledWindowRange : internalWindowRange);
+  const commitWindowRange = useCallback((next: [number, number] | null) => {
+    dragWindowRangeRef.current = null;
+    setDragWindowRange(null);
+    if (onWindowRangeChangeRef.current) onWindowRangeChangeRef.current(next);
+    else setInternalWindowRange(next);
+  }, []);
+  const flushDrag = useCallback(() => {
+    const finalRange = dragWindowRangeRef.current;
+    if (finalRange === null) return;
+    dragWindowRangeRef.current = null;
+    setDragWindowRange(null);
+    commitWindowRange(finalRange);
+  }, [commitWindowRange]);
+  useEffect(() => {
+    return () => {
+      if (dragWindowRangeRef.current !== null && onWindowRangeChangeRef.current) {
+        onWindowRangeChangeRef.current(dragWindowRangeRef.current);
+        dragWindowRangeRef.current = null;
+      }
+    };
+  }, []);
   const drag = useRef<{ pointerId: number; x: number; start: number; size: number } | null>(null);
   const start = Math.min(windowRange?.[0] ?? 0, Math.max(0, allChartData.length - 2));
   const end = Math.min(windowRange?.[1] ?? allChartData.length, allChartData.length);
@@ -355,14 +375,15 @@ export function EquityChart({
   const zoom = (factor: number) => {
     const size = Math.max(2, Math.min(allChartData.length, Math.round(chartData.length * factor)));
     const nextStart = Math.max(0, Math.min(allChartData.length - size, start + Math.floor((chartData.length - size) / 2)));
-    setWindowRange([nextStart, nextStart + size]);
+    commitWindowRange([nextStart, nextStart + size]);
   };
   const pan = (direction: number) => {
     const nextStart = Math.max(0, Math.min(allChartData.length - chartData.length, start + direction * Math.max(1, Math.floor(chartData.length / 3))));
-    setWindowRange([nextStart, nextStart + chartData.length]);
+    commitWindowRange([nextStart, nextStart + chartData.length]);
   };
   const endDrag = (event: PointerEvent<HTMLDivElement>) => {
     drag.current = null;
+    flushDrag();
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
@@ -428,7 +449,7 @@ export function EquityChart({
         <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => zoom(2)} disabled={chartData.length === allChartData.length}>축소</button>
         <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => pan(-1)} disabled={start === 0}>이전 구간</button>
         <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => pan(1)} disabled={end >= allChartData.length}>다음 구간</button>
-        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setWindowRange(null)}>전체 기간</button>
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => commitWindowRange(null)}>전체 기간</button>
       </div>
       <p className="ds-caption" data-testid="backtest-chart-range">{chartData[0]?.date} ~ {chartData.at(-1)?.date} · 비교선은 초기자본으로 환산한 매수 후 보유 자산입니다.</p>
       {/* Tooltips live in a reserved strip above the plot, away from curves. */}
@@ -447,11 +468,17 @@ export function EquityChart({
           const plotWidth = Math.max(1, event.currentTarget.clientWidth - 96);
           const offset = Math.round((current.x - event.clientX) * current.size / plotWidth);
           const nextStart = Math.max(0, Math.min(allChartData.length - current.size, current.start + offset));
-          setWindowRange([nextStart, nextStart + current.size]);
+          const nextRange: [number, number] = [nextStart, nextStart + current.size];
+          if (dragWindowRangeRef.current?.[0] === nextRange[0] && dragWindowRangeRef.current?.[1] === nextRange[1]) return;
+          dragWindowRangeRef.current = nextRange;
+          setDragWindowRange(nextRange);
         }}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
-        onLostPointerCapture={() => { drag.current = null; }}
+        onLostPointerCapture={() => {
+          drag.current = null;
+          flushDrag();
+        }}
       >
         <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 320, height: 240 }}>
           <AreaChart
