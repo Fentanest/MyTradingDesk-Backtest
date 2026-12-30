@@ -294,10 +294,19 @@ strategy:
   id: strat_x
   category: trend
   builder_mode: stage_builder
+  params:
+    fast_period:
+      type: int
+      default: 10
+      min: 2
+      max: 30
+      step: 1
+      label: 단기 기간
+      runtime_input: true
   indicators:
     - id: sma
       alias: sma_fast
-      params: { period: 10, source: close }
+      params: { period: "$fast_period", source: close }
       output: value
   entry:
     logic: AND
@@ -321,10 +330,19 @@ strategy:
   position_sizing:
     basis: risk_pct
     value: 1
+  params:
+    fast_period:
+      type: int
+      default: 10
+      min: 2
+      max: 30
+      step: 1
+      label: 단기 기간
+      runtime_input: true
   indicators:
     - id: sma
       alias: sma_fast
-      params: { period: 10, source: close }
+      params: { period: "$fast_period", source: close }
       output: value
   entry:
     logic: AND
@@ -340,6 +358,19 @@ risk:
     enabled: false
     percent: 3
 `;
+    const linkedZeroResult = {
+      ...resultFixture,
+      run_id: "job_linked_zero",
+      strategy_id: "strat_x",
+      strategy_name: "전략 X",
+      trades_count: 0,
+      trades: [],
+      input_settings: {
+        strategy_id: "strat_x",
+        symbols: ["005930"],
+        broker: "kis",
+      },
+    };
     const legacyZeroResult = {
       ...resultFixture,
       run_id: "job_legacy_zero",
@@ -449,6 +480,15 @@ risk:
       if (api === "/api/backtest/job_fetch_fail_zero/result") {
         return reply({ success: true, data: fetchFailZeroResult });
       }
+      if (api === "/api/backtest/job_linked_zero/status") {
+        return reply({
+          success: true,
+          data: { job_id: "job_linked_zero", state: "completed", progress: 100, logs: ["job completed"] },
+        });
+      }
+      if (api === "/api/backtest/job_linked_zero/result") {
+        return reply({ success: true, data: linkedZeroResult });
+      }
       if (api === "/api/strategy/signal-preview") {
         return reply({
           status: "success",
@@ -549,9 +589,202 @@ risk:
     await expect(page.getByTestId("backtest-restore-strategy-warning")).toBeVisible();
     await expect(page.getByTestId("backtest-restore-strategy-warning")).toContainText("전략 원문을 열지 못했습니다");
     await expect(page.getByTestId("backtest-result-header")).toContainText(
-      "이전 결과: 기록된 기간·비용만 복원했습니다. 전략 원문을 열지 못해 현재 편집기 전략을 유지합니다.",
+      "이전 결과: 전략 원문을 열지 못해 실행 설정은 복원하지 않았습니다. 현재 편집기 전략을 유지합니다.",
     );
     await expect(page.getByTestId("backtest-zero-trade-diagnosis").getByRole("button", { name: /으로 다시 실행/ })).toHaveCount(0);
+
+    // 5. R20-MINOR-1 양방향 확인: 동일 strat_x YAML이 정상 연결된 0거래 결과에서는 완화 제안 버튼이 실제로 노출됨을 확인
+    await page.evaluate(() => window.sessionStorage.clear());
+    await page.goto(`${gateway}/backtest/backtest?id=strat_x&run=job_linked_zero`, { waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("backtest-result-header")).toContainText("전략 X");
+    await expect(page.getByTestId("backtest-restore-strategy-warning")).toHaveCount(0);
+    await expect(page.getByTestId("backtest-zero-trade-diagnosis").getByRole("button", { name: /10 → 8으로 다시 실행/ })).toBeVisible();
+  });
+
+  test("?id=5분봉 전략과 ?run= 결과 복원 조합에서 봉 간격 동기화와 수동 재선택 계약을 지킨다", async ({ page }) => {
+    const strat5mYaml = `version: "1.2"
+metadata:
+  name: 5분봉 전략
+  description: R21 interval sync regression fixture
+  tags: []
+strategy:
+  id: strat_5m
+  category: trend
+  builder_mode: stage_builder
+  params:
+    fast_period:
+      type: int
+      default: 10
+      min: 2
+      max: 30
+      step: 1
+      label: 단기 기간
+      runtime_input: true
+  indicators:
+    - id: sma
+      alias: sma_fast
+      params: { period: "$fast_period", source: close }
+      output: value
+  entry:
+    logic: AND
+    conditions:
+      - indicator: sma_fast
+        operator: greater_than
+        value: 100
+  exit:
+    logic: OR
+    conditions: []
+watch_bot:
+  signal_timeframe: 5m
+`;
+    const legacyDailyZeroResult = {
+      ...resultFixture,
+      run_id: "job_legacy_zero",
+      strategy_name: "레거시 일봉 결과",
+      interval: "1d",
+      trades_count: 0,
+      trades: [],
+    };
+    const fetchFailDailyResult = {
+      ...resultFixture,
+      run_id: "job_fetch_fail_404",
+      strategy_id: "missing_strat",
+      strategy_name: "원문 누락 결과",
+      interval: "1d",
+      trades_count: 0,
+      trades: [],
+    };
+    let delayStrat5mMs = 0;
+    let failStrat5mNext = false;
+    let strat5mResolvedCount = 0;
+
+    await page.route("**/*", async (route) => {
+      const api = new URL(route.request().url()).pathname.replace(/^\/backtest(?=\/api\/)/, "");
+      if (!api.startsWith("/api/")) return route.fallback();
+      const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+      if (api === "/api/strategies") {
+        return reply({
+          strategies: [
+            {
+              id: "strat_5m",
+              name: "5분봉 전략",
+              params: {
+                fast_period: { type: "int", default: 10, min: 2, max: 30, step: 1, label: "단기 기간" },
+              },
+            },
+          ],
+        });
+      }
+      if (api === "/api/strategies/strat_5m/yaml") {
+        if (delayStrat5mMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayStrat5mMs));
+        }
+        if (failStrat5mNext) {
+          failStrat5mNext = false;
+          return reply({ success: false, detail: "temporary unavailable" }, 503);
+        }
+        strat5mResolvedCount += 1;
+        return reply({
+          success: true,
+          data: { id: "strat_5m", storage_id: "strat_5m", name: "5분봉 전략", yaml: strat5mYaml, template: false, readonly: false },
+        });
+      }
+      if (api === "/api/strategies/missing_strat/yaml") {
+        return reply({ success: false, detail: "not found" }, 404);
+      }
+      if (api === "/api/backtest/jobs") {
+        return reply({ success: true, data: [] });
+      }
+      if (api === "/api/backtest/missing_run_404/status") {
+        return reply({ success: false, detail: "job not found" }, 404);
+      }
+      if (api === "/api/backtest/job_fetch_fail_404/status") {
+        return reply({
+          success: true,
+          data: { job_id: "job_fetch_fail_404", state: "completed", progress: 100, logs: ["job completed"] },
+        });
+      }
+      if (api === "/api/backtest/job_fetch_fail_404/result") {
+        return reply({ success: true, data: fetchFailDailyResult });
+      }
+      if (api === "/api/backtest/job_legacy_zero/status") {
+        return reply({
+          success: true,
+          data: { job_id: "job_legacy_zero", state: "completed", progress: 100, logs: ["job completed"] },
+        });
+      }
+      if (api === "/api/backtest/job_legacy_zero/result") {
+        return reply({ success: true, data: legacyDailyZeroResult });
+      }
+      if (api === "/api/strategy/signal-preview") {
+        return reply({
+          status: "success",
+          candles: [],
+          indicators: [],
+          signals: [],
+          meta: { market: "kr", symbol: "005930", timeframe: "5m", timezone: "Asia/Seoul", bar_count: 0, truncated: false, warnings: [] },
+        });
+      }
+      return route.fallback();
+    });
+
+    const periodTrigger = page.locator('[data-popover="period"] > button');
+
+    // 1. ?id=strat_5m&run=missing_run_404 (status 404): 결과 미복원이므로 5분봉으로 정상 동기화
+    await page.goto(`${gateway}/backtest/backtest?id=strat_5m&run=missing_run_404`, { waitUntil: "domcontentloaded" });
+    await expect(periodTrigger).toContainText("5분봉");
+    await periodTrigger.click();
+    await expect(page.locator("#backtest-interval")).toHaveValue("5m");
+    await page.keyboard.press("Escape");
+
+    // 2. ?id=strat_5m&run=job_fetch_fail_404 (missing_strat 404): fetch_failed는 실행 설정을 복원하지 않으므로 5분봉 유지
+    await page.evaluate(() => window.sessionStorage.clear());
+    await page.goto(`${gateway}/backtest/backtest?id=strat_5m&run=job_fetch_fail_404`, { waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("backtest-restore-strategy-warning")).toBeVisible();
+    await expect(page.getByTestId("backtest-result-header")).toContainText(
+      "이전 결과: 전략 원문을 열지 못해 실행 설정은 복원하지 않았습니다. 현재 편집기 전략을 유지합니다.",
+    );
+    await expect(periodTrigger).toContainText("5분봉");
+    await periodTrigger.click();
+    await expect(page.locator("#backtest-interval")).toHaveValue("5m");
+    await page.keyboard.press("Escape");
+
+    // 3. ?id=strat_5m&run=job_legacy_zero (1d 레거시 결과 먼저 복원, strat_5m 350ms 늦게 도착): 복원된 1d("일봉") 및 경고·캡션·펼침 유지
+    delayStrat5mMs = 350;
+    const resolvedBeforeLate = strat5mResolvedCount;
+    await page.evaluate(() => window.sessionStorage.clear());
+    await page.goto(`${gateway}/backtest/backtest?id=strat_5m&run=job_legacy_zero`, { waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("backtest-result-header")).toContainText("레거시 일봉 결과");
+    await expect.poll(() => strat5mResolvedCount).toBeGreaterThan(resolvedBeforeLate);
+    await page.waitForTimeout(100);
+    await expect(periodTrigger).toContainText("일봉");
+    await periodTrigger.click();
+    await expect(page.locator("#backtest-interval")).toHaveValue("1d");
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("backtest-restore-strategy-warning")).toBeVisible();
+    await expect(page.getByTestId("backtest-result-header")).toContainText(
+      "이전 결과: 기록된 기간·비용만 복원했습니다. 전략 정보가 없어 현재 편집기 전략을 유지합니다.",
+    );
+    await expect(page.getByRole("button", { name: /이전 실행 결과 보기/ })).toHaveCount(0);
+    delayStrat5mMs = 0;
+
+    // 4. R20 참고: 초기 ?id=strat_5m 조회가 503 실패한 뒤 사용자가 트리에서 직접 strat_5m 선택 시 일반 전환(경고 해제·결과 접힘·5분봉 동기화)
+    failStrat5mNext = true;
+    await page.evaluate(() => window.sessionStorage.clear());
+    await page.goto(`${gateway}/backtest/backtest?id=strat_5m&run=job_legacy_zero`, { waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("backtest-result-header")).toContainText("레거시 일봉 결과");
+    await expect(page.getByTestId("backtest-restore-strategy-warning")).toBeVisible();
+    await expect(periodTrigger).toContainText("일봉");
+    await page.getByTestId("workbench-tab-design").click();
+    await page.locator('[aria-label="내 전략 트리"] button.mr-tree-select', { hasText: "5분봉 전략" }).first().click();
+    await expect(page.getByLabel("전략 이름")).toHaveValue("5분봉 전략");
+    await expect(periodTrigger).toContainText("5분봉");
+    await periodTrigger.click();
+    await expect(page.locator("#backtest-interval")).toHaveValue("5m");
+    await page.keyboard.press("Escape");
+    await page.getByTestId("workbench-tab-results").click();
+    await expect(page.getByTestId("backtest-restore-strategy-warning")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /이전 실행 결과 보기/ })).toBeVisible();
   });
 
 });

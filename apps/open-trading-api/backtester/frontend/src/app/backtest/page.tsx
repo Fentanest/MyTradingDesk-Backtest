@@ -910,6 +910,7 @@ export default function BacktestPage() {
       workbenchSync.selectionRequestKey !== lastWorkbenchSelKeyRef.current
     ) {
       lastWorkbenchSelKeyRef.current = workbenchSync.selectionRequestKey;
+      initialUrlStrategyIdRef.current = null;
       setHostSelection({
         id: workbenchSync.selectedStrategyId,
         key: ++hostSelectionSeqRef.current,
@@ -975,7 +976,11 @@ export default function BacktestPage() {
         }
       }
       const hasRunParam = typeof window !== "undefined" && new URL(window.location.href).searchParams.has("run");
-      const shouldSyncTimeframe = isInitialUrlStrategyArrival
+      const restoredIntervalApplies =
+        isInitialUrlStrategyArrival &&
+        unlinkedResultStrategyRef.current?.kind === "missing" &&
+        unlinkedResultStrategyRef.current.runId === resultRef.current?.run_id;
+      const shouldSyncTimeframe = restoredIntervalApplies
         ? false
         : prev
           ? prev.sessionKey !== ctx.sessionKey || prev.tf !== ctx.effectiveTimeframe
@@ -2576,7 +2581,7 @@ export default function BacktestPage() {
                   {restoredWithoutInputs && (
                     <span className="ds-caption">
                       {activeUnlinkedKind === "fetch_failed"
-                        ? "이전 결과: 기록된 기간·비용만 복원했습니다. 전략 원문을 열지 못해 현재 편집기 전략을 유지합니다."
+                        ? "이전 결과: 전략 원문을 열지 못해 실행 설정은 복원하지 않았습니다. 현재 편집기 전략을 유지합니다."
                         : activeUnlinkedKind === "missing"
                           ? "이전 결과: 기록된 기간·비용만 복원했습니다. 전략 정보가 없어 현재 편집기 전략을 유지합니다."
                           : "이전 결과: 기록된 전략·기간·비용만 복원했습니다. 미기록 세부 입력은 실행 전 확인하세요."}
