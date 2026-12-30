@@ -79,6 +79,8 @@ interface EquityChartProps {
   currency?: "KRW" | "USD";
   benchmarkLabel?: string;
   market?: string;
+  windowRange?: [number, number] | null;
+  onWindowRangeChange?: (next: [number, number] | null) => void;
 }
 
 /** Format axis values in Korean units (억/만) */
@@ -334,8 +336,18 @@ export function EquityChart({
   currency = "KRW",
   benchmarkLabel = "비교 지수",
   market,
+  windowRange: controlledWindowRange,
+  onWindowRangeChange,
 }: EquityChartProps) {
-  const [windowRange, setWindowRange] = useState<[number, number] | null>(null);
+  const [internalWindowRange, setInternalWindowRange] = useState<[number, number] | null>(null);
+  const windowRange = controlledWindowRange !== undefined ? controlledWindowRange : internalWindowRange;
+  const setWindowRange = useCallback(
+    (next: [number, number] | null) => {
+      if (onWindowRangeChange) onWindowRangeChange(next);
+      else setInternalWindowRange(next);
+    },
+    [onWindowRangeChange],
+  );
   const drag = useRef<{ pointerId: number; x: number; start: number; size: number } | null>(null);
   const start = Math.min(windowRange?.[0] ?? 0, Math.max(0, allChartData.length - 2));
   const end = Math.min(windowRange?.[1] ?? allChartData.length, allChartData.length);

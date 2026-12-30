@@ -834,6 +834,10 @@ export default function BacktestPage() {
   const [result, setResult] = useState<BacktestResult | null>(null);
   const [resultCollapsed, setResultCollapsed] = useState(false);
   const [resultTab, setResultTab] = useState<"equity" | "signals" | "monthly">("equity");
+  const [equityWindowRange, setEquityWindowRange] = useState<[number, number] | null>(null);
+  useEffect(() => {
+    setEquityWindowRange(null);
+  }, [result?.run_id]);
   const workbenchSync = useWorkbenchSync();
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>("design");
   const [hostSelection, setHostSelection] = useState<{ id: string | null; key: number }>({ id: null, key: 0 });
@@ -841,6 +845,9 @@ export default function BacktestPage() {
   const lastWorkbenchSelKeyRef = useRef(0);
   const [editorBuildError, setEditorBuildError] = useState<string | null>(null);
   const [restoreStrategyWarning, setRestoreStrategyWarning] = useState<string | null>(null);
+  const [restoredWithoutStrategy, setRestoredWithoutStrategy] = useState(false);
+  const restoreStrategyWarningRef = useRef<string | null>(null);
+  const restoredWithoutStrategyRef = useRef(false);
   const [editorExternalOpen, setEditorExternalOpen] = useState<{
     key: number;
     yaml: string;
@@ -932,6 +939,9 @@ export default function BacktestPage() {
         setParamOverrides({});
         setParameterGridText("");
         setRestoreStrategyWarning(null);
+        restoreStrategyWarningRef.current = null;
+        setRestoredWithoutStrategy(false);
+        restoredWithoutStrategyRef.current = false;
       }
       const hasRunParam = typeof window !== "undefined" && new URL(window.location.href).searchParams.has("run");
       const shouldSyncTimeframe = prev
@@ -987,7 +997,13 @@ export default function BacktestPage() {
   useEffect(() => {
     if (!result) return;
     setFocusedTrade(null);
-    setResultTab((result.trades_count ?? 0) === 0 ? "signals" : "equity");
+    setResultTab(
+      !restoredWithoutStrategyRef.current &&
+        !restoreStrategyWarningRef.current &&
+        (result.trades_count ?? 0) === 0
+        ? "signals"
+        : "equity",
+    );
     setWorkbenchTab("results");
   }, [result]);
   const previousResult = useRef<BacktestResult | null>(null);
@@ -1050,6 +1066,9 @@ export default function BacktestPage() {
       endDateEdited.current = true;
       restoringJobSyncRef.current = null;
       setRestoreStrategyWarning(null);
+      restoreStrategyWarningRef.current = null;
+      setRestoredWithoutStrategy(false);
+      restoredWithoutStrategyRef.current = false;
       setRestoredWithoutInputs(!input);
       previousResult.current = null;
       setResultCollapsed(false);
@@ -1069,7 +1088,6 @@ export default function BacktestPage() {
       loadedYaml?: string,
       loadedArtifact?: { id: string; name: string; template: boolean; readonly: boolean } | null,
     ) => {
-      setRestoreStrategyWarning(null);
       restoredEndDatePending.current = true;
       endDateEdited.current = true;
       setEndDateHint("저장 결과의 종료일입니다. 현재 선택 종목의 확정 여부를 뜻하지 않습니다.");
@@ -1101,6 +1119,10 @@ export default function BacktestPage() {
         editorSyncDone: editorAlreadyMatches,
       };
       if (targetStrategyId && isResolvedTemplate) {
+        setRestoreStrategyWarning(null);
+        restoreStrategyWarningRef.current = null;
+        setRestoredWithoutStrategy(false);
+        restoredWithoutStrategyRef.current = false;
         editorProvidedIdYamlRef.current = null;
         setSelectedId(null);
         setSavedYaml(null);
@@ -1109,6 +1131,10 @@ export default function BacktestPage() {
         restoringJobSyncRef.current.pageYamlDone = true;
         restoringJobSyncRef.current.editorSyncDone = true;
       } else if (targetStrategyId) {
+        setRestoreStrategyWarning(null);
+        restoreStrategyWarningRef.current = null;
+        setRestoredWithoutStrategy(false);
+        restoredWithoutStrategyRef.current = false;
         if (resolvedSavedYaml !== undefined) {
           editorProvidedIdYamlRef.current = { id: targetStrategyId, yaml: resolvedSavedYaml };
           setSavedYaml(resolvedSavedYaml);
@@ -1120,16 +1146,27 @@ export default function BacktestPage() {
         setImportedYaml(null);
         setHandoffName("");
       } else if (isInline && inlineYaml) {
+        setRestoreStrategyWarning(null);
+        restoreStrategyWarningRef.current = null;
+        setRestoredWithoutStrategy(false);
+        restoredWithoutStrategyRef.current = false;
         // 최근 실행에서 되살린 인라인 YAML 을 파일 업로드로 오인시키지 않는다.
         editorProvidedIdYamlRef.current = null;
         setSelectedId(null);
         setImportedYaml(loadedYaml ?? inlineYaml);
         setHandoffName(`최근 실행 전략: ${strategyText(saved.strategy_name) || "이름 미확인"}`);
-      } else if (!live) {
-        editorProvidedIdYamlRef.current = null;
-        setSelectedId(strategyId);
-        setImportedYaml(null);
-        setHandoffName("");
+      } else {
+        if (!live) {
+          editorProvidedIdYamlRef.current = null;
+          setSelectedId(strategyId);
+          setImportedYaml(null);
+          setHandoffName("");
+        }
+        const legacyWarning = "전략 정보가 없는 이전 실행 결과이므로 현재 편집기 전략을 그대로 유지합니다.";
+        setRestoredWithoutStrategy(true);
+        restoredWithoutStrategyRef.current = true;
+        setRestoreStrategyWarning(legacyWarning);
+        restoreStrategyWarningRef.current = legacyWarning;
       }
       setMarket(a?.market ?? "kr");
       setBenchmarkTarget(a?.benchmark_target ?? "auto");
@@ -1182,10 +1219,12 @@ export default function BacktestPage() {
       setRestoredWithoutInputs(!input);
       previousResult.current = null;
       setResultCollapsed(false);
+      const fetchWarning = `이전 실행 결과는 불러왔지만 전략 원문을 열지 못했습니다(${errorMessage || "조회 실패"}). 현재 편집기 전략은 그대로 유지됩니다.`;
+      setRestoredWithoutStrategy(false);
+      restoredWithoutStrategyRef.current = false;
+      setRestoreStrategyWarning(fetchWarning);
+      restoreStrategyWarningRef.current = fetchWarning;
       setResult(saved);
-      setRestoreStrategyWarning(
-        `이전 실행 결과는 불러왔지만 전략 원문을 열지 못했습니다(${errorMessage || "조회 실패"}). 현재 편집기 전략은 그대로 유지됩니다.`,
-      );
       writeActiveBacktestJob(saved.run_id);
       if (pendingRunUrlJobIdRef.current) {
         const url = new URL(window.location.href);
@@ -2496,7 +2535,7 @@ export default function BacktestPage() {
                   )}
                   <span className="ds-caption">기간 {result.start_date} ~ {result.end_date}</span>
                   <span className="ds-caption">간격 {INTERVAL_OPTIONS.find((option) => option.value === result.interval)?.label ?? result.interval}</span>
-                  {restoredWithoutInputs && <span className="ds-caption">이전 결과: 기록된 전략·기간·비용만 복원했습니다. 미기록 세부 입력은 실행 전 확인하세요.</span>}
+                  {restoredWithoutInputs && <span className="ds-caption">{restoredWithoutStrategy ? "이전 결과: 기록된 기간·비용만 복원했습니다. 전략 정보가 없어 현재 편집기 전략을 유지합니다." : "이전 결과: 기록된 전략·기간·비용만 복원했습니다. 미기록 세부 입력은 실행 전 확인하세요."}</span>}
                 </div>
               </div>
 
@@ -2588,7 +2627,7 @@ export default function BacktestPage() {
                                   내 수집 종목 확인
                                 </Link>
                               )}
-                              {cause.kind === "no_signal_match" && relaxSuggestion && (
+                              {cause.kind === "no_signal_match" && relaxSuggestion && !restoredWithoutStrategy && !restoreStrategyWarning && (
                                 <button
                                   type="button"
                                   className="ds-btn ds-btn--secondary ds-btn--sm"
@@ -2694,11 +2733,16 @@ export default function BacktestPage() {
                       yAxisDomain={yAxisDomain}
                       symbolSeries={symbolSeries}
                       market={result.assumptions?.market}
+                      windowRange={equityWindowRange}
+                      onWindowRangeChange={setEquityWindowRange}
                     />
                   )}
                 </div>
 
                 <div role="tabpanel" id="se-bt-panel-signals" hidden={resultTab !== "signals"} className="ds-stack se-bt-chart-stage">
+                  {(restoredWithoutStrategy || restoreStrategyWarning) && (
+                    <p className="ds-caption">이전 실행의 전략 원문이 없어 현재 편집기에 열린 전략 기준으로 타점을 미리 봅니다.</p>
+                  )}
                   {resultTab === "signals" && activeYaml && (
                     <div className="ds-card ds-backtest-signal-card" data-testid="backtest-signal-preview" id="backtest-signal-preview">
                       <SignalPreviewPanel
