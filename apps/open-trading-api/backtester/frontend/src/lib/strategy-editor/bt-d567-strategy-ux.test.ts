@@ -176,13 +176,11 @@ test("UX-P1-2: 조건 카드 컨테이너 쿼리와 유연한 피연산자 그�
   assert.ok(!builder.includes("sm:grid-cols-[1fr_auto_1fr]"));
 });
 
-test("UX-P1-4: 전략 실행 봉 주기 바·유령 문구 제거·인라인 지표·지수 병행 레시피가 연결된다", () => {
-  const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
-  assert.match(editor, /data-testid="strategy-execution-timeframe-bar"/);
-  assert.match(editor, /className="ds-card se-exec-bar"/);
-  assert.match(editor, /signal_timeframe:\s*nextTf/);
-  assert.match(editor, /timeframe:\s*effectiveTimeframe/);
-  assert.match(editor, /normalizeStrategyTimeframe\(state\.watchBot\?\.signal_timeframe \?\? state\.signalTimeframe \?\? "1d"\)/);
+test("UX-P1-4: 공유 StrategyFlowEditor 봉 주기 선택과 인라인 지표 바가 연결된다", () => {
+  const flowEditor = read("../../generated/frontend-shared/strategy-editor/StrategyFlowEditor.tsx");
+  assert.match(flowEditor, /signal_timeframe:\s*tf\.value/);
+  assert.match(flowEditor, /aria-label="기준 봉 주기"/);
+  assert.match(flowEditor, /normalizeStrategyTimeframe/);
 
   const builder = read("../../components/strategy-editor/editors/ConditionBuilder.tsx");
   assert.ok(!builder.includes("지표 단계에서 먼저"));

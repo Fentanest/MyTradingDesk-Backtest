@@ -19,6 +19,7 @@ import { normalizeGraphEntrypoints } from "./runtimeSupport";
 import { CANDLESTICK_IDS } from "./constants";
 import { conditionExtraData } from "./condition-metadata";
 import { groupHasContent } from "./condition-group";
+import { operator_normalization } from "./yamlNormalization";
 
 export interface AlgorithmLegacySeed {
   metadata: BuilderMetadata;
@@ -38,6 +39,18 @@ const ALGORITHM_PRICE_FIELD_LABELS: Record<NonNullable<BuilderCondition["left"][
   low: "low",
   price: "price",
   volume: "volume",
+};
+
+export const STAGE_GROUP_NODE_IDS: Record<StrategyStage, string> = {
+  entry: "condition_entry_group",
+  trading: "condition_trading_group",
+  exit: "condition_exit_group",
+};
+
+export const STAGE_ACTION_NODE_IDS: Record<StrategyStage, string> = {
+  entry: "action_buy",
+  trading: "action_manage",
+  exit: "action_sell",
 };
 
 export const DEFAULT_ALGORITHM_CANVAS: BuilderAlgorithmCanvasState = {
@@ -266,12 +279,15 @@ function conditionScopeData(condition: BuilderCondition): Record<string, unknown
   };
 }
 
-function stageActionNodeData(action: BuilderStageAction): Record<string, unknown> {
+export function stageActionNodeData(action: BuilderStageAction): Record<string, unknown> {
+  const hasValidSizingValue =
+    (typeof action.value === "number" && Number.isFinite(action.value)) ||
+    (typeof action.value === "string" && action.value.trim() !== "");
   const data: Record<string, unknown> = {
     mode: "action",
     action: action.type,
     sizing_basis: action.sizingBasis,
-    sizing_value: action.value,
+    ...(hasValidSizingValue ? { sizing_value: action.value } : {}),
   };
   if (typeof action.value === "number" && Number.isFinite(action.value) && action.value > 0) {
     if (action.sizingBasis === "fixed_quantity") {
@@ -288,16 +304,122 @@ function stageActionNodeData(action: BuilderStageAction): Record<string, unknown
   return data;
 }
 
-function hasActiveStageAction(condition: BuilderCondition): condition is BuilderCondition & { stageAction: BuilderStageAction } {
+export function hasActiveStageAction(condition: BuilderCondition): condition is BuilderCondition & { stageAction: BuilderStageAction } {
   return !!condition.stageAction && condition.stageAction.type !== "none";
 }
 
-function buildConditionNode(
+function operandDataFields(
+  prefix: "left" | "right" | "low" | "high",
+  operand: ConditionOperand | undefined,
+): Record<string, unknown> {
+  if (!operand) return {};
+  const fields: Record<string, unknown> = { [`${prefix}_type`]: operand.type };
+  if (operand.type === "price") {
+    fields[`${prefix}_price_field`] = operand.priceField || "close";
+    if (operand.seriesTarget && operand.seriesTarget !== "self") {
+      fields[`${prefix}_series_target`] = operand.seriesTarget;
+    }
+    if (operand.seriesTimeframe && operand.seriesTimeframe !== "context") {
+      fields[`${prefix}_series_timeframe`] = operand.seriesTimeframe;
+    }
+  } else if (operand.type === "indicator") {
+    if (operand.indicatorAlias !== undefined) {
+      fields[`${prefix}_indicator_alias`] = operand.indicatorAlias;
+    }
+    fields[`${prefix}_output`] = operand.indicatorOutput || "value";
+    if (operand.seriesTarget && operand.seriesTarget !== "self") {
+      fields[`${prefix}_series_target`] = operand.seriesTarget;
+    }
+    if (operand.seriesTimeframe && operand.seriesTimeframe !== "context") {
+      fields[`${prefix}_series_timeframe`] = operand.seriesTimeframe;
+    }
+  } else if (operand.type === "value") {
+    fields[`${prefix}_value`] = operand.value ?? 0;
+  } else if (operand.type === "fundamental") {
+    fields[`${prefix}_fundamental_field`] = operand.fundamentalField || "per";
+  } else if (operand.type === "session") {
+    fields[`${prefix}_session_field`] = operand.sessionField || "high";
+  } else if (operand.type === "event") {
+    fields[`${prefix}_event_field`] = operand.eventField || "side";
+  } else if (operand.type === "calendar") {
+    fields[`${prefix}_calendar_field`] = operand.calendarField || "weekday";
+  }
+  return fields;
+}
+
+export function buildConditionNode(
   stage: StrategyStage,
   condition: BuilderCondition,
   index: number,
 ): BuilderAlgorithmNode {
   const summary = summarizeCondition(condition);
+
+  if (condition.isCandlestick) {
+    return makeNode(
+      `${stage}_condition_${condition.id}`,
+      "condition",
+      summary.title,
+      conditionNodePosition(stage, index),
+      summary.subtitle,
+      {
+        mode: "condition",
+        left_type: "indicator",
+        left_indicator_alias: condition.candlestickAlias,
+        left_output: "value",
+        ...conditionExtraData(condition),
+        operator: condition.candlestickSignal === "bullish" ? "greater_than"
+          : condition.candlestickSignal === "bearish" ? "less_than" : "not_equal",
+        right_type: "value",
+        right_value: 0,
+        ...conditionScopeData(condition),
+      },
+    );
+  }
+
+  let normalizedOperator: string = condition.operator;
+  try {
+    normalizedOperator = operator_normalization(condition.operator, "condition.operator");
+  } catch {
+    normalizedOperator = condition.operator;
+  }
+  const extraData = conditionExtraData(condition);
+  if (normalizedOperator !== "rising" && normalizedOperator !== "falling") {
+    delete extraData.lookback_bars;
+  }
+
+  const data: Record<string, unknown> =
+    normalizedOperator === "between"
+      ? {
+          mode: "condition",
+          ...operandDataFields("left", condition.left),
+          operator: normalizedOperator,
+          right_type: "value",
+          right_value: 0,
+          ...operandDataFields("low", condition.low),
+          ...operandDataFields("high", condition.high),
+          ...extraData,
+          ...conditionScopeData(condition),
+        }
+      : normalizedOperator === "rising" || normalizedOperator === "falling"
+        ? {
+            mode: "condition",
+            ...operandDataFields("left", condition.left),
+            operator: normalizedOperator,
+            right_type: "value",
+            right_value: 0,
+            ...extraData,
+            ...conditionScopeData(condition),
+          }
+        : {
+            mode: "condition",
+            ...operandDataFields("left", condition.left),
+            operator: normalizedOperator,
+            ...(condition.compareScalar !== undefined ? { compare_scalar: condition.compareScalar } : {}),
+            ...(condition.compareOperation !== undefined ? { compare_operation: condition.compareOperation } : {}),
+            ...operandDataFields("right", condition.right),
+            ...extraData,
+            ...conditionScopeData(condition),
+          };
 
   return makeNode(
     `${stage}_condition_${condition.id}`,
@@ -305,73 +427,8 @@ function buildConditionNode(
     summary.title,
     conditionNodePosition(stage, index),
     summary.subtitle,
-    condition.isCandlestick
-      ? {
-          mode: "condition",
-          left_type: "indicator",
-          left_indicator_alias: condition.candlestickAlias,
-          left_output: "value",
-          ...conditionExtraData(condition),
-          operator: condition.candlestickSignal === "bullish" ? "greater_than"
-            : condition.candlestickSignal === "bearish" ? "less_than" : "not_equal",
-          right_type: "value",
-          right_value: 0,
-          ...conditionScopeData(condition),
-        }
-      : {
-          mode: "condition",
-          left_type: condition.left.type,
-          left_indicator_alias: condition.left.indicatorAlias,
-        left_output: condition.left.indicatorOutput,
-        left_price_field: condition.left.priceField,
-        left_fundamental_field: condition.left.fundamentalField,
-        left_session_field: condition.left.sessionField,
-        left_event_field: condition.left.eventField,
-        left_series_target: condition.left.seriesTarget,
-        left_series_timeframe: condition.left.seriesTimeframe,
-        left_value: condition.left.value,
-        operator: condition.operator,
-        compare_scalar: condition.compareScalar,
-        compare_operation: condition.compareOperation,
-        right_type: condition.right.type,
-        right_indicator_alias: condition.right.indicatorAlias,
-        right_output: condition.right.indicatorOutput,
-        right_price_field: condition.right.priceField,
-        right_fundamental_field: condition.right.fundamentalField,
-        right_session_field: condition.right.sessionField,
-        right_event_field: condition.right.eventField,
-        right_series_target: condition.right.seriesTarget,
-        right_series_timeframe: condition.right.seriesTimeframe,
-        right_value: condition.right.value,
-        ...operandCalendarData("left", condition.left),
-        ...operandCalendarData("right", condition.right),
-        ...(condition.operator === "between" ? { ...operandNodeData("low", condition.low), ...operandNodeData("high", condition.high) } : {}),
-        ...conditionExtraData(condition),
-        ...conditionScopeData(condition),
-      },
+    data,
   );
-}
-
-function operandCalendarData(prefix: "left" | "right", operand: BuilderCondition["left"]): Record<string, unknown> {
-  return operand.type === "calendar" ? { [`${prefix}_calendar_field`]: operand.calendarField || "weekday" } : {};
-}
-
-// between 양끝(low, high)을 left/right 와 같은 접미사의 노드 데이터로 옮긴다.
-function operandNodeData(prefix: "low" | "high", operand: BuilderCondition["left"] | undefined): Record<string, unknown> {
-  if (!operand) return {};
-  return {
-    [`${prefix}_type`]: operand.type,
-    [`${prefix}_indicator_alias`]: operand.indicatorAlias,
-    [`${prefix}_output`]: operand.indicatorOutput,
-    [`${prefix}_price_field`]: operand.priceField,
-    [`${prefix}_fundamental_field`]: operand.fundamentalField,
-    [`${prefix}_session_field`]: operand.sessionField,
-    [`${prefix}_event_field`]: operand.eventField,
-    [`${prefix}_series_target`]: operand.seriesTarget,
-    [`${prefix}_series_timeframe`]: operand.seriesTimeframe,
-    [`${prefix}_value`]: operand.value,
-    ...(operand.type === "calendar" ? { [`${prefix}_calendar_field`]: operand.calendarField || "weekday" } : {}),
-  };
 }
 
 function collectReferencedIndicatorAliases(condition: BuilderCondition): string[] {

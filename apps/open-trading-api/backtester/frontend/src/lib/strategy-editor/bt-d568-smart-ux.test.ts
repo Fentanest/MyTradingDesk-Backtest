@@ -466,18 +466,7 @@ test("S7: RiskManager는 risk_pct+손절꺼짐과 r_multiple+손절꺼짐에서 
   assert.ok(!withStop.includes("R배수 익절은 손절이 켜져 있어야 합니다."));
 });
 
-test("S7: StrategyEditor 핵심 리스크 카드가 고정 금액 우선 칩·disabled·risk_pct 가드레일·r_multiple 버튼을 연결한다", () => {
-  const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
-  assert.match(editor, /const hasFixedCash = typeof sizing\?\.fixedCash === "number" && sizing\.fixedCash > 0;/);
-  assert.match(editor, /aria-label="진입 비중 기준"[^>]*disabled=\{hasFixedCash\}/);
-  assert.match(editor, /aria-label="진입 비중 값"[^>]*disabled=\{hasFixedCash\}/);
-  assert.match(editor, /data-testid="core-sizing-fixed-cash-chip"[\s\S]*?고정 금액 우선 적용/);
-  assert.match(editor, /data-testid="core-risk-pct-needs-stoploss"[\s\S]*?손절이 꺼져 있으면 0주\(미진입\)로 건너뛰어요/);
-  assert.match(editor, /data-testid="core-risk-pct-needs-stoploss"[\s\S]*?onClick=\{quickStopLoss\}[\s\S]*?손절 5% 켜기/);
-  assert.match(editor, /takeProfitNeedsStopLoss = risk\.takeProfit\.enabled && risk\.takeProfit\.basis === "r_multiple" && !risk\.stopLoss\.enabled/);
-  assert.match(editor, /takeProfitNeedsStopLoss[\s\S]*?onClick=\{quickStopLoss\}[\s\S]*?손절 5% 켜기/);
-  assert.match(editor, /const quickStopLoss = \(\) => builder\.setRisk\(\{ stopLoss: applyDefaultStopLoss\(state\.risk\)\.stopLoss \}\);/);
-
+test("S7: RiskManager 가 고정 금액 우선 가드레일과 손절 5% 버튼을 연결한다", () => {
   const riskManager = read("../../components/strategy-editor/editors/RiskManager.tsx");
   assert.match(riskManager, /const quickStopLoss = \(\) =>\s*onChange\(\{ stopLoss: applyDefaultStopLoss\(risk\)\.stopLoss \}\);/);
   assert.match(riskManager, /needsStopLoss[\s\S]*?onClick=\{quickStopLoss\}[\s\S]*?손절 5% 켜기/);
@@ -493,10 +482,6 @@ test("S8: 의도 점검 카드는 단순 비교 경고 + 재진입 대기 꺼짐
   assert.match(card, /!state\.risk\.reentryCooldown\?\.enabled/);
   assert.match(card, /onAddReentryCooldown/);
   assert.match(card, /onClick=\{onAddReentryCooldown\}[\s\S]*?손절 후 3봉 대기/);
-
-  const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
-  assert.match(editor, /const quickReentryCooldown = \(\) => builder\.setRisk\(\{ reentryCooldown: \{ enabled: true, bars: 3, after: "loss_exit" \} \}\);/);
-  assert.match(editor, /onAddReentryCooldown=\{quickReentryCooldown\}/);
 
   // 상태 검증: 단순 비교 조건은 simple_comparison_no_cross 경고를 만들고, 재진입 대기를 켜면 조건이 닫힌다.
   const state = makeState({
@@ -617,7 +602,7 @@ test("S9: backtest 페이지가 activeYaml을 넘기고 두 새 원인에 CTA �
   const page = read("../../app/backtest/page.tsx");
   assert.match(page, /buildBacktestVerdictSummary\(result, \{[\s\S]*?activeYaml,[\s\S]*?\}\)/);
   assert.match(page, /cause\.kind === "risk_pct_without_stop_loss"/);
-  assert.match(page, /href="\/strategies"[\s\S]*?전략 만들기에서 손절 켜기/);
+  assert.match(page, /switchWorkbenchTab\("design"\)[\s\S]*?전략 만들기에서 손절 켜기/);
   assert.match(page, /cause\.kind === "minute_data_missing"/);
   assert.match(page, /href="\/markets"[\s\S]*?내 수집 종목 확인/);
 });
@@ -686,12 +671,6 @@ test("D568 polish: 스마트 칩 모서리·리스크 카드 줄바꿈 폭·기�
   assert.match(riskSelectBlock, /flex:\s*1 1 140px;/);
   const riskInputBlock = css.match(/\.se-risk-controls--wrap \.ds-input\s*\{([^}]*)\}/)?.[1] ?? "";
   assert.match(riskInputBlock, /flex:\s*1 1 72px;/);
-
-  const strategyEditor = read("../../components/strategy-editor/StrategyEditor.tsx");
-  assert.match(
-    strategyEditor,
-    /<span className="ds-prose-sm">진입 비중<\/span>[\s\S]*?className="se-risk-controls se-risk-controls--wrap"/,
-  );
 
   const conditionBuilder = read("../../components/strategy-editor/editors/ConditionBuilder.tsx");
   assert.match(

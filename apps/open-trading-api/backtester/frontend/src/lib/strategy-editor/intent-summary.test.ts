@@ -269,12 +269,10 @@ test("Wave 1 UI 계약: 프리셋 중복·원시 JSON 덤프·창 양화사 제�
   const read = (rel: string) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
   const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
   const intentCard = read("../../components/strategy-editor/StrategyIntentSummaryCard.tsx");
-  const graphEditor = read("../../components/strategy-editor/GraphEditor.tsx");
   const defEditor = read("../../components/strategy-editor/DefinitionEditor.tsx");
   const backtest = read("../../app/backtest/page.tsx");
   const screener = read("../../app/backtest/ScreenerDrawer.tsx");
 
-  // 전략 편집기: 프리셋 중복 렌더링 금지, JSON.stringify 오류 덤프 금지, 기본 펼침 SignalPreviewPanel
   assert.ok(!editor.includes("프리셋으로 시작"), "duplicate preset section removed");
   assert.ok(!editor.includes("JSON.stringify"), "no raw JSON.stringify dump in StrategyEditor");
   assert.ok(!intentCard.includes("JSON.stringify"), "no raw JSON.stringify dump in StrategyIntentSummaryCard");
@@ -282,10 +280,6 @@ test("Wave 1 UI 계약: 프리셋 중복·원시 JSON 덤프·창 양화사 제�
   assert.match(editor, /<SignalPreviewPanel\b/);
   assert.match(editor, /showQuickPicks/);
 
-  // GraphEditor & DefinitionEditor: 학술 용어·JSON textarea 제거
-  assert.ok(!graphEditor.includes("창 양화사"), "no academic jargon in GraphEditor");
-  assert.match(graphEditor, /ALL_INDICATORS/);
-  assert.match(graphEditor, /<details className="se-graph-connections">/);
   assert.ok(!defEditor.includes("선택 목록 (JSON)"), "no raw JSON textarea for select options");
   assert.ok(!defEditor.includes("변수의 기본값 (JSON)"), "no raw JSON textarea for state variable default");
 

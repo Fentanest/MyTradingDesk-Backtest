@@ -433,24 +433,9 @@ test("I2 SSR: idle zero-clutter hint appears only when an indicator is unused in
   assert.ok(!noIndicators.includes('data-testid="inline-ind-usage-hint"'));
 });
 
-test("I3/I2 source contracts: editor wires all 3 builders and ConditionBuilder implements dedup, replace, confirm", () => {
-  const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
+test("I3/I2 source contracts: ConditionBuilder implements dedup, replace, confirm", () => {
   const builder = read("../../components/strategy-editor/editors/ConditionBuilder.tsx");
   const css = read("../../app/globals.css");
-
-  assert.match(
-    editor,
-    /const allConditionGroups = useMemo\(\s*\(\) => \[state\.entry, state\.exit, \.\.\.\(state\.trading \? \[state\.trading\] : \[\]\)\],\s*\[state\.entry, state\.exit, state\.trading\],\s*\);/,
-  );
-  const blocks = editor.match(/<ConditionBuilder\b[\s\S]*?\/>/g) ?? [];
-  assert.equal(blocks.length, 3);
-  for (const block of blocks) {
-    assert.ok(block.includes("onRemoveIndicator={builder.removeIndicator}"));
-    assert.ok(block.includes("allConditionGroups={allConditionGroups}"));
-  }
-  assert.ok(blocks[0].includes('stage="entry"'));
-  assert.ok(blocks[1].includes('stage="exit"'));
-  assert.ok(blocks[2].includes('stage="trading"'));
 
   // Dedup: existing preset never creates a duplicate and focuses/reuses the existing indicator.
   assert.ok(builder.includes("findMatchingPresetIndicator(indicators, preset)"));

@@ -4,6 +4,7 @@ import "./globals.css";
 // 캔들 관리와 백테스터는 기존 디자인 토큰/프리미티브를 공유한다.
 import "@/generated/frontend-shared/design/tokens.css";
 import "@/generated/frontend-shared/design/primitives.css";
+import "@/generated/frontend-shared/design/strategy-flow-editor.css";
 import { BacktesterShell } from "@/components/layout";
 import { VIEWPORT_THEME_COLORS } from "@/generated/frontend-shared/design/tokens";
 

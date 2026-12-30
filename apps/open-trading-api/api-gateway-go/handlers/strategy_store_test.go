@@ -222,3 +222,93 @@ func TestStrategyStorageImportAndBuildCannotBypassConflict(t *testing.T) {
 		t.Fatalf("explicit build %d", status)
 	}
 }
+
+func TestStrategyStorageDeleteSnapshotsAndProtectsTemplates(t *testing.T) {
+	app, d := storageFixture(t)
+	source := storageYAML("delme", "to-delete")
+	saved, err := saveStrategy(d, "delme", source, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Missing strategy -> 404
+	if status, _ := storageRequest(t, app, "DELETE", "/api/strategies/missing/yaml", nil); status != 404 {
+		t.Fatalf("missing delete %d", status)
+	}
+	// Mismatched hash -> 409 and file preserved
+	wrong := strings.Repeat("0", 64)
+	if status, _ := storageRequest(t, app, "DELETE", "/api/strategies/delme/yaml", map[string]any{"expected_sha256": wrong}); status != 409 {
+		t.Fatalf("conflict delete %d", status)
+	}
+	if _, err := os.Stat(saved.path); err != nil {
+		t.Fatalf("file removed on conflict: %v", err)
+	}
+	// Invalid hash format -> 400
+	if status, _ := storageRequest(t, app, "DELETE", "/api/strategies/delme/yaml", map[string]any{"expected_sha256": "bad"}); status != 400 {
+		t.Fatalf("invalid hash %d", status)
+	}
+	// Valid CAS delete -> 200, file removed, history snapshot saved, absent from list
+	status, result := storageRequest(t, app, "DELETE", "/api/strategies/delme/yaml", map[string]any{"expected_sha256": saved.hash})
+	if status != 200 || result["success"] != true {
+		t.Fatalf("delete %d %+v", status, result)
+	}
+	if _, err := os.Stat(saved.path); !os.IsNotExist(err) {
+		t.Fatalf("file still present: %v", err)
+	}
+	versions, err := listStrategyVersions(d, "delme")
+	if err != nil || len(versions) != 1 {
+		t.Fatalf("expected pre-delete snapshot, got %d %v", len(versions), err)
+	}
+	_, listResult := storageRequest(t, app, "GET", "/api/strategies", nil)
+	if items, _ := listResult["strategies"].([]any); len(items) != 0 {
+		t.Fatalf("deleted strategy still listed: %+v", items)
+	}
+	// Restore deleted strategy from pre-delete snapshot with expected_sha256: null
+	if status, res := storageRequest(t, app, "POST", "/api/strategies/delme/versions/"+versions[0].VersionID+"/restore", map[string]any{"expected_sha256": nil}); status != 200 || res["success"] != true {
+		t.Fatalf("restore deleted strategy %d %+v", status, res)
+	}
+	if raw, err := os.ReadFile(saved.path); err != nil || string(raw) != source {
+		t.Fatalf("restored content mismatch: %v %q", err, string(raw))
+	}
+	// Protected template -> 403
+	templates := filepath.Join(d.DataRoot, "backtester", "templates")
+	os.MkdirAll(templates, 0755)
+	os.WriteFile(filepath.Join(templates, "builtin_tpl.kis.yaml"), []byte(storageYAML("builtin_tpl", "template")), 0644)
+	if status, result := storageRequest(t, app, "DELETE", "/api/strategies/builtin_tpl/yaml", nil); status != 403 || result["error_code"] != "STRATEGY_TEMPLATE_READONLY" {
+		t.Fatalf("template delete %d %+v", status, result)
+	}
+	// Symlink target -> 400
+	outside := t.TempDir()
+	target := filepath.Join(outside, "victim.kis.yaml")
+	os.WriteFile(target, []byte(storageYAML("linkstrat", "victim")), 0644)
+	if err := os.Symlink(target, filepath.Join(strategiesDir(d), "linkstrat.kis.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if status, result := storageRequest(t, app, "DELETE", "/api/strategies/linkstrat/yaml", nil); status != 400 || result["error_code"] != "STRATEGY_PATH_UNSAFE" {
+		t.Fatalf("symlink delete %d %+v", status, result)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("symlink target deleted: %v", err)
+	}
+}
+
+func TestStrategyStorageInvalidHHMMReturnsKoreanFormatMessage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"document":{"valid":false,"first_error":{"code":"DOCUMENT_SCHEMA_INVALID","path":"risk.time_stop.force_exit_at_hhmm","message":"does not match pattern"}}}`)
+	}))
+	t.Cleanup(server.Close)
+	d := &Deps{DataRoot: t.TempDir(), RustEngine: server.URL}
+	app := fiber.New()
+	RegisterStrategies(app.Group("/api/strategies"), d)
+
+	status, res := storageRequest(t, app, "PUT", "/api/strategies/bad_hhmm/yaml", strategySaveRequest{
+		YAMLContent: storageYAML("bad_hhmm", "bad-hhmm"),
+	})
+	if status != 422 {
+		t.Fatalf("expected 422, got %d %+v", status, res)
+	}
+	want := "시각 항목은 HH:MM(예: 15:15) 형식으로 입력하거나 비워 주세요."
+	if res["message"] != want {
+		t.Fatalf("expected Korean HH:MM message %q, got %+v", want, res)
+	}
+}

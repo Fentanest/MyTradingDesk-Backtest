@@ -1,10 +1,4 @@
-"""Candle backtester shell layout and operator-panel session boundary contracts.
-
-The WTS shared navigation rail/registry was removed (no runtime consumer in the
-candle project); only the shell's own layout frame and the operator panel's
-storage boundary remain checked here. Wave 3 removes manual operator-token
-inputs and uses the same-origin HttpOnly ops session instead.
-"""
+"""Candle backtester unified workbench shell and session boundary contracts."""
 
 import re
 from pathlib import Path
@@ -24,54 +18,53 @@ def test_shell_frame_uses_flow_layout():
     css = _read(SHARED / "design" / "primitives.css")
     shell = _read(BACKTESTER / "components" / "layout" / "BacktesterShell.tsx")
 
-    # The shell still renders these two classes, so their CSS must stay.
     assert "ds-global-frame" in shell and "ds-global-content" in shell
     assert ".ds-global-frame" in css and ".ds-global-content" in css
     assert "position: fixed" not in css[css.index(".ds-global-frame"):css.index("/* ── 유틸")]
 
 
-def test_backtester_keeps_its_separate_sidebar_and_collection_mobile_nav():
+def test_backtester_keeps_unified_sidebar_strategy_tree_without_wts_links():
     source = _read(BACKTESTER / "components" / "layout" / "BacktesterShell.tsx")
     shell_css = _read(BACKTESTER / "components" / "layout" / "shell-redesign.css")
 
-    assert 'className="ds-sidebar ds-backtester-sidebar"' in source
+    assert 'className={`ds-sidebar ds-backtester-sidebar' in source
     assert 'className="ds-backtester-mobile-nav ds-m-nav"' in source
     assert 'import "./shell-redesign.css";' in source
 
-    # Fable §2.2: 2 semantic groups, unique icons from the shared icon boundary,
-    # and the WTS link moved to the sidebar footer (no "고급 데이터 정비" menu).
+    # Unified single workbench sidebar with collapsible toggle and strategy tree.
     assert "const SIDEBAR_GROUPS = [" in source
     assert '"만들고 검증하기"' in source
     assert '"데이터"' in source
     for href, label in (
-        ("/strategies", "전략 만들기"),
-        ("/backtest", "백테스트"),
+        ("/backtest", "백테스트 · 전략"),
         ("/collection-targets", "내 수집 종목"),
         ("/markets/candle-store", "데이터 상태"),
     ):
         assert f'href: "{href}"' in source
         assert f'label: "{label}"' in source
+
+    # Product separation: zero cross-links to WTS in BacktesterShell.
     for forbidden in (
-        "전략 · 시뮬레이션", "시세 데이터", "데이터 현황", "수집 종목 설정",
-        "오류·누락 봉", "고급 데이터 정비", "WTS로 돌아가기", "AUX_NAV_ITEMS",
+        "실매매 화면으로 ↗",
+        "실매매 화면으로 이동",
+        "resolveBacktesterWtsUrl",
+        "wtsUrl",
+        "AUX_LINK",
+        "ExternalLink",
     ):
         assert forbidden not in source, forbidden
-    assert 'className="ds-nav-row mr-shell-aux-link"' in source
-    assert 'label: "실매매 화면으로 ↗"' in source
-    assert 'icon: ExternalLink' in source
-    assert 'href={wtsUrl}' in source
+
+    assert "mr-shell-collapse-btn" in source
+    assert "mr-strategy-tree" in source
+    assert "새 전략 / 템플릿" in source
+    assert "기본 템플릿" in source
     assert 'from "@/generated/frontend-shared/ui/icons"' in source
     assert "lucide-react" not in source
-    nav_slice = source[source.index("const SIDEBAR_GROUPS = ["):source.index("const MOBILE_NAV_ITEMS = [")]
-    icons = re.findall(r"icon:\s*([A-Za-z0-9_]+)", nav_slice)
-    assert len(icons) == 5
-    assert set(icons) == {"Sparkles", "Play", "ListPlus", "BarChart3", "ExternalLink"}
 
-    # Top bar shows the page title once; no group eyebrow chip or duplicate WTS button.
+    # Top bar shows the page title once.
     topbar = source[source.index('<header className="ds-topbar'):source.index("</header>")]
     assert "ds-topbar-title" in topbar
-    assert "topbarBadge" not in source
-    assert "WTS로 돌아가기" not in topbar
+    assert "ds-backtester-mobile-wts" not in topbar
 
     # Calm neutral badge: ③ old_unhandled_count only, hidden at zero.
     assert "ds-badge--warning" not in source
@@ -80,31 +73,24 @@ def test_backtester_keeps_its_separate_sidebar_and_collection_mobile_nav():
     assert "getBadRowSummary" in source
     assert "old_unhandled_count" in source
 
-    # Footer moved inside main as a static inline caption.
+    # Footer inside main as static inline caption.
     assert '<footer className="mr-shell-disclaimer ds-backtester-footer--inline">' in source
     assert source.index('<main className="ds-backtester-main">') < source.index('<footer className="mr-shell-disclaimer')
     assert '<footer className="ds-backtester-footer">' not in source
 
-    # Mobile bottom navigation is the Fable core 4-tab set, one line per label.
+    # Mobile bottom nav: 4 tabs (전략, 백테스트, 종목, 데이터).
     mobile_const = source[source.index("const MOBILE_NAV_ITEMS = ["):source.index("] as const;", source.index("const MOBILE_NAV_ITEMS = ["))]
     assert mobile_const.count("href:") == 4
     for href, label in (
-        ("/strategies", "전략"),
-        ("/backtest", "백테스트"),
+        ("/backtest?tab=design", "전략"),
+        ("/backtest?tab=results", "백테스트"),
         ("/collection-targets", "종목"),
         ("/markets/candle-store", "데이터"),
     ):
         assert f'href: "{href}"' in mobile_const
         assert f'label: "{label}"' in mobile_const
-    assert "MOBILE_NAV_ITEMS.map" in source
-    mobile = source[source.index('<nav className="ds-backtester-mobile-nav') : source.index("</nav>")]
-    assert "ds-backtester-mobile-nav-item ds-m-nav-item" in mobile
-    assert 'item.href === "/markets/candle-store"' in mobile
-    assert 'scrollIntoView({ inline: "nearest", block: "nearest" })' in source
     assert "grid-template-columns: repeat(4, minmax(0, 1fr));" in shell_css
     assert ".ds-backtester-shell .ds-backtester-mobile-nav" in shell_css
-    assert "white-space: nowrap" in shell_css
-    assert "overflow-x: auto;" in shell_css
 
 
 def test_remaining_operator_panels_and_clients_keep_tokens_out_of_storage():

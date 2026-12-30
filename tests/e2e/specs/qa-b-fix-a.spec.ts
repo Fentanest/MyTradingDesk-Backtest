@@ -70,16 +70,20 @@ test("QA-B 백테스트: 저장된 자본·달러·미제공 지수·미국 검�
     trades: [{ symbol: "AAPL", direction: "Buy", quantity: 1, price: 230.25, time: "2026-09-01T14:00:00Z" }],
   } })));
   await page.goto(`${gateway}/backtest/backtest`);
-  await expect(page.getByText("비교 지수 미제공", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: /거래 내역/ }).click();
+  await expect(page.getByTestId("backtest-result-header")).toBeVisible();
+  await expect(page.getByTestId("backtest-kpi-grid").getByText("비교 지수 미제공", { exact: true })).toBeVisible();
+  await page.getByTestId("workbench-tab-trades").click();
   await expect(page.getByRole("cell", { name: "230.25 USD", exact: true })).toBeVisible();
+  await page.getByTestId("workbench-tab-results").click();
   const chart = page.locator(".ds-backtest-equity-chart");
   await chart.scrollIntoViewIfNeeded();
   const box = await chart.boundingBox();
   await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
   await expect(page.locator(".ds-backtest-chart-tooltip")).toContainText("+0.50%");
   await page.screenshot({ path: info.outputPath("backtest-result-us.png"), fullPage: true });
-  await page.locator('input[type="number"]').first().fill("200000");
+  await page.locator('[data-popover="settings"] > button').click();
+  await page.locator('#backtest-popover-settings .ds-field', { hasText: '초기 자본' }).locator('input').fill("200000");
+  await page.keyboard.press("Escape");
   // BT-01 keeps the stored result separate after editing the next run's inputs.
   await expect(page.getByTestId("backtest-result-header")).toHaveCount(0);
   await page.getByRole("button", { name: /^이전 실행 결과 보기/ }).click();
@@ -87,7 +91,8 @@ test("QA-B 백테스트: 저장된 자본·달러·미제공 지수·미국 검�
   const after = await chart.boundingBox();
   await page.mouse.move(after!.x + after!.width / 2, after!.y + after!.height / 2);
   await expect(page.locator(".ds-backtest-chart-tooltip")).toContainText("+0.50%");
-  const market = page.locator("select").filter({ has: page.locator('option[value="us"]') });
+  await page.locator('[data-popover="stock"] > button').click();
+  const market = page.locator("#backtest-market");
   await market.selectOption("us");
   // 엔진 출처 문구는 화면에서 제거됐다 — 시장 전환 뒤에도 옛 문구가 없어야 한다.
   await expect(page.getByText("시장·시간대 전용 엔진", { exact: true })).toHaveCount(0);
@@ -100,16 +105,19 @@ test("QA-B 백테스트: 저장된 자본·달러·미제공 지수·미국 검�
   await expect(page.locator(".ds-backtest-stock-result")).toContainText("AAPL");
   await input.press("Enter");
   await expect(page.locator(".ds-backtest-stock-input .ds-badge").filter({ hasText: "AAPL" })).toBeVisible();
-  await page.locator("select").filter({ has: page.locator('option[value="qa"]') }).selectOption("qa");
-  await page.locator("select[required]").selectOption("kis_bankis");
+  await page.locator('[data-popover="strategy"] > button').click();
+  await page.getByTestId("backtest-strategy-select").selectOption("qa");
+  await page.locator('[data-popover="settings"] > button').click();
+  await page.locator("#backtest-popover-settings select[required]").selectOption("kis_bankis");
   // 확정 종료일 조회는 오프라인에서 실패하므로(화면이 직접 선택을 안내) 기간을 직접 채운다.
-  await page.locator('input[type="date"]').nth(0).fill("2026-10-01");
-  await page.locator('input[type="date"]').nth(1).fill("2026-10-25");
-  await expect(page.getByRole("button", { name: /백테스트 실행/ }).first()).toBeEnabled();
-  await page.locator('input[type="date"]').nth(0).fill("2026-10-25");
-  await page.locator('input[type="date"]').nth(1).fill("2026-10-01");
+  await page.locator('[data-popover="period"] > button').click();
+  await page.locator('#backtest-popover-period input[type="date"]').nth(0).fill("2026-10-01");
+  await page.locator('#backtest-popover-period input[type="date"]').nth(1).fill("2026-10-25");
+  await expect(page.getByTestId("backtest-run-button")).toBeEnabled();
+  await page.locator('#backtest-popover-period input[type="date"]').nth(0).fill("2026-10-25");
+  await page.locator('#backtest-popover-period input[type="date"]').nth(1).fill("2026-10-01");
   await expect(page.getByText("시작일은 종료일보다 늦을 수 없습니다.")).toBeVisible();
-  await expect(page.getByRole("button", { name: /백테스트 실행/ }).first()).toBeDisabled();
+  await expect(page.getByTestId("backtest-run-button")).toBeDisabled();
   expect(warnings.filter(line => /width\(|height\(/.test(line))).toEqual([]);
   await page.screenshot({ path: info.outputPath("backtest-settings-us.png"), fullPage: true });
 });
@@ -123,15 +131,15 @@ test("QA-B 수집 대상: 검색 0건 이후 성공·빈 목록 페이지", asyn
   await page.route("**/api/symbols/search?**", route => route.fulfill(json({ items: new URL(route.request().url()).searchParams.get("q") === "삼성" ? [{ code: "005930", name: "삼성전자" }] : [] })));
   await page.goto(`${gateway}/backtest/collection-targets`);
   await page.getByLabel("수집 종목 검색").fill("NONE");
-  await page.getByRole("button", { name: "검색", exact: true }).click();
   await expect(page.getByText("검색 결과가 없습니다. 종목명이나 코드를 확인해 주세요.")).toBeVisible();
   await page.getByLabel("수집 종목 검색").fill("삼성");
-  await page.getByRole("button", { name: "검색", exact: true }).click();
-  await expect(page.getByText("005930 삼성전자")).toBeVisible();
+  const resultsBox = page.getByRole("listbox", { name: "종목 검색 결과" });
+  await expect(resultsBox).toContainText("005930");
+  await expect(resultsBox).toContainText("삼성전자");
   await expect(page.getByText("검색 결과가 없습니다. 종목명이나 코드를 확인해 주세요.")).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("collection-targets.png"), fullPage: true });
-  await page.getByRole("tab", { name: "저장 데이터", exact: true }).click();
-  await expect(page.getByText("전체 0종목", { exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: "저장 공간", exact: true }).click();
+  await expect(page.getByText("저장된 데이터가 없어요.", { exact: true })).toBeVisible();
   await expect(page.getByText(/1부터/)).toHaveCount(0);
 });
 
@@ -147,9 +155,12 @@ test("QA-B 캔들: unavailable·조회 실패·410 첫 페이지 갱신 안내",
     return route.fulfill(json({ schema_version: 1, population: "retained_request_history", owner: "ectl", snapshot_id: "qa", observed_at: now, total: 2, returned_count: 1, next_cursor: "expired", rows: [{ row_id: "qa", request_id: "qa", key: { asset: "equity_kr", market: "krx", symbol: "005930", timeframe: "D" }, state: "completed", durable_rows_written: 1, request_source: "user_registration", source: "ls", attempt: 1, last_timestamp: null, created_at: now, updated_at: now, last_error_class: null, last_error_summary: null }] }));
   });
   await page.goto(`${gateway}/backtest/markets/candle-store`);
+  await page.locator("details", { hasText: "시장·주기별 상세" }).locator("> summary").click();
+  await page.getByRole("tab", { name: "종목별 보관 데이터 확인", exact: true }).click();
   await expect(page.getByText("조회 시간이 초과되었습니다. 잠시 후 새로고침해 주세요.")).toBeVisible();
   await expect(page.getByText("응답 형식 오류")).toHaveCount(0);
-  await page.locator("section").filter({ has: page.getByRole("heading", { name: "수집 기록·예외 목록" }) }).getByRole("button", { name: "다음 (20줄씩)", exact: true }).click();
+  await page.getByRole("tab", { name: "고급: 요청 처리 이력", exact: true }).click();
+  await page.getByRole("button", { name: "다음 (20줄씩)", exact: true }).click();
   await expect(page.getByText("목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다.")).toBeVisible();
   expect(firstPages).toBe(2);
   await page.screenshot({ path: info.outputPath("candle-read-failure.png"), fullPage: true });
@@ -170,6 +181,7 @@ test("QA-B F1 한국어 진행·오류·파일 검증 사유와 상표", async (
   await page.screenshot({ path: info.outputPath("f1-korean-progress.png"), fullPage: true });
   failed = true;
   await expect(page.getByTestId("backtest-error-card").getByText(message, { exact: true })).toBeVisible();
+  await page.locator('[data-popover="strategy"] > button').click();
   await page.getByLabel("전략 파일 선택").setInputFiles({ name: "invalid.yaml", mimeType: "text/yaml", buffer: Buffer.from("version: 1.2") });
   await expect(page.getByText("전략 YAML: risk.stop_loss 값을 확인하세요.", { exact: true })).toBeVisible();
   await page.screenshot({ path: info.outputPath("f1-korean-errors.png"), fullPage: true });

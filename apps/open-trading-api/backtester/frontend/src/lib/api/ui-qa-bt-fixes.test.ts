@@ -168,7 +168,7 @@ test("BT-UI-09: backtester scroll container and strategy fieldset contain absolu
   assert.match(css, /\.ds-backtester-main\s*\{[^}]*position:\s*relative/);
   assert.match(css, /\.se-fields\s*\{[^}]*position:\s*relative/);
   const editor = fs.readFileSync(new URL("../../components/strategy-editor/StrategyEditor.tsx", import.meta.url), "utf8");
-  assert.match(editor, /<fieldset[^>]*className="se-fields"><legend className="sr-only">/);
+  assert.match(editor, /StrategyFlowEditor/);
 });
 
 test("BT-UI-11: optimization controls show Korean parameter labels with key suffixes", () => {

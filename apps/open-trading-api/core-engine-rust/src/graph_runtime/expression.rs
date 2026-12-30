@@ -218,6 +218,115 @@ impl<'a> ExpressionContext<'a> {
             .map(Value::from)
             .unwrap_or(Value::Null)
     }
+
+    fn resolve_position(&self, field: &str) -> Value {
+        let position_state = self
+            .state
+            .get("position_state")
+            .and_then(Value::as_str)
+            .unwrap_or("flat");
+        if position_state == "flat" {
+            return Value::Null;
+        }
+        let state_num = |key: &str| -> Option<f64> {
+            match self.state.get(key) {
+                Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()),
+                Some(Value::String(s)) => s.parse::<f64>().ok().filter(|v| v.is_finite()),
+                _ => None,
+            }
+        };
+        match field {
+            "entry_price" => state_num("entry_price")
+                .filter(|v| *v > 0.0)
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+            "first_entry_price" => state_num("first_entry_price")
+                .filter(|v| *v > 0.0)
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+            "quantity" => state_num("position_qty")
+                .filter(|v| *v > 0.0)
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+            "highest_price" => state_num("highest_since_entry")
+                .filter(|v| *v > 0.0)
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+            "lowest_price" => state_num("lowest_since_entry")
+                .filter(|v| *v > 0.0)
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+            "pnl_pct" => {
+                let (Some(close), Some(entry)) = (
+                    self.price_at("close", 0),
+                    state_num("entry_price").filter(|v| *v > 0.0),
+                ) else {
+                    return Value::Null;
+                };
+                let pct = ((close - entry) / entry) * 100.0;
+                if pct.is_finite() {
+                    Value::from(pct)
+                } else {
+                    Value::Null
+                }
+            }
+            "bars_held" => {
+                let (Some(current), Some(entry_time)) = (self.current_index(), state_num("entry_time")) else {
+                    return Value::Null;
+                };
+                let entry_ts = entry_time as i64;
+                let held = self.candles[..=current]
+                    .iter()
+                    .filter(|bar| bar.ts > entry_ts)
+                    .count() as f64;
+                Value::from(held)
+            }
+            _ => Value::Null,
+        }
+    }
+}
+
+pub const POSITION_EXPRESSION_FIELDS: [&str; 7] = [
+    "bars_held",
+    "pnl_pct",
+    "entry_price",
+    "first_entry_price",
+    "quantity",
+    "highest_price",
+    "lowest_price",
+];
+
+fn validate_expr_symbols(expr: &Expr) -> Result<(), String> {
+    match expr {
+        Expr::Literal(_) => Ok(()),
+        Expr::Symbol(name) => {
+            if let Some(field) = name.strip_prefix("position.") {
+                if !POSITION_EXPRESSION_FIELDS.contains(&field) {
+                    return Err(format!("UNKNOWN_POSITION_FIELD: {name}"));
+                }
+            }
+            Ok(())
+        }
+        Expr::Indexed { base, index } => {
+            if let Some(field) = base.strip_prefix("position.") {
+                if !POSITION_EXPRESSION_FIELDS.contains(&field) {
+                    return Err(format!("UNKNOWN_POSITION_FIELD: {base}"));
+                }
+            }
+            validate_expr_symbols(index)
+        }
+        Expr::Unary { expr, .. } => validate_expr_symbols(expr),
+        Expr::Binary { left, right, .. } => {
+            validate_expr_symbols(left)?;
+            validate_expr_symbols(right)
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                validate_expr_symbols(arg)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Single source of truth for the trading date of a bar: selected-zone local
@@ -1251,6 +1360,9 @@ fn resolve_symbol(name: &str, ctx: &ExpressionContext<'_>) -> Value {
             .get(name.trim_start_matches("state."))
             .cloned()
             .unwrap_or(Value::Null),
+        _ if name.starts_with("position.") => {
+            ctx.resolve_position(name.trim_start_matches("position."))
+        }
         _ if name.starts_with("event.") => ctx.state.get(name).cloned().unwrap_or(Value::Null),
         _ if name.starts_with("session.") => {
             ctx.resolve_session(name.trim_start_matches("session."))
@@ -1272,7 +1384,7 @@ fn resolve_indexed(base: &str, offset: usize, ctx: &ExpressionContext<'_>) -> Va
             .map(Value::from)
             .unwrap_or(Value::Null);
     }
-    if base.starts_with('$') || base.starts_with("state.") {
+    if base.starts_with('$') || base.starts_with("state.") || base.starts_with("position.") {
         return Value::Null;
     }
     ctx.indicator_at(base, offset)
@@ -1501,7 +1613,8 @@ fn eval_expr(expr: &Expr, ctx: &ExpressionContext<'_>) -> Result<Value, String> 
 
 /// Validate that `raw` tokenizes and parses completely (no leftover tokens).
 pub fn validate_expression(raw: &str) -> Result<(), String> {
-    Parser::from_input(raw)?.parse_complete().map(|_| ())
+    let expr = Parser::from_input(raw)?.parse_complete()?;
+    validate_expr_symbols(&expr)
 }
 
 pub fn eval_to_value(input: &str, ctx: &ExpressionContext<'_>) -> Result<Value, String> {

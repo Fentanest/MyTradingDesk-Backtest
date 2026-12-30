@@ -1,6 +1,6 @@
 import { resolveParamRef } from "./resolveParamRef";
 import yaml from "js-yaml";
-import { normalizeDocument, operator_normalization } from "./yamlNormalization";
+import { canonicalizeHhmm, isValidOrEmptyHhmm, normalizeDocument, operator_normalization } from "./yamlNormalization";
 import type { KisStrategyFile, ParamValue } from "./file-types";
 
 import type {
@@ -121,6 +121,9 @@ function convertConditionToYaml(
   };
 
   const operator = operator_normalization(condition.operator, "condition.operator");
+  const isEmptyRightValue =
+    right.type === "value" &&
+    (right.value === undefined || (typeof right.value === "string" && right.value.trim() === ""));
   const rhs: Partial<YamlCondition> =
     operator === "rising" || operator === "falling"
       ? { lookback_bars: condition.lookbackBars }
@@ -130,7 +133,7 @@ function convertConditionToYaml(
             ...operandBound("compare_high", condition.high),
           }
         : {
-            ...(condition.rhsKey === "value" ? { value: compareTo } : { compare_to: compareTo }),
+            ...(isEmptyRightValue ? {} : condition.rhsKey === "value" ? { value: compareTo } : { compare_to: compareTo }),
             compare_scalar: condition.compareScalar,
             compare_operation: condition.compareOperation,
           };
@@ -149,6 +152,9 @@ function convertConditionToYaml(
 /** between 양끝 피연산자 → compare_low/compare_high(+_output). 우변과 같은 토큰 규칙. */
 function operandBound(key: "compare_low" | "compare_high", operand: BuilderCondition["right"] | undefined): Partial<YamlCondition> {
   if (!operand) return {};
+  if (operand.type === "value" && (operand.value === undefined || (typeof operand.value === "string" && operand.value.trim() === ""))) {
+    return {};
+  }
   let token: string | number | boolean = 0;
   if (operand.type === "indicator") token = operand.indicatorAlias || "";
   else if (operand.type === "value") token = operand.value ?? 0;
@@ -219,7 +225,7 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
 
   const result: YamlStrategy = {
     version: "1.2",
-    watch_bot: state.watchBot,
+    watch_bot: serializeWatchBot(state.watchBot),
     metadata: {
       ...state.metadataExtras,
       name: state.metadata.name,
@@ -327,7 +333,7 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
       time_stop: state.risk.timeStop.enabled
         ? {
             enabled: true,
-            force_exit_at_hhmm: state.risk.timeStop.forceExitAtHhmm,
+            force_exit_at_hhmm: canonicalizeHhmm(state.risk.timeStop.forceExitAtHhmm),
             max_bars: state.risk.timeStop.maxBars ?? undefined,
             max_days: state.risk.timeStop.maxDays ?? undefined,
           }
@@ -341,8 +347,8 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
       entry_window: state.risk.entryWindow.enabled
         ? {
             enabled: true,
-            allow_entry_after_hhmm: state.risk.entryWindow.allowEntryAfterHhmm,
-            allow_entry_before_hhmm: state.risk.entryWindow.allowEntryBeforeHhmm,
+            allow_entry_after_hhmm: canonicalizeHhmm(state.risk.entryWindow.allowEntryAfterHhmm),
+            allow_entry_before_hhmm: canonicalizeHhmm(state.risk.entryWindow.allowEntryBeforeHhmm),
             allow_overnight: state.risk.entryWindow.allowOvernight,
           }
         : undefined,
@@ -394,15 +400,43 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
     take_profit: { enabled: state.risk.takeProfit.enabled, percent: state.risk.takeProfit.percent, basis: state.risk.takeProfit.basis },
     trailing_stop: { enabled: state.risk.trailingStop.enabled, percent: state.risk.trailingStop.percent, basis: state.risk.trailingStop.basis, bull_percent: state.risk.trailingStop.bullPercent, activation_profit_pct: state.risk.trailingStop.activationProfitPct },
     break_even: { enabled: state.risk.breakEven.enabled, percent: state.risk.breakEven.percent, basis: state.risk.breakEven.basis },
-    time_stop: { enabled: state.risk.timeStop.enabled, force_exit_at_hhmm: state.risk.timeStop.forceExitAtHhmm },
-    entry_window: { enabled: state.risk.entryWindow.enabled, allow_entry_after_hhmm: state.risk.entryWindow.allowEntryAfterHhmm, allow_entry_before_hhmm: state.risk.entryWindow.allowEntryBeforeHhmm, allow_overnight: state.risk.entryWindow.allowOvernight },
+    time_stop: {
+      enabled: state.risk.timeStop.enabled,
+      force_exit_at_hhmm:
+        !state.risk.timeStop.enabled && !isValidOrEmptyHhmm(state.risk.timeStop.forceExitAtHhmm)
+          ? undefined
+          : canonicalizeHhmm(state.risk.timeStop.forceExitAtHhmm),
+    },
+    entry_window: {
+      enabled: state.risk.entryWindow.enabled,
+      allow_entry_after_hhmm:
+        !state.risk.entryWindow.enabled && !isValidOrEmptyHhmm(state.risk.entryWindow.allowEntryAfterHhmm)
+          ? undefined
+          : canonicalizeHhmm(state.risk.entryWindow.allowEntryAfterHhmm),
+      allow_entry_before_hhmm:
+        !state.risk.entryWindow.enabled && !isValidOrEmptyHhmm(state.risk.entryWindow.allowEntryBeforeHhmm)
+          ? undefined
+          : canonicalizeHhmm(state.risk.entryWindow.allowEntryBeforeHhmm),
+      allow_overnight: state.risk.entryWindow.allowOvernight,
+    },
     profit_protect: { enabled: state.risk.profitProtect.enabled, activation_profit_pct: state.risk.profitProtect.activationProfitPct, protect_profit_pct: state.risk.profitProtect.protectProfitPct },
     regime_guard: { enabled: state.risk.regimeGuard.enabled, bull_floor: state.risk.regimeGuard.bullFloor, regime_lookback: state.risk.regimeGuard.regimeLookback, rsi_period: state.risk.regimeGuard.rsiPeriod, trend_period: state.risk.regimeGuard.trendPeriod, bull_sell_fraction: state.risk.regimeGuard.bullSellFraction },
   };
   for (const [name, keys] of Object.entries(state.riskDeclaredKeys || {})) {
     const rule = rules[name as keyof typeof rules];
     // 가져온 문서가 적은 키(꺼진 블록 포함)를 다시 적되, 켜진 블록이 쓰는 키(예: 켠 뒤의 필수 값)는 잃지 않는다.
-    const declared = rule && Object.fromEntries(Object.entries(rule).filter(([key, value]) => (keys.includes(key) || key === "enabled") && value !== null && value !== undefined));
+    // 빈 입력(NaN)은 기준 전환으로 숨겨진 필드를 포함해 riskDeclaredKeys 경로로 YAML에 복사하지 않는다.
+    const declared =
+      rule &&
+      Object.fromEntries(
+        Object.entries(rule).filter(
+          ([key, value]) =>
+            (keys.includes(key) || key === "enabled") &&
+            value !== null &&
+            value !== undefined &&
+            !(typeof value === "number" && Number.isNaN(value)),
+        ),
+      );
     if (rule) Object.assign(result.risk, { [name]: { ...result.risk[name as keyof typeof rules], ...declared } });
   }
   return normalizeDocument(result as KisStrategyFile) as YamlStrategy;
@@ -415,6 +449,28 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
  * 두 엔진이 다른 필드를 보기 때문이 아니라, 한쪽만 적으면 나중에 어느 한
  * 엔진이 필드 하나를 못 읽게 됐을 때 조용히 다른 수량이 나오기 때문이다.
  */
+function serializeWatchBot(watchBot: BuilderState["watchBot"]): BuilderState["watchBot"] {
+  if (!watchBot) return undefined;
+  const next: NonNullable<BuilderState["watchBot"]> = { ...watchBot };
+  if (watchBot.time_window) {
+    const rawTw = watchBot.time_window;
+    const tw: Record<string, unknown> = {
+      ...rawTw,
+      allow_entry_after_hhmm: canonicalizeHhmm(rawTw.allow_entry_after_hhmm),
+      allow_entry_before_hhmm: canonicalizeHhmm(rawTw.allow_entry_before_hhmm),
+      force_exit_at_hhmm: canonicalizeHhmm(rawTw.force_exit_at_hhmm),
+    };
+    const cleanedTw = Object.fromEntries(Object.entries(tw).filter(([, value]) => value !== undefined));
+    if (Object.keys(cleanedTw).length > 0) {
+      next.time_window = cleanedTw as NonNullable<BuilderState["watchBot"]>["time_window"];
+    } else {
+      delete next.time_window;
+    }
+  }
+  const cleanedWb = Object.fromEntries(Object.entries(next).filter(([, value]) => value !== undefined));
+  return Object.keys(cleanedWb).length > 0 ? (cleanedWb as BuilderState["watchBot"]) : undefined;
+}
+
 /** 켜졌거나 꺼진 채 기본값과 다른 값을 가진 경우만 적는다 — 기본 상태의 내보내기는 바이트 그대로다. */
 function serializeVolatilityTarget(vt?: RiskManagement["volatilityTarget"]): YamlVolatilityTarget | undefined {
   if (!vt) return undefined;
@@ -445,6 +501,10 @@ function serializePositionSizing(
 function serializeConditionScope(condition: BuilderCondition): Partial<YamlCondition> {
   const scope = condition.candleScope;
   const action = condition.stageAction;
+  const hasValidSizingValue =
+    action &&
+    ((typeof action.value === "number" && Number.isFinite(action.value)) ||
+      (typeof action.value === "string" && action.value.trim() !== ""));
   return {
     ...(scope
       ? {
@@ -458,7 +518,7 @@ function serializeConditionScope(condition: BuilderCondition): Partial<YamlCondi
       ? {
           action: action.type,
           sizing_basis: action.sizingBasis,
-          sizing_value: action.value,
+          ...(hasValidSizingValue ? { sizing_value: action.value } : {}),
         }
       : {}),
   };

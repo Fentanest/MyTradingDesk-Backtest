@@ -119,9 +119,18 @@ def test_graph_risk_nodes_require_their_pairing(rule, data, risk) -> None:
 def test_graph_risk_nodes_paired_or_display_only_pass() -> None:
     n.normalize_document(doc(risk={"stop_loss": {"enabled": True, "percent": 5}}, graph=graph("stop_loss")))
     n.normalize_document(doc(graph=graph("time_stop", {"max_bars": 3})))
+    # R3-BLOCKING-3: risk_time_stop paired via top-level risk.time_stop.max_bars / max_days
+    n.normalize_document(doc(risk={"time_stop": {"enabled": True, "max_bars": 5}}, graph=graph("time_stop")))
+    n.normalize_document(doc(risk={"time_stop": {"enabled": False, "max_bars": 5}}, graph=graph("time_stop")))
+    n.normalize_document(doc(risk={"time_stop": {"enabled": True, "max_days": 3}}, graph=graph("time_stop")))
+    n.normalize_document(doc(risk={"time_stop": {"enabled": False, "max_days": 3}}, graph=graph("time_stop")))
     n.normalize_document(doc(graph=graph("time_window_guard", {"after": "09:30"})))
     # 나가는 간선이 없는 표시용 risk 노드(risk_rules)는 짝 검증 대상이 아니다.
     n.normalize_document(doc(graph=graph("stop_loss", outgoing=False)))
+
+    # Unpaired time_stop (no node.data.max_bars and no risk.time_stop.max_bars/max_days) still fails
+    with pytest.raises(ValueError, match="RISK_NODE_CONFIG_MISSING"):
+        n.normalize_document(doc(risk={"time_stop": {"enabled": True, "force_exit_at_hhmm": "1515"}}, graph=graph("time_stop")))
 
 
 def test_validation_path_is_wired_into_file_schema() -> None:

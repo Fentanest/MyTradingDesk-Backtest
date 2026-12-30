@@ -18,10 +18,11 @@ export async function getStrategyVersion(id: string, versionId: string): Promise
   return response.data;
 }
 
-/** expected_sha256 은 필수: 현재 저장본과 다르면 서버가 409 로 거절한다. */
-export async function restoreStrategyVersion(id: string, versionId: string, expectedSha256: string): Promise<StrategyYamlArtifact> {
+/** expected_sha256: live 전략은 필수(409 충돌 보호), 삭제된 전략 복원은 null/생략 허용. */
+export async function restoreStrategyVersion(id: string, versionId: string, expectedSha256: string | null): Promise<StrategyYamlArtifact> {
   const response = await apiPost<{ success: boolean; data: StrategyYamlArtifact }>(
-    `${base(id)}/${encodeURIComponent(versionId)}/restore`, { expected_sha256: expectedSha256 },
+    `${base(id)}/${encodeURIComponent(versionId)}/restore`,
+    expectedSha256 ? { expected_sha256: expectedSha256 } : {},
   );
   if (!response.success || response.data?.storage_id !== id || !isSha256Hex(response.data?.source_sha256 ?? "")) {
     throw new Error("복원한 전략을 확인하지 못했습니다. 다시 불러온 뒤 확인해 주세요.");

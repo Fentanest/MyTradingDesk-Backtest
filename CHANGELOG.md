@@ -1,3 +1,8 @@
+## 미출고 — BT 공용 흐름도 전략 편집기 재설계 및 감사 수리 (2026-12-29)
+
+- 통합 전략 흐름 편집기(`frontend-shared/src/strategy-editor/`)를 도입하고 `/backtest` 워크벤치(전략 트리·실시간 타점 미리보기·실전 전용 옵션 기본 숨김)와 연결했다.
+- 1차 독립 감사 지적 25건 수리: `algorithm_graph` 보호 매도(`stop_loss`, `take_profit`, `trailing_stop`, `break_even`, `time_stop`)·`ELSE IF` 순차 분기·액션 후 `state_write`·트리거 노드 일치·`indicator -> condition` 우회 엣지 제거, 미연결 엣지(`GRAPH_EDGE_ENDPOINT_MISSING`) 및 알 수 없는 `position.*` 필드(`UNKNOWN_POSITION_FIELD`) Rust 검증·해석 추가, 고급 위험/수량/주문 유형/매개변수 타입 편집 복원, BT 검증을 실행 계획(`execution`)까지 확장, 저장 전 이탈 확인·목록 오류 노출·삭제 직전 이력 복원, `/strategies` 해시 보존 및 제품 계약 문서(`2026-12-29`) 정합화.
+
 ## 미출고 — BT #138 후속 us_period `GenerationBusy` 재개·D 레인 기아·0초 슬라이스 수리 (2026-12-18)
 
 - DeepSeek: `_us_period_update.json` 이 `resume_pending=true`·`stopped_because="update_failed:GenerationBusy: ..."` 로 28시간 이상 남고 D 레그 독점·과거 `daily_retries` 의 0초 만료 때문에 `#138` 무호출 재확인과 `#149` W/M/Y 증분이 재개되지 못하던 결함을 고쳤다. `run_daily_update` 는 진행 중인 `us_period` 재개 기한(`period_resume_due`)이 있으면 멀티아워 D 레그 진입 전 유한 슬라이스를 실행하고, D 레그를 300초 단위로 나눠 15~60초 period 슬라이스와 번갈아 진행하고 재개 기한이 사라지면 기존 `Policy::unbounded()` 로 복귀한다. 선행·교차 period 오류는 `_us_period_update.json` 에만 기록하고 경고 뒤 D 레그를 막지 않으며, 재개 대상이 없으면 기존 D 우선 순서·`run_period_after_daily` 의 `execution_settled` 계약을 유지하고 `period_lane_pending`·D 완료 후 `window_exceeded` 만 추가 허용한다. `period_completion::run_campaign` 은 진입 시 일시정지·종료 가드, 기존 `stopped_because` 초기화, 과거 `daily_retries` 를 15초 하한(`PERIOD_SLICE_MIN_SECONDS`)으로 클램프한 슬라이스 창, 공용 `#159` 유한 지수 백오프·24시간 상한(`daily_family_busy_exhausted` 시 `resume_pending=false`)과 성공 시 `daily_family_busy_*` 정리를 적용하고, `daily_retry_tick` 도 `period_resume_due_from_summary` 로 백오프 중 반복 스핀을 막는다. 실패한 period 체크포인트의 잔류 `running=true` 도 정리한다. 회귀 시험 4건(`bt138_*`) 추가, `Refs #138`.

@@ -22,8 +22,10 @@ import { normalizeStrategyTimeframe } from "@/generated/frontend-shared/strategy
 import { formatKstIsoDate } from "@/generated/frontend-shared/utils/desk-format";
 import { formatSessionLabel } from "@/generated/frontend-shared/utils/market-sessions";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
-import { buildWtsStrategyHandoffUrl } from "@/lib/strategy-editor/wts-handoff";
 import { StrategyCheckDetails, strategyCheckErrorSummary } from "@/components/backtest/StrategyCheckDetails";
+import { StrategyEditor } from "@/components/strategy-editor/StrategyEditor";
+import { useWorkbenchSync, workbenchStore, type WorkbenchTab } from "@/lib/strategy-editor/workbench-store";
+import type { ActiveStrategyContext, StrategyFlowEditorProps } from "@/generated/frontend-shared/strategy-editor/types";
 import { RuntimeParamInputs, runtimeParamLabel } from "@/components/strategy-editor/RuntimeParamInputs";
 import { getStrategyYaml } from "@/lib/api/strategies";
 import { checkBacktest } from "@/lib/api/backtest";
@@ -571,6 +573,16 @@ export default function BacktestPage() {
   }, [selectedId, allStrategies]);
 
   const [savedYaml, setSavedYaml] = useState<string | null>(null);
+  const editorProvidedIdYamlRef = useRef<{ id: string; yaml: string } | null>(null);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+  const restoringJobSyncRef = useRef<{
+    runId: string;
+    targetStrategyId: string | null;
+    isInline: boolean;
+    pageYamlDone: boolean;
+    editorSyncDone: boolean;
+  } | null>(null);
   const [handoffName, setHandoffName] = useState("");
   const handoffRequested = useRef(false);
   const [support, setSupport] = useState<StrategyCheckResult | null>(null);
@@ -586,8 +598,39 @@ export default function BacktestPage() {
     }
   }, [activeYaml]);
   useEffect(() => {
-    let active = true; setSavedYaml(null);
-    if (selectedId) void getStrategyYaml(selectedId).then(r => { if (active) { setSavedYaml(r.data.yaml); applyStrategyTimeframe(r.data.yaml); } }).catch(() => { if (active) setError("전략 내용을 불러오지 못했습니다. 다시 선택해 주세요."); });
+    let active = true;
+    if (!selectedId) {
+      setSavedYaml(null);
+      return () => { active = false; };
+    }
+    const provided = editorProvidedIdYamlRef.current;
+    if (provided && provided.id === selectedId) {
+      setSavedYaml(provided.yaml);
+      if (restoringJobSyncRef.current?.targetStrategyId === selectedId) {
+        restoringJobSyncRef.current.pageYamlDone = true;
+      }
+      return () => { active = false; };
+    }
+    setSavedYaml(null);
+    void getStrategyYaml(selectedId)
+      .then((r) => {
+        if (active) {
+          setSavedYaml(r.data.yaml);
+          if (restoringJobSyncRef.current?.targetStrategyId === selectedId) {
+            restoringJobSyncRef.current.pageYamlDone = true;
+          } else {
+            applyStrategyTimeframe(r.data.yaml);
+          }
+        }
+      })
+      .catch(() => {
+        if (active) {
+          if (restoringJobSyncRef.current?.targetStrategyId === selectedId) {
+            restoringJobSyncRef.current.pageYamlDone = true;
+          }
+          setError("전략 내용을 불러오지 못했습니다. 다시 선택해 주세요.");
+        }
+      });
     return () => { active = false; };
   }, [selectedId, applyStrategyTimeframe]);
   useEffect(() => {
@@ -789,8 +832,190 @@ export default function BacktestPage() {
   const [jobStatusMessage, setJobStatusMessage] =
     useState("백테스트를 준비하는 중...");
   const [result, setResult] = useState<BacktestResult | null>(null);
+  const resultRef = useRef<BacktestResult | null>(null);
+  resultRef.current = result;
   const [resultCollapsed, setResultCollapsed] = useState(false);
   const [resultTab, setResultTab] = useState<"equity" | "signals" | "monthly">("equity");
+  const [equityWindowRange, setEquityWindowRange] = useState<[number, number] | null>(null);
+  useEffect(() => {
+    setEquityWindowRange(null);
+  }, [result?.run_id]);
+  const workbenchSync = useWorkbenchSync();
+  const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>("design");
+  const [hostSelection, setHostSelection] = useState<{ id: string | null; key: number }>({ id: null, key: 0 });
+  const hostSelectionSeqRef = useRef(0);
+  const lastWorkbenchSelKeyRef = useRef(0);
+  const [editorBuildError, setEditorBuildError] = useState<string | null>(null);
+  const [restoreStrategyWarning, setRestoreStrategyWarning] = useState<string | null>(null);
+  const [unlinkedResultStrategy, setUnlinkedResultStrategy] = useState<{
+    runId: string;
+    kind: "missing" | "fetch_failed";
+  } | null>(null);
+  const restoreStrategyWarningRef = useRef<string | null>(null);
+  const unlinkedResultStrategyRef = useRef<{
+    runId: string;
+    kind: "missing" | "fetch_failed";
+  } | null>(null);
+  const initialUrlStrategyIdRef = useRef<string | null>(null);
+  const activeUnlinkedKind =
+    result && unlinkedResultStrategy?.runId === result.run_id
+      ? unlinkedResultStrategy.kind
+      : restoreStrategyWarning
+        ? "fetch_failed"
+        : null;
+  const isResultStrategyUnlinked = activeUnlinkedKind !== null;
+  const [editorExternalOpen, setEditorExternalOpen] = useState<{
+    key: number;
+    yaml: string;
+    notice?: string;
+    asNewCopy?: boolean;
+    preserveClean?: boolean;
+  } | null>(null);
+  const [editorStrategyOpenRequest, setEditorStrategyOpenRequest] = useState<StrategyFlowEditorProps["strategyOpenRequest"]>(null);
+  const editorOpenReqSeqRef = useRef(0);
+  const pendingRunUrlJobIdRef = useRef<string | null>(null);
+  const liveEditorCtxRef = useRef<ActiveStrategyContext | null>(null);
+  const lastEditorIdentityRef = useRef<{ id: string | null; tf: string; sessionKey: number } | null>(null);
+  const lastTabReqKeyRef = useRef<number>(workbenchSync.tabRequestKey);
+  useEffect(() => {
+    workbenchStore.setActiveTab(workbenchTab);
+  }, [workbenchTab]);
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const qpTab = url.searchParams.get("tab");
+    const qpId = url.searchParams.get("id")?.trim();
+    if (qpId && url.searchParams.has("run")) initialUrlStrategyIdRef.current = qpId;
+    if (qpId) setHostSelection({ id: qpId, key: ++hostSelectionSeqRef.current });
+    if (qpTab === "design" || qpTab === "results" || qpTab === "trades") {
+      setWorkbenchTab(qpTab);
+    } else if (url.hash === "#backtest-trades") {
+      setWorkbenchTab("trades");
+      setTradesOpen(true);
+    } else if (url.searchParams.has("run") || url.hash === "#backtest-results") {
+      setWorkbenchTab("results");
+    }
+  }, []);
+  useEffect(() => {
+    if (workbenchSync.tabRequestKey === lastTabReqKeyRef.current) return;
+    lastTabReqKeyRef.current = workbenchSync.tabRequestKey;
+    if (workbenchSync.requestedTab) {
+      setWorkbenchTab(workbenchSync.requestedTab);
+      if (workbenchSync.requestedTab === "trades") setTradesOpen(true);
+    }
+  }, [workbenchSync.requestedTab, workbenchSync.tabRequestKey]);
+  useEffect(() => {
+    if (
+      workbenchSync.selectedStrategyId &&
+      workbenchSync.selectionRequestKey > 0 &&
+      workbenchSync.selectionRequestKey !== lastWorkbenchSelKeyRef.current
+    ) {
+      lastWorkbenchSelKeyRef.current = workbenchSync.selectionRequestKey;
+      initialUrlStrategyIdRef.current = null;
+      setHostSelection({
+        id: workbenchSync.selectedStrategyId,
+        key: ++hostSelectionSeqRef.current,
+      });
+    }
+  }, [workbenchSync.selectedStrategyId, workbenchSync.selectionRequestKey]);
+  const matchesTargetId = useCallback(
+    (ctx: ActiveStrategyContext, targetId: string) =>
+      !ctx.dirty && ((ctx.persisted && ctx.id === targetId) || (ctx.template && ctx.artifactId === targetId)),
+    [],
+  );
+  const handleEditorStrategyChange = useCallback((ctx: ActiveStrategyContext) => {
+    liveEditorCtxRef.current = ctx;
+    setEditorBuildError(ctx.buildError ?? null);
+    workbenchStore.setActiveStrategyId(ctx.id);
+    workbenchStore.setEditorDirty(ctx.dirty);
+    const prev = lastEditorIdentityRef.current;
+    const sync = restoringJobSyncRef.current;
+    const matchesRestoring = Boolean(
+      sync &&
+        !ctx.dirty &&
+        ((sync.targetStrategyId && matchesTargetId(ctx, sync.targetStrategyId)) ||
+          (sync.isInline && !ctx.persisted && ctx.id === null)),
+    );
+    if (
+      sync &&
+      !sync.editorSyncDone &&
+      !matchesRestoring &&
+      prev &&
+      prev.sessionKey === ctx.sessionKey &&
+      prev.id === ctx.id &&
+      prev.tf === ctx.effectiveTimeframe &&
+      !ctx.dirty
+    ) {
+      return;
+    }
+    if (matchesRestoring && sync) {
+      sync.editorSyncDone = true;
+      if (sync.targetStrategyId && matchesTargetId(ctx, sync.targetStrategyId)) {
+        sync.pageYamlDone = true;
+      }
+    } else {
+      const isInitialUrlStrategyArrival = Boolean(
+        initialUrlStrategyIdRef.current && ctx.id === initialUrlStrategyIdRef.current,
+      );
+      if (isInitialUrlStrategyArrival) {
+        initialUrlStrategyIdRef.current = null;
+        if (
+          resultRef.current &&
+          unlinkedResultStrategyRef.current?.runId === resultRef.current.run_id &&
+          (!prev || prev.sessionKey !== ctx.sessionKey || selectedIdRef.current !== ctx.id)
+        ) {
+          previousResult.current = null;
+        }
+      }
+      if (prev && prev.sessionKey !== ctx.sessionKey) {
+        setParamOverrides({});
+        setParameterGridText("");
+        if (!isInitialUrlStrategyArrival) {
+          initialUrlStrategyIdRef.current = null;
+          setRestoreStrategyWarning(null);
+          restoreStrategyWarningRef.current = null;
+        }
+      }
+      const hasRunParam = typeof window !== "undefined" && new URL(window.location.href).searchParams.has("run");
+      const restoredIntervalApplies =
+        isInitialUrlStrategyArrival &&
+        unlinkedResultStrategyRef.current?.kind === "missing" &&
+        unlinkedResultStrategyRef.current.runId === resultRef.current?.run_id;
+      const shouldSyncTimeframe = restoredIntervalApplies
+        ? false
+        : prev
+          ? prev.sessionKey !== ctx.sessionKey || prev.tf !== ctx.effectiveTimeframe
+          : Boolean(ctx.id && !hasRunParam);
+      if (
+        shouldSyncTimeframe &&
+        ctx.effectiveTimeframe &&
+        intervalSupportOptionsRef.current.some((option) => option.value === ctx.effectiveTimeframe)
+      ) {
+        setSelectedInterval((curr) => (curr === ctx.effectiveTimeframe ? curr : ctx.effectiveTimeframe));
+      }
+    }
+    lastEditorIdentityRef.current = { id: ctx.id, tf: ctx.effectiveTimeframe, sessionKey: ctx.sessionKey };
+    if (!ctx.persisted || ctx.dirty || !ctx.id || ctx.template) {
+      editorProvidedIdYamlRef.current = null;
+      setImportedYaml(ctx.yaml);
+      setHandoffName(ctx.name);
+      setSelectedId(null);
+      setSavedYaml(null);
+    } else {
+      editorProvidedIdYamlRef.current = { id: ctx.id, yaml: ctx.yaml };
+      setImportedYaml(null);
+      setSelectedId(ctx.id);
+      setSavedYaml(ctx.yaml);
+    }
+  }, [matchesTargetId]);
+  const switchWorkbenchTab = useCallback((next: WorkbenchTab) => {
+    setWorkbenchTab(next);
+    if (next === "trades") setTradesOpen(true);
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.set("tab", next);
+      window.history.replaceState(null, "", url);
+    }
+  }, []);
   const [focusedTrade, setFocusedTrade] = useState<{ from: string; to: string; symbol?: string; label: string } | null>(null);
   const [recentJobs, setRecentJobs] = useState<BacktestJobStatus[]>([]);
   useEffect(() => {
@@ -810,15 +1035,34 @@ export default function BacktestPage() {
   useEffect(() => {
     if (!result) return;
     setFocusedTrade(null);
-    setResultTab((result.trades_count ?? 0) === 0 ? "signals" : "equity");
+    setResultTab(
+      !unlinkedResultStrategyRef.current &&
+        !restoreStrategyWarningRef.current &&
+        (result.trades_count ?? 0) === 0
+        ? "signals"
+        : "equity",
+    );
+    setWorkbenchTab("results");
   }, [result]);
   const previousResult = useRef<BacktestResult | null>(null);
   useEffect(() => {
     // Keep completed results available, but separate them from edited settings.
+    if (restoringJobSyncRef.current && result?.run_id === restoringJobSyncRef.current.runId) {
+      previousResult.current = result;
+      if (restoringJobSyncRef.current.pageYamlDone && restoringJobSyncRef.current.editorSyncDone) {
+        restoringJobSyncRef.current = null;
+      }
+      return;
+    }
     if (result && result === previousResult.current) setResultCollapsed(true);
     previousResult.current = result;
   }, [settingsKey, result]);
   const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (error && !result && !isRunning) {
+      setWorkbenchTab("results");
+    }
+  }, [error, result, isRunning]);
   const [tradesOpen, setTradesOpen] = useState(false);
   const [tradesPage, setTradesPage] = useState(0);
   const [compareJobId, setCompareJobId] = useState("");
@@ -851,71 +1095,232 @@ export default function BacktestPage() {
     loadData();
   }, []);
 
-  const restoreResult = useCallback((saved: BacktestResult) => {
+  const restoreResult = useCallback((saved: BacktestResult, options?: { syncEditor?: boolean }) => {
+    const syncEditor = options?.syncEditor ?? false;
     const input = saved.input_settings;
     const a = saved.assumptions;
-    restoredEndDatePending.current = true;
-    endDateEdited.current = true;
-    setEndDateHint("저장 결과의 종료일입니다. 현재 선택 종목의 확정 여부를 뜻하지 않습니다.");
+    if (!syncEditor) {
+      restoredEndDatePending.current = true;
+      endDateEdited.current = true;
+      restoringJobSyncRef.current = null;
+      setRestoreStrategyWarning(null);
+      restoreStrategyWarningRef.current = null;
+      setUnlinkedResultStrategy(null);
+      unlinkedResultStrategyRef.current = null;
+      setRestoredWithoutInputs(!input);
+      previousResult.current = null;
+      setResultCollapsed(false);
+      resultRef.current = saved;
+      setResult(saved);
+      writeActiveBacktestJob(saved.run_id);
+      return;
+    }
     const inputStrategyId = typeof input?.strategy_id === "string" && input.strategy_id && input.strategy_id !== "custom_yaml" ? input.strategy_id : null;
     const resultStrategyId = typeof saved.strategy_id === "string" && saved.strategy_id && saved.strategy_id !== "custom_yaml" && !saved.strategy_id.startsWith("inline:") ? saved.strategy_id : null;
     const strategyId = inputStrategyId ?? resultStrategyId;
     const knownStrategyId = strategyId && strategiesRef.current.some(strategy => strategy.id === strategyId) ? strategyId : null;
     const inlineYaml = input?.yaml_content ?? null;
-    if (knownStrategyId) {
-      setSelectedId(knownStrategyId);
-      setImportedYaml(null);
-      setHandoffName("");
-    } else if (strategyId && !inlineYaml) {
-      setSelectedId(strategyId);
-      setImportedYaml(null);
-      setHandoffName("");
-    } else if (inlineYaml) {
-      // 최근 실행에서 되살린 인라인 YAML 을 파일 업로드로 오인시키지 않는다.
-      setSelectedId(null);
-      setImportedYaml(inlineYaml);
-      setHandoffName(`최근 실행 전략: ${strategyText(saved.strategy_name) || "이름 미확인"}`);
-    } else {
-      setSelectedId(strategyId);
-      setImportedYaml(null);
-      setHandoffName("");
+    const targetStrategyId = knownStrategyId ?? (strategyId && !inlineYaml ? strategyId : null);
+    const isInline = Boolean(!targetStrategyId && inlineYaml);
+
+    const commitRestoredState = (
+      loadedYaml?: string,
+      loadedArtifact?: { id: string; name: string; template: boolean; readonly: boolean } | null,
+    ) => {
+      restoredEndDatePending.current = true;
+      endDateEdited.current = true;
+      setEndDateHint("저장 결과의 종료일입니다. 현재 선택 종목의 확정 여부를 뜻하지 않습니다.");
+      const live = liveEditorCtxRef.current;
+      const isResolvedTemplate = Boolean(
+        targetStrategyId &&
+          ((loadedArtifact && (loadedArtifact.template || loadedArtifact.readonly)) ||
+            (live && live.template && live.artifactId === targetStrategyId)),
+      );
+      const editorAlreadyMatches =
+        (!targetStrategyId && !isInline) ||
+        Boolean(
+          live &&
+            !live.dirty &&
+            ((targetStrategyId && matchesTargetId(live, targetStrategyId)) ||
+              (isInline && !live.persisted && live.id === null)),
+        );
+      const resolvedSavedYaml =
+        targetStrategyId
+          ? (loadedYaml ?? (live && matchesTargetId(live, targetStrategyId) ? live.yaml : undefined))
+          : undefined;
+      const pageYamlAlreadyMatches =
+        !targetStrategyId || isResolvedTemplate || selectedIdRef.current === targetStrategyId || resolvedSavedYaml !== undefined;
+      restoringJobSyncRef.current = {
+        runId: saved.run_id,
+        targetStrategyId,
+        isInline,
+        pageYamlDone: pageYamlAlreadyMatches,
+        editorSyncDone: editorAlreadyMatches,
+      };
+      if (targetStrategyId && isResolvedTemplate) {
+        setRestoreStrategyWarning(null);
+        restoreStrategyWarningRef.current = null;
+        setUnlinkedResultStrategy(null);
+        unlinkedResultStrategyRef.current = null;
+        editorProvidedIdYamlRef.current = null;
+        setSelectedId(null);
+        setSavedYaml(null);
+        setImportedYaml(loadedYaml ?? live?.yaml ?? null);
+        setHandoffName(loadedArtifact?.name ?? live?.name ?? strategyText(saved.strategy_name) ?? "");
+        restoringJobSyncRef.current.pageYamlDone = true;
+        restoringJobSyncRef.current.editorSyncDone = true;
+      } else if (targetStrategyId) {
+        setRestoreStrategyWarning(null);
+        restoreStrategyWarningRef.current = null;
+        setUnlinkedResultStrategy(null);
+        unlinkedResultStrategyRef.current = null;
+        if (resolvedSavedYaml !== undefined) {
+          editorProvidedIdYamlRef.current = { id: targetStrategyId, yaml: resolvedSavedYaml };
+          setSavedYaml(resolvedSavedYaml);
+          restoringJobSyncRef.current.pageYamlDone = true;
+        } else {
+          editorProvidedIdYamlRef.current = null;
+        }
+        setSelectedId(targetStrategyId);
+        setImportedYaml(null);
+        setHandoffName("");
+      } else if (isInline && inlineYaml) {
+        setRestoreStrategyWarning(null);
+        restoreStrategyWarningRef.current = null;
+        setUnlinkedResultStrategy(null);
+        unlinkedResultStrategyRef.current = null;
+        // 최근 실행에서 되살린 인라인 YAML 을 파일 업로드로 오인시키지 않는다.
+        editorProvidedIdYamlRef.current = null;
+        setSelectedId(null);
+        setImportedYaml(loadedYaml ?? inlineYaml);
+        setHandoffName(`최근 실행 전략: ${strategyText(saved.strategy_name) || "이름 미확인"}`);
+      } else {
+        if (!live) {
+          editorProvidedIdYamlRef.current = null;
+          setSelectedId(strategyId);
+          setImportedYaml(null);
+          setHandoffName("");
+        }
+        const legacyWarning = "전략 정보가 없는 이전 실행 결과이므로 현재 편집기 전략을 그대로 유지합니다.";
+        const unlinked = { runId: saved.run_id, kind: "missing" as const };
+        setUnlinkedResultStrategy(unlinked);
+        unlinkedResultStrategyRef.current = unlinked;
+        setRestoreStrategyWarning(legacyWarning);
+        restoreStrategyWarningRef.current = legacyWarning;
+      }
+      setMarket(a?.market ?? "kr");
+      setBenchmarkTarget(a?.benchmark_target ?? "auto");
+      setVenue(a?.venue ?? "krx");
+      if (a?.market === "us") {
+        setUsOrderWindow(a.input_minute_mode ? a.order_window ?? "" : a.session as UsOrderWindow);
+      }
+      setSelectedStocks(input?.symbols ?? a?.symbols ?? [...new Set(saved.trades?.map(t => t.symbol) ?? [])]);
+      setStartDate(saved.start_date); setEndDate(saved.end_date);
+      setSelectedInterval(saved.interval); setInitialCapital(saved.initial_capital);
+      setBroker(input?.broker ?? a?.broker ?? DEFAULT_BACKTEST_BROKER);
+      const pct = (v: number | null | undefined) => v == null ? "" : String(v * 100);
+      setCommissionRate(pct(input ? input.commission_rate : a?.commission_rate));
+      setTaxRate(pct(input ? input.tax_rate : a?.tax_rate));
+      setSlippage(pct(input?.slippage ?? a?.slippage));
+      setFillModel(restoreFillModel(input?.fill_model ?? a?.fill_model));
+      if (input) {
+        setParamOverrides(input.param_overrides ?? {});
+        setOosFractionPct((input.oos_fraction ?? 0.3) * 100);
+        setBootstrapSamples(input.bootstrap_samples ?? 1000);
+        setValidationSeed(input.validation_seed ?? 42);
+        setVolumeParticipationPct(input.max_volume_participation_pct ?? 10);
+        setMembershipMode(input.membership_mode ?? "warn");
+        setPortfolioAllocation(restoredPortfolioAllocation(input));
+        setDynamicUniverseDraft(dynamicUniverseDraftFrom(input.dynamic_universe));
+        setRebalanceEveryBars(input.rebalance_every_bars ?? 20);
+        setParameterGridText(input.parameter_grid ? JSON.stringify(input.parameter_grid) : "");
+        setOptimizationObjective(input.optimization_objective ?? "sharpe");
+        setWalkForwardDraft(input.walk_forward
+          ? { mode: input.walk_forward.mode, folds: input.walk_forward.folds, oosRatioPct: (input.walk_forward.oos_ratio ?? 0.2) * 100 }
+          : { mode: "off", folds: 3, oosRatioPct: 20 });
+      }
+      setRestoredWithoutInputs(!input);
+      previousResult.current = saved;
+      setResultCollapsed(false);
+      resultRef.current = saved;
+      setResult(saved);
+      writeActiveBacktestJob(saved.run_id);
+      if (pendingRunUrlJobIdRef.current) {
+        const url = new URL(window.location.href);
+        url.searchParams.set("run", saved.run_id || pendingRunUrlJobIdRef.current);
+        window.history.replaceState(null, "", url);
+        pendingRunUrlJobIdRef.current = null;
+      }
+    };
+
+    const showResultOnlyOnFetchFailure = (errorMessage?: string) => {
+      restoredEndDatePending.current = true;
+      endDateEdited.current = true;
+      restoringJobSyncRef.current = null;
+      setRestoredWithoutInputs(!input);
+      previousResult.current = null;
+      setResultCollapsed(false);
+      const fetchWarning = `이전 실행 결과는 불러왔지만 전략 원문을 열지 못했습니다(${errorMessage || "조회 실패"}). 현재 편집기 전략은 그대로 유지됩니다.`;
+      const unlinked = { runId: saved.run_id, kind: "fetch_failed" as const };
+      setUnlinkedResultStrategy(unlinked);
+      unlinkedResultStrategyRef.current = unlinked;
+      setRestoreStrategyWarning(fetchWarning);
+      restoreStrategyWarningRef.current = fetchWarning;
+      resultRef.current = saved;
+      setResult(saved);
+      writeActiveBacktestJob(saved.run_id);
+      if (pendingRunUrlJobIdRef.current) {
+        const url = new URL(window.location.href);
+        url.searchParams.set("run", saved.run_id || pendingRunUrlJobIdRef.current);
+        window.history.replaceState(null, "", url);
+        pendingRunUrlJobIdRef.current = null;
+      }
+    };
+
+    const handleOpenSettled = (
+      outcome: "applied" | "cancelled" | "failed",
+      loadedYaml?: string,
+      errorMessage?: string,
+      loadedArtifact?: { id: string; name: string; template: boolean; readonly: boolean } | null,
+    ) => {
+      if (outcome === "applied") {
+        commitRestoredState(loadedYaml, loadedArtifact);
+      } else if (outcome === "failed") {
+        showResultOnlyOnFetchFailure(errorMessage);
+      } else {
+        pendingRunUrlJobIdRef.current = null;
+        pendingResultScrollRef.current = false;
+      }
+    };
+
+    const live = liveEditorCtxRef.current;
+    if (targetStrategyId) {
+      if (live && matchesTargetId(live, targetStrategyId)) {
+        commitRestoredState();
+        return;
+      }
+      setEditorStrategyOpenRequest({
+        key: ++editorOpenReqSeqRef.current,
+        kind: "saved",
+        strategyId: targetStrategyId,
+        onSettled: handleOpenSettled,
+      });
+      return;
     }
-    setMarket(a?.market ?? "kr");
-    setBenchmarkTarget(a?.benchmark_target ?? "auto");
-    setVenue(a?.venue ?? "krx");
-    if (a?.market === "us") {
-      setUsOrderWindow(a.input_minute_mode ? a.order_window ?? "" : a.session as UsOrderWindow);
+    if (isInline && inlineYaml) {
+      setEditorStrategyOpenRequest({
+        key: ++editorOpenReqSeqRef.current,
+        kind: "inline",
+        yaml: inlineYaml,
+        notice: `최근 실행 전략('${strategyText(saved.strategy_name) || "복원 전략"}')을 편집기에 불러왔습니다.`,
+        asNewCopy: true,
+        preserveClean: true,
+        onSettled: handleOpenSettled,
+      });
+      return;
     }
-    setSelectedStocks(input?.symbols ?? a?.symbols ?? [...new Set(saved.trades?.map(t => t.symbol) ?? [])]);
-    setStartDate(saved.start_date); setEndDate(saved.end_date);
-    setSelectedInterval(saved.interval); setInitialCapital(saved.initial_capital);
-    setBroker(input?.broker ?? a?.broker ?? DEFAULT_BACKTEST_BROKER);
-    const pct = (v: number | null | undefined) => v == null ? "" : String(v * 100);
-    setCommissionRate(pct(input ? input.commission_rate : a?.commission_rate));
-    setTaxRate(pct(input ? input.tax_rate : a?.tax_rate));
-    setSlippage(pct(input?.slippage ?? a?.slippage));
-    setFillModel(restoreFillModel(input?.fill_model ?? a?.fill_model));
-    if (input) {
-      setParamOverrides(input.param_overrides ?? {});
-      setOosFractionPct((input.oos_fraction ?? 0.3) * 100);
-      setBootstrapSamples(input.bootstrap_samples ?? 1000);
-      setValidationSeed(input.validation_seed ?? 42);
-      setVolumeParticipationPct(input.max_volume_participation_pct ?? 10);
-      setMembershipMode(input.membership_mode ?? "warn");
-      setPortfolioAllocation(restoredPortfolioAllocation(input));
-      setDynamicUniverseDraft(dynamicUniverseDraftFrom(input.dynamic_universe));
-      setRebalanceEveryBars(input.rebalance_every_bars ?? 20);
-      setParameterGridText(input.parameter_grid ? JSON.stringify(input.parameter_grid) : "");
-      setOptimizationObjective(input.optimization_objective ?? "sharpe");
-      setWalkForwardDraft(input.walk_forward
-        ? { mode: input.walk_forward.mode, folds: input.walk_forward.folds, oosRatioPct: (input.walk_forward.oos_ratio ?? 0.2) * 100 }
-        : { mode: "off", folds: 3, oosRatioPct: 20 });
-    }
-    setRestoredWithoutInputs(!input);
-    setResultCollapsed(false);
-    setResult(saved);
-    writeActiveBacktestJob(saved.run_id);
-  }, []);
+    commitRestoredState();
+  }, [matchesTargetId]);
 
   useEffect(() => {
     if (!pendingResultScrollRef.current || isRunning) return;
@@ -926,6 +1331,7 @@ export default function BacktestPage() {
       });
     } else if (error) {
       pendingResultScrollRef.current = false;
+      pendingRunUrlJobIdRef.current = null;
     }
   }, [result, error, isRunning]);
 
@@ -973,7 +1379,7 @@ export default function BacktestPage() {
           if (stale()) return;
           if (finalResponse.success && finalResponse.data) {
             // Keep the completed job id: returning to this page reopens its result.
-            restoreResult(finalResponse.data);
+            restoreResult(finalResponse.data, { syncEditor: restoring });
             setError(null);
             return;
           }
@@ -1003,7 +1409,7 @@ export default function BacktestPage() {
         });
         if (stale()) return;
         if (finalResponse.success && finalResponse.data) {
-          restoreResult(finalResponse.data);
+          restoreResult(finalResponse.data, { syncEditor: restoring });
           setError(null);
           return;
         }
@@ -1060,11 +1466,22 @@ export default function BacktestPage() {
 
   // Import 핸들러
   const handleImport = useCallback((file: File, content: string) => {
-    setImportedYaml(content);
-    setSelectedId(null);
-    setHandoffName(""); setParamOverrides({});
+    setEditorExternalOpen({
+      key: Date.now(),
+      yaml: content,
+      notice: `'${file.name}' 파일을 편집기에 열었습니다.`,
+      asNewCopy: true,
+    });
+    if (!workbenchStore.getState().editorDirty) {
+      setImportedYaml(content);
+      setSelectedId(null);
+      setHandoffName("");
+      setParamOverrides({});
+    }
+    setRunPopover(null);
+    switchWorkbenchTab("design");
     applyStrategyTimeframe(content);
-  }, [applyStrategyTimeframe]);
+  }, [applyStrategyTimeframe, switchWorkbenchTab]);
   const handleImportReset = useCallback(() => {
     setImportedYaml(null);
     setSelectedId(null);
@@ -1073,6 +1490,7 @@ export default function BacktestPage() {
 
   // 백테스트 실행
   const handleRun = useCallback(async () => {
+    if (typeof editorBuildError === "string" && editorBuildError) { setError(editorBuildError); return; }
     const invalid = !selectedId && !importedYaml ? "전략을 선택하세요." : !selectedStocks.length ? "종목을 선택하세요." : !broker ? "거래 비용 기준(증권사)을 선택하세요." : !isValidInitialCapital(initialCapital) ? "초기 자본은 0보다 큰 숫자여야 합니다." : !startDate || !endDate ? "시작일과 종료일을 선택하세요." : startDate > endDate ? "시작일은 종료일보다 늦을 수 없습니다." : null;
     if (invalid) { setError(invalid); return; }
     jobAbortRef.current?.abort(); jobSeqRef.current += 1;
@@ -1082,6 +1500,7 @@ export default function BacktestPage() {
     setJobProgress(5);
     setJobStatusMessage("백테스트 작업을 시작하는 중...");
     setError(null);
+    if (typeof setRestoreStrategyWarning === "function") setRestoreStrategyWarning(null);
     setResult(null);
     setComparison(null);
     setComparisonError(null);
@@ -1217,7 +1636,7 @@ export default function BacktestPage() {
         await resolveBacktestJob(response.job_id);
       } else if (response.success && response.data) {
         clearActiveBacktestJob();
-        restoreResult(response.data);
+        restoreResult(response.data, { syncEditor: false });
       } else if (response.success) {
         clearActiveBacktestJob();
         setError("백테스트 작업 ID가 비어 있습니다");
@@ -1233,6 +1652,7 @@ export default function BacktestPage() {
       setJobProgress(0);
     }
   }, [
+    editorBuildError,
     selectedId,
     importedYaml,
     savedYaml, activeYaml, checkKey, settingsKey,
@@ -1328,11 +1748,11 @@ export default function BacktestPage() {
       benchmarkLabel: resultBenchmark?.label,
       formatMoney: formatCurrency,
       symbolLabel: singleSymbolLabel,
-      activeYaml,
+      activeYaml: isResultStrategyUnlinked ? null : activeYaml,
     }),
     // formatCurrency follows resultDisplay(currency), which changes together with result.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [result, resultBenchmark, singleSymbolLabel, activeYaml],
+    [result, resultBenchmark, singleSymbolLabel, activeYaml, isResultStrategyUnlinked],
   );
   const relaxSuggestion = useMemo(() => {
     const runtime = executionParams.find((param) =>
@@ -1400,7 +1820,7 @@ export default function BacktestPage() {
     }));
   }, [chartData, result]);
 
-  const canRun = canSubmitBacktest({ activeYaml, selectedId, importedYaml, selectedStocks, startDate, endDate, broker, initialCapital });
+  const canRun = canSubmitBacktest({ activeYaml, selectedId, importedYaml, selectedStocks, startDate, endDate, broker, initialCapital }) && !(typeof editorBuildError === "string" && editorBuildError);
   const usesRequestWindow = Boolean(result && resultEngine(result) === "rust");
   const handleCompare = useCallback(async () => {
     if (!result || !compareJobId.trim()) return;
@@ -1457,7 +1877,9 @@ export default function BacktestPage() {
           : "설정 완료 · 오른쪽 [실행]을 눌러 백테스트를 시작하세요.";
   const runStatusCopy = isRunning
     ? `${jobStatusMessage} · ${jobProgress}%`
-    : result
+    : typeof editorBuildError === "string" && editorBuildError
+      ? editorBuildError
+      : result
       ? `마지막 실행 완료 · ${result.provider_gaps?.determinate ? `데이터 빈칸 미처리 ${result.provider_gaps.unhandled_count}개 · 제외 확정 ${result.provider_gaps.approved_excluded_count}개` : "이 실행은 빈 봉 영향을 측정하지 않았어요"} · 수익률 ${formatPercent(result.net_profit_percent)} · ${strategyText(result.strategy_name)}${
           isLowConfidence ? " · ⚠ 신뢰 낮음" : ""
         }`
@@ -1472,6 +1894,7 @@ export default function BacktestPage() {
   const focusBacktestAnchor = useCallback(
     (anchor: string) => {
       if (anchor !== "backtest-results" && anchor !== "backtest-trades") return;
+      switchWorkbenchTab(anchor === "backtest-trades" ? "trades" : "results");
       setResultCollapsed(false);
       window.requestAnimationFrame(() => {
         const target =
@@ -1493,7 +1916,7 @@ export default function BacktestPage() {
         }, 1200);
       });
     },
-    [],
+    [switchWorkbenchTab],
   );
 
   useEffect(() => {
@@ -1604,12 +2027,12 @@ export default function BacktestPage() {
 
       <div className="ds-backtest-page-head se-bt-page-head">
         <div>
-          <h1 className="ds-prose-h2">백테스트 실행</h1>
+          <h1 className="ds-prose-h2">백테스트 · 전략 워크벤치</h1>
         </div>
         <div className="ds-backtest-page-meta">
           <span className={`ds-badge ${backendDown ? "ds-badge--muted" : "ds-backtest-status-success"}`}>
             <span className={`ds-dot ${backendDown ? "ds-dot--danger" : "ds-dot--live"}`} />
-            {backendDown ? "서버 연결 필요" : "백테스트 설정"}
+            {backendDown ? "서버 연결 필요" : "통합 워크벤치"}
           </span>
         </div>
       </div>
@@ -1641,11 +2064,16 @@ export default function BacktestPage() {
                   data-testid="backtest-strategy-select"
                   value={selectedId || ""}
                   onChange={(e) => {
-                    setSelectedId(e.target.value || null);
-                    setParamOverrides({});
-                    setParameterGridText("");
-                    setImportedYaml(null);
-                    setHandoffName("");
+                    const nextId = e.target.value;
+                    if (nextId) {
+                      workbenchStore.selectStrategy(nextId);
+                    } else {
+                      setSelectedId(null);
+                      setParamOverrides({});
+                      setParameterGridText("");
+                      setImportedYaml(null);
+                      setHandoffName("");
+                    }
                   }}
                   className="ds-select"
                 >
@@ -1664,13 +2092,22 @@ export default function BacktestPage() {
             {activeYaml && (
               <div className="ds-card ds-stack ds-backtest-support-line">
                 <p role="status" className="ds-caption">
-                  {!support ? "종목과 기간을 확인하면 실행 가능 여부를 확인합니다." : !support.document ? support.execution?.first_error?.message ?? "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요." : !support.document.valid ? "전략 내용을 확인해 주세요." : support.execution?.status === "supported" ? "이 설정으로 백테스트할 수 있습니다." : support.execution?.status === "unsupported" ? "이 조건은 과거 데이터로 시험할 수 없습니다." : support.execution?.status === "needs_context" ? "종목·기간·실행 값을 입력해 주세요." : "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요."}
+                  {editorBuildError ? editorBuildError : !support ? "종목과 기간을 확인하면 실행 가능 여부를 확인합니다." : !support.document ? support.execution?.first_error?.message ?? "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요." : !support.document.valid ? "전략 내용을 확인해 주세요." : support.execution?.status === "supported" ? "이 설정으로 백테스트할 수 있습니다." : support.execution?.status === "unsupported" ? "이 조건은 과거 데이터로 시험할 수 없습니다." : support.execution?.status === "needs_context" ? "종목·기간·실행 값을 입력해 주세요." : "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요."}
                 </p>
                 <StrategyCheckDetails documentError={support?.document?.first_error} executionError={support?.execution?.first_error} />
               </div>
             )}
             <div className="ds-row ds-backtest-wrap">
-              <Link className="ds-link" href="/strategies">전략 편집기에서 열기 ↗</Link>
+              <button
+                type="button"
+                className="ds-link"
+                onClick={() => {
+                  setRunPopover(null);
+                  switchWorkbenchTab("design");
+                }}
+              >
+                전략 편집기에서 열기 ↗
+              </button>
             </div>
             <div className="ds-backtest-yaml-import se-bt-yaml-import">
               <FileDropZone
@@ -1974,10 +2411,8 @@ export default function BacktestPage() {
             open={runPopover === "history"}
             onOpenChange={(next) => setRunPopover(next ? "history" : null)}
             onOpen={jobId => {
+              pendingRunUrlJobIdRef.current = jobId;
               pendingResultScrollRef.current = true;
-              const url = new URL(window.location.href);
-              url.searchParams.set("run", jobId);
-              window.history.replaceState(null, "", url);
               void resolveBacktestJob(jobId, { restoring: true });
             }}
           />
@@ -2018,7 +2453,75 @@ export default function BacktestPage() {
         </div>
       </div>
 
-      <div className="ds-backtest-grid se-bt-main-grid">
+      <div className="sfe-workbench-tabs" role="tablist" aria-label="워크벤치 영역">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workbenchTab === "design"}
+          className={`sfe-workbench-tab${workbenchTab === "design" ? " is-active" : ""}`}
+          onClick={() => switchWorkbenchTab("design")}
+          data-testid="workbench-tab-design"
+        >
+          전략 설계 + 실시간 타점
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workbenchTab === "results"}
+          className={`sfe-workbench-tab${workbenchTab === "results" ? " is-active" : ""}`}
+          onClick={() => switchWorkbenchTab("results")}
+          data-testid="workbench-tab-results"
+        >
+          성과 요약 · 수익률 곡선{result ? ` (${formatPercent(result.net_profit_percent)})` : ""}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workbenchTab === "trades"}
+          className={`sfe-workbench-tab${workbenchTab === "trades" ? " is-active" : ""}`}
+          onClick={() => switchWorkbenchTab("trades")}
+          data-testid="workbench-tab-trades"
+        >
+          전체 거래 내역{result ? ` (${result.trades_count}건)` : ""}
+        </button>
+      </div>
+
+      <section hidden={workbenchTab !== "design"} aria-label="전략 설계">
+        <StrategyEditor
+          selectedStrategyId={hostSelection.id}
+          selectionRequestKey={hostSelection.key}
+          deletedStrategyEvent={workbenchSync.deletedStrategyEvent}
+          newStrategyRequestKey={workbenchSync.newStrategyRequestKey}
+          onDeletedStrategyEventHandled={workbenchStore.consumeDeletedStrategyEvent}
+          onNewStrategyRequestHandled={workbenchStore.consumeNewStrategyRequest}
+          externalOpenRequest={editorExternalOpen}
+          strategyOpenRequest={editorStrategyOpenRequest}
+          previewContext={{
+            market: market === "us" ? "us" : "kr",
+            symbol: selectedStocks[0] || (market === "us" ? "AAPL" : "005930"),
+            venue,
+            usSession,
+            startDate,
+            endDate,
+          }}
+          onActiveStrategyChange={handleEditorStrategyChange}
+          extraToolbarActions={
+            <button
+              type="button"
+              className="ds-btn ds-btn--primary ds-btn--sm"
+              disabled={!canRun || isRunning}
+              onClick={() => {
+                setWorkbenchTab("results");
+                void handleRun();
+              }}
+            >
+              <Play className="ds-icon ds-icon--sm" size={14} /> 백테스트 실행
+            </button>
+          }
+        />
+      </section>
+
+      <div className="ds-backtest-grid se-bt-main-grid" hidden={workbenchTab === "design"}>
         <div
           ref={resultSectionRef}
           id="backtest-results"
@@ -2030,6 +2533,17 @@ export default function BacktestPage() {
             highlightedAnchor === "backtest-results" && !result && "ds-backtest-anchor-highlight",
           )}
         >
+          <div hidden={workbenchTab !== "results"} className="ds-stack">
+          {restoreStrategyWarning && (
+            <div role="alert" data-testid="backtest-restore-strategy-warning" className="ds-backtest-alert ds-backtest-alert--warning">
+              <div className="ds-row ds-backtest-align-start">
+                <AlertTriangle className="ds-icon ds-icon--md" />
+                <div className="ds-stack ds-backtest-grow">
+                  <p className="ds-prose-sm"><strong>{restoreStrategyWarning}</strong></p>
+                </div>
+              </div>
+            </div>
+          )}
           {error && (
             <div role="alert" data-testid="backtest-error-card" className="ds-backtest-alert ds-backtest-alert--danger">
               <div className="ds-row ds-backtest-align-start">
@@ -2064,7 +2578,15 @@ export default function BacktestPage() {
                   )}
                   <span className="ds-caption">기간 {result.start_date} ~ {result.end_date}</span>
                   <span className="ds-caption">간격 {INTERVAL_OPTIONS.find((option) => option.value === result.interval)?.label ?? result.interval}</span>
-                  {restoredWithoutInputs && <span className="ds-caption">이전 결과: 기록된 전략·기간·비용만 복원했습니다. 미기록 세부 입력은 실행 전 확인하세요.</span>}
+                  {restoredWithoutInputs && (
+                    <span className="ds-caption">
+                      {activeUnlinkedKind === "fetch_failed"
+                        ? "이전 결과: 전략 원문을 열지 못해 실행 설정은 복원하지 않았습니다. 현재 편집기 전략을 유지합니다."
+                        : activeUnlinkedKind === "missing"
+                          ? "이전 결과: 기록된 기간·비용만 복원했습니다. 전략 정보가 없어 현재 편집기 전략을 유지합니다."
+                          : "이전 결과: 기록된 전략·기간·비용만 복원했습니다. 미기록 세부 입력은 실행 전 확인하세요."}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -2143,16 +2665,20 @@ export default function BacktestPage() {
                                 </Link>
                               )}
                               {cause.kind === "risk_pct_without_stop_loss" && (
-                                <Link className="ds-btn ds-btn--secondary ds-btn--sm" href="/strategies">
+                                <button
+                                  type="button"
+                                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                                  onClick={() => switchWorkbenchTab("design")}
+                                >
                                   전략 만들기에서 손절 켜기
-                                </Link>
+                                </button>
                               )}
                               {cause.kind === "minute_data_missing" && (
                                 <Link className="ds-btn ds-btn--secondary ds-btn--sm" href="/markets">
                                   내 수집 종목 확인
                                 </Link>
                               )}
-                              {cause.kind === "no_signal_match" && relaxSuggestion && (
+                              {cause.kind === "no_signal_match" && relaxSuggestion && !isResultStrategyUnlinked && (
                                 <button
                                   type="button"
                                   className="ds-btn ds-btn--secondary ds-btn--sm"
@@ -2222,19 +2748,6 @@ export default function BacktestPage() {
                   <button type="button" className="ds-btn ds-btn--sm ds-btn--secondary" onClick={() => void handleFactsheetDownload()}>
                     <Download className="ds-icon ds-icon--sm" /> PDF
                   </button>
-                  {activeYaml ? (
-                    <button
-                      type="button"
-                      data-testid="backtest-send-to-wts"
-                      className="ds-btn ds-btn--sm ds-btn--secondary"
-                      onClick={() => {
-                        const url = buildWtsStrategyHandoffUrl(activeYaml, theme, window.location);
-                        window.open(url, "_blank", "noopener,noreferrer");
-                      }}
-                    >
-                      실매매로 ↗
-                    </button>
-                  ) : null}
                   <button
                     type="button"
                     className="ds-btn ds-btn--sm ds-btn--secondary se-bt-more-btn"
@@ -2260,7 +2773,7 @@ export default function BacktestPage() {
                 </div>
 
                 <div role="tabpanel" id="se-bt-panel-equity" hidden={resultTab !== "equity"} className="ds-stack se-bt-chart-stage">
-                  {chartData.length > 0 && (
+                  {workbenchTab === "results" && resultTab === "equity" && chartData.length > 0 && (
                     <EquityChart
                       key={result.run_id}
                       chartData={chartData}
@@ -2271,11 +2784,16 @@ export default function BacktestPage() {
                       yAxisDomain={yAxisDomain}
                       symbolSeries={symbolSeries}
                       market={result.assumptions?.market}
+                      windowRange={equityWindowRange}
+                      onWindowRangeChange={setEquityWindowRange}
                     />
                   )}
                 </div>
 
                 <div role="tabpanel" id="se-bt-panel-signals" hidden={resultTab !== "signals"} className="ds-stack se-bt-chart-stage">
+                  {isResultStrategyUnlinked && (
+                    <p className="ds-caption">이전 실행의 전략 원문이 없어 현재 편집기에 열린 전략 기준으로 타점을 미리 봅니다.</p>
+                  )}
                   {resultTab === "signals" && activeYaml && (
                     <div className="ds-card ds-backtest-signal-card" data-testid="backtest-signal-preview" id="backtest-signal-preview">
                       <SignalPreviewPanel
@@ -2645,7 +3163,13 @@ export default function BacktestPage() {
                   >
                     전략 선택 열기
                   </button>
-                  <Link className="ds-btn ds-btn--ghost" href="/strategies">새 전략 만들기 →</Link>
+                  <button
+                    type="button"
+                    className="ds-btn ds-btn--ghost"
+                    onClick={() => switchWorkbenchTab("design")}
+                  >
+                    새 전략 만들기 →
+                  </button>
                 </div>
               ) : !selectedStocks.length ? (
                 <button
@@ -2675,12 +3199,13 @@ export default function BacktestPage() {
               )}
             </div>
           )}
+          </div>
 
           {/* 항상 존재하는 W5 거래 anchor: 결과 전에는 준비 상태, 거래 0건은
               명시적 empty state, 거래가 있으면 기존 접이식 표를 유지한다. */}
           <div
             ref={tradesSectionRef}
-            hidden={Boolean(result && resultCollapsed)}
+            hidden={workbenchTab !== "trades"}
             id="backtest-trades"
             tabIndex={-1}
             data-testid="backtest-trades-section"
@@ -2845,7 +3370,7 @@ export default function BacktestPage() {
           <button
             type="button"
             data-testid="backtest-mobile-result-button"
-            onClick={() => { setResultCollapsed(false); scrollToSection(resultSectionRef.current); }}
+            onClick={() => { switchWorkbenchTab("results"); setResultCollapsed(false); window.requestAnimationFrame(() => scrollToSection(resultSectionRef.current)); }}
             disabled={!result && !error}
             className="ds-btn ds-btn--secondary ds-btn--sm"
           >

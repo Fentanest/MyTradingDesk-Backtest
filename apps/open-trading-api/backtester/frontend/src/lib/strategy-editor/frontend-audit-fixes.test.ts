@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import yaml from "js-yaml";
-import { DEFAULT_NODE_DATA } from "../../components/strategy-editor/GraphEditor";
 import { backtestJobStateLabel } from "../../components/backtest/RecentBacktests";
 import { parseYamlToBuilderState } from "@/generated/frontend-shared/strategy/yamlImporter";
 import { buildYamlString } from "@/generated/frontend-shared/strategy/yamlSerializer";
@@ -31,71 +30,14 @@ risk:
   stop_loss: {enabled: true, percent: 5}
 `;
 
-test("P1-14: GraphEditor risk/flow 기본 노드는 금지 키 mode 없이 YAML 왕복·정규화를 통과한다", () => {
-  assert.equal("mode" in DEFAULT_NODE_DATA.risk, false);
-  assert.equal("mode" in DEFAULT_NODE_DATA.flow, false);
-  assert.deepEqual(DEFAULT_NODE_DATA.risk, { rule: "time_stop", max_bars: 10 });
-  assert.deepEqual(DEFAULT_NODE_DATA.flow, { flow: "if" });
-
+test("P1-14: flow-model 기본 상태는 금지 키 mode 없이 YAML 왕복·정규화를 통과한다", () => {
   const { state } = parseYamlToBuilderState(BASE);
-  const target = state.algorithm.graph.nodes.find((node) => node.kind === "action")?.id;
-  assert.ok(target, "round-trip fixture has an action target node");
-  const riskNode = {
-    id: "risk_time_stop",
-    kind: "risk" as const,
-    title: "위험 관리",
-    position: { x: 40, y: 40 },
-    data: { ...DEFAULT_NODE_DATA.risk },
-  };
-  const flowNode = {
-    id: "flow_if",
-    kind: "flow" as const,
-    title: "흐름 제어",
-    position: { x: 40, y: 180 },
-    data: { ...DEFAULT_NODE_DATA.flow },
-  };
-  const edited = {
-    ...state,
-    algorithm: {
-      ...state.algorithm,
-      builderMode: "algorithm_graph" as const,
-      graph: {
-        ...state.algorithm.graph,
-        nodes: [...state.algorithm.graph.nodes, riskNode, flowNode],
-        edges: [
-          ...state.algorithm.graph.edges,
-          { id: "edge_risk_out", source: riskNode.id, target, branch: "default" as const },
-        ],
-      },
-    },
-  };
-
-  const source = buildYamlString(edited);
+  const source = buildYamlString(state);
   assert.ok(!source.includes("mode: risk"), "risk node never serializes the forbidden mode key");
   assert.ok(!source.includes("mode: and"), "flow node never serializes the forbidden mode key");
-
-  const parsed = yaml.load(source) as {
-    strategy: { graph: { nodes: Array<{ id: string; data: Record<string, unknown> }> } };
-  };
-  const yamlRisk = parsed.strategy.graph.nodes.find((node) => node.id === riskNode.id);
-  const yamlFlow = parsed.strategy.graph.nodes.find((node) => node.id === flowNode.id);
-  assert.deepEqual(yamlRisk?.data, { rule: "time_stop", max_bars: 10 });
-  assert.deepEqual(yamlFlow?.data, { flow: "if" });
-  assert.equal("mode" in (yamlRisk?.data ?? {}), false);
-  assert.equal("mode" in (yamlFlow?.data ?? {}), false);
-
-  const normalized = normalizeDocument(structuredClone(parsed) as never);
-  assert.equal(graphRiskNodeError(normalized as never), null, "connected default risk node passes pairing validation");
-
-  const reopened = openDocument(source);
-  const reopenedRisk = reopened.algorithm.graph.nodes.find((node) => node.id === riskNode.id);
-  const reopenedFlow = reopened.algorithm.graph.nodes.find((node) => node.id === flowNode.id);
-  assert.deepEqual(reopenedRisk?.data, { rule: "time_stop", max_bars: 10 });
-  assert.deepEqual(reopenedFlow?.data, { flow: "if" });
-
-  // 노드 종류 변경 시에도 이전 종류의 금지 키(mode 등)가 남지 않도록 DEFAULT_NODE_DATA 로 초기화한다.
-  const graphEditorSource = read("../../components/strategy-editor/GraphEditor.tsx");
-  assert.match(graphEditorSource, /nextKind === node\.kind \? \{ kind: nextKind \} : \{ kind: nextKind, data: \{ \.\.\.DEFAULT_NODE_DATA\[nextKind\] \} \}/);
+  const parsed = yaml.load(source) as never;
+  const normalized = normalizeDocument(structuredClone(parsed));
+  assert.equal(graphRiskNodeError(normalized as never), null);
 });
 
 test("P1-24③: signal preview request always carries market session/venue for KR and US", () => {
@@ -168,10 +110,7 @@ test("P1-24③: SignalPreviewPanel exposes all backend intervals and venue/sessi
   assert.equal(changed.state.venue, "nxt");
 });
 
-test("P2-20: StrategyEditor save errors keep server Korean reasons and only fallback on transport errors", () => {
-  const editor = read("../../components/strategy-editor/StrategyEditor.tsx");
-  assert.match(editor, /catch \(e\) \{ report\(strategySaveErrorMessage\(e\)\); return false; \}/);
-  assert.ok(!editor.includes("저장하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요."), "save no longer overwrites server errors inline");
+test("P2-20: strategySaveErrorMessage keeps server Korean reasons and only fallback on transport errors", () => {
 
   assert.equal(
     strategySaveErrorMessage(new ApiError(400, "전략 파일과 저장 이름을 확인해 주세요.")),

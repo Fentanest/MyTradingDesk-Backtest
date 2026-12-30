@@ -294,7 +294,13 @@ export function graphRiskNodeError(doc: KisStrategyFile): string | null {
     const rule = nonEmpty(data.rule) ? (data.rule as string).trim() : null;
     let paired = false;
     if (rule === "stop_loss" || rule === "take_profit" || rule === "trailing_stop" || rule === "break_even") paired = enabled(r[rule]);
-    else if (rule === "time_stop") paired = finiteNumber(data.max_bars) && data.max_bars >= 1;
+    else if (rule === "time_stop") {
+      const ts = record(r.time_stop) ? r.time_stop : {};
+      paired =
+        (finiteNumber(data.max_bars) && data.max_bars >= 1) ||
+        (finiteNumber(ts.max_bars) && ts.max_bars >= 1) ||
+        (finiteNumber(ts.max_days) && ts.max_days >= 1);
+    }
     else if (rule === "time_window_guard") paired = nonEmpty(data.after) || nonEmpty(data.before);
     if (!paired) return `RISK_NODE_CONFIG_MISSING: strategy.graph.nodes.${String(node.id)}: rule=${rule ?? "<missing>"}`;
   }
@@ -531,4 +537,136 @@ export function normalizeDocument(doc: KisStrategyFile): KisStrategyFile {
   knownKeys(doc.watch_bot?.execution_costs, "commission_rate_pct tax_rate_pct slippage_rate_pct", "watch_bot.execution_costs");
   if (doc.watch_bot?.signal_timeframe !== undefined) timeframe_normalization(doc.watch_bot.signal_timeframe, "watch_bot.signal_timeframe");
   return doc;
+}
+
+const HHMM_COLON_RE = /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/;
+const HHMM_COMPACT_RE = /^(?:[01][0-9]|2[0-3])[0-5][0-9]$/;
+
+/**
+ * Canonicalize HH:MM time strings for YAML risk/watch_bot fields matching `$defs/hhmm`.
+ * - `undefined`, `null`, empty or whitespace-only -> `undefined` (omit from YAML).
+ * - Valid `"HH:MM"` (00:00..23:59) -> `"HH:MM"`.
+ * - Valid 4-digit `"HHMM"` (0000..2359, e.g. `"1515"`, `"0905"`) -> `"15:15"`, `"09:05"`.
+ * - Invalid non-empty string (e.g. `"2599"`, `"25:99"`, `"99"`, `"abc"`) -> preserved trimmed as-is
+ *   so backend schema validation rejects invalid times.
+ */
+export function canonicalizeHhmm(raw?: string | number | null): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const trimmed = String(raw).trim();
+  if (trimmed === "") return undefined;
+  if (HHMM_COLON_RE.test(trimmed)) return trimmed;
+  if (HHMM_COMPACT_RE.test(trimmed)) return `${trimmed.slice(0, 2)}:${trimmed.slice(2, 4)}`;
+  return trimmed;
+}
+
+export function isValidOrEmptyHhmm(raw?: string | null): boolean {
+  if (raw === undefined || raw === null) return true;
+  const trimmed = raw.trim();
+  if (trimmed === "") return true;
+  return HHMM_COLON_RE.test(trimmed) || HHMM_COMPACT_RE.test(trimmed);
+}
+
+export function humanizeYamlBuildError(err: unknown): string {
+  const markLine = (err as { mark?: { line?: unknown } } | null)?.mark?.line;
+  if (typeof markLine === "number" && Number.isInteger(markLine) && markLine >= 0) {
+    return `YAML 문법 오류입니다 (${markLine + 1}행). 들여쓰기와 콜론(:) 형식을 확인해 주세요.`;
+  }
+  const raw = (err instanceof Error ? err.message : typeof err === "string" ? err : "").trim();
+  const code = raw.split(":", 1)[0]?.trim() ?? "";
+  switch (code) {
+    case "BETWEEN_BOUNDS_INVALID":
+      return "범위(사이) 조건의 하한은 상한 이하의 값이어야 합니다.";
+    case "BETWEEN_BOUNDS_MISSING":
+      return "범위(사이) 조건의 하한과 상한을 모두 입력해 주세요.";
+    case "BETWEEN_SCALAR_UNSUPPORTED":
+      return "범위(사이) 조건에는 우변 배수/보정을 함께 사용할 수 없습니다.";
+    case "BETWEEN_BOUNDS_UNEXPECTED":
+      return "범위(사이) 외의 조건에는 하한·상한을 지정할 수 없습니다.";
+    case "TREND_LOOKBACK_INVALID":
+      return "연속 상승·하락 봉 수는 2~2000 사이의 정수 또는 $매개변수여야 합니다.";
+    case "TREND_LOOKBACK_UNEXPECTED":
+      return "연속 상승·하락 외의 조건에는 연속 봉 수(lookback_bars)를 지정할 수 없습니다.";
+    case "SLOPE_BARS_INVALID":
+      return "좌변 기울기 봉 수는 2~2000 사이의 정수 또는 $매개변수여야 합니다.";
+    case "COMPARE_DIV_ZERO":
+      return "나누기(÷) 보정값에는 0을 사용할 수 없습니다.";
+    case "COMPARE_OPERATION_INVALID":
+      return "우변 보정값을 유효한 숫자로 입력해 주세요.";
+    case "TEMPORAL_INVALID":
+      return "시간 조건(연속·이내) 봉 수는 1~2000 사이의 정수 또는 $매개변수여야 합니다.";
+    case "RHS_MISSING":
+      return "비교할 기준값(우변)을 입력해 주세요.";
+    case "RHS_AMBIGUOUS":
+      return "비교 기준값(compare_to / value)은 하나만 지정해 주세요.";
+    case "RHS_UNEXPECTED":
+      return "연속 상승·하락 조건에는 비교 기준값을 지정할 수 없습니다.";
+    case "TIMEFRAME_UNSUPPORTED":
+      return "봉 주기 형식을 확인해 주세요(예: 1m, 5m, 1d).";
+    case "SCHEMA_VERSION_UNSUPPORTED":
+      return "지원하지 않는 전략 파일 버전입니다(1.0~1.2만 지원).";
+    case "RISK_LEGACY_KEY_REMOVED":
+      return "더 이상 사용하지 않는 이전 버전 위험 관리 항목이 포함되어 있습니다.";
+    case "RISK_FIELD_INVALID":
+      return "위험 관리 설정값의 범위 또는 필수 항목을 확인해 주세요.";
+    case "RISK_NODE_CONFIG_MISSING":
+      return "그래프 위험 관리 노드에 짝이 되는 보호 규칙 설정이 없습니다.";
+    case "POSITION_SIZING_INVALID":
+      return "진입 비중·수량(position_sizing) 설정값을 확인해 주세요.";
+    case "ORDER_FIELD_INVALID":
+      return "주문 방식(strategy.order) 설정값을 확인해 주세요.";
+    case "STATE_SEMANTICS_UNRESOLVED":
+      return "상태 변수 범위(per_symbol) 또는 저장 방식을 확인해 주세요.";
+    case "UNKNOWN_EXECUTION_KEY":
+      return "알 수 없는 전략 설정 키가 포함되어 있습니다.";
+    case "OPERATOR_UNSUPPORTED":
+      return "지원하지 않는 비교 연산자입니다.";
+    case "EXECUTION_TYPE_MISMATCH":
+      return "전략 항목의 자료형(숫자·문자열·목록·매핑)이 올바르지 않습니다.";
+    case "REFERENCE_AMBIGUOUS":
+      return "중복되거나 모호한 지표 별칭(alias)이 있습니다.";
+    case "CONDITION_GROUP_DEPTH_EXCEEDED":
+      return "조건 괄호 중첩 깊이는 최대 4단계까지 허용됩니다.";
+    case "OUTPUT_ALIAS_CONFLICT":
+      return "지표 출력(output) 지정이 서로 충돌합니다.";
+    default:
+      if (/[가-힣]/.test(raw)) return raw;
+      if (/metadata\.name\s+is\s+required/i.test(raw)) return "전략 이름(metadata.name)을 입력해 주세요.";
+      if (/at least one of strategy\.entry/i.test(raw)) return "매수·분할·매도 조건 또는 그래프 노드를 하나 이상 추가해 주세요.";
+      return "입력 중인 조건 값을 확인해 주세요.";
+  }
+}
+
+export function humanizeServerValidationError(err: unknown): string {
+  const markLine = (err as { mark?: { line?: unknown } } | null)?.mark?.line;
+  if (typeof markLine === "number" && Number.isInteger(markLine) && markLine >= 0) {
+    return `YAML 문법 오류입니다 (${markLine + 1}행). 들여쓰기와 콜론(:) 형식을 확인해 주세요.`;
+  }
+  const raw = (err instanceof Error ? err.message : typeof err === "string" ? err : "").trim();
+  if (!raw) return "전략 내용을 확인해 주세요.";
+  if (/[가-힣]/.test(raw)) return raw;
+  const posMatch = raw.match(/UNKNOWN_POSITION_FIELD:\s*([^\s,)]+)/i);
+  if (posMatch) {
+    return `지원하지 않는 포지션 항목(${posMatch[1]})이 수식에 사용되었습니다. 지원 항목(position.pnl_pct, position.bars_held, position.quantity 등)을 확인해 주세요. (${raw})`;
+  }
+  if (/^EXPRESSION_INVALID:/i.test(raw)) {
+    return `수식 조건 오류입니다: ${raw.replace(/^EXPRESSION_INVALID:\s*/i, "")}`;
+  }
+  if (/references unknown (node|state variable|param group)/i.test(raw)) {
+    return `그래프·상태·매개변수 참조 오류입니다 (${raw})`;
+  }
+  if (/duplicate (graph node|graph edge|graph entrypoint|state variable|param group)/i.test(raw)) {
+    return `중복된 식별자가 있습니다 (${raw})`;
+  }
+  if (/metadata\.name\s+is\s+required/i.test(raw)) {
+    return "전략 이름(metadata.name)을 입력해 주세요.";
+  }
+  if (/at least one of strategy\.entry/i.test(raw)) {
+    return "매수·분할·매도 조건 또는 그래프 노드를 하나 이상 추가해 주세요.";
+  }
+  const code = raw.split(":", 1)[0]?.trim() ?? "";
+  const ko = humanizeYamlBuildError(code);
+  if (ko !== "입력 중인 조건 값을 확인해 주세요.") {
+    return raw.includes(":") ? `${ko} (${raw})` : ko;
+  }
+  return `서버 검증에서 거절되었습니다: ${raw}`;
 }

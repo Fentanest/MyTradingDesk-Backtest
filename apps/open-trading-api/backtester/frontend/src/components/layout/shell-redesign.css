@@ -41,6 +41,193 @@
   font-size: var(--ds-data-md-size);
 }
 
+/* FinTrack collapsible sidebar & strategy tree */
+.ds-backtester-shell .mr-shell-brand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ds-backtester-shell .mr-shell-collapse-btn {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ds-ink-muted);
+}
+
+.ds-backtester-shell .ds-backtester-sidebar.is-collapsed {
+  width: 60px;
+  min-width: 60px;
+  padding-inline: 8px;
+}
+
+.ds-backtester-shell .mr-strategy-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px 0 6px 12px;
+  padding-left: 8px;
+  border-left: 1px solid var(--ds-hairline);
+}
+
+.ds-backtester-shell .mr-tree-section-label,
+.ds-backtester-shell .mr-tree-section-toggle {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ds-ink-muted);
+  padding: 4px 4px 2px;
+  background: transparent;
+  border: none;
+  text-align: left;
+  cursor: default;
+}
+
+.ds-backtester-shell .mr-tree-section-toggle {
+  cursor: pointer;
+}
+
+.ds-backtester-shell .mr-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 4px;
+  border-radius: 6px;
+  min-width: 0;
+}
+
+.ds-backtester-shell .mr-tree-row:hover {
+  background: var(--ds-surface-sunken);
+}
+
+.ds-backtester-shell .mr-tree-row.is-selected {
+  background: color-mix(in srgb, var(--ds-primary) 12%, transparent);
+}
+
+.ds-backtester-shell .mr-tree-branch {
+  font-family: var(--ds-font-mono);
+  font-size: 11px;
+  color: var(--ds-ink-muted);
+  flex: none;
+}
+
+.ds-backtester-shell .mr-tree-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: none;
+  background: transparent;
+  color: var(--ds-ink);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  padding: 0;
+  cursor: pointer;
+}
+
+.ds-backtester-shell .mr-tree-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.ds-backtester-shell .mr-tree-row:hover .mr-tree-actions,
+.ds-backtester-shell .mr-tree-row.is-selected .mr-tree-actions,
+.ds-backtester-shell .mr-tree-row:focus-within .mr-tree-actions {
+  opacity: 1;
+}
+
+.ds-backtester-shell .mr-tree-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ds-ink-muted);
+  cursor: pointer;
+}
+
+.ds-backtester-shell .mr-tree-icon-btn:hover {
+  background: var(--ds-surface);
+  color: var(--ds-primary);
+}
+
+.ds-backtester-shell .mr-tree-icon-btn--danger:hover {
+  color: var(--ds-danger);
+}
+
+.ds-backtester-shell .mr-tree-new-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px dashed var(--ds-hairline-strong);
+  background: transparent;
+  color: var(--ds-ink-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ds-backtester-shell .mr-tree-new-btn:hover {
+  border-color: var(--ds-primary);
+  color: var(--ds-primary);
+}
+
+.ds-backtester-shell .mr-tree-templates {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Unified Backtest workbench underline tabs */
+.sfe-workbench-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--ds-hairline);
+  margin-bottom: 14px;
+  overflow-x: auto;
+}
+
+.sfe-workbench-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 16px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--ds-ink-muted);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.sfe-workbench-tab:hover {
+  color: var(--ds-ink);
+}
+
+.sfe-workbench-tab.is-active {
+  color: var(--ds-primary);
+  border-bottom-color: var(--ds-primary);
+}
+
 /* 고정 하단 면책 푸터를 본문 최하단 정적 캡션으로 내려 세로 작업 공간을 확보한다. */
 .ds-backtester-shell .mr-shell-disclaimer {
   margin: var(--ds-space-lg) auto 0;
