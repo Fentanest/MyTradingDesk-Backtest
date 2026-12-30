@@ -713,68 +713,67 @@ export function StrategyFlowEditor({
       artifact?: { id: string; name: string; template: boolean; readonly: boolean };
     }> => {
       const seq = ++openSeqRef.current;
-      fetchingTargetIdRef.current = id;
-      const stateBeforeFetch = stateRef.current;
-      const wasDirtyBeforeFetch = dirtyRef.current;
-      let mutationSeqBeforeFetch = mutationSeqRef.current;
-      setFetchBusy(true);
+      let baselineState = stateRef.current;
+      let alreadyConfirmed = Boolean(options?.alreadyConfirmedDirty);
+      const wasDirtyBeforeInitialFetch = dirtyRef.current;
+      let isInitialFetch = true;
+      let loaded: StrategyYamlArtifact | null = null;
       setError("");
       try {
-        let loaded = await api.getStrategyYaml(id);
-        if (seq !== openSeqRef.current) return { outcome: "cancelled" };
-        const newer = latestMutationByIdRef.current.get(id);
-        if (newer && newer.seq > mutationSeqBeforeFetch && newer.sha256 !== loaded.source_sha256) {
-          mutationSeqBeforeFetch = mutationSeqRef.current;
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          fetchingTargetIdRef.current = id;
+          setFetchBusy(true);
+          let mutationSeqBeforeFetch = mutationSeqRef.current;
           loaded = await api.getStrategyYaml(id);
           if (seq !== openSeqRef.current) return { outcome: "cancelled" };
-        }
-        fetchingTargetIdRef.current = null;
-        setFetchBusy(false);
-        const editedDuringFetch =
-          dirtyRef.current &&
-          (stateRef.current !== stateBeforeFetch ||
-            (!options?.alreadyConfirmedDirty && wasDirtyBeforeFetch));
-        if (editedDuringFetch) {
-          if (unsavedDialogOpenRef.current) {
-            return { outcome: "cancelled" };
+          const newer = latestMutationByIdRef.current.get(id);
+          if (newer && newer.seq > mutationSeqBeforeFetch && newer.sha256 !== loaded.source_sha256) {
+            mutationSeqBeforeFetch = mutationSeqRef.current;
+            loaded = await api.getStrategyYaml(id);
+            if (seq !== openSeqRef.current) return { outcome: "cancelled" };
           }
-          const confirmed = await new Promise<"proceed" | "saved" | "cancelled">((resolve) => {
-            confirmIfDirtyRef.current(
-              () => resolve(savedBeforeProceedRef.current ? "saved" : "proceed"),
-              () => resolve("cancelled"),
-            );
-          });
-          if (confirmed === "cancelled" || seq !== openSeqRef.current) {
-            return { outcome: "cancelled" };
-          }
-          if (confirmed === "saved" && artifactRef.current?.id === loaded.id) {
-            const savedArt = artifactRef.current;
-            return {
-              outcome: "applied",
-              artifact: {
-                id: savedArt.id,
-                name: savedArt.name,
-                template: Boolean(savedArt.template || savedArt.readonly),
-                readonly: Boolean(savedArt.readonly),
-              },
-            };
-          }
-          const newerAfter = latestMutationByIdRef.current.get(id);
-          if (newerAfter && newerAfter.seq > mutationSeqBeforeFetch && newerAfter.sha256 !== loaded.source_sha256) {
-            fetchingTargetIdRef.current = id;
-            setFetchBusy(true);
-            try {
-              mutationSeqBeforeFetch = mutationSeqRef.current;
-              loaded = await api.getStrategyYaml(id);
-              if (seq !== openSeqRef.current) return { outcome: "cancelled" };
-            } finally {
-              if (seq === openSeqRef.current) {
-                fetchingTargetIdRef.current = null;
-                setFetchBusy(false);
-              }
+          fetchingTargetIdRef.current = null;
+          setFetchBusy(false);
+          const editedDuringFetch =
+            dirtyRef.current &&
+            (stateRef.current !== baselineState ||
+              (isInitialFetch && !alreadyConfirmed && wasDirtyBeforeInitialFetch));
+          isInitialFetch = false;
+          if (editedDuringFetch) {
+            if (unsavedDialogOpenRef.current) {
+              return { outcome: "cancelled" };
+            }
+            const confirmed = await new Promise<"proceed" | "saved" | "cancelled">((resolve) => {
+              confirmIfDirtyRef.current(
+                () => resolve(savedBeforeProceedRef.current ? "saved" : "proceed"),
+                () => resolve("cancelled"),
+              );
+            });
+            if (confirmed === "cancelled" || seq !== openSeqRef.current) {
+              return { outcome: "cancelled" };
+            }
+            if (confirmed === "saved" && artifactRef.current?.id === loaded.id) {
+              const savedArt = artifactRef.current;
+              return {
+                outcome: "applied",
+                artifact: {
+                  id: savedArt.id,
+                  name: savedArt.name,
+                  template: Boolean(savedArt.template || savedArt.readonly),
+                  readonly: Boolean(savedArt.readonly),
+                },
+              };
+            }
+            baselineState = stateRef.current;
+            alreadyConfirmed = true;
+            const newerAfter = latestMutationByIdRef.current.get(id);
+            if (newerAfter && newerAfter.seq > mutationSeqBeforeFetch && newerAfter.sha256 !== loaded.source_sha256) {
+              continue;
             }
           }
+          break;
         }
+        if (!loaded) return { outcome: "cancelled" };
         const ok = applyOpenedYaml(loaded.yaml, loaded, `'${loaded.name}' 전략을 불러왔습니다.`);
         if (!ok) {
           return {

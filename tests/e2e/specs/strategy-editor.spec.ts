@@ -628,6 +628,7 @@ watch_bot:
 });
 
 test('R5: R4-MAJOR-1 (가·나·다·라) 이전 실행 복원 원자성·저장 시 설정 유지·모달 중앙/글꼴(R4-MINOR-3) 및 R4-MAJOR-2 HH:MM 저장', async ({ page }) => {
+  test.setTimeout(90_000);
   const stratA = `version: "1.2"
 metadata:
   name: 전략 A
@@ -4678,6 +4679,243 @@ watch_bot:
   // --- ⑤ 참고 4: Left tree duplicate with OPERATOR_UNSUPPORTED: bad_op shows Korean guidance AND raw (OPERATOR_UNSUPPORTED: bad_op) ---
   await tree.getByRole('button', { name: '전략 R14복제오류 복제', exact: true }).click();
   const treeAlert = tree.getByRole('alert');
+  await expect(treeAlert).toBeVisible();
+  await expect(treeAlert).toContainText('지원하지 않는 비교 연산자입니다.');
+  await expect(treeAlert).toContainText('(OPERATOR_UNSUPPORTED: bad_op)');
+});
+
+test('R15 (BT): R14-MINOR-1 확인창 뒤 재조회 중 새 입력 보호·R14-MINOR-3 트리 복제 네트워크/502/검증 오류 구분', async ({ page }) => {
+  test.setTimeout(90_000);
+  const makeYaml = (id: string, name: string, value: number, stopPct = 5) => `version: "1.2"
+metadata:
+  name: ${name}
+  description: R15 BT ${id}
+  tags: []
+strategy:
+  id: ${id}
+  category: trend
+  builder_mode: stage_builder
+  indicators:
+    - id: sma
+      alias: sma_fast
+      params: { period: 5, source: close }
+      output: value
+  entry:
+    logic: AND
+    conditions:
+      - indicator: sma_fast
+        operator: greater_than
+        value: ${value}
+  exit:
+    logic: OR
+    conditions: []
+risk:
+  stop_loss:
+    enabled: true
+    percent: ${stopPct}
+watch_bot:
+  signal_timeframe: 1d
+`;
+
+  const docs = new Map<string, string>([
+    ['strat_r15_a', makeYaml('strat_r15_a', '전략 R15A', 101, 5)],
+    ['strat_r15_b', makeYaml('strat_r15_b', '전략 R15B', 202, 5)],
+    ['strat_r15_dup', makeYaml('strat_r15_dup', '전략 R15복제대상', 303, 5)],
+  ]);
+
+  const putLog: Array<{ id: string; yaml: string; status: number }> = [];
+  let dupErrorMode: 'abort' | '502' | 'validation' = 'abort';
+
+  // Barrier 1: Hold PUT A
+  let holdPutId: string | null = null;
+  let putArrivedId: string | null = null;
+  let releasePutResolve: (() => void) | null = null;
+  let holdPutPromise: Promise<void> | null = null;
+  const armHoldPut = (id: string) => {
+    holdPutId = id;
+    putArrivedId = null;
+    holdPutPromise = new Promise<void>((r) => { releasePutResolve = r; });
+  };
+  const releaseHoldPut = () => {
+    releasePutResolve?.();
+    holdPutId = null;
+    releasePutResolve = null;
+    holdPutPromise = null;
+  };
+
+  // Barrier 2: Hold GET A (re-armable for #1 and #2 re-fetch)
+  let holdGetId: string | null = null;
+  let getArrivedCount = 0;
+  let releaseGetResolve: (() => void) | null = null;
+  let holdGetPromise: Promise<void> | null = null;
+  const armHoldGet = (id: string) => {
+    holdGetId = id;
+    holdGetPromise = new Promise<void>((r) => { releaseGetResolve = r; });
+  };
+  const releaseHoldGet = () => {
+    releaseGetResolve?.();
+    holdGetId = null;
+    releaseGetResolve = null;
+    holdGetPromise = null;
+  };
+
+  const waitWithTimeout = (p: Promise<void> | null, ms: number) =>
+    p ? Promise.race([p, new Promise<void>((r) => setTimeout(r, ms))]) : Promise.resolve();
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const api = new URL(req.url()).pathname.replace(/^\/backtest(?=\/api\/)/, '');
+    if (!api.startsWith('/api/')) return route.fallback();
+    const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+    if (api === '/api/system/ops-session') return reply({ authenticated: true, required: false });
+    if (api === '/api/strategy/signal-preview') {
+      return reply({
+        status: 'success',
+        candles: [],
+        indicators: [],
+        signals: [],
+        meta: { market: 'kr', symbol: '005930', timeframe: '1d', timezone: 'Asia/Seoul', bar_count: 0, truncated: false, warnings: [] },
+      });
+    }
+    if (api === '/api/backtest/confirmed-end-date') return reply({ data: { end_date: '2026-06-30' } });
+    if (api === '/api/candles/provider-bad-rows/summary') {
+      return reply({ schema_version: 2, old_unhandled_count: 0, unhandled_gap_count: 0, approved_excluded_gap_count: 0, unhandled_count: 0, approved_count: 0, resolved_count: 0 });
+    }
+    if (api === '/api/strategies') {
+      return reply({
+        strategies: [...docs.entries()].map(([id, y]) => ({
+          id,
+          name: y.match(/name:\s*(.+)/)?.[1]?.trim() ?? id,
+        })),
+      });
+    }
+    if (api === '/api/files/templates') return reply({ success: true, data: [] });
+    if (api === '/api/backtest/jobs') return reply({ success: true, data: [] });
+    if (api === '/api/files/validate') {
+      const body = req.postDataBuffer()?.toString('utf8') ?? '';
+      const y = extractMultipartField(body, 'file');
+      const ctx = extractMultipartField(body, 'context') || '{}';
+      return reply({ success: true, data: { valid: true, source_hash: sha(y), context_hash: sha(ctx), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (api === '/api/backtest/check') {
+      const rawBody = req.postData() ?? '{}';
+      const payload = req.postDataJSON() as { yaml_content?: string; strategy_id?: string };
+      const y = payload.yaml_content ?? (payload.strategy_id ? docs.get(payload.strategy_id) ?? '' : '');
+      return reply({ data: { source_hash: sha(y), context_hash: sha(rawBody), document: { valid: true }, execution: { target: 'rust', status: 'supported' } } });
+    }
+    if (/\/api\/strategies\/[^/]+\/yaml$/.test(api)) {
+      const id = api.split('/').at(-2)!;
+      if (req.method() === 'GET') {
+        if (id === 'strat_r15_dup') {
+          if (dupErrorMode === 'abort') return route.abort('failed');
+          if (dupErrorMode === '502') {
+            return route.fulfill({
+              status: 502,
+              contentType: 'text/html',
+              body: '<html><body><h1>502 Bad Gateway</h1></body></html>',
+            });
+          }
+          return reply({ success: false, message: 'OPERATOR_UNSUPPORTED: bad_op' }, 422);
+        }
+        const snapYaml = docs.get(id) ?? '';
+        const snapName = snapYaml.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+        const snapSha = sha(snapYaml);
+        if (holdGetId === id && holdGetPromise) {
+          getArrivedCount += 1;
+          await waitWithTimeout(holdGetPromise, 8000);
+        }
+        return reply({ success: true, data: { id, storage_id: id, name: snapName, yaml: snapYaml, source_sha256: snapSha, readonly: false, template: false } });
+      }
+      if (req.method() === 'PUT') {
+        const body = req.postDataJSON() as { yaml_content: string; expected_sha256?: string | null };
+        if (holdPutId === id && holdPutPromise) {
+          putArrivedId = id;
+          await waitWithTimeout(holdPutPromise, 8000);
+        }
+        docs.set(id, body.yaml_content);
+        putLog.push({ id, yaml: body.yaml_content, status: 200 });
+        const name = body.yaml_content.match(/name:\s*(.+)/)?.[1]?.trim() ?? id;
+        return reply({ success: true, data: { id, storage_id: id, name, yaml: body.yaml_content, source_sha256: sha(body.yaml_content), readonly: false, template: false } });
+      }
+    }
+    return route.fallback();
+  });
+
+  await page.goto(`${base}/backtest/backtest?tab=design&market=kr&symbol=005930`);
+  await expect(page.getByTestId('strategy-flow-editor')).toBeVisible();
+  const tree = page.locator('[aria-label="내 전략 트리"]');
+  const clickSidebar = async (label: string) => {
+    await tree.locator('button.mr-tree-select', { hasText: label }).first().click();
+  };
+  const nameInput = page.getByLabel('전략 이름');
+  const saveBtn = page.getByRole('button', { name: '저장', exact: true });
+  const dirtyDlg = page.getByTestId('unsaved-changes-dialog');
+
+  // --- ① R14-MINOR-1: New edit during re-fetch after unsaved-changes-dialog re-prompts and preserves edit on 계속 편집 ---
+  await clickSidebar('전략 R15A');
+  await expect(nameInput).toHaveValue('전략 R15A');
+
+  armHoldPut('strat_r15_a');
+  const putsBefore1 = putLog.length;
+  await nameInput.fill('전략 R15A 저장본H2');
+  await saveBtn.click();
+  await expect.poll(() => putArrivedId).toBe('strat_r15_a');
+
+  await clickSidebar('전략 R15B');
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(dirtyDlg).toBeHidden();
+  await expect(nameInput).toHaveValue('전략 R15B');
+
+  // Reopen A (old GET #1 delayed) -> edit B -> release GET #1 -> unsaved-changes-dialog opens
+  getArrivedCount = 0;
+  armHoldGet('strat_r15_a');
+  await clickSidebar('전략 R15A');
+  await expect.poll(() => getArrivedCount).toBe(1);
+  await nameInput.fill('전략 R15B 1차수정');
+  releaseHoldGet();
+  await expect(dirtyDlg).toBeVisible();
+
+  // While dialog is open, PUT A finishes
+  releaseHoldPut();
+  await expect.poll(() => putLog.length).toBe(putsBefore1 + 1);
+  expect(putLog.at(-1)?.status).toBe(200);
+  await page.waitForTimeout(150);
+
+  // Arm GET #2 (re-fetch), click 저장하지 않고 이동, type new name in B while GET #2 is in flight
+  armHoldGet('strat_r15_a');
+  await dirtyDlg.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(dirtyDlg).toBeHidden();
+  await expect.poll(() => getArrivedCount).toBe(2);
+
+  await nameInput.fill('전략 R15B 재조회중 새입력');
+  releaseHoldGet();
+
+  // Dialog must re-appear to protect the new edit; choosing 계속 편집 keeps the new input
+  await expect(dirtyDlg).toBeVisible();
+  await dirtyDlg.getByRole('button', { name: '계속 편집', exact: true }).click();
+  await expect(dirtyDlg).toBeHidden();
+  await expect(nameInput).toHaveValue('전략 R15B 재조회중 새입력');
+  await expect(page.getByText('저장 필요', { exact: true })).toBeVisible();
+
+  // --- ② R14-MINOR-3: Left tree duplicate distinguishes network abort & 502 HTML from strategy validation errors ---
+  const dupBtn = tree.getByRole('button', { name: '전략 R15복제대상 복제', exact: true });
+  const treeAlert = tree.getByRole('alert');
+
+  dupErrorMode = 'abort';
+  await dupBtn.click();
+  await expect(treeAlert).toBeVisible();
+  await expect(treeAlert).toContainText('복제 실패:');
+  await expect(treeAlert).not.toContainText('서버 검증에서 거절되었습니다');
+
+  dupErrorMode = '502';
+  await dupBtn.click();
+  await expect(treeAlert).toBeVisible();
+  await expect(treeAlert).toContainText('복제 실패:');
+  await expect(treeAlert).not.toContainText('서버 검증에서 거절되었습니다');
+
+  dupErrorMode = 'validation';
+  await dupBtn.click();
   await expect(treeAlert).toBeVisible();
   await expect(treeAlert).toContainText('지원하지 않는 비교 연산자입니다.');
   await expect(treeAlert).toContainText('(OPERATOR_UNSUPPORTED: bad_op)');

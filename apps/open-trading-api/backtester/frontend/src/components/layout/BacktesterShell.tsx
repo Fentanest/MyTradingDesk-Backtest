@@ -35,6 +35,14 @@ import { humanizeServerValidationError } from "@/generated/frontend-shared/strat
 import { useWorkbenchSync, workbenchStore } from "@/lib/strategy-editor/workbench-store";
 import "./shell-redesign.css";
 
+function isStrategyValidationErrorLike(err: unknown, raw: string): boolean {
+  const markLine = (err as { mark?: { line?: unknown } } | null)?.mark?.line;
+  if (typeof markLine === "number" && Number.isInteger(markLine) && markLine >= 0) return true;
+  return /^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?:\s*:|$)|metadata\.name\s+is\s+required\b|at\s+least\s+one\s+of\s+strategy\.entry\b|edge\s+\S+\s+references\s+unknown\b|strategy\.\S+\s+(?:references\s+unknown|is\s+required|is\s+invalid|must\s+be)\b|duplicate\s+(?:graph|state|param)\b|indicator\.id\s+is\s+required\b)/.test(
+    raw,
+  );
+}
+
 const SIDEBAR_GROUPS = [
   {
     label: "만들고 검증하기",
@@ -194,8 +202,11 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
       const loaded = await getStrategyYaml(id);
       const parsed = parseYamlToBuilderState(loaded.data.yaml);
       if (parsed.validationErrors.length > 0) {
-        const firstErr = parsed.validationErrors[0];
-        const msg = /[가-힣]/.test(firstErr) ? firstErr : humanizeServerValidationError(firstErr);
+        const firstErr = parsed.validationErrors[0].trim();
+        const msg =
+          /[가-힣]/.test(firstErr) || !isStrategyValidationErrorLike(null, firstErr)
+            ? firstErr
+            : humanizeServerValidationError(firstErr);
         setTreeError(`전략을 복제할 수 없습니다: ${msg}`);
         return;
       }
@@ -207,7 +218,11 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
       handleSelectStrategy(saved.data.id);
     } catch (err) {
       if (err instanceof Error && err.message) {
-        const msg = /[가-힣]/.test(err.message) ? err.message : humanizeServerValidationError(err);
+        const raw = err.message.trim();
+        const msg =
+          /[가-힣]/.test(raw) || !isStrategyValidationErrorLike(err, raw)
+            ? raw
+            : humanizeServerValidationError(err);
         setTreeError(`복제 실패: ${msg}`);
       } else {
         setTreeError("전략을 복제하지 못했습니다.");
